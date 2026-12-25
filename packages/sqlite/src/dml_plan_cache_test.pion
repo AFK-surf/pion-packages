@@ -1,0 +1,683 @@
+///| Red-to-Green tests for T5-1: prepared DML & trigger body/WHEN plan caching,
+///| schema/TEMP/SAVEPOINT/ANALYZE invalidation, and semantic guards.
+
+import "sqlite_sql"
+
+fn dml_test_parse(sql : String) -> sqlite_sql::Stmt {
+  match sqlite_sql::parse_stmt(sql) {
+    Ok(stmt) => stmt
+    Err(e) => panic("parse failed: " + sql + ": " + e.to_string())
+  }
+}
+
+fn dml_test_hooks(db : Db, probe : sqlite_sql::PlanProbe) -> sqlite_sql::CatalogExtHooks {
+  sqlite_sql::CatalogExtHooks::{ ..db.catalog.ext_hooks(), plan_probe: Some(probe) }
+}
+
+fn dml_test_params(vals : Array[sqlite_sql::Value]) -> sqlite_sql::QueryParams {
+  sqlite_sql::QueryParams::{ positional: vals, named: [] }
+}
+
+fn dml_test_query_str(db : Db, sql : String) -> String {
+  let stmt = must_db(db.prepare(sql))
+  let rows : Array[String] = []
+  while must_db(stmt.step()) is Row {
+    let cols : Array[String] = []
+    let n = must_db(stmt.column_count())
+    for i in 0..<n {
+      cols.push(must_db(stmt.column_text(i)))
+    }
+    rows.push(cols.join("|"))
+  }
+  must_db(stmt.finalize())
+  rows.join("\n")
+}
+
+fn dml_test_assert_zero_redo(label : String, probe : sqlite_sql::PlanProbe, b0 : Int, bf0 : Int, v0 : Int, ic0 : Int) -> Unit {
+  let db_cnt = probe.plan_builds - b0
+  let dbf = probe.bind_from_calls - bf0
+  let dv = probe.validate_calls - v0
+  let dic = probe.inline_cte_calls - ic0
+  guard db_cnt == 0 && dbf == 0 && dv == 0 && dic == 0 else {
+    panic(
+      label + ": expected zero redo, got plan_builds=" + db_cnt.to_string() +
+      " bind_from=" + dbf.to_string() + " validate=" + dv.to_string() +
+      " inline_cte=" + dic.to_string(),
+    )
+  }
+}
+
+// ============================================================================
+// §6.1 Red Tests 1-5
+// ============================================================================
+
+test "t5-1 red 1: prepared INSERT SELECT and json_each have zero redo" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE src(k INT, a INT, b TEXT);" +
+      "CREATE TABLE dst(a INT, b TEXT);" +
+      "INSERT INTO src VALUES (1, 10, 'x'), (1, 20, 'y'), (2, 30, 'z');",
+    ),
+  )
+  // 1a: INSERT INTO dst SELECT ... FROM src WHERE k = ?1
+  let sql1 = "INSERT INTO dst SELECT a, b FROM src WHERE k = ?1"
+  let stmt1 = dml_test_parse(sql1)
+  let probe1 = sqlite_sql::PlanProbe::new()
+  let hooks1 = dml_test_hooks(db, probe1)
+  guard sqlite_sql::prepare_dml_plan(db.catalog, stmt1, hooks1) is Ok(Some(plan1)) else {
+    panic("INSERT SELECT must produce a prepared DML plan")
+  }
+  guard probe1.plan_builds >= 1 else { panic("expected plan_builds >= 1") }
+  for run in 0..<5 {
+    let b0 = probe1.plan_builds
+    let bf0 = probe1.bind_from_calls
+    let v0 = probe1.validate_calls
+    let ic0 = probe1.inline_cte_calls
+    let k = if run % 2 == 0 { 1L } else { 2L }
+    guard sqlite_sql::execute_dml_with_plan(db.catalog, stmt1, dml_test_params([sqlite_sql::Value::Integer(k)]), hooks1, plan1) is Ok(_) else {
+      panic("exec INSERT SELECT failed")
+    }
+    if run > 0 {
+      dml_test_assert_zero_redo("INSERT SELECT run " + run.to_string(), probe1, b0, bf0, v0, ic0)
+    }
+  }
+  // 1b: Db::prepare plan_builds stays constant across 5 runs
+  let prep = must_db(db.prepare("INSERT INTO dst SELECT value, type FROM json_each(?1)"))
+  must_db(prep.bind_text(1, "[1,2]"))
+  guard must_db(prep.step()) is Done else { panic("json_each insert run 0") }
+  let builds_after_first = db.catalog.plan_builds
+  for _ in 1..<5 {
+    must_db(prep.reset())
+    must_db(prep.bind_text(1, "[3,4]"))
+    guard must_db(prep.step()) is Done else { panic("json_each insert re-run") }
+    guard db.catalog.plan_builds == builds_after_first else {
+      panic("expected 0 plan_builds delta on INSERT SELECT json_each, got " + (db.catalog.plan_builds - builds_after_first).to_string())
+    }
+  }
+  must_db(prep.finalize())
+  must_db(db.close())
+}
+
+test "t5-1 red 2: single-row UPSERT, subquery VALUES, and WITH INSERT skip fast-path hijack and have zero redo" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE kv(k INT PRIMARY KEY, v INT);" +
+      "CREATE TABLE cfg(id INT PRIMARY KEY, d INT);" +
+      "INSERT INTO cfg VALUES (1, 100);",
+    ),
+  )
+  // 2a: Single-row UPSERT on plain table (no triggers, no RETURNING)
+  let sql_up = "INSERT INTO kv VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v + (SELECT d FROM cfg WHERE id = 1) WHERE kv.v != excluded.v"
+  let stmt_up = dml_test_parse(sql_up)
+  let probe_up = sqlite_sql::PlanProbe::new()
+  let hooks_up = dml_test_hooks(db, probe_up)
+  guard sqlite_sql::prepare_dml_plan(db.catalog, stmt_up, hooks_up) is Ok(Some(plan_up)) else {
+    panic("UPSERT must produce a prepared DML plan")
+  }
+  let pairs = [(1L, 10L), (1L, 20L), (1L, 20L), (2L, 5L), (2L, 7L)]
+  for i, p in pairs {
+    let b0 = probe_up.plan_builds
+    let bf0 = probe_up.bind_from_calls
+    let v0 = probe_up.validate_calls
+    let ic0 = probe_up.inline_cte_calls
+    guard sqlite_sql::execute_dml_with_plan(
+      db.catalog,
+      stmt_up,
+      dml_test_params([sqlite_sql::Value::Integer(p.0), sqlite_sql::Value::Integer(p.1)]),
+      hooks_up,
+      plan_up,
+    ) is Ok(_) else {
+      panic("UPSERT run " + i.to_string() + " failed (hijacked by fast path?)")
+    }
+    if i > 0 {
+      dml_test_assert_zero_redo("UPSERT run " + i.to_string(), probe_up, b0, bf0, v0, ic0)
+    }
+  }
+  let got = dml_test_query_str(db, "SELECT k, v FROM kv ORDER BY k")
+  guard got == "1|120\n2|107" else { panic("UPSERT result mismatch: " + got) }
+
+  // 2b: Single-row subquery VALUES
+  let sql_sv = "INSERT INTO kv VALUES (?1, (SELECT d FROM cfg WHERE id = 1))"
+  let stmt_sv = dml_test_parse(sql_sv)
+  let probe_sv = sqlite_sql::PlanProbe::new()
+  let hooks_sv = dml_test_hooks(db, probe_sv)
+  guard sqlite_sql::prepare_dml_plan(db.catalog, stmt_sv, hooks_sv) is Ok(Some(plan_sv)) else {
+    panic("subquery VALUES must produce a prepared DML plan")
+  }
+  for i in 0..<5 {
+    let b0 = probe_sv.plan_builds
+    let bf0 = probe_sv.bind_from_calls
+    let v0 = probe_sv.validate_calls
+    let ic0 = probe_sv.inline_cte_calls
+    guard sqlite_sql::execute_dml_with_plan(
+      db.catalog,
+      stmt_sv,
+      dml_test_params([sqlite_sql::Value::Integer((10 + i).to_int64())]),
+      hooks_sv,
+      plan_sv,
+    ) is Ok(_) else {
+      panic("subquery VALUES run failed")
+    }
+    if i > 0 {
+      dml_test_assert_zero_redo("subquery VALUES run " + i.to_string(), probe_sv, b0, bf0, v0, ic0)
+    }
+  }
+
+  // 2c: WITH c AS (SELECT 1 AS x) INSERT INTO kv VALUES (?1, (SELECT x FROM c))
+  let sql_with = "WITH c AS (SELECT 1 AS x) INSERT INTO kv VALUES (?1, (SELECT x FROM c))"
+  let stmt_with = dml_test_parse(sql_with)
+  let probe_with = sqlite_sql::PlanProbe::new()
+  let hooks_with = dml_test_hooks(db, probe_with)
+  guard sqlite_sql::prepare_dml_plan(db.catalog, stmt_with, hooks_with) is Ok(Some(plan_with)) else {
+    panic("WITH INSERT must produce a prepared DML plan")
+  }
+  for i in 0..<5 {
+    let b0 = probe_with.plan_builds
+    let bf0 = probe_with.bind_from_calls
+    let v0 = probe_with.validate_calls
+    let ic0 = probe_with.inline_cte_calls
+    guard sqlite_sql::execute_dml_with_plan(
+      db.catalog,
+      stmt_with,
+      dml_test_params([sqlite_sql::Value::Integer((20 + i).to_int64())]),
+      hooks_with,
+      plan_with,
+    ) is Ok(_) else {
+      panic("WITH INSERT run failed")
+    }
+    if i > 0 {
+      dml_test_assert_zero_redo("WITH INSERT run " + i.to_string(), probe_with, b0, bf0, v0, ic0)
+    }
+  }
+  let got_w = dml_test_query_str(db, "SELECT count(*), sum(v) FROM kv WHERE k >= 20")
+  guard got_w == "5|5" else { panic("WITH INSERT mismatch: " + got_w) }
+  must_db(db.close())
+}
+
+test "t5-1 red 3: prepared UPDATE and DELETE with correlated EXISTS (once_slots == 0) and IN/scalar subqueries" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT);" +
+      "CREATE TABLE s(k INT, w INT);" +
+      "CREATE INDEX sk ON s(k);" +
+      "INSERT INTO t VALUES (1, 10, 0), (2, 20, 0), (3, 30, 0);" +
+      "INSERT INTO s VALUES (10, 5), (20, -1), (30, 8);",
+    ),
+  )
+  // 3a: Pure correlated EXISTS (once_slots == 0)
+  let sql_u1 = "UPDATE t SET v = v + 1 WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k AND +s.w > 0)"
+  let stmt_u1 = dml_test_parse(sql_u1)
+  let probe_u1 = sqlite_sql::PlanProbe::new()
+  let hooks_u1 = dml_test_hooks(db, probe_u1)
+  guard sqlite_sql::prepare_dml_plan(db.catalog, stmt_u1, hooks_u1) is Ok(Some(plan_u1)) else {
+    panic("UPDATE with correlated EXISTS must produce a prepared plan")
+  }
+  for i in 0..<5 {
+    let b0 = probe_u1.plan_builds
+    let bf0 = probe_u1.bind_from_calls
+    let v0 = probe_u1.validate_calls
+    let ic0 = probe_u1.inline_cte_calls
+    guard sqlite_sql::execute_dml_with_plan(db.catalog, stmt_u1, dml_test_params([]), hooks_u1, plan_u1) is Ok(_) else {
+      panic("UPDATE EXISTS failed")
+    }
+    if i > 0 {
+      dml_test_assert_zero_redo("UPDATE EXISTS run " + i.to_string(), probe_u1, b0, bf0, v0, ic0)
+    }
+  }
+  let got_u1 = dml_test_query_str(db, "SELECT id, v FROM t ORDER BY id")
+  guard got_u1 == "1|5\n2|0\n3|5" else { panic("UPDATE EXISTS result mismatch: " + got_u1) }
+
+  // 3b: Mixed correlated EXISTS + uncorrelated IN + scalar WHERE id = (SELECT ...)
+  let sql_d1 = "DELETE FROM t WHERE id = (SELECT max(id) FROM t) AND k IN (SELECT k FROM s WHERE w > 0)"
+  let stmt_d1 = dml_test_parse(sql_d1)
+  let probe_d1 = sqlite_sql::PlanProbe::new()
+  let hooks_d1 = dml_test_hooks(db, probe_d1)
+  guard sqlite_sql::prepare_dml_plan(db.catalog, stmt_d1, hooks_d1) is Ok(Some(plan_d1)) else {
+    panic("DELETE with subqueries must produce a prepared plan")
+  }
+  for i in 0..<3 {
+    let b0 = probe_d1.plan_builds
+    let bf0 = probe_d1.bind_from_calls
+    let v0 = probe_d1.validate_calls
+    let ic0 = probe_d1.inline_cte_calls
+    guard sqlite_sql::execute_dml_with_plan(db.catalog, stmt_d1, dml_test_params([]), hooks_d1, plan_d1) is Ok(_) else {
+      panic("DELETE subqueries failed")
+    }
+    if i > 0 {
+      dml_test_assert_zero_redo("DELETE subqueries run " + i.to_string(), probe_d1, b0, bf0, v0, ic0)
+    }
+  }
+  let got_d1 = dml_test_query_str(db, "SELECT id FROM t ORDER BY id")
+  guard got_d1 == "1\n2" else { panic("DELETE subqueries mismatch: " + got_d1) }
+  // Verify CorrelatedExists fast path is active when once_slots == 0 (large s table, indexed seek)
+  must_db(db.exec("WITH RECURSIVE seq(i) AS (VALUES(100) UNION ALL SELECT i+1 FROM seq WHERE i < 600) INSERT INTO s SELECT i, 1 FROM seq"))
+  must_db(db.exec("WITH RECURSIVE seq(i) AS (VALUES(4) UNION ALL SELECT i+1 FROM seq WHERE i < 54) INSERT INTO t SELECT i, 100 + i, 0 FROM seq"))
+  let up_fast = must_db(db.prepare("UPDATE t SET v = v + 1 WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k AND +s.w > 0)"))
+  guard must_db(up_fast.step()) is Done else { panic("up_fast failed") }
+  let steps_fast = up_fast.vm_steps()
+  must_db(up_fast.finalize())
+  guard steps_fast < 600L else { panic("expected CorrelatedExists fast path (<600 steps), got " + steps_fast.to_string()) }
+  must_db(db.close())
+}
+
+test "t5-1 red 4: 4 real-shape triggers over 200 rows have zero redo after row 1" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE entry(st INT, n INT, j TEXT);" +
+      "CREATE TABLE fill(st INT, n INT);" +
+      "CREATE TABLE span(st INT PRIMARY KEY, cnt INT, max_n INT);" +
+      "CREATE TABLE media(st INT, n INT, PRIMARY KEY(st, n));" +
+      "INSERT INTO fill VALUES (1, 1000), (2, 1000);" +
+      "CREATE TRIGGER tr_before_neg BEFORE INSERT ON entry WHEN new.n < 0 BEGIN SELECT RAISE(IGNORE); END;" +
+      "CREATE TRIGGER tr_before_fill BEFORE INSERT ON entry WHEN EXISTS (SELECT 1 FROM fill WHERE (new.st, new.n) <= (fill.st, fill.n)) BEGIN " +
+      "  UPDATE span SET cnt = cnt - 1 WHERE st = new.st AND EXISTS (SELECT 1 FROM entry e WHERE e.st = new.st AND e.n = new.n);" +
+      "END;" +
+      "CREATE TRIGGER tr_after_span AFTER INSERT ON entry BEGIN " +
+      "  INSERT INTO span(st, cnt, max_n) VALUES (new.st, 1, new.n) ON CONFLICT(st) DO UPDATE SET cnt = cnt + 1, max_n = max(max_n, excluded.max_n);" +
+      "END;" +
+      "CREATE TRIGGER tr_after_media AFTER INSERT ON entry BEGIN " +
+      "  INSERT OR IGNORE INTO media SELECT new.st, new.n WHERE EXISTS (SELECT 1 FROM json_each(new.j, '$.a') x WHERE x.type = 'object');" +
+      "END;",
+    ),
+  )
+  let sql = "INSERT INTO entry VALUES (?1, ?2, ?3)"
+  let stmt = dml_test_parse(sql)
+  let probe = sqlite_sql::PlanProbe::new()
+  let hooks = dml_test_hooks(db, probe)
+  guard sqlite_sql::prepare_dml_plan(db.catalog, stmt, hooks) is Ok(Some(plan)) else {
+    panic("INSERT into entry must prepare")
+  }
+  must_db(db.exec("BEGIN"))
+  // Row 1 warms up all 4 triggers
+  guard sqlite_sql::execute_dml_with_plan(
+    db.catalog,
+    stmt,
+    dml_test_params([sqlite_sql::Value::Integer(1L), sqlite_sql::Value::Integer(1L), sqlite_sql::Value::Text("{\"a\":[{\"k\":1}]}")]),
+    hooks,
+    plan,
+    constraint_cache=Some(db.catalog.constraint_cache),
+  ) is Ok(_) else {
+    panic("warmup row 1 failed")
+  }
+  // Negative row warms up RAISE(IGNORE) trigger
+  guard sqlite_sql::execute_dml_with_plan(
+    db.catalog,
+    stmt,
+    dml_test_params([sqlite_sql::Value::Integer(1L), sqlite_sql::Value::Integer(-1L), sqlite_sql::Value::Text("{}")]),
+    hooks,
+    plan,
+    constraint_cache=Some(db.catalog.constraint_cache),
+  ) is Ok(_) else {
+    panic("warmup neg row failed")
+  }
+  let b0 = probe.plan_builds
+  let bf0 = probe.bind_from_calls
+  let v0 = probe.validate_calls
+  let ic0 = probe.inline_cte_calls
+  for i in 2..=200 {
+    let st = if i % 2 == 0 { 1L } else { 2L }
+    let j = if i % 3 == 0 { "{\"a\":[{\"x\":1}]}" } else { "{\"a\":[1]}" }
+    guard sqlite_sql::execute_dml_with_plan(
+      db.catalog,
+      stmt,
+      dml_test_params([sqlite_sql::Value::Integer(st), sqlite_sql::Value::Integer(i.to_int64()), sqlite_sql::Value::Text(j)]),
+      hooks,
+      plan,
+      constraint_cache=Some(db.catalog.constraint_cache),
+    ) is Ok(_) else {
+      panic("row " + i.to_string() + " failed")
+    }
+  }
+  dml_test_assert_zero_redo("triggers rows 2..200", probe, b0, bf0, v0, ic0)
+  must_db(db.exec("COMMIT"))
+  let span_res = dml_test_query_str(db, "SELECT st, cnt, max_n FROM span ORDER BY st")
+  guard span_res == "1|101|200\n2|99|199" else { panic("span mismatch: " + span_res) }
+  let media_cnt = dml_test_query_str(db, "SELECT count(*) FROM media")
+  guard media_cnt == "67" else { panic("media count mismatch: " + media_cnt) }
+  must_db(db.close())
+}
+
+test "t5-1 red 5: cross-table CREATE, SAVEPOINT ABA, and TEMP shadowing invalidation" {
+  // 5a: Db SAVEPOINT ABA + CREATE INDEX/TRIGGER + TEMP TABLE shadowing in trigger UPSERT
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE a(id INT PRIMARY KEY, v INT);" +
+      "CREATE TABLE c(id INT PRIMARY KEY, v INT);" +
+      "CREATE TABLE cfg(id INT PRIMARY KEY, d INT);" +
+      "INSERT INTO cfg VALUES (1, 10);" +
+      "CREATE TRIGGER tr_a AFTER INSERT ON a BEGIN " +
+      "  INSERT INTO c VALUES (new.id, new.v) ON CONFLICT(id) DO UPDATE SET v = (SELECT d FROM cfg WHERE id = 1);" +
+      "END;",
+    ),
+  )
+  let ins = must_db(db.prepare("INSERT INTO a VALUES (?1, ?2)"))
+  must_db(ins.bind_int64(1, 1L))
+  must_db(ins.bind_int64(2, 1L))
+  guard must_db(ins.step()) is Done else { panic("initial insert failed") }
+  // Create a TEMP table with same name `cfg` and different value; main trigger must still read main.cfg!
+  must_db(db.exec("CREATE TEMP TABLE cfg(id INT PRIMARY KEY, d INT); INSERT INTO temp.cfg VALUES (1, 999);"))
+  must_db(ins.reset())
+  must_db(ins.bind_int64(1, 1L))
+  must_db(ins.bind_int64(2, 2L))
+  // Delete from a first so insert succeeds and triggers UPSERT on c(id=1)
+  must_db(db.exec("DELETE FROM a"))
+  guard must_db(ins.step()) is Done else { panic("second insert failed") }
+  let cv = dml_test_query_str(db, "SELECT v FROM c WHERE id = 1")
+  guard cv == "10" else { panic("main trigger must read main.cfg (10), got " + cv) }
+  // Also verify main-table CREATE UNIQUE INDEX on target table c invalidates trigger body cache (M1)
+  must_db(db.exec("CREATE TABLE c2(id INT); CREATE TABLE a2(id INT); CREATE TRIGGER tr_a2 AFTER INSERT ON a2 BEGIN INSERT INTO c2 VALUES (new.id); END;"))
+  let ins_a2 = dml_test_parse("INSERT INTO a2 VALUES (?1)")
+  let hooks_a2 = db.catalog.ext_hooks()
+  guard sqlite_sql::execute_stmt_with_ext(db.catalog, ins_a2, dml_test_params([sqlite_sql::Value::Integer(1L)]), hooks_a2, constraint_cache=Some(db.catalog.constraint_cache)) is Ok(_) else {
+    panic("warmup a2 failed")
+  }
+  must_db(db.exec("CREATE UNIQUE INDEX uq_c2 ON c2(id)"))
+  guard sqlite_sql::execute_stmt_with_ext(db.catalog, ins_a2, dml_test_params([sqlite_sql::Value::Integer(1L)]), hooks_a2, constraint_cache=Some(db.catalog.constraint_cache)) is Err(_) else {
+    panic("CREATE UNIQUE INDEX on c2 must invalidate cached trigger body plan!")
+  }
+  must_db(ins.finalize())
+
+  // 5b: SAVEPOINT ABA on MemoryCatalog (DDL1 -> warmup at K+1 -> ROLLBACK -> DDL2 at K+1)
+  let mc = sqlite_sql::MemoryCatalog::new()
+  let cc = sqlite_sql::ConstraintCache::new()
+  for sql in [
+    "CREATE TABLE p(id INT);",
+    "CREATE TABLE q(id INT);",
+    "CREATE TRIGGER tr_p AFTER INSERT ON p BEGIN INSERT INTO q(id) SELECT count(*) FROM q; END;",
+  ] {
+    guard sqlite_sql::execute(mc, sql) is Ok(_) else { panic("mc setup failed: " + sql) }
+  }
+  let ins_p = dml_test_parse("INSERT INTO p VALUES (?1)")
+  let hooks_mc = sqlite_sql::CatalogExtHooks::none()
+  guard sqlite_sql::execute_stmt_with_ext(mc, ins_p, dml_test_params([sqlite_sql::Value::Integer(1L)]), hooks_mc, constraint_cache=Some(cc)) is Ok(_) else {
+    panic("mc insert 1 failed")
+  }
+  guard sqlite_sql::execute(mc, "SAVEPOINT sp1") is Ok(_) else { panic("sp1") }
+  guard sqlite_sql::execute(mc, "CREATE TRIGGER tr_q AFTER INSERT ON q BEGIN SELECT 1; END") is Ok(_) else { panic("create tr_q") }
+  // Warm up cache inside SAVEPOINT at schema_version = K+1
+  guard sqlite_sql::execute_stmt_with_ext(mc, ins_p, dml_test_params([sqlite_sql::Value::Integer(2L)]), hooks_mc, constraint_cache=Some(cc)) is Ok(_) else {
+    panic("mc insert inside sp1 failed")
+  }
+  guard sqlite_sql::execute(mc, "ROLLBACK TO sp1") is Ok(_) else { panic("rollback sp1") }
+  guard sqlite_sql::execute(mc, "CREATE UNIQUE INDEX uq ON q(id)") is Ok(_) else { panic("create uq") }
+  // First trigger inserted count(*)=0 into q(id), so inserting 0 must now fail UNIQUE
+  guard sqlite_sql::execute(mc, "INSERT INTO q VALUES (0)") is Err(_) else {
+    panic("unique index uq should reject duplicate")
+  }
+  // Test trigger body plan sees new unique index on q (no stale cached unique_probe from K+1 before ROLLBACK!)
+  guard sqlite_sql::execute_script(mc, "DELETE FROM q; INSERT INTO q VALUES (1);") is Ok(_) else { panic("reset q") }
+  guard sqlite_sql::execute_stmt_with_ext(mc, ins_p, dml_test_params([sqlite_sql::Value::Integer(3L)]), hooks_mc, constraint_cache=Some(cc)) is Err(_) else {
+    panic("MemoryCatalog SAVEPOINT ABA: trigger body plan missed new unique index uq!")
+  }
+  must_db(db.close())
+}
+
+// ============================================================================
+// §6.2 Semantic Guard Tests
+// ============================================================================
+
+test "t5-1 guard: RETURNING subquery visibility across rows (top-level & nested IN)" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec("CREATE TABLE t(id INT)"))
+  let sql = "INSERT INTO t VALUES (10), (20), (30) RETURNING id, (SELECT count(*) FROM t), 20 IN (SELECT id FROM t), (SELECT count(*) FROM t WHERE 20 IN (SELECT id FROM t))"
+  let stmt = must_db(db.prepare(sql))
+  let mut rows1 : Array[String] = []
+  while must_db(stmt.step()) is Row {
+    let cols : Array[String] = []
+    for i in 0..<4 { cols.push(must_db(stmt.column_int64(i)).to_string()) }
+    rows1.push(cols.join(","))
+  }
+  let got1 = rows1.join(";")
+  guard got1 == "10,1,0,0;20,2,1,2;30,3,1,3" else {
+    panic("RETURNING run 1 mismatch: " + got1)
+  }
+  must_db(stmt.reset())
+  let mut rows2 : Array[String] = []
+  while must_db(stmt.step()) is Row {
+    let cols : Array[String] = []
+    for i in 0..<4 { cols.push(must_db(stmt.column_int64(i)).to_string()) }
+    rows2.push(cols.join(","))
+  }
+  let got2 = rows2.join(";")
+  guard got2 == "10,4,1,4;20,5,1,5;30,6,1,6" else {
+    panic("RETURNING run 2 mismatch: " + got2)
+  }
+  must_db(stmt.finalize())
+  must_db(db.close())
+}
+
+test "t5-1 guard: UPSERT target_where in trigger & excluded table name shadowing" {
+  let db = must_db(Db::open_in_memory())
+  // excluded table name shadowing
+  must_db(db.exec("CREATE TABLE excluded(id INT PRIMARY KEY, v INT); INSERT INTO excluded VALUES (1, 10);"))
+  let s1 = must_db(db.prepare("INSERT INTO excluded VALUES (1, 100) ON CONFLICT(id) DO UPDATE SET v = excluded.v + 5"))
+  guard must_db(s1.step()) is Done else { panic("excluded table upsert failed") }
+  must_db(s1.finalize())
+  let ev = dml_test_query_str(db, "SELECT v FROM excluded WHERE id = 1")
+  guard ev == "15" else { panic("excluded shadowing expected 15, got " + ev) }
+
+  // alias AS excluded shadowing
+  must_db(db.exec("CREATE TABLE dst(id INT PRIMARY KEY, v INT); INSERT INTO dst VALUES (1, 20);"))
+  let s2 = must_db(db.prepare("INSERT INTO dst AS excluded VALUES (1, 100) ON CONFLICT(id) DO UPDATE SET v = excluded.v + 5"))
+  guard must_db(s2.step()) is Done else { panic("alias excluded upsert failed") }
+  must_db(s2.finalize())
+  let dv = dml_test_query_str(db, "SELECT v FROM dst WHERE id = 1")
+  guard dv == "25" else { panic("alias excluded shadowing expected 25, got " + dv) }
+
+  // Trigger ON CONFLICT(id) WHERE new.x > 0 on non-partial PK
+  must_db(
+    db.exec_all(
+      "CREATE TABLE src_t(id INT, x INT);" +
+      "CREATE TRIGGER tr_ok AFTER INSERT ON src_t BEGIN " +
+      "  INSERT INTO dst VALUES (new.id, new.x) ON CONFLICT(id) WHERE new.x > 0 DO NOTHING;" +
+      "END;",
+    ),
+  )
+  must_db(db.exec("INSERT INTO src_t VALUES (1, 5)"))
+
+  // Trigger ON CONFLICT(id) WHERE new.v > 0 on partial unique index -> must fail with no matching constraint
+  must_db(
+    db.exec_all(
+      "CREATE TABLE pdst(id INT, v INT);" +
+      "CREATE UNIQUE INDEX u_pdst ON pdst(id) WHERE v > 0;" +
+      "CREATE TABLE psrc(id INT, v INT);" +
+      "CREATE TRIGGER tr_partial AFTER INSERT ON psrc BEGIN " +
+      "  INSERT INTO pdst VALUES (new.id, new.v) ON CONFLICT(id) WHERE new.v > 0 DO NOTHING;" +
+      "END;",
+    ),
+  )
+  guard db.exec("INSERT INTO psrc VALUES (1, 10)") is Err(_) else {
+    panic("partial index target_where with trigger param must fail")
+  }
+
+  // Trigger referencing nonexistent column new.bogus -> must fail
+  must_db(
+    db.exec_all(
+      "CREATE TABLE bsrc(id INT);" +
+      "CREATE TRIGGER tr_bogus AFTER INSERT ON bsrc BEGIN " +
+      "  INSERT INTO dst VALUES (new.id, 1) ON CONFLICT(id) WHERE new.bogus > 0 DO NOTHING;" +
+      "END;",
+    ),
+  )
+  guard db.exec("INSERT INTO bsrc VALUES (1)") is Err(_) else {
+    panic("new.bogus in target_where must fail")
+  }
+  must_db(db.close())
+}
+
+test "t5-1 guard: BEFORE UPDATE reread/delete, FK toggle, and recursive trigger 64-level limit" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE u(id INT PRIMARY KEY, a INT, other INT);" +
+      "INSERT INTO u VALUES (1, 10, 100), (2, 20, 200);" +
+      "CREATE TRIGGER tr_bu BEFORE UPDATE OF a ON u BEGIN " +
+      "  UPDATE u SET other = other + 1 WHERE id = old.id AND old.id = 1;" +
+      "  DELETE FROM u WHERE id = old.id AND old.id = 2;" +
+      "END;",
+    ),
+  )
+  let up = must_db(db.prepare("UPDATE u SET a = a + 1 WHERE id IN (SELECT id FROM u)"))
+  guard must_db(up.step()) is Done else { panic("BEFORE UPDATE failed") }
+  must_db(up.finalize())
+  let ures = dml_test_query_str(db, "SELECT id, a, other FROM u ORDER BY id")
+  guard ures == "1|11|101" else { panic("BEFORE UPDATE reread/delete mismatch: " + ures) }
+
+  // FK OFF -> warm cache -> FK ON
+  must_db(
+    db.exec_all(
+      "PRAGMA foreign_keys = OFF;" +
+      "CREATE TABLE parent(id INT PRIMARY KEY);" +
+      "CREATE TABLE child_fk(id INT PRIMARY KEY, pid INT REFERENCES parent(id));",
+    ),
+  )
+  let ins_fk = must_db(db.prepare("INSERT INTO child_fk VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET pid = excluded.pid"))
+  must_db(ins_fk.bind_int64(1, 1L))
+  must_db(ins_fk.bind_int64(2, 999L))
+  guard must_db(ins_fk.step()) is Done else { panic("FK OFF insert should succeed") }
+  must_db(db.exec("PRAGMA foreign_keys = ON"))
+  must_db(ins_fk.reset())
+  must_db(ins_fk.bind_int64(1, 2L))
+  must_db(ins_fk.bind_int64(2, 999L))
+  guard ins_fk.step() is Err(_) else { panic("FK ON insert must fail") }
+  let _ = ins_fk.finalize()
+
+  // Recursive triggers > 64 levels
+  must_db(
+    db.exec_all(
+      "CREATE TABLE inf(x INT);" +
+      "CREATE TRIGGER tr_inf AFTER INSERT ON inf BEGIN INSERT INTO inf VALUES (new.x + 1); END;" +
+      "PRAGMA recursive_triggers = ON;",
+    ),
+  )
+  guard db.exec("INSERT INTO inf VALUES (1)") is Err(_) else {
+    panic("recursive trigger > 64 levels must fail")
+  }
+  must_db(db.exec("PRAGMA recursive_triggers = OFF"))
+  must_db(db.exec("INSERT INTO inf VALUES (1)"))
+  must_db(db.close())
+}
+
+test "t5-1 guard: TEMP TRIGGER savepoint rollback and execute_stmt_with_ext default ConstraintCache" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all("CREATE TABLE m(id INT); CREATE TABLE log(v INT);"))
+  let ins = must_db(db.prepare("INSERT INTO m VALUES (?1)"))
+  must_db(db.exec("SAVEPOINT sp_tt"))
+  must_db(db.exec("CREATE TEMP TRIGGER tt AFTER INSERT ON main.m BEGIN INSERT INTO log VALUES (new.id); END"))
+  must_db(ins.bind_int64(1, 1L))
+  guard must_db(ins.step()) is Done else { panic("insert with temp trigger") }
+  guard dml_test_query_str(db, "SELECT count(*) FROM log") == "1" else { panic("temp trigger should fire") }
+  must_db(db.exec("ROLLBACK TO sp_tt"))
+  must_db(ins.reset())
+  must_db(ins.bind_int64(1, 2L))
+  guard must_db(ins.step()) is Done else { panic("insert after rollback") }
+  guard dml_test_query_str(db, "SELECT count(*) FROM log") == "0" else { panic("temp trigger must be invalidated after rollback") }
+  // Also verify main-table CREATE UNIQUE INDEX on target table c invalidates trigger body cache (M1)
+  must_db(db.exec("CREATE TABLE c2(id INT); CREATE TABLE a2(id INT); CREATE TRIGGER tr_a2 AFTER INSERT ON a2 BEGIN INSERT INTO c2 VALUES (new.id); END;"))
+  let ins_a2 = dml_test_parse("INSERT INTO a2 VALUES (?1)")
+  let hooks_a2 = db.catalog.ext_hooks()
+  guard sqlite_sql::execute_stmt_with_ext(db.catalog, ins_a2, dml_test_params([sqlite_sql::Value::Integer(1L)]), hooks_a2, constraint_cache=Some(db.catalog.constraint_cache)) is Ok(_) else {
+    panic("warmup a2 failed")
+  }
+  must_db(db.exec("CREATE UNIQUE INDEX uq_c2 ON c2(id)"))
+  guard sqlite_sql::execute_stmt_with_ext(db.catalog, ins_a2, dml_test_params([sqlite_sql::Value::Integer(1L)]), hooks_a2, constraint_cache=Some(db.catalog.constraint_cache)) is Err(_) else {
+    panic("CREATE UNIQUE INDEX on c2 must invalidate cached trigger body plan!")
+  }
+  must_db(ins.finalize())
+  // Also verify TEMP index DDL invalidates cached trigger body plan via bump_temp_schema_version (M2)
+  must_db(db.exec_all("CREATE TEMP TABLE tmp_a(id INT); CREATE TEMP TRIGGER tt2 AFTER INSERT ON main.m BEGIN INSERT INTO tmp_a VALUES (new.id); END;"))
+  let ins_m_stmt = dml_test_parse("INSERT INTO m VALUES (?1)")
+  let hooks_m = db.catalog.ext_hooks()
+  guard sqlite_sql::execute_stmt_with_ext(db.catalog, ins_m_stmt, dml_test_params([sqlite_sql::Value::Integer(10L)]), hooks_m, constraint_cache=Some(db.catalog.constraint_cache)) is Ok(_) else {
+    panic("warmup tt2 failed")
+  }
+  must_db(db.exec("CREATE UNIQUE INDEX temp.uq_tmp_a ON tmp_a(id)"))
+  guard sqlite_sql::execute_stmt_with_ext(db.catalog, ins_m_stmt, dml_test_params([sqlite_sql::Value::Integer(10L)]), hooks_m, constraint_cache=Some(db.catalog.constraint_cache)) is Err(_) else {
+    panic("CREATE UNIQUE INDEX on temp.tmp_a must invalidate cached trigger body plan!")
+  }
+  must_db(db.close())
+
+  // execute_stmt_with_ext with constraint_cache=None uses statement-level cache for multi-row insert
+  let mc = sqlite_sql::MemoryCatalog::new()
+  guard sqlite_sql::execute_script(
+    mc,
+    "CREATE TABLE src(x INT); CREATE TABLE dst(x INT);" +
+    "CREATE TRIGGER tr AFTER INSERT ON src BEGIN INSERT INTO dst SELECT new.x; END;",
+  ) is Ok(_) else { panic("mc setup") }
+  let probe = sqlite_sql::PlanProbe::new()
+  let hooks = sqlite_sql::CatalogExtHooks::{ ..sqlite_sql::CatalogExtHooks::none(), plan_probe: Some(probe) }
+  let stmt = dml_test_parse("INSERT INTO src VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)")
+  guard sqlite_sql::execute_stmt_with_ext(mc, stmt, dml_test_params([]), hooks) is Ok(_) else {
+    panic("multi-row insert failed")
+  }
+  guard probe.plan_builds == 2 else {
+    panic("expected 2 plan_builds (1 trigger DML + 1 inner SELECT), got " + probe.plan_builds.to_string())
+  }
+}
+
+test "t5-1 guard: conflict inheritance vs UPSERT DO UPDATE ABORT" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE p(id INT);" +
+      "CREATE TABLE child(id INT PRIMARY KEY);" +
+      "CREATE TABLE up(k INT PRIMARY KEY, u INT UNIQUE);" +
+      "INSERT INTO child VALUES (1);" +
+      "INSERT INTO up VALUES (1, 10), (2, 20);" +
+      "CREATE TRIGGER tr_child AFTER INSERT ON p BEGIN INSERT INTO child VALUES (new.id); END;" +
+      "CREATE TRIGGER tr_up AFTER INSERT ON p BEGIN INSERT INTO up VALUES (new.id, 99) ON CONFLICT(k) DO UPDATE SET u = 20; END;",
+    ),
+  )
+  // Ordinary INSERT inside trigger inherits OR IGNORE, while UPSERT DO UPDATE still aborts on second UNIQUE
+  let res = db.exec("INSERT OR IGNORE INTO p VALUES (1)")
+  guard res is Err(_) else { panic("UPSERT DO UPDATE must abort even under outer INSERT OR IGNORE") }
+  // Without tr_up, INSERT OR IGNORE succeeds
+  must_db(db.exec("DROP TRIGGER tr_up"))
+  must_db(db.exec("INSERT OR IGNORE INTO p VALUES (1)"))
+  must_db(db.close())
+}
+
+test "t5-1 guard: DML WITH circular CTE and column width checks" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec("CREATE TABLE t(a INT)"))
+  guard db.exec("WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) INSERT INTO t SELECT * FROM a") is Err(_) else {
+    panic("circular CTE in INSERT must fail")
+  }
+  guard db.exec("WITH c(x, y) AS (SELECT 1) INSERT INTO t SELECT x FROM c") is Err(_) else {
+    panic("CTE column width mismatch must fail")
+  }
+  must_db(db.close())
+}
+
+test "t5-1 guard: progress handler interrupts pure-param trigger and recursive trigger" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE rec(x INT);" +
+      "CREATE TABLE audit(a INT, b INT);" +
+      "CREATE TRIGGER tr_rec AFTER INSERT ON rec WHEN new.x < 10 BEGIN " +
+      "  INSERT INTO audit VALUES (new.x, new.x + 1);" +
+      "  INSERT INTO rec VALUES (new.x + 1);" +
+      "END;" +
+      "PRAGMA recursive_triggers = ON;",
+    ),
+  )
+  let mut calls = 0
+  db.set_progress_handler(1, Some(fn() { calls = calls + 1; calls >= 5 }))
+  let stmt = must_db(db.prepare("INSERT INTO rec VALUES (1)"))
+  guard stmt.step() is Err(_) else { panic("recursive trigger must be interruptible") }
+  let _ = stmt.finalize()
+  db.set_progress_handler(0, None)
+  // After clearing handler, re-running must succeed cleanly (no stale on_vm_step closure!)
+  let stmt2 = must_db(db.prepare("INSERT INTO rec VALUES (1)"))
+  guard must_db(stmt2.step()) is Done else { panic("re-run after interrupt must succeed") }
+  must_db(stmt2.finalize())
+  let cnt = dml_test_query_str(db, "SELECT count(*) FROM rec")
+  guard cnt == "10" else { panic("expected 10 rows in rec, got " + cnt) }
+  must_db(db.close())
+}
