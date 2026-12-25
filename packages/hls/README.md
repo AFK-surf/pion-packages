@@ -56,9 +56,10 @@ match hls::parse_playlist(m3u8_text) {
 - `#EXTINF` / `#EXT-X-PART` longer than `TARGETDURATION` / `PART-TARGET`;
 - `CLOSED-CAPTIONS=NONE` on some variants only, missing `SUBTITLES` / `CLOSED-CAPTIONS` groups, the same `NAME` twice in a group;
 - lower bounds of `HOLD-BACK`, `PART-HOLD-BACK` and `CAN-SKIP-UNTIL`, and the absence of the last two;
-- `#EXT-X-PART` without `#EXT-X-PART-INF`.
+- `#EXT-X-PART` without `#EXT-X-PART-INF`;
+- spaces and tabs before and after an attribute, as in `TYPE=AUDIO, DEFAULT=YES` (since 0.1.3).
 
-Everything else fails as in the strict functions: syntax, limits, overflows, missing `AUDIO` / `VIDEO` groups. The strict functions are unchanged, and `format_playlist` still refuses to write such a playlist.
+Everything else fails as in the strict functions: other syntax, limits, overflows, missing `AUDIO` / `VIDEO` groups. The strict functions are unchanged, and `format_playlist` still refuses to write such a playlist.
 
 ## Verification & Benchmarks
 
