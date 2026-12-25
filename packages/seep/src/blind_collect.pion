@@ -1,0 +1,656 @@
+import "crypto"
+import "dstate_sync"
+
+// Reclaims content objects nobody references any more, in two steps so that a
+// writer reusing an object at the same moment always notices:
+//
+// 1. The collector stores a delete marker, then reads by name whether the epoch was
+//    left and every writer's new heads.
+// 2. Only if none of them ever referenced the object, and its own marker is still
+//    there, it deletes the object. The marker stays for another grace period.
+//
+// A writer does the reverse: it publishes the reference, then looks for the marker
+// and the object. Whichever comes second sees the other. A writer may skip the look
+// only for objects a settled pointer referenced when it had caught up with all
+// writers at most half a grace period ago.
+
+///| Prefix of a collector's rows.
+let collector_rows : String = "gc/"
+let collect_window : Int = 32
+let collect_batch : Int = 64
+
+enum CandidatePhase {
+  // Unreferenced since `since`.
+  Waiting
+  // The marker may be stored; no deletion was requested.
+  Marked
+  // The deletion was requested at least once.
+  Deleting
+  // The object was absent at `since`.
+  Gone
+  // The epoch changed while marked: the marker has to go first.
+  Withdrawing
+}
+
+fn CandidatePhase::code(self : CandidatePhase) -> Int {
+  match self {
+    Waiting => 0
+    Marked => 1
+    Deleting => 2
+    Gone => 3
+    Withdrawing => 4
+  }
+}
+
+fn candidate_phase(code : Int) -> Result[CandidatePhase, SeepError] {
+  match code {
+    0 => Ok(CandidatePhase::Waiting)
+    1 => Ok(CandidatePhase::Marked)
+    2 => Ok(CandidatePhase::Deleting)
+    3 => Ok(CandidatePhase::Gone)
+    4 => Ok(CandidatePhase::Withdrawing)
+    _ => Err(SeepError::InvalidFrame)
+  }
+}
+
+struct Candidate {
+  object : StoredObject
+  mut since : Int64
+  mut phase : CandidatePhase
+  // Hash of this collector's marker.
+  mut marker : Bytes
+}
+
+struct StoredObject {
+  kind : Int
+  reference : BlindRef
+}
+
+enum CollectStage {
+  Idle
+  // Before the markers are written, and after.
+  CatchingUp(Bool)
+  Loading(Bool)
+  Marking
+  Verifying
+}
+
+enum CollectWait {
+  Tree(TreeLoad)
+  MarkerCreated(String)
+  MarkerRead(String)
+  MarkerVerify(String)
+  StillThere(String)
+  RemovedYet(String)
+  Deletion
+}
+
+struct TreeLoad {
+  name : String
+  reference : BlindRef
+  root : Bool
+  // Referenced now, not only by a head that was already replaced.
+  current : Bool
+}
+
+pub struct BlindCollector {
+  priv keys : BlindKeys
+  priv group : Bytes
+  priv device : Bytes
+  priv grace : Int64
+  priv live : Map[String, StoredObject]
+  priv candidates : Map[String, Candidate]
+  // Objects each live manifest object refers to.
+  priv trees : Map[String, Array[StoredObject]]
+  priv mut stage : CollectStage
+  priv mut roots : Map[String, BlindRef]
+  priv mut touched : Map[String, BlindRef]
+  priv mut loads : Array[TreeLoad]
+  priv mut next_load : Int
+  priv mut unreadable : Bool
+  priv mut lost_history : Bool
+  // Candidates to delete this round.
+  priv mut targets : Map[String, Bool]
+  priv mut requested : Int
+  priv waiting : Map[String, CollectWait]
+  priv rows : RowLog
+}
+
+///| Collect for one read-write replica. Create it with the replica, as it learns of
+///| references only from then on. A store without `can_delete` needs no collector.
+pub fn BlindCollector::new(replica : BlindReplica) -> Result[BlindCollector, SeepError] {
+  if !replica.keys.member.can_write() { return Err(SeepError::Authentication) }
+  replica.collecting = true
+  let roots = replica.referenced_roots()?
+  for name in roots.keys() {
+    if roots.get(name) is Some(reference) {
+      replica.touched.set(name, reference)
+      replica.rows.touch("touch/" + name)
+    }
+  }
+  Ok(BlindCollector::over(replica))
+}
+
+fn BlindCollector::over(replica : BlindReplica) -> BlindCollector {
+  BlindCollector::{
+    keys: replica.keys, group: replica.roster.group, device: replica.identity.card.fingerprint, grace: replica.grace,
+    live: Map::new(), candidates: Map::new(), trees: Map::new(), stage: CollectStage::Idle, roots: Map::new(), touched: Map::new(),
+    loads: [], next_load: 0, unreadable: false, lost_history: false, targets: Map::new(), requested: 0, waiting: Map::new(),
+    rows: RowLog::new(),
+  }
+}
+
+///| Follow a replica that moved to a new epoch. Every timer starts again.
+pub fn BlindCollector::rotate(self : BlindCollector, replica : BlindReplica) -> Result[BlindCollector, SeepError] {
+  guard self.stage is Idle else { return Err(SeepError::State) }
+  replica.collecting = true
+  let next = BlindCollector::over(replica)
+  for name in self.live.keys() { if self.live.get(name) is Some(object) { next.live.set(name, object) } }
+  for name in self.trees.keys() { if self.trees.get(name) is Some(tree) { next.trees.set(name, tree) } }
+  for name in self.candidates.keys() {
+    guard self.candidates.get(name) is Some(old) else { continue }
+    next.candidates.set(name, Candidate::{
+      object: old.object, since: replica.now, marker: old.marker,
+      phase: if old.phase is Marked { CandidatePhase::Withdrawing } else { old.phase },
+    })
+  }
+  Ok(next)
+}
+
+///| Objects currently waiting for deletion or for its confirmation.
+pub fn BlindCollector::pending(self : BlindCollector) -> Int { self.candidates.length() }
+pub fn BlindCollector::is_idle(self : BlindCollector) -> Bool { self.stage is Idle }
+
+///| Start a collection round. Deletes nothing before the replica has published its
+///| own first segment in this epoch. Until `Collected` arrives, pass every event of
+///| the replica to `BlindCollector::step`.
+pub fn BlindCollector::collect(self : BlindCollector, replica : BlindReplica, now_ms : Int64) -> Array[BlindEffect] {
+  let effects : Array[BlindEffect] = []
+  guard self.stage is Idle && replica.keys.epoch == self.keys.epoch && replica.is_idle() && replica.can_publish() &&
+  replica.enrolled && replica.seq > 0L else {
+    return [BlindEffect::Fault(SeepError::State)]
+  }
+  self.requested = 0
+  self.targets = Map::new()
+  replica.round = true
+  for name in self.candidates.keys() {
+    if self.candidates.get(name) is Some(candidate) && candidate.phase is Withdrawing { self.withdraw(name, candidate, now_ms, effects) }
+  }
+  self.catch_up(replica, false, now_ms, effects)
+  effects
+}
+
+fn BlindCollector::catch_up(self : BlindCollector, replica : BlindReplica, marked : Bool, now_ms : Int64, effects : Array[BlindEffect]) -> Unit {
+  self.stage = CollectStage::CatchingUp(marked)
+  for effect in replica.step(BlindEvent::CatchUp, now_ms) {
+    if effect is Fault(_) { self.finish(replica, effects) }
+    effects.push(effect)
+  }
+}
+
+///| Advance the round, or the replica if the event is not the collector's.
+pub fn BlindCollector::step(self : BlindCollector, replica : BlindReplica, event : BlindEvent, now_ms : Int64) -> Array[BlindEffect] {
+  let effects : Array[BlindEffect] = []
+  let name = match event {
+    Got(name, _) => name
+    Existed(name, _) => name
+    Created(name, _) => name
+    Deleted(name) => name
+    _ => ""
+  }
+  if self.waiting.get(name) is Some(wait) {
+    self.waiting.remove(name)
+    if self.answer(wait, name, event, now_ms, effects) is Err(err) {
+      effects.push(BlindEffect::Fault(err))
+      self.finish(replica, effects)
+    } else {
+      self.advance(replica, now_ms, effects)
+    }
+    return effects
+  }
+  for effect in replica.step(event, now_ms) {
+    if effect is CaughtUp(reach) && self.stage is CatchingUp(marked) {
+      if reach is Complete {
+        self.begin_load(replica, marked, effects)
+        self.advance(replica, now_ms, effects)
+        continue
+      }
+      if reach is Rotated {
+        for candidate_name in self.candidates.keys() {
+          if self.candidates.get(candidate_name) is Some(candidate) && candidate.phase is Marked {
+            self.withdraw(candidate_name, candidate, now_ms, effects)
+          }
+        }
+      }
+      effects.push(effect)
+      self.finish(replica, effects)
+      continue
+    }
+    effects.push(effect)
+  }
+  effects
+}
+
+fn BlindCollector::finish(self : BlindCollector, replica : BlindReplica, effects : Array[BlindEffect]) -> Unit {
+  self.stage = CollectStage::Idle
+  self.targets = Map::new()
+  replica.round = false
+  effects.push(BlindEffect::Collected(self.requested))
+  if replica.recheck(effects) is Err(err) { effects.push(BlindEffect::Fault(err)) }
+}
+
+// Sending an answer nobody needs still has to be expected, so deletions of markers
+// are tracked like everything else.
+fn BlindCollector::remove(self : BlindCollector, name : String, effects : Array[BlindEffect]) -> Unit {
+  self.waiting.set(name, CollectWait::Deletion)
+  effects.push(BlindEffect::Delete(name))
+}
+
+fn BlindCollector::withdraw(self : BlindCollector, name : String, candidate : Candidate, now_ms : Int64, effects : Array[BlindEffect]) -> Unit {
+  self.remove(delete_marker_path(name), effects)
+  self.restart(name, candidate, now_ms)
+}
+
+///| Start the grace period again. A marker removed now cannot be mistaken for the
+///| next one, which is at least a whole period away.
+fn BlindCollector::restart(self : BlindCollector, name : String, candidate : Candidate, now_ms : Int64) -> Unit {
+  candidate.phase = CandidatePhase::Waiting
+  candidate.since = now_ms
+  self.targets.remove(name)
+  self.rows.touch("gc/cand/" + name)
+}
+
+fn BlindCollector::begin_load(self : BlindCollector, replica : BlindReplica, marked : Bool, effects : Array[BlindEffect]) -> Unit {
+  self.stage = CollectStage::Loading(marked)
+  self.loads = []
+  self.next_load = 0
+  self.unreadable = false
+  self.lost_history = false
+  self.touched = Map::new()
+  for name in replica.touched.keys() { if replica.touched.get(name) is Some(reference) { self.touched.set(name, reference) } }
+  match replica.referenced_roots() {
+    Ok(roots) => self.roots = roots
+    Err(_) => { self.roots = Map::new(); self.unreadable = true }
+  }
+  for name in self.roots.keys() { if self.roots.get(name) is Some(reference) { self.want_tree(name, reference, true, true) } }
+  for name in self.touched.keys() {
+    if self.roots.get(name).is_none() && self.touched.get(name) is Some(reference) { self.want_tree(name, reference, true, false) }
+  }
+}
+
+fn BlindCollector::want_tree(self : BlindCollector, name : String, reference : BlindRef, root : Bool, current : Bool) -> Unit {
+  match self.trees.get(name) {
+    None => self.loads.push(TreeLoad::{name, reference, root, current})
+    Some(children) => if root {
+      // The pages of a cached root may still be missing after a restart.
+      for child in children {
+        if child.kind == kind_page && self.keys.object_name(kind_page, child.reference) is Ok(page) && self.trees.get(page).is_none() {
+          self.loads.push(TreeLoad::{name: page, reference: child.reference, root: false, current})
+        }
+      }
+    }
+  }
+}
+
+fn BlindCollector::answer(
+  self : BlindCollector, wait : CollectWait, name : String, event : BlindEvent, now_ms : Int64, effects : Array[BlindEffect],
+) -> Result[Unit, SeepError] {
+  match (wait, event) {
+    (Tree(load), Got(_, data)) => {
+      let children = match data {
+        Some(bytes) => tree_children(self.keys, load.reference, bytes, load.root)
+        None => Err(SeepError::Storage)
+      }
+      match children {
+        Ok(list) => {
+          self.trees.set(load.name, list)
+          self.rows.touch("gc/tree/" + load.name)
+          self.want_tree(load.name, load.reference, load.root, load.current)
+        }
+        // Without a live manifest nothing is known to be unused. Without a replaced
+        // one, some object may just have been in use: every timer starts again.
+        Err(_) => if load.current { self.unreadable = true } else { self.lost_history = true }
+      }
+    }
+    (MarkerCreated(object), Created(_, result)) => if result is BlindCreate::Exists {
+      self.waiting.set(name, CollectWait::MarkerRead(object))
+      effects.push(BlindEffect::Get(name))
+    }
+    (MarkerRead(object), Got(_, data)) => {
+      guard self.candidates.get(object) is Some(candidate) else { return Ok(()) }
+      if data is Some(bytes) && crypto::blake3(bytes) == candidate.marker { return Ok(()) }
+      // Another collector is at work, or an old marker of this one was left over.
+      if data is Some(bytes) && self.keys.marker_collector(self.group, BlindObject::{name, bytes}) == Some(self.device) {
+        self.withdraw(object, candidate, now_ms, effects)
+      } else {
+        self.restart(object, candidate, now_ms)
+      }
+    }
+    (MarkerVerify(object), Got(_, data)) => {
+      guard self.candidates.get(object) is Some(candidate) else { return Ok(()) }
+      if data is Some(bytes) && crypto::blake3(bytes) == candidate.marker {
+        candidate.phase = CandidatePhase::Deleting
+        self.rows.touch("gc/cand/" + object)
+        self.requested = self.requested + 1
+        self.remove(object, effects)
+      } else {
+        self.restart(object, candidate, now_ms)
+      }
+    }
+    (StillThere(object), Existed(_, present)) => {
+      guard self.candidates.get(object) is Some(candidate) else { return Ok(()) }
+      if present {
+        self.targets.set(object, true)
+      } else {
+        candidate.phase = CandidatePhase::Gone
+        candidate.since = now_ms
+        self.rows.touch("gc/cand/" + object)
+      }
+    }
+    (RemovedYet(object), Existed(_, present)) => {
+      guard self.candidates.get(object) is Some(candidate) else { return Ok(()) }
+      // A writer may have stored the same content under the same name meanwhile.
+      if present && self.live.get(object).is_none() {
+        self.withdraw(object, candidate, now_ms, effects)
+      } else {
+        self.remove(delete_marker_path(object), effects)
+        self.drop_candidate(object)
+      }
+    }
+    (Deletion, Deleted(_)) => ()
+    _ => return Err(SeepError::State)
+  }
+  Ok(())
+}
+
+fn tree_children(keys : BlindKeys, reference : BlindRef, bytes : Bytes, root : Bool) -> Result[Array[StoredObject], SeepError] {
+  let plain = keys.open_page(reference, bytes)?
+  let children : Array[StoredObject] = []
+  let packs = if root {
+    let header = decode_root(plain)?
+    for page in header.pages { children.push(StoredObject::{kind: kind_page, reference: page}) }
+    match header.inline_page {
+      Some(body) => body.packs
+      None => []
+    }
+  } else {
+    let r = Reader::new(plain)
+    let body = decode_page_body(r)?
+    r.end()?
+    body.packs
+  }
+  for pack in packs { children.push(StoredObject::{kind: kind_pack, reference: pack}) }
+  Ok(children)
+}
+
+fn BlindCollector::drop_candidate(self : BlindCollector, name : String) -> Unit {
+  self.candidates.remove(name)
+  self.targets.remove(name)
+  self.rows.touch("gc/cand/" + name)
+}
+
+///| Enter the next stage once everything the current one waits for has arrived.
+fn BlindCollector::advance(self : BlindCollector, replica : BlindReplica, now_ms : Int64, effects : Array[BlindEffect]) -> Unit {
+  while true {
+    match self.stage {
+      Loading(marked) => {
+        while self.waiting.length() < collect_window && self.next_load < self.loads.length() {
+          let load = self.loads[self.next_load]
+          self.next_load = self.next_load + 1
+          if self.waiting.get(load.name).is_some() || self.trees.get(load.name).is_some() { continue }
+          self.waiting.set(load.name, CollectWait::Tree(load))
+          effects.push(BlindEffect::Get(load.name))
+        }
+        if self.waiting.length() > 0 { return () }
+        if self.next_load < self.loads.length() { continue }
+        if self.unreadable {
+          self.finish(replica, effects)
+          return ()
+        }
+        if self.reconcile(replica, now_ms, effects) is Err(err) {
+          effects.push(BlindEffect::Fault(err))
+          self.finish(replica, effects)
+          return ()
+        }
+        if marked {
+          self.stage = CollectStage::Verifying
+          for object in self.targets.keys() {
+            let marker = delete_marker_path(object)
+            self.waiting.set(marker, CollectWait::MarkerVerify(object))
+            effects.push(BlindEffect::Get(marker))
+          }
+        } else {
+          self.stage = CollectStage::Marking
+          if self.mark(now_ms, effects) is Err(err) { effects.push(BlindEffect::Fault(err)) }
+        }
+      }
+      Marking => {
+        if self.waiting.length() > 0 { return () }
+        if self.targets.length() == 0 {
+          self.finish(replica, effects)
+        } else {
+          self.catch_up(replica, true, now_ms, effects)
+        }
+        return ()
+      }
+      Verifying => {
+        if self.waiting.length() == 0 { self.finish(replica, effects) }
+        return ()
+      }
+      Idle | CatchingUp(_) => return ()
+    }
+  }
+}
+
+fn BlindCollector::closure(self : BlindCollector, roots : Map[String, BlindRef], partial : Bool) -> Result[Map[String, StoredObject], SeepError] {
+  let out : Map[String, StoredObject] = Map::new()
+  let open : Array[(String, StoredObject)] = []
+  for name in roots.keys() { if roots.get(name) is Some(reference) { open.push((name, StoredObject::{kind: kind_page, reference})) } }
+  while open.pop() is Some((name, object)) {
+    if out.get(name).is_some() { continue }
+    out.set(name, object)
+    if object.kind == kind_pack { continue }
+    guard self.trees.get(name) is Some(children) else {
+      if partial { continue }
+      return Err(SeepError::State)
+    }
+    for child in children { open.push((self.keys.object_name(child.kind, child.reference)?, child)) }
+  }
+  Ok(out)
+}
+
+///| Compare what is referenced now with what was before, and restart the timer of
+///| every object a head referenced meanwhile, even if a later head dropped it.
+fn BlindCollector::reconcile(self : BlindCollector, replica : BlindReplica, now_ms : Int64, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
+  let live = self.closure(self.roots, false)?
+  let seen = self.closure(self.touched, true)?
+  for names in [self.live, seen] {
+    for name in names.keys() {
+      guard live.get(name).is_none() && self.candidates.get(name).is_none() && names.get(name) is Some(object) else { continue }
+      self.candidates.set(name, Candidate::{object, since: now_ms, phase: CandidatePhase::Waiting, marker: Bytes::new(32)})
+      self.rows.touch("gc/cand/" + name)
+    }
+  }
+  for name in self.candidates.keys() {
+    guard self.candidates.get(name) is Some(candidate) else { continue }
+    let used = live.get(name).is_some()
+    if !used && seen.get(name).is_none() && !self.lost_history { continue }
+    match candidate.phase {
+      Waiting => if used { self.drop_candidate(name) } else { self.restart(name, candidate, now_ms) }
+      Marked => {
+        self.withdraw(name, candidate, now_ms, effects)
+        if used { self.drop_candidate(name) }
+      }
+      // Deletions may still be on their way, so the marker has to stay. It makes
+      // the writer choose another name.
+      Deleting => self.targets.remove(name)
+      Gone | Withdrawing => ()
+    }
+  }
+  for name in self.live.keys() {
+    if live.get(name).is_none() {
+      self.live.remove(name)
+      self.rows.touch("gc/live/" + name)
+    }
+  }
+  for name in live.keys() {
+    if self.live.get(name).is_none() && live.get(name) is Some(object) {
+      self.live.set(name, object)
+      self.rows.touch("gc/live/" + name)
+    }
+  }
+  for name in self.trees.keys() {
+    if live.get(name).is_none() {
+      self.trees.remove(name)
+      self.rows.touch("gc/tree/" + name)
+    }
+  }
+  for name in self.touched.keys() {
+    replica.touched.remove(name)
+    replica.rows.touch("touch/" + name)
+  }
+  self.touched = Map::new()
+  Ok(())
+}
+
+fn BlindCollector::mark(self : BlindCollector, now_ms : Int64, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
+  let names = self.candidates.keys()
+  names.sort()
+  let mut count = 0
+  for name in names {
+    if count >= collect_batch { break }
+    guard self.candidates.get(name) is Some(candidate) else { continue }
+    let due = now_ms >= candidate.since && now_ms - candidate.since >= self.grace
+    match candidate.phase {
+      Waiting if due => {
+        let marker = self.keys.seal_delete_marker(self.group, name, self.device, candidate.since)?
+        candidate.phase = CandidatePhase::Marked
+        candidate.marker = crypto::blake3(marker.bytes)
+        self.rows.touch("gc/cand/" + name)
+        self.targets.set(name, true)
+        self.waiting.set(marker.name, CollectWait::MarkerCreated(name))
+        effects.push(BlindEffect::Create(marker.name, marker.bytes))
+      }
+      Marked => self.targets.set(name, true)
+      Deleting if self.live.get(name).is_none() => {
+        self.waiting.set(name, CollectWait::StillThere(name))
+        effects.push(BlindEffect::Exists(name))
+      }
+      Gone if due => {
+        self.waiting.set(name, CollectWait::RemovedYet(name))
+        effects.push(BlindEffect::Exists(name))
+      }
+      _ => continue
+    }
+    count = count + 1
+  }
+  Ok(())
+}
+
+///| Run one round against a blocking store. Returns the number of deletions
+///| requested and the effects meant for the host, such as `NeedBlob`.
+pub fn BlindCollector::run[S : BlindStore](
+  self : BlindCollector, replica : BlindReplica, store : S, now_ms : Int64,
+) -> Result[(Int, Array[BlindEffect]), SeepError] {
+  if !store.can_delete() { return Err(SeepError::State) }
+  let left : Array[BlindEffect] = []
+  let mut deleted = 0
+  let mut queue = self.collect(replica, now_ms)
+  while queue.length() > 0 {
+    let next : Array[BlindEffect] = []
+    for effect in queue {
+      let event = match effect {
+        Get(name) => BlindEvent::Got(name, store.get(name)?)
+        Exists(name) => BlindEvent::Existed(name, store.exists(name)?)
+        Create(name, bytes) => BlindEvent::Created(name, store.create(name, bytes)?)
+        Delete(name) => { store.delete(name)?; BlindEvent::Deleted(name) }
+        Collected(count) => { deleted = count; continue }
+        other => { left.push(other); continue }
+      }
+      for item in self.step(replica, event, now_ms) { next.push(item) }
+    }
+    queue = next
+  }
+  Ok((deleted, left))
+}
+
+// --- Rows -----------------------------------------------------------------------
+
+fn encode_object(out : Writer, object : StoredObject) -> Unit {
+  out.byte(object.kind)
+  encode_ref(out, object.reference)
+}
+
+fn decode_object(r : Reader) -> Result[StoredObject, SeepError] {
+  let kind = r.byte()?
+  if kind != kind_pack && kind != kind_page { return Err(SeepError::InvalidFrame) }
+  Ok(StoredObject::{kind, reference: decode_ref(r)?})
+}
+
+fn BlindCollector::row_value(self : BlindCollector, key : String) -> Result[Option[Bytes], SeepError] {
+  let out = Writer::new(state_piece_budget)
+  if after_prefix(key, "gc/live/") is Some(name) {
+    guard self.live.get(name) is Some(object) else { return Ok(None) }
+    encode_object(out, object)
+  } else if after_prefix(key, "gc/tree/") is Some(name) {
+    guard self.trees.get(name) is Some(children) else { return Ok(None) }
+    for child in children { encode_object(out, child) }
+  } else if after_prefix(key, "gc/cand/") is Some(name) {
+    guard self.candidates.get(name) is Some(candidate) else { return Ok(None) }
+    encode_object(out, candidate.object)
+    out.i64(candidate.since)
+    out.byte(candidate.phase.code())
+    out.raw(candidate.marker)
+  } else {
+    return Err(SeepError::State)
+  }
+  Ok(Some(out.finish()?))
+}
+
+///| Row changes since the last call; the first call returns every row. Apply them
+///| together with those of the replica, before carrying out returned effects.
+pub fn BlindCollector::take_changes(self : BlindCollector) -> Result[Array[BlindRowChange], SeepError] {
+  if !self.rows.active {
+    self.rows.active = true
+    for name in self.live.keys() { self.rows.touch("gc/live/" + name) }
+    for name in self.trees.keys() { self.rows.touch("gc/tree/" + name) }
+    for name in self.candidates.keys() { self.rows.touch("gc/cand/" + name) }
+  }
+  let keys = self.rows.dirty.keys()
+  keys.sort()
+  let out : Array[BlindRowChange] = []
+  for key in keys {
+    self.rows.dirty.remove(key)
+    out.push(match self.row_value(key)? {
+      Some(value) => seal_row(self.keys, self.device, key, value)
+      None => BlindRowChange::Drop(key)
+    })
+  }
+  Ok(out)
+}
+
+///| Rebuild the collector of a restored replica. Rows of the replica are ignored.
+pub fn BlindCollector::restore(replica : BlindReplica, rows : Array[BlindRow]) -> Result[BlindCollector, SeepError] {
+  if !replica.keys.member.can_write() || !replica.collecting { return Err(SeepError::State) }
+  let collector = BlindCollector::over(replica)
+  for row in rows {
+    if !row.key.starts_with(collector_rows) { continue }
+    let r = Reader::new(open_row(collector.keys, collector.device, row)?)
+    if after_prefix(row.key, "gc/live/") is Some(name) {
+      collector.live.set(name, decode_object(r)?)
+    } else if after_prefix(row.key, "gc/tree/") is Some(name) {
+      let children : Array[StoredObject] = []
+      while r.remaining() > 0 { children.push(decode_object(r)?) }
+      collector.trees.set(name, children)
+    } else if after_prefix(row.key, "gc/cand/") is Some(name) {
+      collector.candidates.set(name, Candidate::{
+        object: decode_object(r)?, since: r.i64()?, phase: candidate_phase(r.byte()?)?, marker: r.take(32)?,
+      })
+    } else {
+      return Err(SeepError::InvalidFrame)
+    }
+    r.end()?
+  }
+  collector.rows.active = true
+  Ok(collector)
+}

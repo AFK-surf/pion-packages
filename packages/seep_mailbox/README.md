@@ -49,4 +49,4 @@ let keys = seep_mailbox::MailboxKeys::for_epoch(epoch_keys, group_id)?
 let store = seep_mailbox::MailboxStore::new(keys, exchange, now_ms)   // a seep::BlindStore
 ```
 
-The namespace derives from the epoch's read key, the signing key from its read-write secret, so read-only members can list and fetch but not write. `delete` succeeds without effect: quotas and expiry retire objects.
+The namespace derives from the epoch's read key, the signing key from its read-write secret, so read-only members can list and fetch but not write. `delete` succeeds without effect, because quotas and expiry retire objects; `can_delete()` is `false`, so collectors do not run on a mailbox. `exists` fetches the object: the wire format has no cheaper lookup.
