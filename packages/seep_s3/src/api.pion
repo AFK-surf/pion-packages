@@ -1,5 +1,8 @@
 ///| Public Sans-IO API for `seep_s3`.
 
+import "base64"
+import "crypto"
+
 ///| RFC 3986 URI percent-encoding for SigV4.
 pub fn sigv4_uri_encode(input : String, encode_slash : Bool) -> String {
   uri_encode_impl(input, encode_slash)
@@ -452,7 +455,170 @@ pub fn parse_get_object_response(
   }
 }
 
+///| Construct a signed `HeadObject` request. When `cfg.send_checksum_sha256` is `true`,
+///| attaches `x-amz-checksum-mode: ENABLED` so checksum-capable S3 endpoints include
+///| `x-amz-checksum-sha256` in the response.
+pub fn head_object_request(
+  cfg : S3Config,
+  key : String,
+  amz_date : String,
+) -> Result[HttpRequestSpec, S3Error] {
+  match validate_object_key(key) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let extra : Array[HttpHeader] = []
+  if cfg.send_checksum_sha256 {
+    extra.push(HttpHeader::new("x-amz-checksum-mode", "ENABLED"))
+  }
+  build_signed_s3_request(cfg, "HEAD", Some(key), [], extra, "".to_bytes(), amz_date)
+}
+
+///| Parse a `HeadObject` response. Returns `Ok(None)` for `404`/`410` (except `NoSuchBucket`).
+pub fn parse_head_object_response(
+  resp : HttpResponseView,
+) -> Result[Option[HeadObjectResult], S3Error] {
+  if resp.status == 200 {
+    let cls = resp.headers_named("content-length")
+    let mut content_length : Option[Int64] = None
+    let mut i = 0
+    while i < cls.length() {
+      match parse_nonneg_i64(trim_and_collapse_spaces(cls[i])) {
+        Some(cl) =>
+        match content_length {
+          None => content_length = Some(cl)
+          Some(prev) =>
+          if prev != cl {
+            return Err(S3Error::InvalidResponse("conflicting Content-Length headers"))
+          }
+        }
+        None => return Err(S3Error::InvalidResponse("invalid Content-Length header"))
+      }
+      i = i + 1
+    }
+    return Ok(
+      Some(
+        HeadObjectResult::{
+          content_length: content_length,
+          etag: resp.header("etag"),
+          checksum_sha256: resp.header("x-amz-checksum-sha256"),
+          server_side_encryption: resp.header("x-amz-server-side-encryption"),
+          sse_customer_algorithm: resp.header("x-amz-server-side-encryption-customer-algorithm"),
+        },
+      ),
+    )
+  }
+  match classify_http_error(resp) {
+    NotFound(_, detail) if !detail.contains("NoSuchBucket") => Ok(None)
+    error => Err(error)
+  }
+}
+
+fn is_hex_32(s : String) -> Bool {
+  if s.length() != 32 {
+    return false
+  }
+  let mut i = 0
+  while i < 32 {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn str_contains_byte(s : String, target : Int) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    if s.code_unit_at(i) == target {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| Verify `HeadObjectResult` metadata against expected sealed payload bytes.
+///|
+///| - Returns `Verified` only when `Content-Length` matches AND either `x-amz-checksum-sha256`
+///|   matches (single-part SHA-256 base64) or a guaranteed single-part non-SSE-KMS/SSE-C MD5
+///|   `ETag` matches.
+///| - Returns `Different` when `Content-Length` or an applicable checksum/ETag disagrees.
+///| - Returns `Unverified` when metadata is insufficient (e.g. SSE-KMS/SSE-C without
+///|   `x-amz-checksum-sha256`, multipart ETag, weak ETag, or missing `Content-Length`).
+pub fn verify_head_object(head : HeadObjectResult, expected_body : Bytes) -> ObjectMatch {
+  let expected_len = expected_body.length().to_int64()
+  let len_ok = match head.content_length {
+    Some(len) =>
+    if len != expected_len {
+      return ObjectMatch::Different
+    } else {
+      true
+    }
+    None => false
+  }
+  match head.checksum_sha256 {
+    Some(raw_cs) => {
+      let trimmed = trim_and_collapse_spaces(raw_cs)
+      if trimmed.length() > 0 && !str_contains_byte(trimmed, 45) {
+        let expected_cs = base64::encode(crypto::sha256(expected_body))
+        if trimmed == expected_cs {
+          return if len_ok { ObjectMatch::Verified } else { ObjectMatch::Unverified }
+        } else {
+          return ObjectMatch::Different
+        }
+      }
+    }
+    None => ()
+  }
+  // ETag is only a reliable single-part MD5 when SSE-C is absent and SSE is either absent or AES256 (SSE-S3).
+  match head.sse_customer_algorithm {
+    Some(raw_c) =>
+    if trim_and_collapse_spaces(raw_c).length() > 0 {
+      return ObjectMatch::Unverified
+    }
+    None => ()
+  }
+  match head.server_side_encryption {
+    Some(raw_sse) => {
+      let sse = ascii_lower(trim_and_collapse_spaces(raw_sse))
+      if sse.length() > 0 && sse != "aes256" {
+        return ObjectMatch::Unverified
+      }
+    }
+    None => ()
+  }
+  match head.etag {
+    Some(raw_etag) => {
+      let trimmed = trim_and_collapse_spaces(raw_etag)
+      if str_starts_with(trimmed, "W/") || str_starts_with(trimmed, "w/") {
+        return ObjectMatch::Unverified
+      }
+      let unquoted = if trimmed.length() >= 2 &&
+      trimmed.code_unit_at(0) == 34 &&
+      trimmed.code_unit_at(trimmed.length() - 1) == 34 {
+        trimmed.slice(1, trimmed.length() - 1)
+      } else {
+        trimmed
+      }
+      if is_hex_32(unquoted) {
+        if ascii_lower(unquoted) == crypto::md5_hex(expected_body) {
+          return if len_ok { ObjectMatch::Verified } else { ObjectMatch::Unverified }
+        } else {
+          return ObjectMatch::Different
+        }
+      }
+    }
+    None => ()
+  }
+  ObjectMatch::Unverified
+}
+
 ///| Construct a signed `PutObject` request (`create_only=true` adds `If-None-Match: *`).
+///| When `cfg.send_checksum_sha256` is `true`, attaches `x-amz-checksum-sha256` (base64 SHA-256 of `body`).
 pub fn put_object_request(
   cfg : S3Config,
   key : String,
@@ -468,6 +634,9 @@ pub fn put_object_request(
     HttpHeader::new("content-length", body.length().to_string()),
     HttpHeader::new("content-type", "application/octet-stream"),
   ]
+  if cfg.send_checksum_sha256 {
+    extra.push(HttpHeader::new("x-amz-checksum-sha256", base64::encode(crypto::sha256(body))))
+  }
   if create_only {
     extra.push(HttpHeader::new("if-none-match", "*"))
   }
