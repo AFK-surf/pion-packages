@@ -26,12 +26,13 @@ measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95 for 32 B to
 
 ## Host contract
 
-- **Transport** — supply a connected byte stream with a unique ID. Return `Ready(n)` for positive progress,
-  `WouldBlock` for temporary backpressure, and `Eof` at closure. Preserve write order and retain partial writes.
-  `Write` emits opaque TLS bytes and can exceed 65,536 bytes. WebSocket hosts split writes into standalone binary
-  messages of at most 32 KiB (16 KiB recommended). A direct client starts with ClientHello. The engine selects a
-  stream after authentication and rejects its own identity with `SelfIdentity` before emitting `Authenticated`.
-  A relay establishes only the byte pipe.
+- **Transport** — hand an authenticated outer stream (`seep_quic` with mutual Ed25519 RPK TLS 1.3 and
+  `X25519MLKEM768` on `seep_alpn`) to `SeepEngine` via `SeepEvent::OpenStream(StreamOpen)` with a unique `stream_id`,
+  `outbound = true` for locally initiated streams (which emit the initial `OfferProof`), the 32-byte `peer_tls_key`,
+  and a 32-byte `exporter_secret` exported with `AppDomain::exporter_label()` and context `Some(group_id)`. Inbound
+  streams must call `OpenStream` before `BytesReceived` (each chunk <= 65,536 B). Rejected `OpenStream` emits
+  `Fault(Some(id), err)` and `Close(id)` (duplicate active `stream_id` emits only `Fault(None, State)` without closing
+  the live stream). `Write` emits length-prefixed Seep frames directly; pairing/sharing over relays keep inner TLS.
 - **Clock and entropy** — call `step(event, now_ms)` on readiness and deadlines. `next_deadline_ms() == None`
   allows an indefinite wait. Supply fresh CSPRNG output for identities (32-byte Ed25519, 32-byte ML-DSA-87 and
   64-byte ML-KEM seeds), handshakes, invitations, roster signatures and recipient envelopes.
@@ -56,11 +57,10 @@ measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95 for 32 B to
 missing chunks. `is_control_synchronized(stream)` checks roster tips and pulls. `is_stream_quiescent(stream)` checks
 sync, protocol work and local durability; also check missing chunks, write queue and reconnect policy before closing.
 
-Sync uses ALPN `seep/4` and pairing uses `seep/pair-4`. `set_connection_limits` sets active-peer/pending-handshake caps
-(default 256/128). Bound sync streams stay open across idle periods; streams with an unanswered `Want` time out after
-10s without received bytes. Any transport must report `StreamClosed` within finite time after silent peer disconnect, as
-the engine only applies the 10s timeout to streams with in-flight requests. All connections use mutual Ed25519 RPK TLS 1.3
-and `X25519MLKEM768` without resumption.
+Sync uses ALPN `seep/5` over authenticated outer QUIC TLS 1.3 (no inner TLS); pairing uses `seep/pair-4`.
+`set_connection_limits` caps active/pending peers (default 256/128). Bound sync streams stay open when idle; unanswered
+`Want` requests time out after 10s. Hosts must report `StreamClosed` in finite time after silent disconnect. All
+connections require mutual Ed25519 RPK TLS 1.3 with `X25519MLKEM768` and no resumption.
 
 ## Wire contracts
 
