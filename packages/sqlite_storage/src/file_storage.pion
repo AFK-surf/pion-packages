@@ -86,6 +86,7 @@ struct InodeLock {
   mut last_shm_hdr : Option[ShmHeader]
   mut last_shm_gen : Int64
   mut shm_node : Option[ShmNode]
+  mut shm_mode : Int // 0 = unset, 1 = exclusive, 2 = shared (pion_wal_shm=1)
 }
 
 fn InodeLock::new() -> InodeLock {
@@ -95,7 +96,7 @@ fn InodeLock::new() -> InodeLock {
     os_lock_fd: None, process_lock_fd: None, process_generation: 0L, process_wal_path: None, has_wal_aliases: false, process_version: None,
     backfill: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
     wal_shm_users: 0, wal_shm_exclusive: false, wal_shm_stale_present: false, wal_guard_fd: None,
-    os_open_lock: false, os_open_fd: None, last_shm_hdr: None, last_shm_gen: 0L, shm_node: None,
+    os_open_lock: false, os_open_fd: None, last_shm_hdr: None, last_shm_gen: 0L, shm_node: None, shm_mode: 0,
   }
 }
 
@@ -103,10 +104,11 @@ struct LockRegistry {
   mut next_id : Int64
   mut next_version : Int64
   mut shm_nodes_created : Int64
+  mut shm_read_entries : Int64
   inodes : Map[String, InodeLock]
 }
 
-let LOCK_REGISTRY : Mutex[LockRegistry] = Mutex::new(LockRegistry::{ next_id: 1L, next_version: 1L, shm_nodes_created: 0L, inodes: Map::new() })
+let LOCK_REGISTRY : Mutex[LockRegistry] = Mutex::new(LockRegistry::{ next_id: 1L, next_version: 1L, shm_nodes_created: 0L, shm_read_entries: 0L, inodes: Map::new() })
 
 fn LockRegistry::invalidate_process_version(self : LockRegistry, inode : InodeLock) -> Unit {
   inode.process_version = None
@@ -223,7 +225,9 @@ fn safe_close_main_fd(world : World, key : String, file : fs::File, writable : B
           close_result = fs::unlock_range(world, fd, SHARED_FIRST, SHARED_SIZE)
           inode.process_lock_fd = None
           inode.os_level = 0
+          inode.os_shared_mode = 0
         }
+        if inode.n_open <= 0 && inode.shm_node is None { inode.shm_mode = 0 }
         if inode.os_level > 0 || (inode.os_open_lock && inode.n_open > 0) {
           if writable { inode.idle_rw_fds.push(file) } else { inode.idle_ro_fds.push(file) }
         } else {
@@ -641,9 +645,15 @@ fn FileStorage::try_lock_writable(self : FileStorage) -> Result[Bool, StorageErr
 /// Open a connection whose writer reservation and main-file locks are scoped
 /// to transactions and I/O using SQLite's 5-state byte-range locking protocol.
 /// On POSIX, a writable unix_excl handle pins the process lock on its first read view.
-pub fn FileStorage::open_shared(world : World, path : String, writable : Bool, create : Bool, unix_excl : Bool = false) -> Result[FileStorage, StorageError] {
+pub fn FileStorage::open_shared(world : World, path : String, writable : Bool, create : Bool, unix_excl : Bool = false, wal_shm : Bool = false) -> Result[FileStorage, StorageError] {
   let (canonical, main) = open_pooled_main_file(world, path, writable, create)?
-  finish_file_open(world, canonical, main, writable, shared=true, unix_excl=unix_excl)
+  finish_file_open(world, canonical, main, writable, shared=true, unix_excl=unix_excl, wal_shm=wal_shm)
+}
+
+/// Open or refresh the -wal descriptor after acquiring the main shared lock and -shm.
+pub fn FileStorage::refresh_wal_fd(self : FileStorage) -> Result[Unit, StorageError] {
+  let _ = current_wal(self)?
+  Ok(())
 }
 
 /// Current SQLite 5-state lock level held by this storage handle.
@@ -1605,23 +1615,34 @@ fn FileStorage::sample_version_against(self : FileStorage, prior : Option[FileVe
   })
 }
 
-fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bool, shared : Bool = false, unix_excl : Bool = false) -> Result[FileStorage, StorageError] {
+fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bool, shared : Bool = false, unix_excl : Bool = false, wal_shm : Bool = false) -> Result[FileStorage, StorageError] {
   let key = inode_key_for_readfile(main, path)
-  let wal = match open_file(world, path + "-wal") {
-    Ok(file) => Some(file)
-    Err(error) => {
-      if !ioerr::is_not_found(error) {
-        let _ = safe_close_main_fd(world, key, main.file, writable, false)
-        return Err(Io(error.to_string()))
+  let wal = if wal_shm {
+    None
+  } else {
+    match open_file(world, path + "-wal") {
+      Ok(file) => Some(file)
+      Err(error) => {
+        if !ioerr::is_not_found(error) {
+          let _ = safe_close_main_fd(world, key, main.file, writable, false)
+          return Err(Io(error.to_string()))
+        }
+        None
       }
-      None
     }
   }
+  let want_mode = if wal_shm { 2 } else { 1 }
   let mut handle_id = 0L
+  let mut mode_conflict = false
   LOCK_REGISTRY.with_lock(fn(reg) {
+    let inode = get_or_create_inode(reg, key)
+    if inode.shm_mode != 0 && inode.shm_mode != want_mode {
+      mode_conflict = true
+      return
+    }
+    inode.shm_mode = want_mode
     handle_id = reg.next_id
     reg.next_id = reg.next_id + 1L
-    let inode = get_or_create_inode(reg, key)
     inode.n_open = inode.n_open + 1
     if !inode.os_open_lock {
       if fs::try_lock_range_shared(world, main.file, PION_OPEN_BYTE, 1L) is Ok(true) {
@@ -1630,6 +1651,11 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
       }
     }
   })
+  if mode_conflict {
+    if wal is Some(wf) { let _ = fs::close(world, wf.file) }
+    let _ = safe_close_main_fd(world, key, main.file, writable, false)
+    return Err(Io("cannot mix pion_wal_shm and exclusive WAL modes on the same database in one process"))
+  }
   Ok(FileStorage::{
     world, io_counter: IoCounter::new(), main, main_path: path, inode_key: key, handle_id, wal, wal_path: path + "-wal",
     shm_path: path + "-shm", wal_writer: None, wal_dir_pending: false, wal_claimed: false,
