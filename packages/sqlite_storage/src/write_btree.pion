@@ -9,7 +9,7 @@ fn tx_encoding(tx : WriteTxn) -> sqlite_verify_core::TextEnc {
   match tx.base.header.encoding { Some(encoding) => encoding; None => sqlite_verify_core::TextEnc::Utf8 }
 }
 
-fn payload_cell(tx : WriteTxn, payload : Bytes, key : TreeKey) -> Result[Bytes, StorageError] {
+fn payload_cell(tx : WriteTxn, payload : Bytes, key : TreeKey) -> Result[(Bytes, UInt), StorageError] {
   let size = tx.base.header.page_size
   let usable = tx.base.header.usable
   let length = payload.length().to_int64().to_uint64()
@@ -28,9 +28,11 @@ fn payload_cell(tx : WriteTxn, payload : Bytes, key : TreeKey) -> Result[Bytes, 
     IndexValues(_, _, _) => ()
   }
   payload.blit_to(data, 0, payload_start, local)
+  let mut first_ovfl = 0U
   if overflow {
-    let has_pm = tx_has_ptrmap(tx)?
+    let has_pm = tx.has_ptrmap
     let mut number = allocate_page(tx)?
+    first_ovfl = number
     put32(data, payload_start + local, number)
     let mut at = local
     while at < payload.length() {
@@ -48,7 +50,7 @@ fn payload_cell(tx : WriteTxn, payload : Bytes, key : TreeKey) -> Result[Bytes, 
       at = at + count
     }
   }
-  Ok(data)
+  Ok((data, first_ovfl))
 }
 
 fn free_payload(tx : WriteTxn, cell : Bytes, owner : UInt, table : Bool) -> Result[Unit, StorageError] {
@@ -63,19 +65,58 @@ fn free_payload(tx : WriteTxn, cell : Bytes, owner : UInt, table : Bool) -> Resu
   let local = checked(sqlite_verify_core::local_payload(usable, length, table))?
   let pages = checked(sqlite_verify_core::overflow_pages(usable, length, table))?
   if pages == 0UL { return Ok(()) }
-  if start + local > cell.length() - 4 || pages > tx.page_count.to_int64().to_uint64() || pages > 2147483647UL {
+  if start + local > cell.length() - 4 || length > 2147483647UL || pages > tx.page_count.to_int64().to_uint64() {
     return Err(Corrupt)
   }
-  let chain : Array[UInt] = []
-  let seen : Map[UInt, Bool] = Map::new()
+  let pager = tx.view()
   let mut number = be32(cell, start + local)
-  for i in 0..<pages.to_int() {
-    if number == owner || !valid_free_page(tx, number) || seen.get(number) is Some(_) { return Err(Corrupt) }
-    seen.set(number, true)
-    chain.push(number)
-    // The record's size gives the number of pages. Like SQLite's clearCellOverflow,
-    // do not read the last one only to see that its link is zero.
-    if i + 1 < pages.to_int() { number = be32(tx.read_page(number)?, 0) }
+  if pages == 1UL {
+    if number == owner || !valid_free_page(tx, number) { return Err(Corrupt) }
+    return free_page(tx, number)
+  }
+  let n = pages.to_int()
+  let chain : Array[UInt] = Array::with_capacity(if n < 256 { n } else { 256 })
+  if n <= 32 {
+    for i in 0..<n {
+      if number == owner || !valid_free_page(tx, number) { return Err(Corrupt) }
+      for prev in chain { if prev == number { return Err(Corrupt) } }
+      chain.push(number)
+      // The record's size gives the number of pages. Like SQLite's clearCellOverflow,
+      // do not read the last one only to see that its link is zero.
+      if i + 1 < n { number = be32(pager.read_btree_page(number)?, 0) }
+    }
+  } else {
+    let mut cap = 64
+    while cap < 256 && cap / 2 < n { cap = cap * 2 }
+    let mut mask = cap - 1
+    let mut seen = FixedArray::make(cap, 0U)
+    for i in 0..<n {
+      if number == owner || !valid_free_page(tx, number) { return Err(Corrupt) }
+      if i * 2 >= cap {
+        let new_cap = cap * 2
+        let new_mask = new_cap - 1
+        let next_seen = FixedArray::make(new_cap, 0U)
+        for old in seen {
+          if old != 0U {
+            let mut s = ((old * 2654435761U) & new_mask.to_uint()).to_int()
+            while next_seen[s] != 0U { s = (s + 1) & new_mask }
+            next_seen[s] = old
+          }
+        }
+        cap = new_cap
+        mask = new_mask
+        seen = next_seen
+      }
+      let mut slot = ((number * 2654435761U) & mask.to_uint()).to_int()
+      while true {
+        let cur = seen[slot]
+        if cur == 0U { seen[slot] = number; break }
+        if cur == number { return Err(Corrupt) }
+        slot = (slot + 1) & mask
+      }
+      chain.push(number)
+      if i + 1 < n { number = be32(pager.read_btree_page(number)?, 0) }
+    }
   }
   for page in chain { free_page(tx, page)? }
   Ok(())
@@ -142,16 +183,26 @@ fn lower_slot(pager : Pager, page : BtreePage, key : TreeKey) -> Result[(Int, Bo
   Ok((low, equal))
 }
 
-fn can_mutate_dirty_leaf_inplace(tx : WriteTxn, page_no : UInt) -> Bool {
+fn can_mutate_dirty_page_inplace(tx : WriteTxn, page_no : UInt, existing : Bytes) -> Bool {
   if page_no == 1U { return false }
+  if tx.undo is Some(u) {
+    match u.get(page_no) {
+      None => return false
+      Some(Some(saved)) if physical_equal(saved, existing) => return false
+      _ => ()
+    }
+  }
   for sp in tx.savepoints {
-    if sp.undo.get(page_no) is None { return false }
+    match sp.undo.get(page_no) {
+      None => return false
+      Some(Some(saved)) if physical_equal(saved, existing) => return false
+      _ => ()
+    }
   }
   true
 }
 
 fn try_replace_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, cell : Bytes, table : Bool, payload_len : Int) -> Result[Bool, StorageError] {
-  if tx_has_ptrmap(tx)? { return Ok(false) }
   let usable = tx.base.header.usable
   let new_local = checked(sqlite_verify_core::local_payload(usable, payload_len.to_int64().to_uint64(), table))?
   if new_local < payload_len { return Ok(false) }
@@ -167,9 +218,9 @@ fn try_replace_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, cell : 
   let old_cell_len = (payload_start + old_local) - at
   if old_cell_len < 4 || at + old_cell_len > usable { return Ok(false) }
   if cell.length() != old_cell_len { return Ok(false) }
-  let can_mutate = can_mutate_dirty_leaf_inplace(tx, page.number)
+  if tx.single_record_edit { tx.undo = None }
   let (buf, need_stage) = match tx.dirty.get(page.number) {
-    Some(existing) if can_mutate => (existing, false)
+    Some(existing) if can_mutate_dirty_page_inplace(tx, page.number, existing) => (existing, false)
     _ => (page.bytes.slice(0, page.bytes.length()), true)
   }
   cell.blit_to(buf, 0, at, old_cell_len)
@@ -178,15 +229,17 @@ fn try_replace_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, cell : 
   Ok(true)
 }
 
-fn try_insert_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, cell : Bytes) -> Result[Bool, StorageError] {
-  if tx_has_ptrmap(tx)? { return Ok(false) }
+fn try_insert_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, cell : Bytes, first_ovfl : UInt) -> Result[Bool, StorageError] {
   let cell_len = if cell.length() < 4 { 4 } else { cell.length() }
   let ptr_end = page.pointer_start + 2 * page.count
   let new_top = page.content_start - cell_len
   if ptr_end + 2 > new_top { return Ok(false) }
-  let can_mutate = can_mutate_dirty_leaf_inplace(tx, page.number)
+  if tx.has_ptrmap && first_ovfl != 0U {
+    ptrmap_put(tx, first_ovfl, ptrmap_overflow1, page.number)?
+  }
+  if tx.single_record_edit { tx.undo = None }
   let (buf, need_stage) = match tx.dirty.get(page.number) {
-    Some(existing) if can_mutate => (existing, false)
+    Some(existing) if can_mutate_dirty_page_inplace(tx, page.number, existing) => (existing, false)
     _ => (page.bytes.slice(0, page.bytes.length()), true)
   }
   let offset = if page.number == 1U { 100 } else { 0 }
@@ -208,7 +261,6 @@ fn try_insert_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, cell : B
 }
 
 fn try_delete_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, is_root : Bool, table : Bool) -> Result[Bool, StorageError] {
-  if tx_has_ptrmap(tx)? { return Ok(false) }
   if !is_root && page.count <= 1 { return Ok(false) }
   let usable = tx.base.header.usable
   let at = cell_start(page, slot, usable)?
@@ -266,9 +318,9 @@ fn try_delete_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, is_root 
     let capacity = usable - (offset + 8)
     if live_after < capacity / 3 { return Ok(false) }
   }
-  let can_mutate = can_mutate_dirty_leaf_inplace(tx, page.number)
+  if tx.single_record_edit { tx.undo = None }
   let (buf, need_stage) = match tx.dirty.get(page.number) {
-    Some(existing) if can_mutate => (existing, false)
+    Some(existing) if can_mutate_dirty_page_inplace(tx, page.number, existing) => (existing, false)
     _ => (page.bytes.slice(0, page.bytes.length()), true)
   }
   if page.count == 1 {
@@ -336,17 +388,17 @@ fn insert_node(tx : WriteTxn, pager : Pager, number : UInt, key : TreeKey, paylo
       if try_replace_leaf_inplace(tx, page, slot, cell, table, payload_len)? { return Ok(None) }
       let (_, node) = read_write_node(tx, number, table, depth == 0)?
       free_payload(tx, node.cells[slot], number, table)?
-      return Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [cell]) }, rightmost && slot == page.count)))
+      return Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [cell]), new_cell_start: slot, new_cell_count: 1 }, rightmost && slot == page.count)))
     }
     let (_, node) = read_write_node(tx, number, table, depth == 0)?
     free_payload(tx, node.cells[slot], number, table)?
-    let cell = payload_cell(tx, payload, key)?
-    return Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [cell]) }, rightmost && slot == page.count)))
+    let (cell, _) = payload_cell(tx, payload, key)?
+    return Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [cell]), new_cell_start: slot, new_cell_count: 1 }, rightmost && slot == page.count)))
   }
-  let cell = match local_cell { Some((c, _)) => c; None => payload_cell(tx, payload, key)? }
-  if try_insert_leaf_inplace(tx, page, slot, cell)? { return Ok(None) }
+  let (cell, first_ovfl) = match local_cell { Some((c, _)) => (c, 0U); None => payload_cell(tx, payload, key)? }
+  if try_insert_leaf_inplace(tx, page, slot, cell, first_ovfl)? { return Ok(None) }
   let (_, node) = read_write_node(tx, number, table, depth == 0)?
-  Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 0, [cell]) }, rightmost && slot == page.count)))
+  Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 0, [cell]), new_cell_start: slot, new_cell_count: 1 }, rightmost && slot == page.count)))
 }
 
 fn take_last_index(tx : WriteTxn, number : UInt, depth : Int) -> Result[(Option[WriteNode], Bytes), StorageError] {
@@ -383,7 +435,7 @@ fn delete_node(tx : WriteTxn, pager : Pager, number : UInt, key : TreeKey, depth
     let child_number = node.children[slot]
     let (child, predecessor) = take_last_index(tx, child_number, depth + 1)?
     free_payload(tx, node.cells[slot], number, false)?
-    let parent = WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [predecessor]) }
+    let parent = WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [predecessor]), origin: 0U }
     let changed = match child {
       Some(node) => replace_child(tx, number, parent, slot, node, true, false)?
       None => None
@@ -444,7 +496,7 @@ fn delete_record(tx : WriteTxn, root : UInt, key : TreeKey) -> Result[Bool, Stor
 fn allocate_btree(tx : WriteTxn, kind : PageKind) -> Result[UInt, StorageError] {
   if !tx_has_ptrmap(tx)? {
     let root = allocate_page(tx)?
-    store_node(tx, root, WriteNode::{ kind, cells: [], children: [] })?
+    store_node(tx, root, empty_write_node(kind))?
     return Ok(root)
   }
   let size = tx.base.header.page_size
@@ -464,7 +516,7 @@ fn allocate_btree(tx : WriteTxn, kind : PageKind) -> Result[UInt, StorageError] 
     if etype == ptrmap_rootpage || etype == ptrmap_freepage { return Err(Corrupt) }
     relocate_page(tx, root, etype, parent, dst)?
   }
-  store_node(tx, root, WriteNode::{ kind, cells: [], children: [] })?
+  store_node(tx, root, empty_write_node(kind))?
   ptrmap_put(tx, root, ptrmap_rootpage, 0U)?
   let p1 = tx.read_page(1U)?
   put32(p1, 52, root)
@@ -484,11 +536,13 @@ pub fn WriteTxn::allocate_index_btree(self : WriteTxn) -> Result[UInt, StorageEr
 /// of the record. Set replace to upsert an existing rowid.
 pub fn WriteTxn::insert_row(self : WriteTxn, root : UInt, rowid : Int64, values : Array[SqlValue], replace : Bool) -> Result[Unit, StorageError] {
   let before = begin_edit(self)?
+  self.single_record_edit = root != 1U
   end_edit(self, before, insert_record(self, root, Row(rowid), values, replace))
 }
 
 pub fn WriteTxn::delete_row(self : WriteTxn, root : UInt, rowid : Int64) -> Result[Bool, StorageError] {
   let before = begin_edit(self)?
+  self.single_record_edit = root != 1U
   end_edit(self, before, delete_record(self, root, Row(rowid)))
 }
 
@@ -497,6 +551,7 @@ pub fn WriteTxn::delete_row(self : WriteTxn, root : UInt, rowid : Int64) -> Resu
 pub fn WriteTxn::insert_entry(self : WriteTxn, root : UInt, values : Array[SqlValue], terms : Array[IndexTerm]) -> Result[Unit, StorageError] {
   if root <= 1U || values.length() == 0 || values.length() != terms.length() { return Err(Corrupt) }
   let before = begin_edit(self)?
+  self.single_record_edit = root != 1U
   let mode = choose_index_compare(values, terms, self.base.header.encoding)
   end_edit(self, before, insert_record(self, root, IndexValues(values, terms, mode), values, false))
 }
@@ -504,6 +559,7 @@ pub fn WriteTxn::insert_entry(self : WriteTxn, root : UInt, values : Array[SqlVa
 pub fn WriteTxn::delete_entry(self : WriteTxn, root : UInt, values : Array[SqlValue], terms : Array[IndexTerm]) -> Result[Bool, StorageError] {
   if root <= 1U || values.length() == 0 || values.length() != terms.length() { return Err(Corrupt) }
   let before = begin_edit(self)?
+  self.single_record_edit = root != 1U
   let mode = choose_index_compare(values, terms, self.base.header.encoding)
   end_edit(self, before, delete_record(self, root, IndexValues(values, terms, mode)))
 }
@@ -595,7 +651,7 @@ pub fn WriteTxn::clear_btree_with_step(
     )?
     free_pages(self, to_free)?
     let empty_kind = if table { PageKind::TableLeaf } else { PageKind::IndexLeaf }
-    store_node(self, root, WriteNode::{ kind: empty_kind, cells: [], children: [] })?
+    store_node(self, root, empty_write_node(empty_kind))?
     Ok(deleted)
   })
 }
