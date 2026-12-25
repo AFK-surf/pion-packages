@@ -336,6 +336,8 @@ PACKAGE_META = {
              ["resp", "redis", "resp3", "pipeline", "cluster", "protocol", "缓存"]),
     "rough": ("media-graphics", "Deterministic hand-drawn sketch geometry generator (Rough.js-style fills, strokes, arrows, arcs, freedraw)",
               ["rough", "sketch", "hachure", "geometry", "vector", "hand-drawn", "canvas", "手绘"]),
+    "seep_quic": ("web-net", "Sans-IO P2P QUIC endpoint: raw keys, X25519MLKEM768, multipath over relay and direct, NAT traversal, relay",
+                  ["p2p", "quic", "multipath", "nat-traversal", "relay", "endpoint", "raw-public-key", "rfc7250", "mlkem768", "peer-to-peer"]),
     "seep_s3": ("web-net", "Pure Sans-IO AWS S3 SigV4 request signer and strict ListObjectsV2/GetObject/PutObject/DeleteObject XML codec",
                 ["s3", "sigv4", "aws", "object-storage", "sans-io", "xml", "http", "对象存储"]),
     "seep_webdav": ("web-net", "Pure Sans-IO RFC 4918 WebDAV codec: PROPFIND XML, MKCOL planner, atomic PUT->MOVE and redirect guard",

@@ -199,9 +199,9 @@ three as iroh 1.x does. Codepoints are those of noq-proto 1.7, the QUIC core of 
   a server advertises its addresses with `add_nat_address` (ADD_ADDRESS 0x3d7f90/91,
   REMOVE_ADDRESS 0x3d7f94); the client receives them as `PathEvent::NatAddressAdded` and starts
   a round with `initiate_nat_traversal_us(local, now_us)`: REACH_OUT (0x3d7f92/93) with its own
-  addresses and off-path PATH_CHALLENGE probes on path 0 (nine attempts with capped exponential
-  backoff); the server probes the client's addresses; an answered probe opens a path. Probing
-  packets from addresses being probed are accepted on both sides.
+  addresses and off-path PATH_CHALLENGE probes on path 0; the server probes the client's; an
+  answered probe opens a path. After `follow_peer()` (0.3.27) a client asks a new address
+  authenticated packets come from (within 3×) for `take_peer_moved()`.
 
 The verified RFC 9000 frame and transport-parameter codecs are unchanged (the `extract-lean`
 output is byte for byte that of 0.3.1): extension parameters are appended after the RFC 9000

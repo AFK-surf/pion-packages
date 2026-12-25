@@ -1,0 +1,223 @@
+///| The relay's end of the protocol in `relay.pion`, for any number of clients.
+import "quic"
+
+///| Limits of a relay.
+pub struct RelayServerConfig {
+  /// Connections, those in the handshake included.
+  pub max_connections : Int
+  /// Connections in the handshake.
+  pub max_pending : Int
+  /// How long a client may take to answer the challenge (1..=60000 ms).
+  pub handshake_timeout_ms : Int64
+}
+
+///| 4096 connections, 256 of them in the handshake, which may take 10 s.
+pub fn RelayServerConfig::default() -> RelayServerConfig {
+  RelayServerConfig::{ max_connections: 4096, max_pending: 256, handshake_timeout_ms: 10000L }
+}
+
+///| What a relay tells its owner.
+#derive(Eq)
+pub enum RelayServerEvent {
+  /// `Admitted(connection, key)`: the client proved its key. An owner that does not serve that key
+  /// closes the connection.
+  Admitted(UInt64, EndpointId)
+  /// `Ready(connection)`: there is something to write (`poll_transmit`).
+  Ready(UInt64)
+  /// `Closed(connection, reason)`: the connection is over; close its channel.
+  Closed(UInt64, RelayError)
+}
+
+///| Datagram counters.
+pub struct RelayStats {
+  /// Queued for their destination.
+  pub mut forwarded : Int64
+  /// Their destination is not connected.
+  pub mut no_peer : Int64
+  /// Their destination's queue was full.
+  pub mut queue_full : Int64
+  /// They waited too long.
+  pub mut aged : Int64
+}
+
+struct RelayPeer {
+  conn : UInt64
+  challenge : Bytes
+  /// The key it proved.
+  mut id : Option[EndpointId]
+  queue : FrameQueue
+  /// Before the client is in, `due_us` is when it must have answered the challenge.
+  ping : Pinger
+  /// The clients that sent it something, at most `max_correspondents`: they get PeerGone.
+  heard : Map[(UInt64, UInt64, UInt64, UInt64), EndpointId]
+}
+
+///| Beyond this many, a client that leaves is not announced to who else heard from it.
+let max_correspondents : Int = 256
+
+///| The relay.
+pub struct RelayServer {
+  priv config : RelayServerConfig
+  priv entropy : dyn quic::EntropySource
+  priv peers : Map[UInt64, RelayPeer]
+  priv by_key : Map[(UInt64, UInt64, UInt64, UInt64), RelayPeer]
+  priv mut next_conn : UInt64
+  priv mut events : Array[RelayServerEvent]
+  priv stats : RelayStats
+}
+
+///| A relay; `entropy` must be a CSPRNG.
+pub fn RelayServer::new(config : RelayServerConfig, entropy : dyn quic::EntropySource) -> Result[RelayServer, EndpointError] {
+  if config.max_connections < 1 || config.max_pending < 1 || config.handshake_timeout_ms < 1L || config.handshake_timeout_ms > 60000L {
+    return Err(EndpointError::InvalidConfig("relay"))
+  }
+  Ok(RelayServer::{
+    config: config, entropy: entropy, peers: Map::new(), by_key: Map::new(), next_conn: 0UL, events: [],
+    stats: RelayStats::{ forwarded: 0L, no_peer: 0L, queue_full: 0L, aged: 0L },
+  })
+}
+
+///| A channel was opened: its connection, with the challenge to write first. Refused beyond the
+///| limits; the owner closes the channel.
+pub fn RelayServer::accept(self : RelayServer, now_us : Int64) -> Result[UInt64, EndpointError] {
+  if self.peers.length() >= self.config.max_connections { return Err(EndpointError::LimitReached("connections")) }
+  if self.peers.length() - self.by_key.length() >= self.config.max_pending { return Err(EndpointError::LimitReached("handshakes")) }
+  self.next_conn = self.next_conn + 1UL
+  let p = RelayPeer::{
+    conn: self.next_conn, challenge: self.entropy.random_bytes(challenge_len), id: None, queue: FrameQueue::new(),
+    ping: Pinger::{ awaited: None, due_us: now_us + self.config.handshake_timeout_ms * 1000L }, heard: Map::new(),
+  }
+  self.peers.set(p.conn, p)
+  self.send_control(p, p.challenge)
+  Ok(p.conn)
+}
+
+fn RelayServer::send_control(self : RelayServer, p : RelayPeer, frame : Bytes) -> Unit {
+  if p.queue.is_empty() { self.events.push(RelayServerEvent::Ready(p.conn)) }
+  p.queue.push_control(frame)
+}
+
+///| One message from the client of `conn`.
+pub fn RelayServer::handle_message(self : RelayServer, now_us : Int64, conn : UInt64, message : Bytes) -> Unit {
+  guard self.peers.get(conn) is Some(p) else { return }
+  match p.id {
+    None => match check_answer(p.challenge, message) {
+      Some(id) => self.admit(now_us, p, id)
+      None => self.end(p, RelayError::BadAnswer)
+    }
+    Some(id) => if is_datagram_frame(message, frame_send) {
+      self.forward(now_us, id, message)
+    } else if message.length() == 9 && message[0].to_int() == frame_ping {
+      self.send_control(p, echo_frame(frame_pong, message.read_u64_be(1)))
+    } else if message.length() == 9 && message[0].to_int() == frame_pong {
+      p.ping.pong(now_us, message.read_u64_be(1))
+    } else {
+      self.end(p, RelayError::BadFrame)
+    }
+  }
+}
+
+fn RelayServer::admit(self : RelayServer, now_us : Int64, p : RelayPeer, id : EndpointId) -> Unit {
+  let old = self.by_key.get(id_key(id))
+  p.id = Some(id)
+  self.by_key.set(id_key(id), p)
+  if old is Some(o) { self.end(o, RelayError::Replaced) }
+  self.events.push(RelayServerEvent::Admitted(p.conn, id))
+  p.ping.due_us = now_us
+  self.tick(now_us, p)
+}
+
+///| Runs the timer of one connection.
+fn RelayServer::tick(self : RelayServer, now_us : Int64, p : RelayPeer) -> Unit {
+  if now_us < p.ping.due_us { return }
+  if p.id is None {
+    self.end(p, RelayError::HandshakeTimeout)
+    return
+  }
+  match p.ping.tick(now_us, self.entropy.random_bytes(8).read_u64_be(0)) {
+    Ok(Some(frame)) => self.send_control(p, frame)
+    Ok(None) => ()
+    Err(e) => self.end(p, e)
+  }
+}
+
+///| Queues the datagram of a Send frame from `src` for its destination.
+fn RelayServer::forward(self : RelayServer, now_us : Int64, src : EndpointId, frame : Bytes) -> Unit {
+  let dst = EndpointId::read(frame, 1)
+  guard self.by_key.get(id_key(dst)) is Some(to) else {
+    self.stats.no_peer = self.stats.no_peer + 1L
+    return
+  }
+  let idle = to.queue.is_empty()
+  let aged = to.queue.aged
+  frame[0] = frame_recv.to_byte()
+  src.write_to(frame, 1)
+  if to.queue.push(now_us, frame) {
+    self.stats.forwarded = self.stats.forwarded + 1L
+    if idle { self.events.push(RelayServerEvent::Ready(to.conn)) }
+    if to.heard.length() < max_correspondents { to.heard.set(id_key(src), src) }
+  } else {
+    self.stats.queue_full = self.stats.queue_full + 1L
+  }
+  self.stats.aged = self.stats.aged + to.queue.aged - aged
+}
+
+///| Forgets a connection and tells who heard from its client. (When it was replaced, the client is still there.)
+fn RelayServer::end(self : RelayServer, p : RelayPeer, reason : RelayError) -> Unit {
+  self.peers.remove(p.conn)
+  p.queue.clear()
+  self.events.push(RelayServerEvent::Closed(p.conn, reason))
+  guard p.id is Some(id) && reason != RelayError::Replaced else { return }
+  self.by_key.remove(id_key(id))
+  for k in self.by_key.keys() {
+    guard self.by_key.get(k) is Some(o) else { continue }
+    if o.heard.contains(id_key(id)) {
+      o.heard.remove(id_key(id))
+      self.send_control(o, gone_frame(id))
+    }
+  }
+}
+
+///| The channel of `conn` is gone, or the owner wants it to be.
+pub fn RelayServer::close(self : RelayServer, conn : UInt64) -> Unit {
+  if self.peers.get(conn) is Some(p) { self.end(p, RelayError::Disconnected) }
+}
+
+///| The next message to write to `conn`, now that its channel takes one. `None`: wait for the next
+///| `Ready`.
+pub fn RelayServer::poll_transmit(self : RelayServer, now_us : Int64, conn : UInt64) -> Option[Bytes] {
+  guard self.peers.get(conn) is Some(p) else { return None }
+  let aged = p.queue.aged
+  let frame = p.queue.pop(now_us)
+  self.stats.aged = self.stats.aged + p.queue.aged - aged
+  frame
+}
+
+///| Takes what there is to tell, in order.
+pub fn RelayServer::drain_events(self : RelayServer) -> Array[RelayServerEvent] {
+  let events = self.events
+  self.events = []
+  events
+}
+
+///| When `handle_timeout` must run next.
+pub fn RelayServer::next_timeout_us(self : RelayServer) -> Option[Int64] {
+  let mut best = -1L
+  for k in self.peers.keys() { if self.peers.get(k) is Some(p) { best = earlier(best, p.ping.due_us) } }
+  if best < 0L { None } else { Some(best) }
+}
+
+///| Runs timers: handshakes, Pings and missing Pongs.
+pub fn RelayServer::handle_timeout(self : RelayServer, now_us : Int64) -> Unit {
+  for k in self.peers.keys() { if self.peers.get(k) is Some(p) { self.tick(now_us, p) } }
+}
+
+///| Connections, those in the handshake included.
+pub fn RelayServer::connection_count(self : RelayServer) -> Int {
+  self.peers.length()
+}
+
+///|
+pub fn RelayServer::stats(self : RelayServer) -> RelayStats {
+  self.stats
+}

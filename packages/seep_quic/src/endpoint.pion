@@ -1,0 +1,1154 @@
+///| `Endpoint`: one UDP socket and any number of relay connections shared by every QUIC
+///| connection of a node. Sans-IO: the owner passes in datagrams, the time and network changes,
+///| and carries out the `Output`s.
+///|
+///| Every connection is Multipath QUIC between two Ed25519 raw public keys. One dialed through a
+///| relay starts there and gains direct UDP paths by NAT traversal inside the connection
+///| (`multipath.pion`). Datagrams for dialed connections are routed by their 8-byte destination
+///| connection ID, the rest belong to a `quic::QuicEndpoint` on the same socket, which accepts.
+import "netaddr"
+import "quic"
+import "tls13"
+
+///| Length of the connection IDs we issue (client and server).
+let cid_len : Int = 8
+
+///| How long packets for a dialed connection may arrive after its end.
+let gone_cid_us : Int64 = 3000000L
+
+fn id_key(id : EndpointId) -> (UInt64, UInt64, UInt64, UInt64) {
+  (id.w0, id.w1, id.w2, id.w3)
+}
+
+///| One QUIC connection (dialed or accepted).
+struct Conn {
+  handle : UInt64
+  /// The client engine of a dialed connection.
+  client : Option[quic::QuicClient]
+  /// The `QuicEndpoint` handle of an accepted connection.
+  server : UInt64
+  /// The id we dialed.
+  expected : Option[EndpointId]
+  /// The key the peer proved.
+  mut peer : Option[EndpointId]
+  mut alpn : String
+  mut connected : Bool
+  mut connected_at_us : Int64
+  mut group : Int
+  /// Where packets of a client without a named path go.
+  initial : quic::PathAddr
+  /// Our connection IDs (client), for routing, and the path each is for.
+  cids : Array[UInt64]
+  cid_paths : Array[UInt64]
+  mut fail_reason : Option[String]
+  /// Released: whatever else its engine has to say is not for the owner.
+  mut gone : Bool
+  /// The paths are looked after (set once the handshake is confirmed).
+  mut multipath : Bool
+  /// Paths the dialing side still wants to open.
+  mut want_paths : Array[quic::PathAddr]
+  /// The path stream data went on last, for `ConnectionPath` events.
+  mut primary : Option[quic::PathAddr]
+  /// A path was closed or its status changed: the engine has something to send.
+  mut unsent : Bool
+  /// It had a validated direct path in the present network when last looked at.
+  mut direct : Bool
+  /// When paths are looked at next for want of a direct one (-1: never): an address probe, and
+  /// for a dialed connection a NAT traversal round.
+  mut next_punch_us : Int64
+  /// When the last NAT traversal round began, and how long after it the next one does.
+  mut punched_us : Int64
+  mut round_wait_us : Int64
+  /// The round due waits for the reply to an address probe.
+  mut awaits_probe : Bool
+  /// `moved_from(path ID, remote)`: the peer has moved from this direct path to `remote`, and answered there.
+  mut moved_from : Option[(UInt64, Bytes)]
+  /// Direct paths opened without a sign that the peer can be reached there, and how many more may be. The peer allows
+  /// another path ID for each path that ends, but only if it has heard of it: one that fails is lost for good.
+  mut trials : Array[UInt64]
+  mut trials_left : Int
+  /// Direct paths given up for another one: they rank as those of an old network.
+  mut stale : Array[UInt64]
+  /// On the accepting side, paths with a lesser ID are of an old network.
+  mut old_below : UInt64
+}
+
+struct AddrEntry {
+  source : AddrSource
+  addr : netaddr::SocketAddr
+}
+
+///| Per-peer state.
+struct Peer {
+  id : EndpointId
+  /// The peer's relay (index into `relays`), or -1.
+  mut relay : Int
+  mut addrs : Array[AddrEntry]
+}
+
+///| The endpoint.
+pub struct Endpoint {
+  priv config : EndpointConfig
+  priv stats : Stats
+  priv entropy : dyn quic::EntropySource
+  priv server : quic::QuicEndpoint
+  priv batch : quic::OutputBatch
+  priv mut batch_busy : Bool
+  /// Events are being handled: those that this brings forth wait in `queued` for their turn.
+  priv mut dispatching : Bool
+  priv mut queued : Array[LaterEvent]
+  /// The connections whose paths are looked at once the events are handled.
+  priv mut touched : Array[Conn]
+  priv mut out_items : Array[Output]
+  priv mut out_head : Int
+  priv conns : Map[UInt64, Conn]
+  priv client_cids : Map[UInt64, UInt64]
+  /// Those of dialed connections that ended, and when: what still comes for them is no client's.
+  priv gone_cids : Map[UInt64, Int64]
+  priv mut last_rx_cid : UInt64
+  priv mut last_rx_conn : Option[Conn]
+  priv mut next_client : UInt64
+  priv peers : Map[(UInt64, UInt64, UInt64, UInt64), Peer]
+  priv mut relays : Array[String]
+  priv mut bound : Array[netaddr::SocketAddr]
+  priv mut announced : Array[netaddr::SocketAddr]
+  /// Counts the networks our socket was in: UDP paths are named after it (`udp_local`).
+  priv mut generation : Int
+  priv mut now : Int64
+  /// Per-datagram caches: the path of the last UDP source, the address of the last UDP
+  /// destination (most datagrams come from and go to the same peer).
+  priv mut rx_src : Option[netaddr::SocketAddr]
+  priv mut rx_path : quic::PathAddr
+  priv mut rx_accepted : quic::PathAddr
+  priv mut tx_remote : Bytes
+  priv mut tx_addr : Option[netaddr::SocketAddr]
+  priv observed : Observed
+}
+
+///| Builds an endpoint; `entropy` must be a CSPRNG.
+pub fn Endpoint::new(config : EndpointConfig, entropy : dyn quic::EntropySource) -> Result[Endpoint, EndpointError] {
+  Endpoint::with_extensions(config, entropy, config.extensions())
+}
+
+///| `new`, accepting connections with `extensions`.
+fn Endpoint::with_extensions(config : EndpointConfig, entropy : dyn quic::EntropySource, extensions : quic::TransportExtensions) -> Result[Endpoint, EndpointError] {
+  config.check()?
+  let ecfg = quic::EndpointConfig::{
+    ..quic::EndpointConfig::new(identity_server(config.secret, config.alpns), config.transport_params(), entropy.random_bytes(32)),
+    cid_length: cid_len,
+    max_connections: config.limits.max_connections,
+    extensions: extensions,
+    initial_cwnd: config.initial_cwnd,
+    send_buffer_limit: config.send_buffer_limit,
+    mtu_discovery_limit: config.mtu_discovery_limit,
+    defer_receive_credit: config.defer_receive_credit,
+    max_transmit_datagrams: config.max_transmit_datagrams,
+  }
+  let made = match config.bbr3 {
+    Some(bbr3) => quic::QuicEndpoint::with_bbr3(ecfg, entropy, bbr3)
+    None => quic::QuicEndpoint::new(ecfg, entropy)
+  }
+  let server = match made {
+    Ok(s) => s
+    Err(e) => return Err(EndpointError::Quic(e.to_string()))
+  }
+  let relays : Array[String] = []
+  if config.relay_url is Some(u) { relays.push(u) }
+  Ok(Endpoint::{
+    config: config, stats: Stats::new(), entropy: entropy, server: server, batch: quic::OutputBatch::new(), batch_busy: false, dispatching: false,
+    queued: [], touched: [], out_items: [], out_head: 0, conns: Map::new(), client_cids: Map::new(), gone_cids: Map::new(), last_rx_cid: 0UL, last_rx_conn: None, next_client: 0UL,
+    peers: Map::new(), relays: relays, bound: [], announced: [], generation: 1, now: 0L, rx_src: None,
+    rx_path: quic::PathAddr::unspecified(), rx_accepted: quic::PathAddr::unspecified(), tx_remote: Bytes::new(0), tx_addr: None, observed: Observed::new(config.probe_servers),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Output queue
+// ---------------------------------------------------------------------------
+
+fn Endpoint::emit(self : Endpoint, e : Event) -> Unit {
+  self.out_items.push(Output::Event(e))
+}
+
+fn Endpoint::room(self : Endpoint) -> Bool {
+  if self.out_items.length() - self.out_head >= self.config.limits.max_queued_outputs {
+    self.stats.output_dropped = self.stats.output_dropped + 1L
+    return false
+  }
+  true
+}
+
+fn Endpoint::send_udp(self : Endpoint, dst : netaddr::SocketAddr, ecn : Int, data : Bytes) -> Unit {
+  if self.room() {
+    self.stats.udp_tx = self.stats.udp_tx + 1L
+    self.out_items.push(Output::Udp(dst, ecn, data))
+  }
+}
+
+fn Endpoint::send_relay(self : Endpoint, relay : Int, dst : EndpointId, data : Bytes) -> Unit {
+  if relay >= 0 && relay < self.relays.length() && self.room() {
+    self.stats.relay_tx = self.stats.relay_tx + 1L
+    self.out_items.push(Output::Relay(self.relays[relay], dst, data))
+  }
+}
+
+///| The next output (sends and events) in order.
+pub fn Endpoint::poll_output(self : Endpoint) -> Option[Output] {
+  if self.out_head == self.out_items.length() { return None }
+  let item = self.out_items[self.out_head]
+  self.out_head = self.out_head + 1
+  if self.out_head == self.out_items.length() {
+    self.out_items.clear()
+    self.out_head = 0
+  } else if self.out_head >= 1024 && self.out_head * 2 >= self.out_items.length() {
+    self.compact_outputs()
+  }
+  Some(item)
+}
+
+fn Endpoint::compact_outputs(self : Endpoint) -> Unit {
+  let rest : Array[Output] = Array::with_capacity(self.out_items.length() - self.out_head)
+  for i in self.out_head..<self.out_items.length() {
+    rest.push(self.out_items[i])
+  }
+  self.out_items = rest
+  self.out_head = 0
+}
+
+///| Takes all pending sends and events in order. With no partially polled
+///| prefix this transfers the entire array in constant time.
+pub fn Endpoint::drain_outputs(self : Endpoint) -> Array[Output] {
+  if self.out_head != 0 { self.compact_outputs() }
+  let items = self.out_items
+  self.out_items = []
+  items
+}
+
+///| The UDP path of `src` in the current socket generation (cached for the last source, with its
+///| name for accepted connections, `rx_accepted`).
+fn Endpoint::rx_udp_path(self : Endpoint, src : netaddr::SocketAddr) -> quic::PathAddr {
+  match self.rx_src {
+    Some(last) => if sa_eq(last, src) && self.rx_path.local.length() == 5 && udp_local_generation(self.rx_path.local) == self.generation {
+      return self.rx_path
+    }
+    None => ()
+  }
+  let p = udp_path(self.generation, src)
+  self.rx_src = Some(src)
+  self.rx_path = p
+  self.rx_accepted = quic::PathAddr::{ local: accepted_local(), remote: p.remote }
+  p
+}
+
+///| `path` under the name its connection has for it. A new socket generation renames the paths of a socket that is still
+///| the same one, but a connection takes the new name only by moving to it, which it cannot before its handshake is
+///| confirmed: until then its peer's packets keep the name they had.
+fn name_of(active : quic::PathAddr, path : quic::PathAddr) -> quic::PathAddr {
+  if path_transport(path) == 0 && path_transport(active) == 0 && same_bytes(active.remote, path.remote) { active } else { path }
+}
+
+///| `name_of` for a dialed connection. Once confirmed it opens the new path, and `want_paths` has it until it can
+///| (`mp_name`).
+fn Endpoint::dialed_path(self : Endpoint, c : Conn, client : quic::QuicClient, path : quic::PathAddr) -> quic::PathAddr {
+  if self.generation == 1 || path_transport(path) != 0 { return path }
+  if !client.is_confirmed() { return name_of(client.active_path(), path) }
+  for w in c.want_paths { if w.equals(path) { return self.mp_name(c, path) } }
+  path
+}
+
+fn same_bytes(a : Bytes, b : Bytes) -> Bool {
+  if physical_equal(a, b) {
+    return true
+  }
+  if a.length() != b.length() {
+    return false
+  }
+  // Encoded UDP remotes are an IPv4 or IPv6 address followed by a port.
+  if a.length() == 6 {
+    return a.read_u32_le(0) == b.read_u32_le(0) && a.read_u16_le(4) == b.read_u16_le(4)
+  }
+  if a.length() == 18 {
+    return a.read_u64_le(0) == b.read_u64_le(0) && a.read_u64_le(8) == b.read_u64_le(8) && a.read_u16_le(16) == b.read_u16_le(16)
+  }
+  a == b
+}
+
+///| Sends a QUIC datagram on a path (the transport is chosen by the path's local bytes).
+fn Endpoint::send_path(self : Endpoint, path : quic::PathAddr, ecn : Int, data : Bytes) -> Unit {
+  match path_transport(path) {
+    0 => {
+      if !(self.tx_addr is Some(_) && same_bytes(path.remote, self.tx_remote)) {
+        self.tx_remote = path.remote
+        self.tx_addr = udp_remote_addr(path.remote)
+      }
+      match self.tx_addr {
+        Some(a) => self.send_udp(a, ecn, data)
+        None => ()
+      }
+    }
+    1 => match relay_remote_parts(path.remote) {
+      Some((relay, peer)) => self.send_relay(relay, peer, data)
+      None => ()
+    }
+    _ => ()
+  }
+}
+
+fn Endpoint::path_kind(self : Endpoint, path : quic::PathAddr) -> PathKind {
+  match path_transport(path) {
+    0 => match udp_remote_addr(path.remote) {
+      Some(a) => PathKind::Direct(a)
+      None => PathKind::Unreachable
+    }
+    1 => match relay_remote_parts(path.remote) {
+      Some((relay, _)) => if relay < self.relays.length() { PathKind::Relay(self.relays[relay]) } else { PathKind::Unreachable }
+      None => PathKind::Unreachable
+    }
+    _ => PathKind::Unreachable
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Identity, addresses, relays
+// ---------------------------------------------------------------------------
+
+///| Our endpoint id.
+pub fn Endpoint::id(self : Endpoint) -> EndpointId {
+  self.config.secret.public()
+}
+
+///| Our address to announce: our relay and local candidate addresses.
+pub fn Endpoint::addr(self : Endpoint) -> EndpointAddr {
+  EndpointAddr::{ id: self.id(), relay_url: self.config.relay_url, addrs: self.local_candidates() }
+}
+
+fn has_addr(xs : Array[netaddr::SocketAddr], a : netaddr::SocketAddr) -> Bool {
+  for x in xs { if sa_eq(x, a) { return true } }
+  false
+}
+
+fn push_unique(xs : Array[netaddr::SocketAddr], a : netaddr::SocketAddr) -> Unit {
+  if !has_addr(xs, a) { xs.push(a) }
+}
+
+fn same_addrs(a : Array[netaddr::SocketAddr], b : Array[netaddr::SocketAddr]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() { if !sa_eq(a[i], b[i]) { return false } }
+  true
+}
+
+///| Most of our addresses told to peers: what one NAT traversal round takes.
+let max_candidates : Int = 8
+
+///| Our current local candidates, the likeliest first: the address probe servers see, what peers
+///| on direct paths see, then the socket's own.
+pub fn Endpoint::local_candidates(self : Endpoint) -> Array[netaddr::SocketAddr] {
+  let out : Array[netaddr::SocketAddr] = []
+  for part in [self.observed.probed_addrs(), self.observed.by_peers, self.bound] {
+    for a in part { if out.length() < max_candidates { push_unique(out, a) } }
+  }
+  out
+}
+
+fn Endpoint::announce(self : Endpoint) -> Unit {
+  let now = self.local_candidates()
+  if !same_addrs(now, self.announced) {
+    self.announced = now
+    self.emit(Event::LocalAddrs(now.copy()))
+    self.mp_local_addrs_changed()
+  }
+}
+
+///| The addresses of our UDP socket (interfaces) after a bind or a network change. The first call
+///| also asks the probe servers for our public address.
+pub fn Endpoint::set_local_addrs(self : Endpoint, now_us : Int64, addrs : Array[netaddr::SocketAddr]) -> Unit {
+  self.now = now_us
+  let b : Array[netaddr::SocketAddr] = []
+  for a in addrs {
+    if b.length() < self.config.limits.max_addrs_per_peer { push_unique(b, a) }
+  }
+  self.bound = b
+  if self.observed.last_us < 0L { self.probe() }
+  self.announce()
+}
+
+///| The relay index of `url`, adding it when there is room.
+fn Endpoint::relay_index(self : Endpoint, url : String) -> Result[Int, EndpointError] {
+  let known = self.find_relay(url)
+  if known >= 0 { return Ok(known) }
+  if url.length() == 0 || url.length() > self.config.limits.max_url_len {
+    return Err(EndpointError::InvalidConfig("relay URL"))
+  }
+  if self.relays.length() >= self.config.limits.max_relays || self.relays.length() >= 255 {
+    return Err(EndpointError::LimitReached("relays"))
+  }
+  self.relays.push(url)
+  Ok(self.relays.length() - 1)
+}
+
+///| The index of `url` among the relays in use, or -1.
+fn Endpoint::find_relay(self : Endpoint, url : String) -> Int {
+  for i, u in self.relays { if u == url { return i } }
+  -1
+}
+
+///| Relay URLs in use (home relay first).
+pub fn Endpoint::relays(self : Endpoint) -> Array[String] {
+  self.relays.copy()
+}
+
+// ---------------------------------------------------------------------------
+// Peers
+// ---------------------------------------------------------------------------
+
+///| Peers with state.
+pub fn Endpoint::peer_count(self : Endpoint) -> Int {
+  self.peers.length()
+}
+
+fn Endpoint::peer_has_conn(self : Endpoint, id : EndpointId) -> Bool {
+  for h in self.conns.keys() {
+    if self.conns.get(h) is Some(c) && (c.peer == Some(id) || c.expected == Some(id)) { return true }
+  }
+  false
+}
+
+///| Makes room for another peer: one goes that has no connection and that only its own
+///| connections told us of.
+fn Endpoint::forget_peer(self : Endpoint) -> Bool {
+  for k in self.peers.keys() {
+    guard self.peers.get(k) is Some(p) else { continue }
+    let mut told = false
+    for e in p.addrs { if e.source == AddrSource::Manual || e.source == AddrSource::Discovery { told = true } }
+    if !told && !self.peer_has_conn(p.id) {
+      self.peers.remove(k)
+      return true
+    }
+  }
+  false
+}
+
+///| The state of a peer, created when there is room.
+fn Endpoint::known_peer(self : Endpoint, id : EndpointId) -> Result[Peer, EndpointError] {
+  if self.peers.get(id_key(id)) is Some(p) { return Ok(p) }
+  if self.peers.length() >= self.config.limits.max_peers && !self.forget_peer() {
+    return Err(EndpointError::LimitReached("peers"))
+  }
+  let p = Peer::{ id: id, relay: -1, addrs: [] }
+  self.peers.set(id_key(id), p)
+  Ok(p)
+}
+
+fn Endpoint::union_addrs(self : Endpoint, p : Peer) -> Array[netaddr::SocketAddr] {
+  let out : Array[netaddr::SocketAddr] = []
+  for e in p.addrs {
+    push_unique(out, e.addr)
+  }
+  out
+}
+
+///| Replaces the addresses `source` knows for `p` (bounded per peer).
+fn Endpoint::set_source_addrs(self : Endpoint, p : Peer, source : AddrSource, addrs : Array[netaddr::SocketAddr]) -> Unit {
+  let kept : Array[AddrEntry] = []
+  for e in p.addrs {
+    if e.source != source {
+      kept.push(e)
+    }
+  }
+  let max = self.config.limits.max_addrs_per_peer
+  // Distinct addresses over all sources; each source keeps its own entry for an address
+  // another source also knows, so withdrawing one source never drops another's.
+  let seen : Array[netaddr::SocketAddr] = []
+  for e in kept {
+    push_unique(seen, e.addr)
+  }
+  let mut distinct = seen.length()
+  for a in addrs {
+    let mut same_source_dup = false
+    for e in kept {
+      if e.source == source && sa_eq(e.addr, a) {
+        same_source_dup = true
+        break
+      }
+    }
+    if same_source_dup {
+      continue
+    }
+    let mut any_dup = false
+    for x in seen {
+      if sa_eq(x, a) {
+        any_dup = true
+        break
+      }
+    }
+    if !any_dup && distinct >= max {
+      break
+    }
+    kept.push(AddrEntry::{ source: source, addr: a })
+    if !any_dup {
+      seen.push(a)
+      distinct = distinct + 1
+    }
+  }
+  p.addrs = kept
+}
+
+///| Adds what a source knows about a peer (replacing that source's earlier addresses for the
+///| peer). A connection to it opens paths there.
+pub fn Endpoint::add_peer_addr(self : Endpoint, now_us : Int64, addr : EndpointAddr, source : AddrSource) -> Result[Unit, EndpointError] {
+  self.now = now_us
+  self.merge_peer_addr(addr, source, true)?
+  for h in self.conns.keys() {
+    guard self.conns.get(h) is Some(c) else { continue }
+    if c.multipath && c.peer == Some(addr.id) && self.engine(c) is Some(e) {
+      self.want_peer_paths(c, e)
+      self.mp_maintain(c)
+    }
+  }
+  Ok(())
+}
+
+///| `add_peer_addr`; with `replace` false an empty address list leaves the source's
+///| earlier addresses alone (a dial that names only the id or the relay).
+fn Endpoint::merge_peer_addr(self : Endpoint, addr : EndpointAddr, source : AddrSource, replace : Bool) -> Result[Unit, EndpointError] {
+  // (what is in `peers` was found to be a usable key before it got there)
+  if addr.id == self.id() || (!self.peers.contains(id_key(addr.id)) && !is_usable_key(addr.id)) {
+    return Err(EndpointError::InvalidKey)
+  }
+  let relay = match addr.relay_url {
+    Some(u) => self.relay_index(u)?
+    None => -1
+  }
+  let p = self.known_peer(addr.id)?
+  if relay >= 0 { p.relay = relay }
+  if replace || addr.addrs.length() > 0 { self.set_source_addrs(p, source, addr.addrs) }
+  Ok(())
+}
+
+///| A source withdrew what it knew about a peer.
+pub fn Endpoint::remove_peer_addrs(self : Endpoint, now_us : Int64, id : EndpointId, source : AddrSource) -> Unit {
+  self.now = now_us
+  match self.peers.get(id_key(id)) {
+    Some(p) => self.set_source_addrs(p, source, [])
+    None => ()
+  }
+}
+
+///| Direct addresses known for a peer (all sources).
+pub fn Endpoint::peer_addrs(self : Endpoint, id : EndpointId) -> Array[netaddr::SocketAddr] {
+  match self.peers.get(id_key(id)) {
+    Some(p) => self.union_addrs(p)
+    None => []
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Connections
+// ---------------------------------------------------------------------------
+
+///| Open connections.
+pub fn Endpoint::connection_count(self : Endpoint) -> Int {
+  self.conns.length()
+}
+
+fn Endpoint::pending_handshakes(self : Endpoint) -> Int {
+  let mut n = 0
+  for h in self.conns.keys() {
+    match self.conns.get(h) {
+      Some(c) => if !c.connected && c.client is None { n = n + 1 }
+      None => ()
+    }
+  }
+  n
+}
+
+///| A fresh 8-byte connection ID not used by another of our client connections.
+fn Endpoint::fresh_cid(self : Endpoint) -> Bytes {
+  while true {
+    let id = self.entropy.random_bytes(cid_len)
+    if !self.client_cids.contains(id.read_u64_be(0)) && !self.gone_cids.contains(id.read_u64_be(0)) {
+      return id
+    }
+  }
+  Bytes::new(cid_len)
+}
+
+///| Dials `addr` with `alpn`; returns the connection handle. The first flight goes through the
+///| peer's relay if it has one, else to its first direct address; the other paths open once the
+///| handshake is done.
+///|
+///| Two peers have one connection: with one to this peer already there or being dialed, its handle
+///| is returned (`AlreadyConnected` if it is for another protocol), and when both sides dial at
+///| once one is given up (`Event::Superseded`).
+pub fn Endpoint::connect(self : Endpoint, now_us : Int64, addr : EndpointAddr, alpn : String) -> Result[UInt64, EndpointError] {
+  self.now = now_us
+  // Dialing by id (or id and relay) keeps the addresses registered for the peer before.
+  if addr.relay_url is Some(_) || addr.addrs.length() > 0 || !self.peers.contains(id_key(addr.id)) {
+    if addr.relay_url is None && addr.addrs.length() == 0 { return Err(EndpointError::NoPath) }
+    self.merge_peer_addr(addr, AddrSource::Manual, false)?
+  }
+  let p = self.known_peer(addr.id)?
+  if self.live_connection(addr.id) is Some(c) {
+    return if c.alpn == alpn { Ok(c.handle) } else { Err(EndpointError::AlreadyConnected(c.handle)) }
+  }
+  if self.conns.length() >= self.config.limits.max_connections {
+    return Err(EndpointError::LimitReached("connections"))
+  }
+  let initial = if p.relay >= 0 {
+    relay_path(p.relay, p.id)
+  } else {
+    let addrs = self.union_addrs(p)
+    if addrs.length() == 0 { return Err(EndpointError::NoPath) }
+    udp_path(self.generation, addrs[0])
+  }
+  self.next_client = self.next_client + 1UL
+  let handle = self.next_client * 2UL + 1UL
+  let (tls, options) = identity_client(self.config.secret, alpn, handle)
+  let ent = tls13::ClientEntropy::{
+    random: self.entropy.random_bytes(32),
+    session_id: Bytes::new(0),
+    x25519_secret: self.entropy.random_bytes(32),
+    p256_secret: Bytes::new(0),
+    mlkem_seed: self.entropy.random_bytes(64),
+  }
+  let scid = self.fresh_cid()
+  let dcid = self.entropy.random_bytes(cid_len)
+  let made = match self.config.bbr3 {
+    Some(bbr3) => quic::QuicClient::with_bbr3(tls, ent, self.config.transport_params(), scid, dcid, bbr3, options, self.config.extensions())
+    None => quic::QuicClient::new(tls, ent, self.config.transport_params(), scid, dcid, options, self.config.extensions())
+  }
+  let client = match made {
+    Ok(c) => c
+    Err(_) => return Err(EndpointError::Quic("client configuration"))
+  }
+  if self.config.tune_client(client) is Err(e) { return Err(quic_err(e)) }
+  let key = scid.read_u64_be(0)
+  let c = Conn::new(handle, Some(client), 0UL, Some(addr.id), alpn, initial)
+  c.trials_left = (self.config.max_paths - 1) / 2
+  c.cids.push(key)
+  c.cid_paths.push(0UL)
+  self.conns.set(handle, c)
+  self.client_cids.set(key, handle)
+  self.conn_events(c, client.start_us(now_us))
+  Ok(handle)
+}
+
+fn Conn::new(handle : UInt64, client : Option[quic::QuicClient], server : UInt64, expected : Option[EndpointId], alpn : String, initial : quic::PathAddr) -> Conn {
+  Conn::{
+    handle: handle, client: client, server: server, expected: expected, peer: None, alpn: alpn, connected: false, connected_at_us: 0L, group: 0,
+    initial: initial, cids: [], fail_reason: None, gone: false, multipath: false, want_paths: [], primary: None, unsent: false, direct: false,
+    next_punch_us: -1L, punched_us: -1000000000L, round_wait_us: round_gap_us, awaits_probe: false, moved_from: None,
+    trials: [], trials_left: 0, stale: [], old_below: 0UL, cid_paths: [],
+  }
+}
+
+fn Endpoint::engine(self : Endpoint, c : Conn) -> Option[quic::QuicConnection] {
+  match c.client {
+    Some(cl) => Some(cl.connection())
+    None => match self.server.connection(c.server) {
+      Some(s) => Some(s.connection())
+      None => None
+    }
+  }
+}
+
+///| Forgets the connection IDs of dialed connections that ended some time ago.
+fn Endpoint::forget_gone(self : Endpoint) -> Unit {
+  for k in self.gone_cids.keys() { if self.gone_cids.get(k) is Some(at) && self.now - at > gone_cid_us { self.gone_cids.remove(k) } }
+}
+
+fn Endpoint::drop_conn(self : Endpoint, c : Conn) -> Unit {
+  c.gone = true
+  self.last_rx_conn = None
+  self.conns.remove(c.handle)
+  self.forget_gone()
+  for k in c.cids {
+    if self.client_cids.get(k) == Some(c.handle) {
+      self.client_cids.remove(k)
+      self.gone_cids.set(k, self.now)
+    }
+  }
+}
+
+///| An event that came forth while others were handled.
+enum LaterEvent {
+  Conn(Conn, quic::QuicEvent)
+  Server(quic::EndpointEvent)
+}
+
+///| Handles the events of one connection, then keeps its paths (multipath).
+fn Endpoint::conn_events(self : Endpoint, c : Conn, evs : Array[quic::QuicEvent]) -> Unit {
+  self.touch(c)
+  self.conn_events_inner(c, evs)
+}
+
+///| The packets among them go first: an event may send at once (the certificate check finishes the handshake), and a
+///| peer that has the Finished drops the keys of the ACKs built before it. The rest is handled in the order it came
+///| forth, whatever handling it brings forth after it.
+fn Endpoint::conn_events_inner(self : Endpoint, c : Conn, evs : Array[quic::QuicEvent]) -> Unit {
+  for ev in evs { self.conn_packet(c, ev) }
+  if self.dispatching {
+    for ev in evs {
+      if !(ev is quic::QuicEvent::Transmit(_) || ev is quic::QuicEvent::SendDatagram(_)) { self.queued.push(LaterEvent::Conn(c, ev)) }
+    }
+    return
+  }
+  self.dispatching = true
+  for ev in evs { self.conn_event(c, ev) }
+  self.end_dispatch()
+}
+
+///| Has the paths of `c` looked at when the events at hand are handled: once, however many they are.
+fn Endpoint::touch(self : Endpoint, c : Conn) -> Unit {
+  if !c.multipath { return }
+  for t in self.touched { if t.handle == c.handle { return } }
+  self.touched.push(c)
+}
+
+///| Handles what the events brought forth, then the paths of the connections they touched.
+fn Endpoint::end_dispatch(self : Endpoint) -> Unit {
+  while self.queued.length() > 0 {
+    let next = self.queued
+    self.queued = []
+    for q in next {
+      match q {
+        LaterEvent::Conn(c, ev) => if self.conns.contains(c.handle) { self.conn_event(c, ev) }
+        LaterEvent::Server(ev) => self.endpoint_event(ev)
+      }
+    }
+  }
+  self.dispatching = false
+  if self.touched.length() == 0 { return }
+  let touched = self.touched
+  self.touched = []
+  for c in touched {
+    if self.conns.contains(c.handle) { self.mp_after_events(c) }
+  }
+}
+
+///| Sends `ev` if it is a packet.
+fn Endpoint::conn_packet(self : Endpoint, c : Conn, ev : quic::QuicEvent) -> Unit {
+  match ev {
+    quic::QuicEvent::SendDatagram(d) => self.send_path(c.initial, 0, d)
+    quic::QuicEvent::Transmit(t) => self.send_path(if t.path.remote.length() == 0 { c.initial } else { t.path }, t.ecn.bits(), t.data)
+    _ => ()
+  }
+}
+
+///| One event of a connection.
+fn Endpoint::conn_event(self : Endpoint, c : Conn, ev : quic::QuicEvent) -> Unit {
+  if c.gone { return }
+  match ev {
+    // Sent by `conn_packet`.
+    quic::QuicEvent::SendDatagram(_) => ()
+    quic::QuicEvent::Transmit(_) => ()
+    quic::QuicEvent::Path(pe) => self.path_event(c, pe)
+    quic::QuicEvent::VerifyChain(effect) => {
+      let verdict = match verify_raw_public_key(effect.der_certs, c.expected) {
+        Ok(id) => {
+          c.peer = Some(id)
+          Ok(())
+        }
+        Err(e) => {
+          let reason = e.to_string()
+          c.fail_reason = Some(reason)
+          Err(reason)
+        }
+      }
+      match c.client {
+        Some(cl) => self.conn_events(c, cl.resume_verify_us(verdict, self.now))
+        None => self.endpoint_events(self.server.resume_verify_us(c.server, verdict, self.now))
+      }
+    }
+    quic::QuicEvent::SignClientVerify(effect) => match c.client {
+      Some(cl) => {
+        let sig = tls13::ClientVerifySignature::{
+          generation: effect.generation, credential_id: effect.credential_id, scheme: effect.scheme, token: effect.token,
+          signature: Ok(self.config.secret.sign(effect.content)),
+        }
+        self.conn_events(c, cl.resume_client_signature_us(sig, self.now))
+      }
+      None => ()
+    }
+    quic::QuicEvent::HandshakeComplete(info) => {
+      c.group = info.group
+      if info.alpn is Some(a) { c.alpn = a }
+      let multipath = match self.engine(c) {
+        Some(e) => e.is_multipath() && e.is_nat_traversal()
+        None => false
+      }
+      match c.peer {
+        Some(id) if multipath => self.on_connected(c, id)
+        _ => self.refuse(c, if multipath { "no public key" } else { "the peer has no multipath or NAT traversal" })
+      }
+    }
+    quic::QuicEvent::HandshakeConfirmed => {
+      self.mp_setup(c)
+      self.touch(c)
+    }
+    quic::QuicEvent::VersionNegotiationFailed => {
+      self.emit(Event::ConnectFailed(c.handle, "no common QUIC version"))
+      self.drop_conn(c)
+    }
+    quic::QuicEvent::StreamData(id, data, fin) => self.emit(Event::StreamData(c.handle, id, data, fin))
+    quic::QuicEvent::StreamReset(id, code) => self.emit(Event::StreamReset(c.handle, id, code))
+    quic::QuicEvent::StopSending(id, code) => self.emit(Event::StopSending(c.handle, id, code))
+    quic::QuicEvent::Writable => self.emit(Event::Writable(c.handle))
+    quic::QuicEvent::Datagram(d) => self.emit(Event::Datagram(c.handle, d))
+    quic::QuicEvent::Closed(f) => {
+      self.drop_conn(c)
+      let reason = f.reason_phrase.to_string()
+      match if f.error_code == close_superseded { self.kept_instead(c) } else { None } {
+        Some(by) => if c.connected || c.client is Some(_) { self.emit(Event::Superseded(c.handle, by)) }
+        None => if c.connected {
+          self.emit(Event::Closed(c.handle, f.error_code, reason))
+        } else if c.client is Some(_) {
+          self.emit(Event::ConnectFailed(c.handle, match c.fail_reason {
+            Some(r) => r
+            None => if reason.length() > 0 { reason } else { "connection closed during the handshake (code " + f.error_code.to_string() + ")" }
+          }))
+        }
+      }
+    }
+    quic::QuicEvent::PathMigrated(path) => if c.connected && !c.multipath {
+      self.emit(Event::ConnectionPath(c.handle, self.path_kind(if path.remote.length() == 0 { c.initial } else { path })))
+    }
+    quic::QuicEvent::PathValidated(_) => ()
+    quic::QuicEvent::PathFailed(_) => ()
+    quic::QuicEvent::NewToken(_) => ()
+    quic::QuicEvent::ConnectionIdRetired(_, id) => if c.client is Some(_) && id.length() == cid_len {
+      // The peer retired one of our CIDs: it no longer routes to this connection.
+      let k = id.read_u64_be(0)
+      if self.client_cids.get(k) == Some(c.handle) {
+        if self.last_rx_cid == k { self.last_rx_conn = None }
+        self.client_cids.remove(k)
+        for i in 0..<c.cids.length() {
+          if c.cids[i] == k {
+            let _ = c.cids.remove(i)
+            let _ = c.cid_paths.remove(i)
+            break
+          }
+        }
+      }
+    }
+  }
+}
+
+///| Application close code of a connection whose peer completed the handshake without what this endpoint needs.
+pub let close_refused : UInt64 = 0x72656675UL
+
+///| Ends a connection whose handshake completed with what we cannot use.
+fn Endpoint::refuse(self : Endpoint, c : Conn, reason : String) -> Unit {
+  self.close(self.now, c.handle, close_refused, reason)
+  if c.client is Some(_) { self.emit(Event::ConnectFailed(c.handle, reason)) }
+}
+
+///| A connection authenticated `id`: settle which one to the peer is kept, then remember how the
+///| peer was reached.
+fn Endpoint::on_connected(self : Endpoint, c : Conn, id : EndpointId) -> Unit {
+  c.connected = true
+  c.connected_at_us = self.now
+  if !self.settle_duplicates(c, id) { return }
+  guard self.known_peer(id) is Ok(p) else { return }
+  guard self.engine(c) is Some(e) else { return }
+  let path = e.active_path()
+  match relay_remote_parts(path.remote) {
+    Some((relay, _)) => if p.relay < 0 { p.relay = relay }
+    None => if c.client is None && path_is_udp(path) && udp_remote_addr(path.remote) is Some(a) { self.set_source_addrs(p, AddrSource::Incoming, [a]) }
+  }
+}
+
+fn Endpoint::conn(self : Endpoint, handle : UInt64) -> Result[(Conn, quic::QuicConnection), EndpointError] {
+  match self.conns.get(handle) {
+    Some(c) => match self.engine(c) {
+      Some(e) => Ok((c, e))
+      None => Err(EndpointError::UnknownConnection)
+    }
+    None => Err(EndpointError::UnknownConnection)
+  }
+}
+
+///| The QUIC engine of a connection: `conn` without the `(Conn, engine)` tuple, which would be
+///| boxed on every stream write and datagram.
+fn Endpoint::engine_of(self : Endpoint, handle : UInt64) -> Option[quic::QuicConnection] {
+  match self.conns.get(handle) {
+    Some(c) => self.engine(c)
+    None => None
+  }
+}
+
+///| Closes a connection with an application error code. The handle is
+///| released at once; QUIC keeps answering with CONNECTION_CLOSE.
+pub fn Endpoint::close(self : Endpoint, now_us : Int64, handle : UInt64, code : UInt64, reason : String) -> Unit {
+  self.now = now_us
+  guard self.conns.get(handle) is Some(c) else { return }
+  self.drop_conn(c)
+  match c.client {
+    Some(cl) => { for ev in cl.close_us(code, reason.to_bytes(), now_us) { self.conn_packet(c, ev) } }
+    None => self.endpoint_events(self.server.close_connection(c.server, code, reason.to_bytes(), now_us / 1000L))
+  }
+}
+
+///| Handles server endpoint events, their packets first (see `conn_events_inner`). What was just accepted comes in its
+///| place among them: refusing it must reach the dialer before the answer that would complete its handshake.
+fn Endpoint::endpoint_events(self : Endpoint, evs : Array[quic::EndpointEvent]) -> Unit {
+  for ev in evs {
+    match ev {
+      quic::EndpointEvent::Transmit(t) => self.send_path(t.path, t.ecn.bits(), t.data)
+      quic::EndpointEvent::Accepted(h) => self.accept(h)
+      _ => ()
+    }
+  }
+  if self.dispatching {
+    for ev in evs {
+      if !(ev is quic::EndpointEvent::Transmit(_) || ev is quic::EndpointEvent::Accepted(_)) { self.queued.push(LaterEvent::Server(ev)) }
+    }
+    return
+  }
+  self.dispatching = true
+  for ev in evs { self.endpoint_event(ev) }
+  self.end_dispatch()
+}
+
+///| A connection the server took up: refused beyond the limits.
+fn Endpoint::accept(self : Endpoint, h : UInt64) -> Unit {
+  let handle = h * 2UL
+  if self.conns.length() >= self.config.limits.max_connections || self.pending_handshakes() >= self.config.limits.max_pending_handshakes {
+    self.stats.handshakes_refused = self.stats.handshakes_refused + 1L
+    self.endpoint_events(self.server.close_connection(h, 0x2UL, "busy".to_bytes(), self.now / 1000L))
+    return
+  }
+  let path = match self.server.connection(h) {
+    Some(s) => s.active_path()
+    None => quic::PathAddr::unspecified()
+  }
+  self.conns.set(handle, Conn::new(handle, None, h, None, "", path))
+}
+
+fn Endpoint::endpoint_event(self : Endpoint, ev : quic::EndpointEvent) -> Unit {
+  match ev {
+    // Handled by `endpoint_events`.
+    quic::EndpointEvent::Transmit(_) => ()
+    quic::EndpointEvent::Accepted(_) => ()
+    quic::EndpointEvent::Connection(h, e) => match self.conns.get(h * 2UL) {
+      Some(c) => {
+        self.conn_packet(c, e)
+        self.conn_event(c, e)
+        self.touch(c)
+      }
+      None => ()
+    }
+    quic::EndpointEvent::Drained(h) => {
+      guard self.conns.get(h * 2UL) is Some(c) else { return }
+      self.drop_conn(c)
+      if c.connected { self.emit(Event::Closed(c.handle, 0UL, "drained")) }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+///| Where the 8-byte destination connection ID of a QUIC packet starts, or -1 when the packet
+///| cannot carry one of our CIDs (an offset, not an `Option[UInt64]`: no allocation per packet).
+fn quic_dcid_at(pkt : Bytes) -> Int {
+  let n = pkt.length()
+  if (pkt[0].to_int() & 0x80) != 0 {
+    if n < 6 + cid_len || pkt[5].to_int() != cid_len { -1 } else { 6 }
+  } else if n >= 1 + cid_len {
+    1
+  } else {
+    -1
+  }
+}
+
+///| Only live client CIDs are cached. New IDs are fresh, and retirement
+///| and connection removal clear the cached route before the next lookup.
+fn Endpoint::rx_client(self : Endpoint, cid : UInt64) -> Option[Conn] {
+  if self.last_rx_cid == cid && self.last_rx_conn is Some(_) {
+    return self.last_rx_conn
+  }
+  let handle = self.client_cids.get(cid).unwrap_or(0UL)
+  if handle == 0UL { return None }
+  self.last_rx_cid = cid
+  self.last_rx_conn = self.conns.get(handle)
+  self.last_rx_conn
+}
+
+///| One QUIC datagram. With `answer` its connection sends at once what it calls for, else with the
+///| next `flush`.
+fn Endpoint::handle_quic(self : Endpoint, pkt : Bytes, path : quic::PathAddr, ecn : Int, answer : Bool) -> Unit {
+  self.stats.quic_rx = self.stats.quic_rx + 1L
+  let code = quic::EcnCodepoint::from_bits(ecn)
+  let at = quic_dcid_at(pkt)
+  if at >= 0 && self.rx_client(pkt.read_u64_be(at)) is Some(c) && c.client is Some(cl) {
+    let named = self.dialed_path(c, cl, path)
+    if answer {
+      let evs = cl.receive_owned_with_meta_us(pkt, named, code, self.now)
+      self.mp_peer_moved(c, cl.connection())
+      self.conn_events(c, evs)
+      return
+    }
+    let nested = self.batch_busy
+    let batch = self.take_batch()
+    cl.ingest_into(pkt, named, code, self.now, batch)
+    self.mp_peer_moved(c, cl.connection())
+    self.finish_client(c, batch, nested)
+    return
+  }
+  if at >= 0 && self.gone_cids.length() > 0 && self.gone_cids.contains(pkt.read_u64_be(at)) { return }
+  let named = if path_transport(path) == 0 { self.rx_accepted } else { path }
+  if answer {
+    self.endpoint_events(self.server.receive_owned_us(pkt, named, code, self.now))
+    return
+  }
+  let nested = self.batch_busy
+  let batch = self.take_batch()
+  self.server.ingest_into(pkt, named, code, self.now, batch)
+  self.finish_server(batch, nested)
+}
+
+fn Endpoint::on_udp(self : Endpoint, now_us : Int64, src : netaddr::SocketAddr, ecn : Int, pkt : Bytes, answer : Bool) -> Unit {
+  self.now = now_us
+  self.stats.udp_rx = self.stats.udp_rx + 1L
+  if pkt.length() == 0 {
+    self.stats.invalid_rx = self.stats.invalid_rx + 1L
+  } else if is_probe(pkt) {
+    self.on_probe_reply(src, pkt)
+  } else {
+    self.handle_quic(pkt, self.rx_udp_path(src), ecn, answer)
+  }
+}
+
+///| A datagram received on our UDP socket from `src` with IP ECN bits `ecn`. Takes `pkt`, which
+///| is decrypted in place: do not use it, or an alias of it, again.
+pub fn Endpoint::handle_udp(self : Endpoint, now_us : Int64, src : netaddr::SocketAddr, ecn : Int, pkt : Bytes) -> Unit {
+  self.on_udp(now_us, src, ecn, pkt, true)
+}
+
+///| `handle_udp` for one of a batch: call `flush(now_us)` once after the last to send what they
+///| call for.
+pub fn Endpoint::ingest_udp(self : Endpoint, now_us : Int64, src : netaddr::SocketAddr, ecn : Int, pkt : Bytes) -> Unit {
+  self.on_udp(now_us, src, ecn, pkt, false)
+}
+
+///| A datagram that the relay `relay_url` forwarded from `src` (`RelayClientEvent::Received`).
+///| Dropped unless that relay is ours or a peer's. Takes `pkt`, as `handle_udp` does.
+pub fn Endpoint::handle_relay(self : Endpoint, now_us : Int64, relay_url : String, src : EndpointId, pkt : Bytes) -> Unit {
+  self.now = now_us
+  self.stats.relay_rx = self.stats.relay_rx + 1L
+  let relay = self.find_relay(relay_url)
+  if pkt.length() > 0 && !is_probe(pkt) && relay >= 0 {
+    self.handle_quic(pkt, relay_path(relay, src), 0, true)
+  } else {
+    self.stats.invalid_rx = self.stats.invalid_rx + 1L
+  }
+}
+
+///| The network changed (link up or down, another interface address, another socket): asks for our
+///| public address anew and moves every connection off its old direct paths. Give the new addresses
+///| with `set_local_addrs`, before or after.
+pub fn Endpoint::on_network_change(self : Endpoint, now_us : Int64) -> Unit {
+  self.now = now_us
+  self.generation = self.generation + 1
+  self.probe()
+  for h in self.conns.keys() {
+    if self.conns.get(h) is Some(c) && c.multipath { self.mp_network_change(c) }
+  }
+}
+
+///| Sends queued application data. Call after stream writes, datagram sends and `ingest_udp`.
+pub fn Endpoint::flush(self : Endpoint, now_us : Int64) -> Unit {
+  self.now = now_us
+  for h in self.conns.keys() {
+    if self.conns.get(h) is Some(c) && c.client is Some(cl) { self.poll_client(c, cl, now_us) }
+  }
+  self.poll_server(now_us)
+}
+
+///| Runs timers. Call at `next_timeout_us`.
+pub fn Endpoint::handle_timeout(self : Endpoint, now_us : Int64) -> Unit {
+  self.now = now_us
+  self.resend_probes()
+  for h in self.conns.keys() {
+    guard self.conns.get(h) is Some(c) else { continue }
+    if c.client is Some(cl) && cl.next_timeout_us(now_us) is Some(t) && t <= now_us { self.poll_client(c, cl, now_us) }
+    // (the timers above may have closed and released it)
+    if c.want_paths.length() > 0 || self.punch_due(c) { self.mp_maintain(c) }
+  }
+  if self.server.next_timeout_us(now_us) is Some(t) && t <= now_us { self.poll_server(now_us) }
+}
+
+fn earlier(best : Int64, t : Int64) -> Int64 {
+  if best < 0L || t < best { t } else { best }
+}
+
+///| The next instant `handle_timeout` must run.
+pub fn Endpoint::next_timeout_us(self : Endpoint) -> Option[Int64] {
+  let mut best = self.observed.next_us()
+  for h in self.conns.keys() {
+    guard self.conns.get(h) is Some(c) else { continue }
+    if c.client is Some(cl) && cl.next_timeout_us(self.now) is Some(t) { best = earlier(best, t) }
+    if c.next_punch_us >= 0L { best = earlier(best, c.next_punch_us) }
+    if c.want_paths.length() > 0 { best = earlier(best, self.now + 100000L) }
+  }
+  if self.server.next_timeout_us(self.now) is Some(t) { best = earlier(best, t) }
+  if best < 0L { None } else { Some(best) }
+}
+
+///| Packet counters.
+pub fn Endpoint::stats(self : Endpoint) -> Stats {
+  self.stats
+}
+
+///| Verification and path maintenance can dispatch more events synchronously.
+///| Keep the outer batch borrowed until its last event has been handled.
+fn Endpoint::take_batch(self : Endpoint) -> quic::OutputBatch {
+  if self.batch_busy { return quic::OutputBatch::new() }
+  self.batch_busy = true
+  self.batch
+}
+
+fn Endpoint::check_batch_paths(self : Endpoint, c : Conn, batch : quic::OutputBatch) -> Bool {
+  batch.path_dirty || c.primary is None || c.want_paths.length() > 0 || self.punch_due(c)
+}
+
+fn Endpoint::finish_client(self : Endpoint, c : Conn, batch : quic::OutputBatch, nested : Bool) -> Unit {
+  self.send_batch(batch)
+  if c.multipath && self.check_batch_paths(c, batch) { self.touch(c) }
+  self.conn_events_inner(c, batch.events)
+  batch.clear()
+  self.batch_busy = nested
+}
+
+fn Endpoint::finish_server(self : Endpoint, batch : quic::OutputBatch, nested : Bool) -> Unit {
+  self.send_batch(batch)
+  if (batch.events.length() > 0 || (batch.path_dirty && batch.handle != 0UL)) && self.conns.get(batch.handle * 2UL) is Some(c) {
+    if c.multipath && self.check_batch_paths(c, batch) { self.touch(c) }
+    self.conn_events_inner(c, batch.events)
+  }
+  self.endpoint_events(batch.endpoint)
+  batch.clear()
+  self.batch_busy = nested
+}
+
+fn Endpoint::poll_client(self : Endpoint, c : Conn, cl : quic::QuicClient, now_us : Int64) -> Unit {
+  let nested = self.batch_busy
+  let batch = self.take_batch()
+  cl.poll_into(now_us, batch)
+  self.finish_client(c, batch, nested)
+}
+
+fn Endpoint::poll_server(self : Endpoint, now_us : Int64) -> Unit {
+  let nested = self.batch_busy
+  let batch = self.take_batch()
+  self.server.poll_into(now_us, batch)
+  self.finish_server(batch, nested)
+}
+
+fn Endpoint::send_batch(self : Endpoint, batch : quic::OutputBatch) -> Unit {
+  for j in 0..<batch.packets.length() {
+    self.send_path(batch.paths[j], batch.ecns[j], batch.packets[j])
+  }
+}

@@ -1,0 +1,232 @@
+///| Which public address are we seen at? A node with a public UDP port answers a small request with
+///| the source address it sees (`probe_reply`); the endpoint asks when it starts, after a network
+///| change, when a connection lost its last direct path, and while there is only the relay before
+///| a NAT traversal round, then at most every ten seconds.
+///|
+///| Neither message is authenticated. A reply is never longer than its request, so the responder
+///| amplifies nothing, and counts only with the 16-byte nonce of a request sent to that responder.
+///|
+///| | request, 35 bytes | reply, 23 (IPv4) or 35 (IPv6) bytes |
+///| |---|---|
+///| | `0x01`, nonce, zeros | `0x02`, nonce, address and port XOR nonce |
+///|
+///| The first byte has the two high bits clear, which no QUIC packet has. The address is masked
+///| because some NATs rewrite addresses they recognise in payloads.
+import "netaddr"
+
+let probe_nonce_len : Int = 16
+
+///| Length of a request, that of the longest reply.
+let probe_request_len : Int = 35
+
+///| A probe request with a 16-byte nonce (`None` for another length).
+pub fn encode_probe(nonce : Bytes) -> Option[Bytes] {
+  if nonce.length() != probe_nonce_len { return None }
+  let b = Bytes::new(probe_request_len)
+  b[0] = (1).to_byte()
+  nonce.blit_to(b, 0, 1, probe_nonce_len)
+  Some(b)
+}
+
+///| The answer of a responder that received `request` from `src`; `None` for anything but a request.
+pub fn probe_reply(request : Bytes, src : netaddr::SocketAddr) -> Option[Bytes] {
+  if request.length() != probe_request_len || request[0].to_int() != 1 { return None }
+  let addr = udp_remote(src)
+  let b = Bytes::new(1 + probe_nonce_len + addr.length())
+  b[0] = (2).to_byte()
+  request.blit_to(b, 1, 1, probe_nonce_len)
+  mask_addr(addr, request)
+  addr.blit_to(b, 0, 1 + probe_nonce_len, addr.length())
+  Some(b)
+}
+
+///| The address in the reply `b` to the request with `nonce`.
+pub fn decode_probe_reply(b : Bytes, nonce : Bytes) -> Option[netaddr::SocketAddr] {
+  let at = 1 + probe_nonce_len
+  if nonce.length() != probe_nonce_len || b.length() <= at || b[0].to_int() != 2 { return None }
+  for i in 0..<probe_nonce_len { if b[1 + i] != nonce[i] { return None } }
+  let addr = b.slice(at, b.length())
+  if addr.length() != 6 && addr.length() != 18 { return None }
+  mask_addr(addr, b)
+  match udp_remote_addr(addr) {
+    Some(a) => if a.port() == 0U { None } else { Some(a) }
+    None => None
+  }
+}
+
+///| XORs `addr` with the nonce, which starts at offset 1 of `packet`, over and over.
+fn mask_addr(addr : Bytes, packet : Bytes) -> Unit {
+  for i in 0..<addr.length() { addr[i] = (addr[i].to_int() ^ packet[1 + i % probe_nonce_len].to_int()).to_byte() }
+}
+
+///| Whether a datagram on the endpoint's socket is a probe message rather than QUIC. Not empty.
+fn is_probe(pkt : Bytes) -> Bool {
+  (pkt[0].to_int() & 0xc0) == 0
+}
+
+///| Probe servers used, and addresses peers reported that are kept.
+let max_observers : Int = 4
+
+///| A request is repeated after this long without a reply, twice.
+let probe_retry_us : Int64 = 1000000L
+
+///| Between requests that no event calls for.
+let probe_interval_us : Int64 = 10000000L
+
+///| How long a NAT traversal round waits for the reply to a probe just sent.
+let probe_wait_us : Int64 = 500000L
+
+struct ProbeServer {
+  addr : netaddr::SocketAddr
+  /// The request without a reply yet.
+  mut nonce : Option[Bytes]
+  mut sent_us : Int64
+  mut tries : Int
+  /// Where this server saw us last.
+  mut seen : Option[netaddr::SocketAddr]
+}
+
+///| Our addresses as others see them.
+struct Observed {
+  mut servers : Array[ProbeServer]
+  /// Reported by peers on direct paths (QUIC address discovery), the latest first.
+  mut by_peers : Array[netaddr::SocketAddr]
+  /// The socket generation the addresses are of.
+  mut generation : Int
+  /// When the last round of requests began (-1: never), and in which socket generation.
+  mut last_us : Int64
+  mut last_generation : Int
+}
+
+fn Observed::new(servers : Array[netaddr::SocketAddr]) -> Observed {
+  let o = Observed::{ servers: [], by_peers: [], generation: 1, last_us: -1L, last_generation: 1 }
+  o.set_servers(servers)
+  o
+}
+
+fn Observed::set_servers(self : Observed, servers : Array[netaddr::SocketAddr]) -> Unit {
+  let kept : Array[ProbeServer] = []
+  let addrs : Array[netaddr::SocketAddr] = []
+  for a in servers {
+    if addrs.length() >= max_observers || has_addr(addrs, a) { continue }
+    addrs.push(a)
+    let mut server = ProbeServer::{ addr: a, nonce: None, sent_us: 0L, tries: 0, seen: None }
+    for s in self.servers { if sa_eq(s.addr, a) { server = s } }
+    kept.push(server)
+  }
+  self.servers = kept
+}
+
+fn Observed::probed_addrs(self : Observed) -> Array[netaddr::SocketAddr] {
+  let out : Array[netaddr::SocketAddr] = []
+  for s in self.servers { if s.seen is Some(a) { push_unique(out, a) } }
+  out
+}
+
+///| Before the first address seen in a new network is taken in, those of the old one go. They stay
+///| until then: the change may have been none.
+fn Observed::renew(self : Observed, generation : Int) -> Unit {
+  if self.generation == generation { return }
+  self.generation = generation
+  self.by_peers = []
+  for s in self.servers { s.seen = None }
+}
+
+///| When the next repetition is due, or -1.
+fn Observed::next_us(self : Observed) -> Int64 {
+  let mut best = -1L
+  for s in self.servers { if s.nonce is Some(_) { best = earlier(best, s.sent_us + probe_retry_us) } }
+  best
+}
+
+///| The address probe servers, at most four of which are used, from now on.
+pub fn Endpoint::set_probe_servers(self : Endpoint, now_us : Int64, servers : Array[netaddr::SocketAddr]) -> Unit {
+  self.now = now_us
+  self.observed.set_servers(servers)
+  self.observed.last_us = -1L
+  self.probe()
+  self.announce()
+}
+
+///| Asks every probe server, unless that was done within the last second in this network.
+fn Endpoint::probe(self : Endpoint) -> Unit {
+  let o = self.observed
+  if o.servers.length() == 0 || (o.last_us >= 0L && o.last_generation == self.generation && self.now - o.last_us < probe_retry_us) { return }
+  o.last_us = self.now
+  o.last_generation = self.generation
+  for s in o.servers {
+    s.tries = 0
+    self.send_probe(s)
+  }
+}
+
+fn Endpoint::send_probe(self : Endpoint, s : ProbeServer) -> Unit {
+  // (repeated with the same nonce: a slow reply to the first one counts)
+  let nonce = if s.tries > 0 { s.nonce.unwrap_or(Bytes::new(0)) } else { self.entropy.random_bytes(probe_nonce_len) }
+  guard encode_probe(nonce) is Some(b) else { return }
+  s.nonce = Some(nonce)
+  s.sent_us = self.now
+  s.tries = s.tries + 1
+  self.stats.probe_tx = self.stats.probe_tx + 1L
+  self.send_udp(s.addr, 0, b)
+}
+
+///| Repeats the requests without a reply, or gives them up.
+fn Endpoint::resend_probes(self : Endpoint) -> Unit {
+  for s in self.observed.servers {
+    if s.nonce is None || self.now - s.sent_us < probe_retry_us { continue }
+    if s.tries < 3 { self.send_probe(s) } else { s.nonce = None }
+  }
+}
+
+///| Until when a NAT traversal round waits for a probe under way, or -1.
+fn Endpoint::probe_answer_by(self : Endpoint) -> Int64 {
+  let o = self.observed
+  let by = o.last_us + probe_wait_us
+  if o.last_us < 0L || self.now >= by { return -1L }
+  for s in o.servers { if s.nonce is Some(_) { return by } }
+  -1L
+}
+
+fn Endpoint::on_probe_reply(self : Endpoint, src : netaddr::SocketAddr, pkt : Bytes) -> Unit {
+  for s in self.observed.servers {
+    if !sa_eq(s.addr, src) { continue }
+    guard s.nonce is Some(nonce) && decode_probe_reply(pkt, nonce) is Some(a) else { break }
+    self.stats.probe_rx = self.stats.probe_rx + 1L
+    s.nonce = None
+    self.observed.renew(self.generation)
+    if s.seen is Some(old) && !sa_eq(old, a) {
+      // The NAT has another mapping for us: what peers saw of the old one is no use either.
+      self.observed.by_peers = without_addr(self.observed.by_peers, old)
+    }
+    s.seen = Some(a)
+    self.announce()
+    self.mp_probe_answered()
+    return
+  }
+  self.stats.invalid_rx = self.stats.invalid_rx + 1L
+}
+
+fn without_addr(xs : Array[netaddr::SocketAddr], a : netaddr::SocketAddr) -> Array[netaddr::SocketAddr] {
+  let out : Array[netaddr::SocketAddr] = []
+  for x in xs { if !sa_eq(x, a) { out.push(x) } }
+  out
+}
+
+///| A peer on a direct path reported seeing us at `a`.
+fn Endpoint::on_peer_observation(self : Endpoint, a : netaddr::SocketAddr) -> Unit {
+  self.observed.renew(self.generation)
+  if !has_addr(self.observed.by_peers, a) {
+    let latest = [a]
+    for x in self.observed.by_peers { if latest.length() < max_observers { latest.push(x) } }
+    self.observed.by_peers = latest
+  }
+  self.announce()
+}
+
+///| Our addresses as probe servers and peers saw them.
+pub fn Endpoint::observed_addrs(self : Endpoint) -> Array[netaddr::SocketAddr] {
+  let out = self.observed.probed_addrs()
+  for a in self.observed.by_peers { push_unique(out, a) }
+  out
+}
