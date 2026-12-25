@@ -552,6 +552,40 @@ def check_without_rowid(oracle, exe, directory):
         print(f"WITHOUT ROWID {label}: both creators, cross-engine writes, index_xinfo and integrity agree", flush=True)
 
 
+def check_create_table_as(oracle, exe, directory):
+    schema = (
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, \"c d\" REAL); INSERT INTO t VALUES(1,2,'x',4.0),(2,NULL,'7',1.5);"
+        "CREATE TABLE literals AS SELECT NULL, 1.5, x'00', true;"
+        "CREATE TABLE \"a b\" AS SELECT a+2, abs(a), 'k'||a, a, a, rowid FROM t;"
+        "CREATE TABLE \"select\" AS SELECT 1 AS \"f(1)\", 2 AS \"q\"\"q\", 3 AS \"group\", 4 AS \"é\";"
+        "CREATE TABLE joined AS SELECT * FROM t JOIN t AS s USING(id);"
+        "CREATE TABLE compound AS SELECT CAST(a AS REAL) AS n FROM t UNION ALL SELECT 'z' UNION ALL SELECT \"c d\" FROM t;"
+    )
+    queries = [
+        "SELECT name, sql FROM sqlite_schema ORDER BY rowid;",
+        "SELECT * FROM \"a b\";",
+        "SELECT \"f(1)\", \"q\"\"q\" FROM \"select\";",
+        "SELECT count(*) FROM joined;",
+        "SELECT typeof(n), n FROM compound;",
+    ]
+    inspect = "PRAGMA integrity_check; " + " ".join(queries)
+
+    def c(path, sql):
+        return run(oracle, "-batch", "-bail", "-noheader", path, stdin=sql)
+
+    reference, path = str(directory / "ctas-c.db"), str(directory / "ctas-pion.db")
+    c(reference, schema)
+    assert run(exe, "apply", path, schema) == "ok\n"
+    expected = c(reference, inspect)
+    assert expected.startswith("ok\n"), expected
+    assert c(path, inspect) == expected, (c(path, inspect), expected)
+    for query in queries:
+        want = "ok\n" + c(reference, query)
+        assert run(exe, "apply", reference, "", query) == want, (query, reference)
+        assert run(exe, "apply", path, "", query) == want, (query, path)
+    print("CREATE TABLE AS SELECT: C and Pion open each other's tables with identical schema text and rows", flush=True)
+
+
 def check_virtual_schema(oracle, exe, directory):
     path = str(directory / "virtual-schema.db")
 
@@ -1292,6 +1326,7 @@ def main():
             print(f"{mode}: Pion → C integrity and rows, C → Pion rows, C integrity after reopen", flush=True)
 
         check_without_rowid(args.oracle, exe, directory)
+        check_create_table_as(args.oracle, exe, directory)
         check_virtual_schema(args.oracle, exe, directory)
         check_vacuum_reserved(args.oracle, exe, directory)
         check_cross_process_locking(args.oracle, exe, directory)

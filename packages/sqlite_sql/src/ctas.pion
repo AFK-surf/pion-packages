@@ -1,0 +1,570 @@
+// Which of number (1), text (2) and blob (4) `expr` can give, as `sqlite3ExprDataType` guesses it.
+fn expr_data_types[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  flex : Array[Bool],
+  ctx : EvalCtx,
+  ctes : Array[CteTable],
+  cte_flex : Array[(String, Array[Bool])],
+  visited_views : Array[String],
+  co_routines : Bool,
+  has_with : Array[Bool],
+  ext : CatalogExtHooks,
+) -> Int {
+  match expr {
+    Collate(inner, _) | Unary(Plus, inner) =>
+    expr_data_types(catalog, inner, cols, flex, ctx, ctes, cte_flex, visited_views, co_routines, has_with, ext)
+    NullLit => 0
+    StringLit(_) => 2
+    BlobLit(_) => 4
+    Binary(Concat, _, _) => 6
+    Param(_) | Call(_, _, _, _) | WindowCall(_, _, _, _, _, _, _) | Like(_, _, _, false) | Glob(_, _, false) | Match(_, _, false) => 7
+    Column(_, _) | ColumnSlot(_, _, _) | BoundColumn(_) | Subquery(_) | Cast(_, _) | RowValue(_) =>
+    match ctas_expr_affinity(catalog, expr, cols, flex, ctx, ctes, cte_flex, visited_views, co_routines, has_with, ext).0 {
+      AffNumeric | AffInteger | AffReal => 5
+      AffText => 6
+      AffBlob | AffNone => 7
+    }
+    Case(_, whens, otherwise) => {
+      let mut types = match otherwise {
+        Some(e) => expr_data_types(catalog, e, cols, flex, ctx, ctes, cte_flex, visited_views, co_routines, has_with, ext)
+        None => 0
+      }
+      for when in whens {
+        types = types | expr_data_types(catalog, when.1, cols, flex, ctx, ctes, cte_flex, visited_views, co_routines, has_with, ext)
+      }
+      types
+    }
+    _ => 1
+  }
+}
+
+// The name `sqlite3ColumnsFromExprList` gives a result column that has no alias.
+fn unaliased_column_name[C : ReadCatalog](catalog : C, expr : Expr, text : String, cols : Array[BoundCol], from : Option[TableRef], resolved : Bool) -> String {
+  match expr {
+    Collate(inner, _) => unaliased_column_name(catalog, inner, text, cols, from, resolved)
+    Column(_, name) if !resolved => name
+    BoolLit(_) if !resolved => "true"
+    Column(table, name) =>
+    match resolve_column_index(cols, table, name) {
+      Ok(Some(found)) => cols[found].col_name
+      _ => if is_rowid_name(name) { rowid_column_name(catalog, table, from) } else { name }
+    }
+    _ => text
+  }
+}
+
+// The INTEGER PRIMARY KEY behind a rowid, or "rowid" without one.
+fn rowid_column_name[C : ReadCatalog](catalog : C, table : Option[String], from : Option[TableRef]) -> String {
+  match from {
+    Some(RefTable(_, name, alias, _)) if table is None || ascii_eq_ignore_case(table.unwrap_or(""), alias.unwrap_or(name)) =>
+    match catalog.get_table(name) {
+      Some(schema) if schema.rowid_alias_col is Some(at) => schema.columns[at].name
+      _ => "rowid"
+    }
+    Some(RefJoin(left, _, right, _)) => {
+      let name = rowid_column_name(catalog, table, Some(left))
+      if name == "rowid" { rowid_column_name(catalog, table, Some(right)) } else { name }
+    }
+    _ => "rowid"
+  }
+}
+
+/// Names and affinities of the columns of a table made from the rows of `stmt`, as `sqlite3ResultSetOfSelect` sets them.
+/// The names are unique; they come from the first SELECT of a compound, the affinities from all. The flag marks
+/// SQLITE_AFF_FLEXNUM: numeric, but reals stay reals. `co_routines` is true where SQLite may read VALUES rows through
+/// a co-routine: outside views and statements that have a WITH. `resolved` is false for a subquery or CTE, which SQLite
+/// names before it resolves columns: those keep the spelling of the query, not that of the table.
+fn select_table_columns[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  outer_ctes : Array[CteTable],
+  visited_views : Array[String],
+  co_routines : Bool,
+  resolved : Bool,
+  ext : CatalogExtHooks,
+  recursive_cte : Option[String] = None,
+  outer_cte_flex : Array[(String, Array[Bool])] = [],
+  has_with : Array[Bool] = [false],
+) -> Result[Array[(String, Affinity, Bool)], SqlError] {
+  if stmt.with_clause is Some(_) { has_with[0] = true }
+  let (ctes, cte_flex) = match stmt.with_clause {
+    Some(wc) => typed_cte_stubs(catalog, wc, stmt, outer_ctes, outer_cte_flex, visited_views, ext, has_with)?
+    None => (outer_ctes, outer_cte_flex)
+  }
+  let ctx = EvalCtx::{ ..EvalCtx::empty(), ctes, ext }
+  let names : Array[String] = []
+  let used : Map[String, Bool] = Map::new()
+  let branches : Array[(Array[Expr], Array[BoundCol], Array[Bool], Array[Int])] = []
+  let selects = [stmt]
+  for term in stmt.compound_terms { selects.push(term.1) }
+  for branch_idx, branch in selects {
+    if branch.values_rows is Some(rows) {
+      let rhs_branches : Array[(Array[Expr], Array[BoundCol], Array[Bool], Array[Int])] = []
+      push_values_branches(catalog, rows, co_routines, has_with, ctx, rhs_branches)
+      if branch_idx == 0 || rhs_branches.length() <= 1 {
+        for b in rhs_branches { branches.push(b) }
+      } else {
+        let ncols = rhs_branches[0].0.length()
+        let slots : Array[Expr] = []
+        let sub_cols : Array[BoundCol] = []
+        let sub_flex : Array[Bool] = []
+        for i in 0..<ncols {
+          let (aff, keeps_real) = compound_column_affinity(
+            catalog, rhs_branches, i, ctx, ctes, cte_flex, visited_views, co_routines, has_with, ext,
+          )
+          slots.push(BoundColumn(i))
+          sub_cols.push(BoundCol::{
+            table_alias: "",
+            col_name: "column" + (i + 1).to_string(),
+            affinity: aff,
+            collation: sqlite_verify_core::Collation::Binary,
+            hidden_unqualified: false,
+            hidden_star: false,
+          })
+          sub_flex.push(keeps_real)
+        }
+        branches.push((slots, sub_cols, sub_flex, []))
+      }
+      continue
+    }
+    for item in branch.columns {
+      if item is SelectItem::Expr(e, _, _) && expr_has_with(e) { has_with[0] = true }
+    }
+    let (cols, _) = bind_from_schema_ctx(catalog, branch.from, [], ctes, visited_views, ext)?
+    let flex = Array::make(cols.length(), false)
+    let rec_offsets : Array[Int] = []
+    if branch.from is Some(from) {
+      let _ = type_source_columns(catalog, from, cols, flex, 0, ctes, cte_flex, visited_views, co_routines, has_with, ext, recursive_cte, rec_offsets)?
+    }
+    if select_tail_has_with(branch) { has_with[0] = true }
+    let exprs : Array[Expr] = []
+    for item in branch.columns {
+      let (item_names, item_exprs, _) = expand_select_list([item], cols, from_ref=branch.from)?
+      for i, expr in item_exprs {
+        exprs.push(expr)
+        if branches.length() > 0 { continue }
+        let name = match item { Expr(e, None, text) => unaliased_column_name(catalog, e, text, cols, branch.from, resolved); _ => item_names[i] }
+        let is_bool = ascii_eq_ignore_case(name, "true") || ascii_eq_ignore_case(name, "false")
+        names.push(unique_cte_column(if is_bool { "column" + (names.length() + 1).to_string() } else { name }, used))
+      }
+    }
+    branches.push((exprs, cols, flex, rec_offsets))
+  }
+  let out : Array[(String, Affinity, Bool)] = []
+  for i in 0..<branches[0].0.length() {
+    let (affinity, keeps_real) = compound_column_affinity(
+      catalog, branches, i, ctx, ctes, cte_flex, visited_views, co_routines, has_with, ext,
+    )
+    out.push((if i < names.length() { names[i] } else { "column" + (i + 1).to_string() }, affinity, keeps_real))
+  }
+  Ok(out)
+}
+
+fn find_cte_flex(cte_flex : Array[(String, Array[Bool])], name : String) -> Option[Array[Bool]] {
+  let mut i = cte_flex.length() - 1
+  while i >= 0 {
+    if ascii_eq_ignore_case(cte_flex[i].0, name) { return Some(cte_flex[i].1) }
+    i = i - 1
+  }
+  None
+}
+
+// The CTEs of `stmt` with their columns as `select_table_columns` gives them.
+fn typed_cte_stubs[C : ReadCatalog](
+  catalog : C,
+  wc : WithClause,
+  stmt : SelectStmt,
+  outer_ctes : Array[CteTable],
+  outer_cte_flex : Array[(String, Array[Bool])],
+  visited_views : Array[String],
+  ext : CatalogExtHooks,
+  has_with : Array[Bool],
+) -> Result[(Array[CteTable], Array[(String, Array[Bool])]), SqlError] {
+  let stubs = bind_with_cte_stubs(catalog, wc, Some(stmt), [], outer_ctes, visited_views, ext)?
+  let cte_flex : Array[(String, Array[Bool])] = []
+  for entry in outer_cte_flex { cte_flex.push(entry) }
+  for at in outer_ctes.length()..<stubs.length() {
+    let stub = stubs[at]
+    let visible : Array[CteTable] = []
+    for i in 0..<at { visible.push(stubs[i]) }
+    let visible_flex : Array[(String, Array[Bool])] = []
+    for entry in cte_flex { visible_flex.push(entry) }
+    let flags = Array::make(stub.columns.length(), false)
+    for cte in wc.ctes {
+      if !ascii_eq_ignore_case(cte.name, stub.name) { continue }
+      let mut recursive = false
+      for term in cte.query.compound_terms { recursive = recursive || select_references_table_any(term.1, cte.name) }
+      if recursive {
+        let untyped : Array[BoundCol] = []
+        for col in stub.columns { untyped.push(BoundCol::{ ..col, affinity: AffNone }) }
+        visible.push(CteTable::{ ..stub, columns: untyped })
+        visible_flex.push((stub.name, Array::make(stub.columns.length(), false)))
+      }
+      let made = select_table_columns(
+        catalog,
+        cte.query,
+        visible,
+        visited_views,
+        false,
+        false,
+        ext,
+        recursive_cte=if recursive { Some(cte.name) } else { None },
+        outer_cte_flex=visible_flex,
+        has_with=has_with,
+      )?
+      set_source_columns(stub.columns, flags, 0, made, cte.columns.length() > 0)
+    }
+    cte_flex.push((stub.name, flags))
+  }
+  Ok((stubs, cte_flex))
+}
+
+// Gives the columns that `from` has in `cols` from `at` on the names and affinities of a view or subquery; returns their end.
+fn type_source_columns[C : ReadCatalog](
+  catalog : C,
+  from : TableRef,
+  cols : Array[BoundCol],
+  flex : Array[Bool],
+  at : Int,
+  ctes : Array[CteTable],
+  cte_flex : Array[(String, Array[Bool])],
+  visited_views : Array[String],
+  co_routines : Bool,
+  has_with : Array[Bool],
+  ext : CatalogExtHooks,
+  recursive_cte : Option[String],
+  rec_offsets : Array[Int],
+) -> Result[Int, SqlError] {
+  match from {
+    RefJoin(left, _, right, cond) => {
+      let next = type_source_columns(catalog, left, cols, flex, at, ctes, cte_flex, visited_views, co_routines, has_with, ext, recursive_cte, rec_offsets)?
+      let end = type_source_columns(catalog, right, cols, flex, next, ctes, cte_flex, visited_views, co_routines, has_with, ext, recursive_cte, rec_offsets)?
+      if cond is JoinOn(e) && expr_has_with(e) { has_with[0] = true }
+      Ok(end)
+    }
+    RefSubquery(sub, _) => {
+      let made = select_table_columns(catalog, sub, ctes, visited_views, co_routines, false, ext, outer_cte_flex=cte_flex, has_with=has_with)?
+      set_source_columns(cols, flex, at, made, false)
+      Ok(at + made.length())
+    }
+    RefTable(schema, name, alias, _) => {
+      if schema is None && find_cte_in_list(ctes, name) is Some(cte) {
+        if find_cte_flex(cte_flex, name) is Some(flags) {
+          for i, flag in flags {
+            if at + i < flex.length() { flex[at + i] = flag }
+          }
+        }
+        if recursive_cte is Some(rec_name) && ascii_eq_ignore_case(name, rec_name) { rec_offsets.push(at) }
+        return Ok(at + cte.columns.length())
+      }
+      if catalog.get_table(name) is Some(table) { return Ok(at + table.columns.length()) }
+      if catalog.get_view(name) is Some(view) {
+        let visited = [view.name]
+        for other in visited_views { visited.push(other) }
+        let made = select_table_columns(catalog, view.select_stmt, [], visited, false, true, ext, outer_cte_flex=[], has_with=[false])?
+        set_source_columns(cols, flex, at, made, view.columns.length() > 0)
+        return Ok(at + made.length())
+      }
+      Ok(end_of_source(cols, at, alias.unwrap_or(name)))
+    }
+    RefTableValued(name, args, alias) => {
+      for arg in args { if expr_has_with(arg) { has_with[0] = true } }
+      Ok(end_of_source(cols, at, alias.unwrap_or(name)))
+    }
+  }
+}
+
+fn end_of_source(cols : Array[BoundCol], at : Int, alias : String) -> Int {
+  let mut end = at
+  while end < cols.length() && ascii_eq_ignore_case(cols[end].table_alias, alias) { end = end + 1 }
+  end
+}
+
+fn set_source_columns(cols : Array[BoundCol], flex : Array[Bool], at : Int, made : Array[(String, Affinity, Bool)], named : Bool) -> Unit {
+  for i, column in made {
+    if at + i >= cols.length() { return }
+    let col = cols[at + i]
+    cols[at + i] = BoundCol::{ ..col, col_name: if named { col.col_name } else { column.0 }, affinity: column.1 }
+    if at + i < flex.length() { flex[at + i] = column.2 }
+  }
+}
+
+fn expr_has_with(expr : Expr) -> Bool {
+  let found = [false]
+  visit_expr_parts(
+    expr,
+    fn(part) { if !found[0] && expr_has_with(part) { found[0] = true } },
+    fn(sub) { if !found[0] && select_has_with(sub) { found[0] = true } },
+    fn(sub) { if !found[0] && select_has_with(sub) { found[0] = true } },
+  )
+  found[0]
+}
+
+fn table_ref_has_with(from : TableRef) -> Bool {
+  match from {
+    RefSubquery(sub, _) => select_has_with(sub)
+    RefJoin(left, _, right, cond) => {
+      if table_ref_has_with(left) || table_ref_has_with(right) { return true }
+      match cond { JoinOn(e) => expr_has_with(e); _ => false }
+    }
+    RefTableValued(_, args, _) => {
+      for arg in args { if expr_has_with(arg) { return true } }
+      false
+    }
+    RefTable(_, _, _, _) => false
+  }
+}
+
+fn select_tail_has_with(stmt : SelectStmt) -> Bool {
+  if stmt.where_clause is Some(e) && expr_has_with(e) { return true }
+  for e in stmt.group_by { if expr_has_with(e) { return true } }
+  if stmt.having is Some(e) && expr_has_with(e) { return true }
+  for w in stmt.windows {
+    for e in w.spec.partition_by { if expr_has_with(e) { return true } }
+    for ob in w.spec.order_by { if expr_has_with(ob.expr) { return true } }
+    if w.spec.frame is Some(f) {
+      for bound in [f.start_bound, f.end_bound] {
+        match bound {
+          Preceding(e) | Following(e) => if expr_has_with(e) { return true }
+          _ => ()
+        }
+      }
+    }
+  }
+  for ob in stmt.order_by { if expr_has_with(ob.expr) { return true } }
+  if stmt.limit is Some(e) && expr_has_with(e) { return true }
+  if stmt.offset is Some(e) && expr_has_with(e) { return true }
+  false
+}
+
+fn select_arm_has_with(branch : SelectStmt) -> Bool {
+  if branch.values_rows is Some(rows) {
+    for row in rows { for e in row { if expr_has_with(e) { return true } } }
+  }
+  for item in branch.columns {
+    if item is SelectItem::Expr(e, _, _) && expr_has_with(e) { return true }
+  }
+  if branch.from is Some(from) && table_ref_has_with(from) { return true }
+  select_tail_has_with(branch)
+}
+
+fn select_has_with(stmt : SelectStmt) -> Bool {
+  if stmt.with_clause is Some(_) { return true }
+  if select_arm_has_with(stmt) { return true }
+  for term in stmt.compound_terms { if select_arm_has_with(term.1) { return true } }
+  false
+}
+
+// One branch for each row of VALUES, but a single one without affinities for rows `sqlite3MultiValues` puts in a co-routine.
+fn push_values_branches[C : ReadCatalog](
+  catalog : C,
+  rows : Array[Array[Expr]],
+  co_routines : Bool,
+  has_with : Array[Bool],
+  ctx : EvalCtx,
+  branches : Array[(Array[Expr], Array[BoundCol], Array[Bool], Array[Int])],
+) -> Unit {
+  let plain = fn(row : Array[Expr]) {
+    let mut all = true
+    for expr in row { all = all && is_plain_constant(expr, ctx.ext) }
+    all
+  }
+  let scan_with = fn(row : Array[Expr]) {
+    if !has_with[0] {
+      for expr in row { if expr_has_with(expr) { has_with[0] = true } }
+    }
+  }
+  let mut i = 0
+  while i < rows.length() {
+    scan_with(rows[i])
+    let mut end = i + 1
+    let mut starts = co_routines && !has_with[0] && plain(rows[i])
+    for expr in rows[i] { starts = starts && expr_affinity_ctx(catalog, expr, [], ctx) is AffNone }
+    while starts && end < rows.length() {
+      scan_with(rows[end])
+      if has_with[0] || !plain(rows[end]) { break }
+      end = end + 1
+    }
+    if end == i + 1 {
+      branches.push((rows[i], [], [], []))
+    } else {
+      let slots : Array[Expr] = []
+      for at in 0..<rows[i].length() { slots.push(BoundColumn(at)) }
+      branches.push((slots, [], [], []))
+    }
+    i = end
+  }
+}
+
+// Constant as `sqlite3ExprIsConstant` has it, and without a COLLATE.
+fn is_plain_constant(expr : Expr, ext : CatalogExtHooks) -> Bool {
+  if expr_has_volatile_call(expr, ext) { return false }
+  let is_op = match expr {
+    Binary(Is, _, NullLit) | Binary(IsNot, _, NullLit) => false
+    Binary(Is, _, _) | Binary(IsNot, _, _) | IsBool(_, _, _) => true
+    _ => false
+  }
+  let plain = [!(is_op || expr is Column(_, _) || expr is Collate(_, _) || expr is WindowCall(_, _, _, _, _, _, _) || expr is RaiseExpr(_, _))]
+  visit_expr_parts(
+    expr,
+    fn(part) { plain[0] = plain[0] && is_plain_constant(part, ext) },
+    fn(_) { plain[0] = false },
+    fn(_) { plain[0] = false },
+  )
+  plain[0]
+}
+
+// Affinity and FLEXNUM flag of a scalar subquery, matching `sqlite3ExprAffinity` (TK_SELECT):
+// SQLite inspects only the first result expression of the subquery's last compound arm.
+fn scalar_subquery_affinity[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  outer_ctes : Array[CteTable],
+  outer_cte_flex : Array[(String, Array[Bool])],
+  visited_views : Array[String],
+  co_routines : Bool,
+  has_with : Array[Bool],
+  ext : CatalogExtHooks,
+) -> (Affinity, Bool) {
+  let sub_has_with = [has_with[0] || sub.with_clause is Some(_)]
+  let (sub_ctes, sub_cte_flex) = match sub.with_clause {
+    Some(wc) =>
+    match typed_cte_stubs(catalog, wc, sub, outer_ctes, outer_cte_flex, visited_views, ext, sub_has_with) {
+      Ok(pair) => pair
+      Err(_) => return (AffNone, false)
+    }
+    None => (outer_ctes, outer_cte_flex)
+  }
+  let sub_ctx = EvalCtx::{ ..EvalCtx::empty(), ctes: sub_ctes, ext }
+  let is_compound = sub.compound_terms.length() > 0
+  if is_compound && !sub_has_with[0] {
+    if select_arm_has_with(sub) { sub_has_with[0] = true }
+    for idx in 0..<(sub.compound_terms.length() - 1) {
+      if !sub_has_with[0] && select_arm_has_with(sub.compound_terms[idx].1) { sub_has_with[0] = true }
+    }
+  }
+  let last = if is_compound { sub.compound_terms[sub.compound_terms.length() - 1].1 } else { sub }
+  if last.values_rows is Some(rows) {
+    if rows.length() == 0 || rows[0].length() == 0 { return (AffNone, false) }
+    let rhs_branches : Array[(Array[Expr], Array[BoundCol], Array[Bool], Array[Int])] = []
+    push_values_branches(catalog, rows, co_routines, sub_has_with, sub_ctx, rhs_branches)
+    if rhs_branches.length() == 0 || rhs_branches[0].0.length() == 0 { return (AffNone, false) }
+    if is_compound && rhs_branches.length() > 1 {
+      return compound_column_affinity(
+        catalog, rhs_branches, 0, sub_ctx, sub_ctes, sub_cte_flex, visited_views, co_routines, sub_has_with, ext,
+      )
+    }
+    let tail = rhs_branches[rhs_branches.length() - 1]
+    return ctas_expr_affinity(catalog, tail.0[0], tail.1, tail.2, sub_ctx, sub_ctes, sub_cte_flex, visited_views, co_routines, sub_has_with, ext)
+  }
+  if last.columns.length() == 0 { return (AffNone, false) }
+  for item in last.columns {
+    if item is SelectItem::Expr(e, _, _) && expr_has_with(e) { sub_has_with[0] = true }
+  }
+  let (sub_cols, _) = match bind_from_schema_ctx(catalog, last.from, [], sub_ctes, visited_views, ext) {
+    Ok(pair) => pair
+    Err(_) => return (AffNone, false)
+  }
+  let sub_flex = Array::make(sub_cols.length(), false)
+  if last.from is Some(from) {
+    match type_source_columns(catalog, from, sub_cols, sub_flex, 0, sub_ctes, sub_cte_flex, visited_views, co_routines, sub_has_with, ext, None, []) {
+      Ok(_) => ()
+      Err(_) => return (AffNone, false)
+    }
+  }
+  let (_, item_exprs, _) = match expand_select_list([last.columns[0]], sub_cols, from_ref=last.from) {
+    Ok(expanded) => expanded
+    Err(_) => return (AffNone, false)
+  }
+  if item_exprs.length() == 0 { return (AffNone, false) }
+  ctas_expr_affinity(catalog, item_exprs[0], sub_cols, sub_flex, sub_ctx, sub_ctes, sub_cte_flex, visited_views, co_routines, sub_has_with, ext)
+}
+
+fn ctas_expr_affinity[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  flex : Array[Bool],
+  ctx : EvalCtx,
+  ctes : Array[CteTable],
+  cte_flex : Array[(String, Array[Bool])],
+  visited_views : Array[String],
+  co_routines : Bool,
+  has_with : Array[Bool],
+  ext : CatalogExtHooks,
+) -> (Affinity, Bool) {
+  match expr {
+    Collate(inner, _) => ctas_expr_affinity(catalog, inner, cols, flex, ctx, ctes, cte_flex, visited_views, co_routines, has_with, ext)
+    Subquery(sub) => scalar_subquery_affinity(catalog, sub, ctes, cte_flex, visited_views, co_routines, has_with, ext)
+    RowValue(elems) if elems.length() > 0 =>
+    ctas_expr_affinity(catalog, elems[0], cols, flex, ctx, ctes, cte_flex, visited_views, co_routines, has_with, ext)
+    ColumnSlot(idx, _, _) | BoundColumn(idx) =>
+    (expr_affinity_ctx(catalog, expr, cols, ctx), idx >= 0 && idx < flex.length() && flex[idx])
+    Column(tbl, name) => {
+      let aff = expr_affinity_ctx(catalog, expr, cols, ctx)
+      let keeps_real = match resolve_column_index(cols, tbl, name) {
+        Ok(Some(idx)) => idx >= 0 && idx < flex.length() && flex[idx]
+        _ => false
+      }
+      (aff, keeps_real)
+    }
+    _ => (expr_affinity_ctx(catalog, expr, cols, ctx), false)
+  }
+}
+
+fn set_recursive_col_affinity(
+  branches : Array[(Array[Expr], Array[BoundCol], Array[Bool], Array[Int])],
+  i : Int,
+  affinity : Affinity,
+  keeps_real : Bool,
+) -> Unit {
+  for b in branches {
+    for off in b.3 {
+      if off + i < b.1.length() { b.1[off + i] = BoundCol::{ ..b.1[off + i], affinity } }
+      if off + i < b.2.length() { b.2[off + i] = keeps_real }
+    }
+  }
+}
+
+// As in `sqlite3SubqueryColumnTypes`: the first affinity found, unless another branch can give a value of the other kind.
+fn compound_column_affinity[C : ReadCatalog](
+  catalog : C,
+  branches : Array[(Array[Expr], Array[BoundCol], Array[Bool], Array[Int])],
+  i : Int,
+  ctx : EvalCtx,
+  ctes : Array[CteTable],
+  cte_flex : Array[(String, Array[Bool])],
+  visited_views : Array[String],
+  co_routines : Bool,
+  has_with : Array[Bool],
+  ext : CatalogExtHooks,
+) -> (Affinity, Bool) {
+  let mut types = 0
+  let mut affinity = AffNone
+  let mut keeps_real = false
+  let mut decided = -1
+  for at, branch in branches {
+    if decided < 0 {
+      let pair = ctas_expr_affinity(catalog, branch.0[i], branch.1, branch.2, ctx, ctes, cte_flex, visited_views, co_routines, has_with, ext)
+      affinity = pair.0
+      if !(affinity is AffNone) {
+        keeps_real = pair.1
+        decided = at
+        set_recursive_col_affinity(branches, i, affinity, keeps_real)
+        continue
+      }
+    }
+    types = types | expr_data_types(catalog, branch.0[i], branch.1, branch.2, ctx, ctes, cte_flex, visited_views, co_routines, has_with, ext)
+  }
+  if branches.length() == 1 { return (affinity, keeps_real) }
+  let result = match affinity {
+    AffText if (types & 1) != 0 => (AffBlob, false)
+    AffNumeric | AffInteger | AffReal =>
+    if (types & 2) != 0 { (AffBlob, false) } else if branches[0].0[i] is Cast(_, _) { (AffNumeric, true) } else { (affinity, keeps_real) }
+    _ => (affinity, false)
+  }
+  set_recursive_col_affinity(branches, i, result.0, result.1)
+  result
+}
