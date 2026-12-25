@@ -28,6 +28,12 @@ pub struct PreparedSelectCore {
   priv where_prog : ProgSlot
   priv index_prog : ProgSlot
   priv scan_prog : ProgSlot
+  ///| Its clauses or join conditions contain subqueries.
+  has_subquery : Bool
+  ///| Result slots that hold only for one execution of this core.
+  fresh_slots : Array[Int]
+  ///| It is the body of an `EXISTS` whose select list is never evaluated.
+  exists_probe : Bool
 }
 
 struct StaticIndexPlan {
@@ -358,8 +364,11 @@ fn materialize_static_index_plan(plan : StaticIndexPlan, params : QueryParams) -
 }
 
 pub struct PreparedSelectPlan {
+  ///| The statement after CTE rewriting, carrying plan and cache slots.
+  stmt : SelectStmt
+  cores : Array[PreparedSelectCore]
+  once_slots : Int
   has_read_source : Bool
-  core : Option[PreparedSelectCore]
   compound_merge : Option[PreparedCompoundMerge]
 }
 
@@ -390,18 +399,22 @@ struct SelectCoreSetup {
   resolved_having : Option[Expr]
   is_agg : Bool
   has_window : Bool
-  cached_core : Option[PreparedSelectCore]
+  core : PreparedSelectCore
 }
 
-fn build_select_core_setup[C : ReadCatalog](
+///| Binds one SELECT core against its FROM columns and the metadata in `ctx`.
+fn build_select_core[C : ReadCatalog](
   catalog : C,
   stmt : SelectStmt,
+  owner : SelectStmt,
   ctx : EvalCtx,
-  outer_meta : Array[OuterMeta],
   schema_cols : Array[BoundCol],
   schema_flags : Array[(String, Bool)],
-) -> Result[SelectCoreSetup, SqlError] {
-  let local_scope = OuterMeta::{ cols: schema_cols, rowid_flags: schema_flags }
+  has_subquery : Bool,
+  fresh_slots : Array[Int],
+  with_fast : Bool = false,
+) -> Result[PreparedSelectCore, SqlError] {
+  let outer_meta = execution_outer_meta(ctx)
   let (out_names, proj_exprs, aliases) = expand_select_list(stmt.columns, schema_cols, from_ref=stmt.from)?
   let out_meta : Array[(Affinity, sqlite_verify_core::Collation)] = []
   for pe in proj_exprs {
@@ -412,7 +425,7 @@ fn build_select_core_setup[C : ReadCatalog](
     }
     out_meta.push((aff, coll))
   }
-  let resolved_where_base = match stmt.where_clause {
+  let resolved_where = match stmt.where_clause {
     Some(w) => Some(substitute_aliases(w, schema_cols, aliases))
     None => None
   }
@@ -429,86 +442,97 @@ fn build_select_core_setup[C : ReadCatalog](
   }
   let mut is_agg = resolved_group_by.length() > 0
   let mut has_window = false
-  for pe in proj_exprs {
-    if expr_has_owned_aggregate(catalog, pe, local_scope, outer_meta, ctx) { is_agg = true }
-    if expr_contains_window(pe) { has_window = true }
-  }
-  if resolved_having is Some(h) && expr_has_owned_aggregate(catalog, h, local_scope, outer_meta, ctx) {
-    is_agg = true
+  if outer_meta.length() == 0 && !has_subquery {
+    for pe in proj_exprs {
+      if !is_agg && expr_contains_aggregate_ctx(pe, ctx.ext) { is_agg = true }
+      if !has_window && expr_contains_window(pe) { has_window = true }
+    }
+    if !is_agg && resolved_having is Some(h) && expr_contains_aggregate_ctx(h, ctx.ext) { is_agg = true }
+  } else {
+    let local_scope = OuterMeta::{ cols: schema_cols, rowid_flags: schema_flags }
+    for item in owner.columns {
+      if !is_agg && item is SelectItem::Expr(e, _, _) && expr_has_owned_aggregate(catalog, e, local_scope, outer_meta, ctx) { is_agg = true }
+    }
+    for pe in proj_exprs { if !has_window && expr_contains_window(pe) { has_window = true } }
+    if !is_agg && owner.having is Some(h) &&
+    expr_has_owned_aggregate(catalog, substitute_aliases(h, schema_cols, aliases), local_scope, outer_meta, ctx) {
+      is_agg = true
+    }
   }
   for ob in stmt.order_by {
-    if expr_contains_window(ob.expr) { has_window = true }
+    if !has_window && expr_contains_window(ob.expr) { has_window = true }
   }
-  Ok(SelectCoreSetup::{
-    stmt,
-    ctx,
+  let where_has_match = match resolved_where { Some(w) => where_needs_match_prep(w); None => false }
+  let bound_order_by = if !has_window && stmt.order_by.length() > 0 {
+    bind_order_by_keys(stmt.order_by, out_names, out_meta, aliases, schema_cols)?
+  } else {
+    []
+  }
+  let bound_proj_exprs = if has_window || schema_cols.length() == 0 { proj_exprs } else { bind_expr_list(proj_exprs, schema_cols) }
+  let bound_where = if where_has_match { None } else if schema_cols.length() == 0 { resolved_where } else { bind_opt_expr(resolved_where, schema_cols) }
+  let bound_having = if schema_cols.length() == 0 { resolved_having } else { bind_opt_expr(resolved_having, schema_cols) }
+  let fast_index = if with_fast && stmt.from is Some(RefTable(_, _, _, _)) {
+    build_prepared_select_fast_index(catalog, stmt, schema_cols, proj_exprs, bound_proj_exprs, resolved_where, bound_where, is_agg, has_window, ctx.ext)
+  } else { None }
+  let fast_scan = if with_fast && fast_index is None && resolved_where is Some(_) && stmt.from is Some(RefTable(_, _, _, _)) {
+    build_prepared_table_scan_filter(catalog, stmt, schema_cols, proj_exprs, bound_proj_exprs, resolved_where, is_agg, has_window, ctx.ext)
+  } else { None }
+  Ok(PreparedSelectCore::{
+    table_aliases: ctx.table_aliases,
     schema_cols,
     schema_flags,
     out_names,
     proj_exprs,
+    bound_proj_exprs,
     aliases,
     out_meta,
-    resolved_where_base,
-    where_has_match: match resolved_where_base { Some(w) => where_needs_match_prep(w); None => false },
+    resolved_where,
+    bound_where,
+    where_has_match,
     resolved_group_by,
     resolved_having,
+    bound_having,
     is_agg,
     has_window,
-    cached_core: None,
-  })
-}
-
-fn build_prepared_select_core[C : ReadCatalog](
-  catalog : C,
-  stmt : SelectStmt,
-  ext : CatalogExtHooks,
-) -> Result[PreparedSelectCore, SqlError] {
-  let table_aliases = collect_from_table_aliases(stmt.from)
-  let ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(table_aliases)
-  let (schema_cols, schema_flags) = bind_from_schema_ctx(catalog, stmt.from, [], [], [], ext)?
-  let s = build_select_core_setup(catalog, stmt, ctx, [], schema_cols, schema_flags)?
-  let bound_where = if s.where_has_match { None } else { bind_opt_expr(s.resolved_where_base, schema_cols) }
-  let bound_having = bind_opt_expr(s.resolved_having, schema_cols)
-  let bound_proj_exprs = if s.has_window { s.proj_exprs } else { bind_expr_list(s.proj_exprs, schema_cols) }
-  let bound_order_by = if !s.has_window && stmt.order_by.length() > 0 {
-    bind_order_by_keys(stmt.order_by, s.out_names, s.out_meta, s.aliases, schema_cols)?
-  } else {
-    []
-  }
-  let fast_index = build_prepared_select_fast_index(
-    catalog, stmt, schema_cols, s.proj_exprs, bound_proj_exprs, s.resolved_where_base, bound_where,
-    s.is_agg, s.has_window, ext,
-  )
-  let fast_scan = if fast_index is None {
-    build_prepared_table_scan_filter(
-      catalog, stmt, schema_cols, s.proj_exprs, bound_proj_exprs, s.resolved_where_base,
-      s.is_agg, s.has_window, ext,
-    )
-  } else { None }
-  Ok(PreparedSelectCore::{
-    table_aliases,
-    schema_cols,
-    schema_flags,
-    out_names: s.out_names,
-    proj_exprs: s.proj_exprs,
-    bound_proj_exprs,
-    aliases: s.aliases,
-    out_meta: s.out_meta,
-    resolved_where: s.resolved_where_base,
-    bound_where,
-    where_has_match: s.where_has_match,
-    resolved_group_by: s.resolved_group_by,
-    resolved_having: s.resolved_having,
-    bound_having,
-    is_agg: s.is_agg,
-    has_window: s.has_window,
     bound_order_by,
     fast_index,
     fast_scan,
     where_prog: ProgSlot::new(),
     index_prog: ProgSlot::new(),
     scan_prog: ProgSlot::new(),
+    has_subquery,
+    fresh_slots,
+    exists_probe: false,
   })
+}
+
+///| Plans a single-table core outside any plan tree, with its fast path.
+fn build_prepared_select_core[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  ext : CatalogExtHooks,
+) -> Result[PreparedSelectCore, SqlError] {
+  let ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(collect_from_table_aliases(stmt.from))
+  let (cols, flags) = bind_from_schema_ctx(catalog, stmt.from, [], [], [], ext)?
+  Ok(with_fast_path(catalog, stmt, build_select_core(catalog, stmt, stmt, ctx, cols, flags, false, [])?, ext))
+}
+
+fn with_fast_path[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, core : PreparedSelectCore, ext : CatalogExtHooks,
+) -> PreparedSelectCore {
+  if subquery_excludes_fast_path(stmt) || !(stmt.from is Some(RefTable(_, _, _, _))) { return core }
+  let fast_index = build_prepared_select_fast_index(
+    catalog, stmt, core.schema_cols, core.proj_exprs, core.bound_proj_exprs, core.resolved_where, core.bound_where,
+    core.is_agg, core.has_window, ext,
+  )
+  let fast_scan = if fast_index is None && core.resolved_where is Some(_) {
+    build_prepared_table_scan_filter(
+      catalog, stmt, core.schema_cols, core.proj_exprs, core.bound_proj_exprs, core.resolved_where,
+      core.is_agg, core.has_window, ext,
+    )
+  } else { None }
+  if fast_index is None && fast_scan is None { return core }
+  PreparedSelectCore::{ ..core, fast_index, fast_scan }
 }
 
 fn build_prepared_select_fast_index[C : ReadCatalog](
@@ -733,15 +757,30 @@ pub fn prepare_select_plan[C : ReadCatalog](
   stmt : SelectStmt,
   ext : CatalogExtHooks,
 ) -> Result[PreparedSelectPlan, SqlError] {
-  validate_select_ctx(catalog, stmt, [], [], [], ext)?
+  let ctx = EvalCtx::empty().with_ext(ext)
   let refs = TableReferences::new(prune_short_circuits=true)
   collect_select_tables(stmt, refs, None)
   let has_read_source = refs.database_source || refs.names.length() > 0
-  let core = if stmt.values_rows is None && stmt.with_clause is None &&
-  stmt.compound_terms.length() == 0 && !select_core_needs_subquery_cache(stmt) {
-    Some(build_prepared_select_core(catalog, stmt, ext)?)
-  } else {
-    None
+  if stmt.with_clause is None && stmt.compound_terms.length() == 0 && stmt.values_rows is None &&
+  !(stmt.from is Some(s) && table_ref_has_query(s)) && !select_core_has_subquery(stmt) &&
+  !(stmt.limit is Some(e) && expr_has_subquery(e)) && !(stmt.offset is Some(e) && expr_has_subquery(e)) {
+    note_plan_build(ext)
+    validate_select_ctx(catalog, stmt, [], [], [], ext)?
+    note_plan_inline_cte(ext)
+    let (cols, flags) = bind_from_schema_ctx(catalog, stmt.from, [], [], [], ext)?
+    let core_ctx = if stmt.from is Some(_) { ctx.with_table_aliases(collect_from_table_aliases(stmt.from)) } else { ctx }
+    let core = build_select_core(catalog, stmt, stmt, core_ctx, cols, flags, false, [], with_fast=true)?
+    return Ok(PreparedSelectPlan::{
+      stmt,
+      cores: [core],
+      once_slots: 0,
+      has_read_source,
+      compound_merge: None,
+    })
+  }
+  let plan = build_select_plan(catalog, stmt, ctx, [])?
+  if stmt.with_clause is None && stmt.compound_terms.length() == 0 && plan.stmt.plan_slot is Some(top) {
+    plan.cores[top] = with_fast_path(catalog, plan.stmt, plan.cores[top], ext)
   }
   let compound_merge = if stmt.values_rows is None && stmt.with_clause is None &&
   (stmt.compound_terms.length() > 0 || stmt.from is Some(RefSubquery(_, _))) {
@@ -749,7 +788,46 @@ pub fn prepare_select_plan[C : ReadCatalog](
   } else {
     None
   }
-  Ok(PreparedSelectPlan::{ has_read_source, core, compound_merge })
+  Ok(PreparedSelectPlan::{ ..plan, has_read_source, compound_merge })
+}
+
+///| Validates `stmt` in the scopes of `ctx`, then rewrites and binds every
+///| SELECT nested in it.
+fn build_select_plan[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, ctx : EvalCtx, visited_views : Array[String], exists_probe : Bool = false,
+) -> Result[PreparedSelectPlan, SqlError] {
+  note_plan_build(ctx.ext)
+  validate_select_ctx(catalog, stmt, execution_outer_meta(ctx), ctx.ctes, visited_views, ctx.ext)?
+  note_plan_inline_cte(ctx.ext)
+  let enclosing_slots = match ctx.update_cache { Some(cache) => cache.length(); None => 0 }
+  let fixed_scopes = if ctx.update_cache is None { Some(ctx.outer_scopes.length()) } else { None }
+  let b = SelectPlanBuild::{ cores: [], slots: enclosing_slots, fixed_scopes, visited_views, error: None }
+  let metadata = EvalCtx::{ ..ctx, update_cache: None, prepared_plan: None, scalar_key_proofs: None }
+  let site = SelectPlanScope::{ ctx: metadata, changing: [], fresh: None, has_subquery: [false] }
+  let planned = plan_select_node(catalog, stmt, site, b, exists_probe=exists_probe)?
+  Ok(PreparedSelectPlan::{
+    stmt: planned, cores: b.cores, once_slots: b.slots, has_read_source: false, compound_merge: None,
+  })
+}
+
+///| Returns the planned form of `stmt` and a context that holds its plan. A
+///| statement that is not part of the plan in `ctx` is planned here.
+fn with_select_plan[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+  exists_probe : Bool = false,
+) -> Result[(SelectStmt, EvalCtx), SqlError] {
+  if ctx.prepared_plan is Some(plan) &&
+  (stmt.plan_slot is Some(_) || (plan.cores.length() == 1 && physical_equal(stmt, plan.stmt)) || stmt.values_rows is Some(_)) {
+    return Ok((stmt, ctx))
+  }
+  let plan = build_select_plan(catalog, stmt, ctx, visited_views, exists_probe=exists_probe)?
+  if ctx.update_cache is Some(cache) {
+    for _ in cache.length()..<plan.once_slots { cache.push(None) }
+  }
+  Ok((plan.stmt, ctx.with_prepared_plan(plan)))
 }
 
 ///| Executes a top-level `SELECT` using a previously validated `PreparedSelectPlan`,
@@ -767,7 +845,8 @@ pub fn execute_select_with_plan[C : ReadCatalog](
       return Ok(res)
     }
   }
-  if plan.core is Some(core) {
+  let stmt = plan.stmt
+  if planned_core_for(stmt, plan) is Some(core) {
     if core.fast_index is Some(fi) {
       if try_execute_fast_select(catalog, stmt, params, ext, core, fi)? is Some(res) {
         return Ok(res)
@@ -789,65 +868,43 @@ fn prepare_select_core_setup[C : ReadCatalog](
   ctx_in : EvalCtx,
   visited_views : Array[String],
 ) -> Result[SelectCoreSetup, SqlError] {
-  let outer_meta = execution_outer_meta(ctx_in)
-  let top_plan = if visited_views.length() == 0 && outer_meta.length() == 0 {
-    ctx_in.prepared_plan
-  } else {
-    None
+  let (stmt, ctx) = with_select_plan(catalog, stmt, ctx_in, visited_views)?
+  guard ctx.prepared_plan is Some(plan) && planned_core_for(stmt, plan) is Some(core) else {
+    return Err(Runtime("SELECT core has no plan"))
   }
-  let base_ctx = ctx_in.without_prepared_plan()
-  if top_plan is Some(plan) && plan.core is Some(core) {
-    return Ok(SelectCoreSetup::{
-      stmt,
-      ctx: base_ctx.with_table_aliases(core.table_aliases),
-      schema_cols: core.schema_cols,
-      schema_flags: core.schema_flags,
-      out_names: core.out_names,
-      proj_exprs: core.proj_exprs,
-      aliases: core.aliases,
-      out_meta: core.out_meta,
-      resolved_where_base: core.resolved_where,
-      where_has_match: core.where_has_match,
-      resolved_group_by: core.resolved_group_by,
-      resolved_having: core.resolved_having,
-      is_agg: core.is_agg,
-      has_window: core.has_window,
-      cached_core: Some(core),
-    })
+  let ctx = ctx.with_table_aliases(core.table_aliases)
+  let ctx = if core.has_subquery {
+    let cache = match ctx.update_cache { Some(cache) => cache; None => Array::make(plan.once_slots, None) }
+    EvalCtx::{ ..ctx, update_cache: Some(cache) }.with_scalar_key_proofs()
+  } else { ctx }
+  if ctx.update_cache is Some(cache) {
+    for slot in core.fresh_slots { cache[slot] = None }
   }
-  let ctx = base_ctx.with_table_aliases(collect_from_table_aliases(stmt.from))
-  if top_plan is None {
-    validate_select_core_ctx(catalog, stmt, outer_meta, ctx.ctes, visited_views, true, ctx.ext)?
-  }
-  let (schema_cols, schema_flags) = bind_from_schema_ctx(catalog, stmt.from, outer_meta, ctx.ctes, visited_views, ctx.ext)?
-  let local_scope = OuterMeta::{ cols: schema_cols, rowid_flags: schema_flags }
-  let (stmt, ctx) = if select_core_needs_subquery_cache(stmt) {
-    let (planned, cache_ctx) = plan_select_subquery_cache(catalog, stmt, outer_meta, local_scope, ctx)
-    (planned, cache_ctx.with_scalar_key_proofs())
-  } else { (stmt, ctx) }
-  build_select_core_setup(catalog, stmt, ctx, outer_meta, schema_cols, schema_flags)
+  Ok(SelectCoreSetup::{
+    stmt,
+    ctx,
+    schema_cols: core.schema_cols,
+    schema_flags: core.schema_flags,
+    out_names: core.out_names,
+    proj_exprs: core.proj_exprs,
+    aliases: core.aliases,
+    out_meta: core.out_meta,
+    resolved_where_base: core.resolved_where,
+    where_has_match: core.where_has_match,
+    resolved_group_by: core.resolved_group_by,
+    resolved_having: core.resolved_having,
+    is_agg: core.is_agg,
+    has_window: core.has_window,
+    core,
+  })
 }
 
-fn cached_bound_where_opt(core : Option[PreparedSelectCore], cols : Array[BoundCol]) -> Option[Expr] {
-  match core {
-    Some(c) if c.bound_where is Some(bw) && cols.length() == c.schema_cols.length() => Some(bw)
-    _ => None
-  }
-}
-
-fn select_bound_where(
-  core : Option[PreparedSelectCore],
-  resolved_where : Option[Expr],
-  cols : Array[BoundCol],
-) -> Option[Expr] {
-  match cached_bound_where_opt(core, cols) {
-    Some(bw) => Some(bw)
-    None => bind_opt_expr(resolved_where, cols)
-  }
+fn cached_bound_where_opt(core : PreparedSelectCore, cols : Array[BoundCol]) -> Option[Expr] {
+  if cols.length() == core.schema_cols.length() { core.bound_where } else { None }
 }
 
 fn select_post_from_where(
-  core : Option[PreparedSelectCore],
+  core : PreparedSelectCore,
   resolved_where : Option[Expr],
   wexpr : Expr,
   has_join_keys : Bool,
@@ -875,32 +932,27 @@ fn select_scan_where(
 }
 
 fn select_bound_having(
-  core : Option[PreparedSelectCore],
+  core : PreparedSelectCore,
   resolved_having : Option[Expr],
   cols : Array[BoundCol],
 ) -> Option[Expr] {
-  match core {
-    Some(c) if cols.length() == c.schema_cols.length() => c.bound_having
-    _ => bind_opt_expr(resolved_having, cols)
-  }
+  if cols.length() == core.schema_cols.length() { core.bound_having } else { bind_opt_expr(resolved_having, cols) }
 }
 
 fn select_bound_proj(
-  core : Option[PreparedSelectCore],
+  core : PreparedSelectCore,
   has_window : Bool,
   proj_exprs : Array[Expr],
   eff_cols : Array[BoundCol],
   row_count : Int,
 ) -> Array[Expr] {
   if has_window { return proj_exprs }
-  match core {
-    Some(c) if eff_cols.length() == c.schema_cols.length() => c.bound_proj_exprs
-    _ => if row_count > 0 { bind_expr_list(proj_exprs, eff_cols) } else { proj_exprs }
-  }
+  if eff_cols.length() == core.schema_cols.length() { return core.bound_proj_exprs }
+  if row_count > 0 { bind_expr_list(proj_exprs, eff_cols) } else { proj_exprs }
 }
 
 fn select_bound_order_by(
-  core : Option[PreparedSelectCore],
+  core : PreparedSelectCore,
   has_window : Bool,
   eff_order_by : Array[OrderByItem],
   out_names : Array[String],
@@ -910,9 +962,8 @@ fn select_bound_order_by(
   row_count : Int,
 ) -> Result[Array[BoundOrderByKey], SqlError] {
   if eff_order_by.length() == 0 || row_count == 0 { return Ok([]) }
-  match core {
-    Some(c) if !has_window && eff_cols.length() == c.schema_cols.length() && c.bound_order_by.length() == eff_order_by.length() =>
-    Ok(c.bound_order_by)
-    _ => bind_order_by_keys(eff_order_by, out_names, out_meta, aliases, eff_cols)
+  if !has_window && eff_cols.length() == core.schema_cols.length() && core.bound_order_by.length() == eff_order_by.length() {
+    return Ok(core.bound_order_by)
   }
+  bind_order_by_keys(eff_order_by, out_names, out_meta, aliases, eff_cols)
 }

@@ -141,6 +141,18 @@ def check_eval_kinds() -> list[str]:
     return []
 
 
+def check_select_plan_tree() -> list[str]:
+    """Ensure every prepared SELECT core comes from the plan tree, without an optional core."""
+    errors: list[str] = []
+    for path in sorted(Path("packages/sqlite_sql/src").glob("*.pion")):
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if "select_core_needs_subquery_cache" in line:
+                errors.append(f"{path}:{lineno}: removed statement shape gate `select_core_needs_subquery_cache`")
+            if path.name == "select_bind_cache.pion" and "core : Option[" in line:
+                errors.append(f"{path}:{lineno}: a planned SELECT core is never optional")
+    return errors
+
+
 def check(item):
     index, command = item
     tmp_dir = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
@@ -152,7 +164,7 @@ def check(item):
 
 if __name__ == "__main__":
     failed = False
-    for source_check in (check_predicate_safety_ssot, check_plan_reads_no_settings, check_eval_kinds):
+    for source_check in (check_predicate_safety_ssot, check_plan_reads_no_settings, check_eval_kinds, check_select_plan_tree):
         errors = source_check()
         print(f"{source_check.__name__} exited with {1 if errors else 0}")
         for err in errors:
