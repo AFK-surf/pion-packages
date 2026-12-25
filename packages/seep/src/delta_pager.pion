@@ -1,3 +1,4 @@
+import "base64"
 import "crypto"
 import "dstate_sync"
 
@@ -96,17 +97,118 @@ fn DeltaPager::new(batch : dstate_sync::DeltaBatch) -> Result[DeltaPager, SeepEr
 
 fn DeltaPager::has_more(self : DeltaPager) -> Bool { self.index < self.ranges.length() }
 
+fn pager_birth_key(entity_key : String, clock : dstate_sync::RecordClock) -> String {
+  entity_key + "|" + base64::hex_encode(clock.actor_id) + ":" + clock.dev_seq.to_string()
+}
+
+///| Single-pass cursor pager: packs as many pure-deletion ranges and live dots
+///| into one page as fit within `self.budget`, stopping immediately at budget
+///| without rescanning or binary-search retries.
 fn DeltaPager::take(self : DeltaPager) -> Result[dstate_sync::DeltaBatch, SeepError] {
   if !self.has_more() { return Err(SeepError::State) }
-  let offered = self.ranges[self.index]
-  let part = bounded_range_with(self.snapshot, DotRange::{..offered, lo: self.lower}, self.budget)?
-  if part.hi_seq == offered.hi {
-    self.index = self.index + 1
-    if self.has_more() { self.lower = self.ranges[self.index].lo }
-  } else {
-    self.lower = part.hi_seq + 1L
+  let page_ranges : Array[(Bytes, Int64, Int64)] = []
+  let page_entities : Array[(String, dstate_sync::EntityLifecycle)] = []
+  let page_cells : Array[dstate_sync::Cell] = []
+  let seen_births : Map[String, Bool] = Map::new()
+  // Header: 4B range count + 4B entity count + 4B cell count.
+  let mut used_bytes = 12
+
+  while self.index < self.ranges.length() {
+    let offered = self.ranges[self.index]
+    let lo = self.lower
+    let hi = offered.hi
+
+    // Fast path: pure-deletion range (no live dots in [lo, hi]). Reserve 40 bytes per range
+    // (a distinct actor's binary DotContext entry takes up to ~38 bytes).
+    if !self.snapshot.has_live_dots_in_range(offered.actor, lo, hi) {
+      if used_bytes + 40 > self.budget {
+        if page_ranges.length() > 0 { break }
+        return Err(SeepError::Limit)
+      }
+      page_ranges.push((offered.actor, lo, hi))
+      used_bytes = used_bytes + 40
+      self.index = self.index + 1
+      if self.has_more() { self.lower = self.ranges[self.index].lo }
+      continue
+    }
+
+    // Live-dot range: reserve 40 bytes for the range header in ctx.
+    if used_bytes + 40 > self.budget {
+      if page_ranges.length() > 0 { break }
+      return Err(SeepError::Limit)
+    }
+
+    let items = self.snapshot.live_entries_in_range_sorted(offered.actor, lo, hi)
+    let mut cur_bytes = used_bytes + 40
+    let mut accepted_hi = lo - 1L
+    let mut took_all = true
+
+    for item in items {
+      let (seq, ents, cells) = item
+      let new_ents : Array[(String, dstate_sync::EntityLifecycle, String)] = []
+      let mut step_bytes = 0
+      for ent in ents {
+        let (ekey, life) = ent
+        let bkey = pager_birth_key(ekey, life.birth_ver)
+        if seen_births.get(bkey).is_none() {
+          // Also deduplicate within the same seq step.
+          let mut dup = false
+          for prev in new_ents {
+            if prev.2 == bkey { dup = true; break }
+          }
+          if !dup {
+            let cost = measure_entity_bytes(ekey, life, self.budget)?
+            step_bytes = step_bytes + cost
+            new_ents.push((ekey, life, bkey))
+          }
+        }
+      }
+      for cell in cells {
+        let cost = measure_cell_bytes(cell, self.budget)?
+        step_bytes = step_bytes + cost
+      }
+      if cur_bytes + step_bytes > self.budget {
+        if seq > lo {
+          accepted_hi = seq - 1L
+          took_all = false
+          break
+        }
+        if page_ranges.length() > 0 {
+          took_all = false
+          break
+        }
+        return Err(SeepError::Limit)
+      }
+      for ent in new_ents {
+        seen_births.set(ent.2, true)
+        page_entities.push((ent.0, ent.1))
+      }
+      for cell in cells {
+        page_cells.push(cell)
+      }
+      cur_bytes = cur_bytes + step_bytes
+      accepted_hi = seq
+    }
+
+    if took_all {
+      page_ranges.push((offered.actor, lo, hi))
+      used_bytes = cur_bytes
+      self.index = self.index + 1
+      if self.has_more() { self.lower = self.ranges[self.index].lo }
+    } else {
+      if accepted_hi >= lo {
+        page_ranges.push((offered.actor, lo, accepted_hi))
+        self.lower = accepted_hi + 1L
+      }
+      break
+    }
   }
-  Ok(part.batch)
+
+  Ok(dstate_sync::DeltaBatch::{
+    entities: page_entities,
+    cells: page_cells,
+    ctx: dstate_sync::DotContext::from_ranges(page_ranges),
+  })
 }
 
 struct ManifestPull {
