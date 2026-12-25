@@ -24,18 +24,33 @@ byte-range locking protocol (`PENDING_BYTE` `0x40000000`, `RESERVED_BYTE`
 (`fcntl(F_SETLK)` on POSIX, `LockFileEx` on Windows) coordinated with an
 in-process per-inode lock table and deferred descriptor close on POSIX, so
 rollback-journal databases safely interoperate with concurrent C SQLite
-processes (returning `SQLITE_BUSY` on contention). In WAL mode, an in-process
-reader table prevents checkpoints from changing main-file pages or recycling
-frames while a reader holds an older snapshot; active WAL operations (both
-writable and `OPEN_READONLY`) hold an OS `EXCLUSIVE` byte-range lock on the
-main database file while transiently probing `<db>-shm` byte `128`
-(`UNIX_SHM_DMS`), never holding long-lived `-shm` locks and removing any stale
-`-shm` on writable WAL entry so external C SQLite processes immediately receive
-`SQLITE_BUSY` instead of racing on the WAL index or trusting stale `-shm` data.
+processes (returning `SQLITE_BUSY` on contention).
+
+In WAL mode, an in-process reader table prevents checkpoints from changing
+main-file pages or recycling frames while a reader holds an older snapshot.
+WAL has a known limitation across processes, described below.
 Close all connections before removing or copying a database, and include
 `<db>-wal`, `<db>-shm`, and `<db>-journal` in the corresponding file
 operation. Encrypted files and OPFS retain exclusive ownership. `Db::exec`
 runs complete SQL statements in order and stops at the first error.
+
+**Known limitation: a WAL database serves one process at a time.** SQLite
+coordinates processes through a shared index in `<db>-shm`, so readers and one
+writer work side by side. This package does not implement that index yet. Each
+WAL transaction, reads included, instead holds an exclusive lock on the main
+file:
+
+- While one process has a WAL transaction or a table cursor open, every other
+  process is refused, for reads too. It gets `SQLITE_BUSY` once its busy timeout
+  has passed.
+- While a SQLite process keeps a connection that has used the WAL database
+  open, even an idle one, this package gets `SQLITE_BUSY`.
+- A writable connection removes a `-shm` file that no process uses any more, so
+  that SQLite never trusts an outdated index.
+
+Connections inside one process are not affected: readers keep their snapshots
+beside a writer. Neither are the rollback-journal modes, which follow SQLite's
+own locking. Use one of those if several processes need the database at once.
 
 Native files support DELETE, TRUNCATE, PERSIST, MEMORY, and WAL journal modes.
 WAL starts a passive checkpoint at 1000 frames by default. Use
