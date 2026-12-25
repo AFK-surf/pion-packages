@@ -1,7 +1,6 @@
 import "base64"
 import "crypto"
 import "dstate_sync"
-import "tls13"
 
 pub let swarm_credit_bytes : Int = 16 * 1048576
 pub struct SwarmLimits {
@@ -46,7 +45,6 @@ pub fn SeepEngine::set_connection_limits(self : SeepEngine, limits : ConnectionL
 
 let seed_quiet_ms : Int64 = 1000L
 let candidate_timeout_ms : Int64 = 3000L
-let fallback_delay_ms : Int64 = 350L
 let request_timeout_ms : Int64 = 10000L
 
 pub enum Progress {
@@ -63,19 +61,19 @@ pub trait ByteStream {
   close(self : Self) -> Unit
 }
 
-///| The other ports are dialing/listening, monotonic clock, CSPRNG, blind storage and
-///| local durability. All input enters through events and all side effects through outputs.
-pub struct ConnectionEntropy {
-  random : Bytes
-  client_seed : Bytes
-  kem_randomness : Bytes
-  ///| 32 bytes for the server's ephemeral X25519 key share.
-  ephemeral_randomness : Bytes
+///| Parameters of an already-authenticated outer transport stream (for example
+///| `seep_quic` on `seep_alpn` with mutual Ed25519 RPK and `X25519MLKEM768`)
+///| handed to `SeepEngine` via `SeepEvent::OpenStream`.
+pub struct StreamOpen {
+  stream_id : Int
+  outbound : Bool
+  expected_fingerprint : Option[Bytes]
+  peer_tls_key : Bytes
+  exporter_secret : Bytes
 }
 
 pub enum SeepEvent {
-  Dialed(Int, Bytes, ConnectionEntropy)
-  Accepted(Int, ConnectionEntropy)
+  OpenStream(StreamOpen)
   BytesReceived(Int, Bytes)
   StreamClosed(Int)
   RegisterBlob(dstate_sync::PackedBlobManifest, Bytes, Bool)
@@ -112,19 +110,14 @@ pub enum SeepEffect {
   Fault(Option[Int], SeepError)
 }
 
-enum SecureStream {
-  Client(tls13::TlsClient)
-  Server(tls13::TlsServer)
-}
-
 struct PeerConnection {
   id : Int
-  tls : SecureStream
+  outbound : Bool
+  exporter_secret : Bytes
   expected : Option[Bytes]
   decoder : FrameDecoder
   mut fingerprint : Option[Bytes]
   mut bound : Bool
-  mut opening : Bool
   mut roster_pull : Option[RosterPull]
   mut last_pulled : Option[Bytes]
   ///| `HistoricalRosterOnly`: the peer (or this device) is not a current reader, so the
@@ -154,7 +147,6 @@ struct PeerConnection {
   mut last_followup : Option[(Int, Bytes, Int64)]
   opened : Int64
   mut request_wait_since : Option[Int64]
-  mut fallback : Bool
 }
 
 struct RosterPull {
@@ -561,12 +553,13 @@ fn SeepEngine::has_inflight_request(self : SeepEngine, conn : PeerConnection) ->
 
 fn SeepEngine::open_stream(
   self : SeepEngine,
-  id : Int,
-  expected : Option[Bytes],
-  entropy : ConnectionEntropy,
+  open : StreamOpen,
   effects : Array[SeepEffect],
 ) -> Result[Unit, SeepError] {
-  if !self.can_authenticate() || self.connections.get(id).is_some() { return Err(SeepError::State) }
+  if !self.can_authenticate() || self.connections.get(open.stream_id).is_some() { return Err(SeepError::State) }
+  if open.peer_tls_key.length() != 32 || open.exporter_secret.length() != 32 {
+    return Err(SeepError::Authentication)
+  }
   let mut pending = 0
   for stream in self.connections.keys() {
     if self.connections.get(stream) is Some(conn) && self.is_pending_stream(conn) {
@@ -574,80 +567,41 @@ fn SeepEngine::open_stream(
     }
   }
   if pending >= self.conn_limits.max_pending_handshakes { return Err(SeepError::Limit) }
-  let tls = match expected {
-    Some(fingerprint) => {
-      guard self.roster.history_card(fingerprint) is Some(card) else { return Err(SeepError::Authentication) }
-      SecureStream::Client(new_tls_client(self.identity, Some(card), entropy, [seep_alpn])?)
+  if open.peer_tls_key == self.identity.card.tls_key { return Err(SeepError::SelfIdentity) }
+  let (fp, expected) = match open.expected_fingerprint {
+    Some(expected_fp) => {
+      if expected_fp.length() != 32 { return Err(SeepError::Authentication) }
+      guard self.roster.history_card(expected_fp) is Some(card) && card.tls_key == open.peer_tls_key else {
+        return Err(SeepError::Authentication)
+      }
+      (owned(card.fingerprint), Some(owned(expected_fp)))
     }
-    None => SecureStream::Server(new_tls_server(self.identity, entropy, [seep_alpn])?)
+    None => {
+      guard self.roster.fingerprint_by_tls_key(open.peer_tls_key) is Some(resolved) else {
+        return Err(SeepError::Authentication)
+      }
+      (resolved, None)
+    }
   }
+  if fp == self.identity.card.fingerprint { return Err(SeepError::SelfIdentity) }
+  let control = !self.roster.is_reader(fp) || !self.can_connect()
   let conn = PeerConnection::{
-    id, tls, expected, decoder: FrameDecoder::new(),
-    fingerprint: None, bound: false, opening: true, roster_pull: None, last_pulled: None,
-    control: false, peer_roster_tip: None, served_roster_ops: 0, served_roster_bytes: 0,
+    id: open.stream_id, outbound: open.outbound, exporter_secret: owned(open.exporter_secret),
+    expected, decoder: FrameDecoder::new(),
+    fingerprint: Some(fp), bound: false, roster_pull: None, last_pulled: None,
+    control, peer_roster_tip: None, served_roster_ops: 0, served_roster_bytes: 0,
     offer: None, manifest_pull: None, manifest_keys: [], manifest_cursor: 0, refresh_manifests: true,
     remote_blobs: Map::new(), read_backpressure: false, seed_until: None, last_sent_offer: None, pending_receipts: [], first_lease: self.next_id,
     attempted_delta: None, outgoing_delta: None, last_followup: None,
-    opened: self.time, request_wait_since: None, fallback: false,
+    opened: self.time, request_wait_since: None,
   }
-  self.connections.set(id, conn)
-  if tls is Client(client) { self.tls_outputs(conn, client.start(), effects)? }
-  Ok(())
-}
-
-fn SeepEngine::tls_outputs(
-  self : SeepEngine,
-  conn : PeerConnection,
-  result : Result[Array[tls13::Output], tls13::TlsFailure],
-  effects : Array[SeepEffect],
-) -> Result[Unit, SeepError] {
-  guard result is Ok(outputs) else { return Err(SeepError::Authentication) }
-  for item in outputs {
-    if self.connections.get(conn.id).is_none() { break }
-    match item {
-      Send(bytes) => effects.push(SeepEffect::Write(conn.id, bytes))
-      VerifyChain(request) => {
-        guard conn.tls is Server(server) else { return Err(SeepError::Authentication) }
-        let tls_key = verify_request_tls_key(request)?
-        guard self.roster.history_card_by_tls_key(tls_key).is_some() else { return Err(SeepError::Authentication) }
-        self.tls_outputs(conn, server.resume_verify(Ok(())), effects)?
-      }
-      SignClientVerify(request) => {
-        guard conn.tls is Client(client) else { return Err(SeepError::Authentication) }
-        self.tls_outputs(conn, Ok(sign_tls_client(self.identity, client, request)?), effects)?
-      }
-      Connected(info) => self.authenticate_stream(conn, info, effects)?
-      AppData(data) => {
-        if conn.fingerprint.is_none() { return Err(SeepError::Authentication) }
-        for message in conn.decoder.push(data)? {
-          if self.connections.get(conn.id).is_none() { break }
-          self.on_message(conn, message, effects)?
-        }
-      }
-      PeerClosed => self.drop_stream(conn.id, effects)
+  self.connections.set(open.stream_id, conn)
+  if open.outbound {
+    if self.send_stream_proof(conn, effects) is Err(err) {
+      self.connections.remove(open.stream_id)
+      return Err(err)
     }
   }
-  Ok(())
-}
-
-fn SeepEngine::authenticate_stream(
-  self : SeepEngine,
-  conn : PeerConnection,
-  info : tls13::HandshakeInfo,
-  effects : Array[SeepEffect],
-) -> Result[Unit, SeepError] {
-  let tls_key = handshake_tls_key(info, seep_alpn)?
-  if tls_key == self.identity.card.tls_key { return Err(SeepError::SelfIdentity) }
-  guard self.roster.fingerprint_by_tls_key(tls_key) is Some(fp) else {
-    return Err(SeepError::Authentication)
-  }
-  if conn.expected is Some(expected_fp) && fp != expected_fp {
-    return Err(SeepError::Authentication)
-  }
-  if fp == self.identity.card.fingerprint { return Err(SeepError::SelfIdentity) }
-  conn.fingerprint = Some(fp)
-  conn.control = !self.roster.is_reader(fp) || !self.can_connect()
-  if conn.tls is Server(_) { return self.send_stream_proof(conn, effects) }
   Ok(())
 }
 
@@ -671,9 +625,9 @@ fn SeepEngine::channel_proof(self : SeepEngine, conn : PeerConnection, sender : 
 fn SeepEngine::select_stream(self : SeepEngine, conn : PeerConnection, fp : Bytes, effects : Array[SeepEffect]) -> Bool {
   let key = base64::hex_encode(fp)
   let prefer_client = compare_id(self.identity.card.fingerprint, fp) < 0
-  let is_client = conn.tls is Client(_)
+  let is_client = conn.outbound
   if self.winners.get(key) is Some(id) && self.connections.get(id) is Some(previous) && id != conn.id {
-    let previous_is_client = previous.tls is Client(_)
+    let previous_is_client = previous.outbound
     if previous_is_client != is_client && previous_is_client == prefer_client {
       self.drop_stream(conn.id, effects)
       return false
@@ -687,7 +641,7 @@ fn SeepEngine::select_stream(self : SeepEngine, conn : PeerConnection, fp : Byte
   for id in self.connections.keys() {
     if id != conn.id && self.connections.get(id) is Some(other) &&
     (other.fingerprint == Some(fp) || other.expected == Some(fp)) &&
-    ((other.tls is Client(_)) == is_client || is_client == prefer_client) {
+    (other.outbound == is_client || is_client == prefer_client) {
       self.drop_stream(id, effects)
     }
   }
@@ -703,14 +657,14 @@ fn SeepEngine::bind_stream(
     conn.control = true
     if !self.select_stream(conn, fp, effects) { return Ok(()) }
     conn.peer_roster_tip = Some(owned(tip))
-    if conn.tls is Client(_) { self.send_stream_proof(conn, effects)? }
+    if !conn.outbound { self.send_stream_proof(conn, effects)? }
     return self.request_roster(conn, tip, effects)
   }
   if !crypto::ct_eq_slices(self.channel_proof(conn, fp, tip)?, 0, proof, 0, 32) {
     return Err(SeepError::Authentication)
   }
   if !self.select_stream(conn, fp, effects) { return Ok(()) }
-  if conn.tls is Client(_) { self.send_stream_proof(conn, effects)? }
+  if !conn.outbound { self.send_stream_proof(conn, effects)? }
   if !self.can_connect() { return self.request_roster(conn, tip, effects) }
   conn.bound = true
   effects.push(SeepEffect::Authenticated(conn.id, owned(fp)))
@@ -723,28 +677,14 @@ fn SeepEngine::bind_stream(
 
 pub fn SeepEngine::tls_exporter(self : SeepEngine, id : Int) -> Result[Bytes, SeepError] {
   guard self.connections.get(id) is Some(conn) && conn.fingerprint.is_some() else { return Err(SeepError::State) }
-  let label = self.domain.exporter_label()
-  let context = Some(self.roster.group.concat(self.epoch_id))
-  let result = match conn.tls {
-    Client(client) => client.export_keying_material(label, context, 32)
-    Server(server) => server.export_keying_material(label, context, 32)
-  }
-  match result {
-    Ok(value) => Ok(value)
-    Err(_) => Err(SeepError::Authentication)
-  }
+  Ok(owned(conn.exporter_secret))
 }
 
 fn SeepEngine::send(self : SeepEngine, conn : PeerConnection, message : WireMessage, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
   let roster_frame = message is Want(_, RosterV2(_, _, _)) || message is Data(_, RosterPageData(_))
   if conn.fingerprint.is_none() || !conn.bound && !roster_frame && !(message is OfferProof(_, _, _)) { return Err(SeepError::Authentication) }
   for frame in message.frames()? {
-    let encrypted = match conn.tls {
-      Client(client) => client.write(frame)
-      Server(server) => server.write(frame)
-    }
-    guard encrypted is Ok(bytes) else { return Err(SeepError::Authentication) }
-    effects.push(SeepEffect::Write(conn.id, bytes))
+    effects.push(SeepEffect::Write(conn.id, frame))
   }
   if message is WireMessage::Want(_, _) && conn.request_wait_since.is_none() {
     conn.request_wait_since = Some(self.time)
@@ -800,11 +740,7 @@ pub fn SeepEngine::next_deadline_ms(self : SeepEngine) -> Option[Int64] {
   for id in self.connections.keys() {
     if self.connections.get(id) is Some(conn) {
       if self.is_pending_stream(conn) {
-        let deadline = if conn.fingerprint.is_none() && conn.expected.is_some() && !conn.fallback {
-          deadline_after(conn.opened, fallback_delay_ms)
-        } else {
-          deadline_after(conn.opened, candidate_timeout_ms)
-        }
+        let deadline = deadline_after(conn.opened, candidate_timeout_ms)
         match nearest {
           None => nearest = Some(deadline)
           Some(old) => if deadline < old { nearest = Some(deadline) }
@@ -827,9 +763,6 @@ fn SeepEngine::tick(self : SeepEngine, effects : Array[SeepEffect]) -> Unit {
       if self.is_pending_stream(conn) {
         if self.time - conn.opened >= candidate_timeout_ms {
           let _ = self.remove_stream(id, effects)
-        } else if conn.fingerprint.is_none() && conn.expected is Some(peer) && !conn.fallback && self.time - conn.opened >= fallback_delay_ms {
-          conn.fallback = true
-          effects.push(SeepEffect::FallbackDial(owned(peer)))
         }
       } else if self.has_inflight_request(conn) && conn.request_wait_since is Some(since) && self.time - since >= request_timeout_ms {
         let _ = self.remove_stream(id, effects)
@@ -865,24 +798,37 @@ pub fn SeepEngine::step(self : SeepEngine, event : SeepEvent, now_ms : Int64) ->
 
 fn SeepEngine::handle(self : SeepEngine, event : SeepEvent, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
   match event {
-    Dialed(id, peer, entropy) => self.open_stream(id, Some(owned(peer)), entropy, effects)?
-    Accepted(id, entropy) => self.open_stream(id, None, entropy, effects)?
+    OpenStream(open) => {
+      if self.connections.get(open.stream_id).is_some() {
+        effects.push(SeepEffect::Fault(None, SeepError::State))
+      } else if self.open_stream(open, effects) is Err(err) {
+        effects.push(SeepEffect::Fault(Some(open.stream_id), err))
+        effects.push(SeepEffect::Close(open.stream_id))
+      }
+    }
     BytesReceived(id, bytes) => {
       if self.connections.get(id) is Some(conn) {
         if bytes.length() > max_frame_bytes {
           self.drop_stream(id, effects)
           return Err(SeepError::Limit)
         }
-        let offset = if conn.opening { first_tls_offset(bytes) } else { 0 }
-        if offset == bytes.length() { return Ok(()) }
-        conn.opening = false
+        if bytes.length() == 0 { return Ok(()) }
         if conn.request_wait_since.is_some() { conn.request_wait_since = Some(self.time) }
-        let data = if offset == 0 { bytes } else { bytes.slice(offset, bytes.length()) }
-        let result = match conn.tls {
-          Client(client) => client.feed(data)
-          Server(server) => server.feed(data)
+        let result : Result[Unit, SeepError] = match conn.decoder.push(bytes) {
+          Ok(messages) => {
+            let mut outcome : Result[Unit, SeepError] = Ok(())
+            for message in messages {
+              if self.connections.get(id).is_none() { break }
+              if self.on_message(conn, message, effects) is Err(err) {
+                outcome = Err(err)
+                break
+              }
+            }
+            outcome
+          }
+          Err(err) => Err(err)
         }
-        if self.tls_outputs(conn, result, effects) is Err(err) {
+        if result is Err(err) {
           self.drop_stream(id, effects)
           effects.push(SeepEffect::Fault(Some(id), err))
         }
