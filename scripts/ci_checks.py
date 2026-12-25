@@ -172,6 +172,27 @@ def check_exec_pion_frozen() -> list[str]:
     return []
 
 
+def check_plan_access_purity() -> list[str]:
+    """Ensure sarg_terms and its helpers in plan_access.pion never take QueryParams, rows, or EvalCtx."""
+    path = Path("packages/sqlite_sql/src/plan_access.pion")
+    if not path.exists():
+        return []
+    text = path.read_text(encoding="utf-8")
+    errors: list[str] = []
+    forbidden = re.compile(r"\b(?:QueryParams|EvalRow|EvalCtx|OuterScope)\b")
+    for m in re.finditer(r"^\s*(?:pub\s+)?fn\s+([A-Za-z0-9_]+)\b([^{]*)\{", text, re.M | re.S):
+        fn_name = m.group(1)
+        sig = m.group(2)
+        lineno = text.count("\n", 0, m.start()) + 1
+        bad = forbidden.search(sig)
+        if bad:
+            errors.append(
+                f"{path}:{lineno}: `{fn_name}` signature takes `{bad.group(0)}` "
+                f"(plan_access.pion must stay free of params and rows)"
+            )
+    return errors
+
+
 def check(item):
     index, command = item
     tmp_dir = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
@@ -183,7 +204,14 @@ def check(item):
 
 if __name__ == "__main__":
     failed = False
-    for source_check in (check_predicate_safety_ssot, check_plan_reads_no_settings, check_eval_kinds, check_select_plan_tree, check_exec_pion_frozen):
+    for source_check in (
+        check_predicate_safety_ssot,
+        check_plan_reads_no_settings,
+        check_eval_kinds,
+        check_select_plan_tree,
+        check_exec_pion_frozen,
+        check_plan_access_purity,
+    ):
         errors = source_check()
         print(f"{source_check.__name__} exited with {1 if errors else 0}")
         for err in errors:
