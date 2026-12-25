@@ -151,10 +151,10 @@ connections require mutual Ed25519 RPK TLS 1.3 with `X25519MLKEM768` and no resu
     is a local limiter: one repair rotation per bad epoch and a cool-down for a
     signer whose epochs failed twice in a row. Removal is `Revoke` followed by
     `EpochAdvance` in one local transaction.
-  - **Storage.** `encode` writes one file: `group_id || 0x03 || count u32 || ops ||
-    pin` (Genesis first); older files are refused. A roster is at most 32 MiB and
-    one operation at most 320,000 bytes; admissions stop locally at 12 MiB so
-    removals always fit.
+  - **Storage & checkpoints.** `encode` writes v4 (`group_id || 0x04 || count u32 || ops || pin`, Genesis first) or v5 (`group_id || 0x05 || checkpoint || post_count u32 || post_ops || pin`, checkpoint-rooted); older files return `LegacyFormat`.
+    A roster is at most 32 MiB (op <= 320,000 B; local admissions stop at 12 MiB). `truncate_to(epoch_id)` is never triggered automatically on sync:
+    the host invokes it by budget policy with a lagged cut point (`select_checkpoint_epoch` / `should_checkpoint`, keeping `min_tail_ops >= 8`).
+    Sync and Welcome carry `0x03 || cp` or chunked `0x04 || idx u16 || total u16 || slice` (<= 256 KiB); sync only verifies `f(Anc(E))` byte-for-byte without truncating locally, returning `RosterTruncated` when local history or truncated parents are missing.
   - **Active member trust boundary:** All active writers share a common trust
     boundary over CRDT data writes and causal context (`DotContext`). Enforcing
     write revocation relies on `Revoke` + `EpochAdvance`, not on unsigned causal
