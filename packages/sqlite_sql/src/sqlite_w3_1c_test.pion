@@ -1,0 +1,111 @@
+///| W3-1c white-box unit tests in `sqlite_sql`:
+///| - DeferredRowStore 4-slot ring cache zero-thrashing across 4 alternating BoundCol layouts (M3-A)
+///| - PreparedCompoundMerge BranchTableAccess + plan_epoch in-place refresh (M3-C, kills M4)
+///| - CompiledExistsEntry plan_epoch in-place refresh without unbounded cache growth (M2-A, kills M3)
+
+test "w3-1c DeferredRowStore 4-slot ring cache avoids thrashing across 4 BoundCol layouts" {
+  let store = DeferredRowStore::new()
+  let make_col = fn(tbl : String, name : String) -> BoundCol {
+    BoundCol::{
+      table_alias: tbl, col_name: name, affinity: AffNone,
+      collation: sqlite_verify_core::Collation::Binary,
+      hidden_unqualified: false, hidden_star: false, het_compound_scalar: false,
+    }
+  }
+  let base_cols = [make_col("t", "id"), make_col("t", "payload")]
+  let _ = store.register_table("t", base_cols, [true, false])
+  let layout1 = base_cols
+  let layout2 = [make_col("l", "k"), make_col("t", "id"), make_col("t", "payload")]
+  let layout3 = [make_col("l", "k"), make_col("m", "x"), make_col("t", "id"), make_col("t", "payload")]
+  let layout4 = [make_col("t", "id"), make_col("t", "payload"), make_col("r", "v")]
+  for _ in 0..<50 {
+    let m1 = store.resolve_slot_map(layout1)
+    let m2 = store.resolve_slot_map(layout2)
+    let m3 = store.resolve_slot_map(layout3)
+    let m4 = store.resolve_slot_map(layout4)
+    if m1[1] is None || m2[2] is None || m3[3] is None || m4[1] is None {
+      panic("expected uncovered slot mapped in all 4 layouts")
+    }
+  }
+  if store.slot_map_builds != 4 {
+    panic("expected 4 slot_map_builds with 4-slot ring cache, got " + store.slot_map_builds.to_string())
+  }
+}
+
+test "w3-1c PreparedCompoundMerge uses BranchTableAccess and refreshes plan_epoch in-place" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE items(part TEXT, archived INT, pinned INT, updated INT, mine INT, ord INT, id TEXT)",
+    "CREATE INDEX ix_items_recent ON items(part, pinned, updated, (mine = 1), ord, id) WHERE archived = 0",
+    "CREATE TABLE muted(id TEXT)",
+    "CREATE INDEX ix_muted ON muted(id)",
+    "INSERT INTO items VALUES('p1', 0, 1, 10, 0, 2, 'b'), ('p1', 0, 1, 10, 1, 1, 'a'), ('p1', 0, 1, 10, 0, 3, 'c')",
+    "INSERT INTO muted VALUES('c')",
+  ] { let _ = must_exec(cat, sql) }
+  let sql =
+  "SELECT id, ord FROM items INDEXED BY ix_items_recent " +
+  "WHERE part = ?1 AND archived = 0 AND pinned IS ?2 AND updated = ?3 AND (mine = 1) = 0 " +
+  "UNION ALL " +
+  "SELECT id, ord FROM items INDEXED BY ix_items_recent " +
+  "WHERE part = ?1 AND archived = 0 AND pinned IS ?2 AND updated = ?3 AND (mine = 1) = 1 " +
+  "ORDER BY ord, id LIMIT ?4"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse failed") }
+  let ext = cat.ext_hooks()
+  guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic("prepare failed") }
+  guard plan.compound_merge is Some(cm) else { panic("expected compound_merge built via BranchTableAccess") }
+  for br in cm.branches {
+    guard br.exec is BranchTableAccess(_, _) else { panic("expected BranchTableAccess") }
+  }
+  let p = QueryParams::from_positional([Value::Text("p1"), Value::Integer(1L), Value::Integer(10L), Value::Integer(5L)])
+  guard execute_select_with_plan(cat, stmt, p, ext, plan) is Ok(r1) else { panic("exec 1 failed") }
+  if astra_rows_str(r1.rows) != "T:a\tI:1\nT:b\tI:2\nT:c\tI:3" { panic("unexpected merge rows: " + astra_rows_str(r1.rows)) }
+  let ep0 = cm.plan_epoch
+  let _ = must_exec(cat, "CREATE INDEX ix_items_extra ON items(id)")
+  guard execute_select_with_plan(cat, stmt, p, ext, plan) is Ok(r2) else { panic("exec 2 failed") }
+  if astra_rows_str(r2.rows) != "T:a\tI:1\nT:b\tI:2\nT:c\tI:3" { panic("unexpected merge rows after DDL") }
+  if cm.plan_epoch == ep0 { panic("expected cm.plan_epoch to refresh after DDL") }
+}
+
+test "w3-1c CompiledExistsEntry refreshes plan_epoch in-place across DROP INDEX" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE drivers(k TEXT)",
+    "CREATE TABLE events(k TEXT, tag TEXT)",
+    "CREATE INDEX ix_events_k ON events(k)",
+    "INSERT INTO drivers VALUES('a'), ('b')",
+    "INSERT INTO events VALUES('a', 'x')",
+  ] { let _ = must_exec(cat, sql) }
+  let sub_sql = "SELECT 1 FROM events INDEXED BY ix_events_k WHERE events.k = drivers.k"
+  guard parse_stmt(sub_sql) is Ok(Select(sub)) else { panic("parse sub failed") }
+  guard cat.get_table("drivers") is Some(ds) else { panic("missing drivers") }
+  let outer_cols = table_bound_cols(ds, "drivers")
+  let cache : Array[Option[CachedUpdateQuery]] = []
+  let ctx = EvalCtx::{ ..EvalCtx::empty().with_ext(cat.ext_hooks()), update_cache: Some(cache) }
+  let row_a = EvalRow::{ values: [Value::Text("a")], table_rowids: [("drivers", true, Some(1L))] }
+  guard try_eval_correlated_exists(cat, sub, false, outer_cols, row_a, None, QueryParams::empty(), ctx)
+  is Ok(Some(Integer(1L))) else { panic("expected EXISTS hit before DROP INDEX") }
+  let len_before = cache.length()
+  let _ = must_exec(cat, "DROP INDEX ix_events_k")
+  // After DROP INDEX, plan_epoch advances -> must invalidate cached ExistsPreparedAccess and raise no such index (not ghost hit)
+  guard try_eval_correlated_exists(cat, sub, false, outer_cols, row_a, None, QueryParams::empty(), ctx)
+  is Err(_) else { panic("expected Err(no such index) after DROP INDEX, not ghost hit") }
+  // Recreate same-name index on a DIFFERENT column (tag): recompiled plan scans ix_events_k with residual and returns 1;
+  // stale plan (M3) would seek tag='a' and wrongly return 0!
+  let _ = must_exec(cat, "CREATE INDEX ix_events_k ON events(tag)")
+  guard try_eval_correlated_exists(cat, sub, false, outer_cols, row_a, None, QueryParams::empty(), ctx)
+  is Ok(Some(Integer(1L))) else { panic("expected Ok(Some(1)) after same-name index rebuild on different col") }
+  // Now test plain (non-INDEXED BY) correlated EXISTS across DROP + same-name rebuild on different column
+  let sub_plain_sql = "SELECT 1 FROM events WHERE events.k = drivers.k"
+  guard parse_stmt(sub_plain_sql) is Ok(Select(sub_plain)) else { panic("parse sub_plain failed") }
+  let _ = must_exec(cat, "DROP INDEX ix_events_k")
+  let _ = must_exec(cat, "CREATE INDEX ix_events_k ON events(k)")
+  guard try_eval_correlated_exists(cat, sub_plain, false, outer_cols, row_a, None, QueryParams::empty(), ctx)
+  is Ok(Some(Integer(1L))) else { panic("expected plain EXISTS hit") }
+  let _ = must_exec(cat, "DROP INDEX ix_events_k")
+  let _ = must_exec(cat, "CREATE INDEX ix_events_k ON events(tag)")
+  match try_eval_correlated_exists(cat, sub_plain, false, outer_cols, row_a, None, QueryParams::empty(), ctx) {
+    Ok(None) | Ok(Some(Integer(1L))) => ()
+    _ => panic("stale plan_epoch returned wrong result after same-name rebuild")
+  }
+  if cache.length() != len_before + 1 { panic("expected in-place overwrite without unbounded cache growth") }
+}

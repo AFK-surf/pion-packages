@@ -5,21 +5,28 @@
 
 import "sqlite_verify_core"
 
+enum CompoundBranchExec {
+  BranchFastIndex(PreparedSelectFastIndex)
+  BranchTableAccess(PreparedTableAccess, Option[PreparedSelectPlan])
+}
+
 struct PreparedCompoundMergeBranch {
   core : PreparedSelectCore
-  fast_index : PreparedSelectFastIndex
+  exec : CompoundBranchExec
   branch_limit : Option[Expr]
 }
 
 struct PreparedCompoundMerge {
-  branches : Array[PreparedCompoundMergeBranch]
-  ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])]
-  order_by : Array[OrderByItem]
-  out_cols : Array[String]
-  first_meta : Array[(Affinity, sqlite_verify_core::Collation)]
-  outer_projection : Option[Array[Int]]
-  limit_expr : Option[Expr]
-  offset_expr : Option[Expr]
+  stmt : SelectStmt
+  mut plan_epoch : Int64
+  mut branches : Array[PreparedCompoundMergeBranch]
+  mut ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])]
+  mut order_by : Array[OrderByItem]
+  mut out_cols : Array[String]
+  mut first_meta : Array[(Affinity, sqlite_verify_core::Collation)]
+  mut outer_projection : Option[Array[Int]]
+  mut limit_expr : Option[Expr]
+  mut offset_expr : Option[Expr]
 }
 
 fn eval_prepared_limit_opt[C : ReadCatalog](
@@ -230,14 +237,30 @@ fn build_prepared_compound_merge[C : ReadCatalog](
     let hint_limit = match merged.limit { Some(_) => merged.limit; None => plan.branch_limits[bi] }
     let b_stmt = SelectStmt::{ ..br, order_by: plan.branch_order_bys[bi], limit: hint_limit }
     let core = build_prepared_select_core(catalog, b_stmt, ext)?
-    guard core.fast_index is Some(fi) else { return Ok(None) }
+    let exec = match core.fast_index {
+      Some(fi) => BranchFastIndex(fi)
+      None => {
+        if core.is_agg || core.has_window || b_stmt.distinct || core.resolved_group_by.length() > 0 ||
+        core.resolved_having is Some(_) || core.where_has_match || b_stmt.with_clause is Some(_) ||
+        b_stmt.offset is Some(_) { return Ok(None) }
+        let opt_bplan = if core.has_subquery { Some(prepare_select_plan(catalog, b_stmt, plan_ext)?) } else { None }
+        guard build_prepared_table_access(
+          catalog, b_stmt, b_stmt, plan_ctx, core.schema_cols, core.bound_proj_exprs, core.resolved_where,
+          [], None, false, false, core.has_subquery, core.bound_order_by, plan.branch_order_bys[bi],
+          hint_limit is Some(_), use_select_for_covering=false,
+        ) is Some(ta) && ta.template.order_by_satisfied else { return Ok(None) }
+        BranchTableAccess(ta, opt_bplan)
+      }
+    }
     branches.push(PreparedCompoundMergeBranch::{
       core,
-      fast_index: fi,
+      exec,
       branch_limit: plan.branch_limits[bi],
     })
   }
   Ok(Some(PreparedCompoundMerge::{
+    stmt,
+    plan_epoch: catalog.plan_epoch(),
     branches,
     ob_indices: plan.ob_indices,
     order_by: merged.order_by,
@@ -249,23 +272,59 @@ fn build_prepared_compound_merge[C : ReadCatalog](
   }))
 }
 
+enum PreparedBranchEval {
+  EvalFast(StaticIndexEval)
+  EvalAccess(MaterializedAccess, EvalCtx)
+}
+
 fn try_execute_prepared_compound_merge[C : ReadCatalog](
   catalog : C,
   params : QueryParams,
   ext : CatalogExtHooks,
   cm : PreparedCompoundMerge,
 ) -> Result[Option[QueryResult], SqlError] {
-  let pre_evals : Array[StaticIndexEval] = Array::with_capacity(cm.branches.length())
-  for br in cm.branches {
-    let fi = br.fast_index
-    if fi.plan.has_tuple {
-      if ext.seek_index_tuple_range is None { return Ok(None) }
-    } else if fi.plan.reverse && ext.seek_index_range_reverse is None {
-      return Ok(None)
+  let cur_epoch = catalog.plan_epoch()
+  if cm.plan_epoch != cur_epoch {
+    match build_prepared_compound_merge(catalog, cm.stmt, ext)? {
+      Some(fresh) => {
+        cm.plan_epoch = cur_epoch
+        cm.branches = fresh.branches
+        cm.ob_indices = fresh.ob_indices
+        cm.order_by = fresh.order_by
+        cm.out_cols = fresh.out_cols
+        cm.first_meta = fresh.first_meta
+        cm.outer_projection = fresh.outer_projection
+        cm.limit_expr = fresh.limit_expr
+        cm.offset_expr = fresh.offset_expr
+      }
+      None => return Ok(None)
     }
-    let ev = materialize_static_index_plan(fi.plan, params)
-    if ev is StaticFallback { return Ok(None) }
-    pre_evals.push(ev)
+  }
+  let pre_evals : Array[PreparedBranchEval] = Array::with_capacity(cm.branches.length())
+  for br in cm.branches {
+    match br.exec {
+      BranchFastIndex(fi) => {
+        if fi.plan.has_tuple {
+          if ext.seek_index_tuple_range is None { return Ok(None) }
+        } else if fi.plan.reverse && ext.seek_index_range_reverse is None {
+          return Ok(None)
+        }
+        let ev = materialize_static_index_plan(fi.plan, params)
+        if ev is StaticFallback { return Ok(None) }
+        pre_evals.push(EvalFast(ev))
+      }
+      BranchTableAccess(ta, opt_bplan) => {
+        if ta.template.reverse && ext.seek_index_range_reverse is None { return Ok(None) }
+        let base_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(br.core.table_aliases)
+        let branch_ctx = match opt_bplan {
+          Some(bp) => EvalCtx::{ ..base_ctx, prepared_plan: Some(bp), update_cache: Some([]) }
+          None => base_ctx
+        }
+        let ma = materialize_table_access(catalog, br.core.schema_cols, ta, params, branch_ctx)?
+        if ma is AccessFallback { return Ok(None) }
+        pre_evals.push(EvalAccess(ma, branch_ctx))
+      }
+    }
   }
   let eval_ctx = EvalCtx::empty().with_ext(ext)
   let limit_opt = eval_prepared_limit_opt(catalog, cm.limit_expr, params, eval_ctx)?
@@ -281,11 +340,54 @@ fn try_execute_prepared_compound_merge[C : ReadCatalog](
     let rows = if limit_opt is Some(0) || b_cap is Some(0) {
       []
     } else {
-      match try_execute_fast_select_rows(
-        catalog, None, b_cap, params, ext, br.core, br.fast_index, pre_eval=Some(pre_evals[bi]),
-      )? {
-        Some(r) => r
-        None => return Ok(None)
+      match (br.exec, pre_evals[bi]) {
+        (BranchFastIndex(fi), EvalFast(ev)) =>
+        match try_execute_fast_select_rows(
+          catalog, None, b_cap, params, ext, br.core, fi, pre_eval=Some(ev),
+        )? {
+          Some(r) => r
+          None => return Ok(None)
+        }
+        (BranchTableAccess(ta, _), EvalAccess(ma, branch_ctx)) =>
+        match ma {
+          AccessEmpty => []
+          AccessFallback => return Ok(None)
+          AccessReady(iplan) =>
+          if !br.core.has_subquery {
+            match stream_prepared_index_rows(
+              catalog, br.core, ta.alias, ta.has_rid, iplan.index_name, iplan.is_range, iplan.reverse, false,
+              iplan.eq_prefix, iplan.lower, iplan.upper, None, None, ta.bound_residual, ta.residual_prog,
+              ta.needed_mask, ta.all_bound_cols, ta.proj_slots, b_cap, 0, params, branch_ctx,
+            )? {
+              Some(r) => r
+              None => return Ok(None)
+            }
+          } else {
+            guard catalog.get_table(ta.table_name) is Some(schema) else { return Ok(None) }
+            let eff_lim = match b_cap { Some(c) => Some(c.to_int64()); None => None }
+            let eval_rows = scan_index_plan_rows(
+              catalog, schema, ta.alias, ta.has_rid, br.core.schema_cols, iplan, ta.needed_mask, None, eff_lim,
+              ta.bound_residual, Some(ta.residual_prog), params, branch_ctx,
+            )?
+            let out : Array[Array[Value]] = Array::with_capacity(eval_rows.length())
+            for er in eval_rows {
+              let proj_row : Array[Value] = Array::with_capacity(br.core.bound_proj_exprs.length())
+              if ta.all_bound_cols {
+                for slot in ta.proj_slots { proj_row.push(er.values[slot]) }
+              } else {
+                for pe in br.core.bound_proj_exprs {
+                  match pe {
+                    BoundColumn(idx) => proj_row.push(er.values[idx])
+                    _ => proj_row.push(eval_expr_ctx(catalog, pe, br.core.schema_cols, er, None, params, branch_ctx)?)
+                  }
+                }
+              }
+              out.push(proj_row)
+            }
+            out
+          }
+        }
+        _ => return Ok(None)
       }
     }
     branch_rows.push(rows)
