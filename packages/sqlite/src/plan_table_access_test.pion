@@ -1,0 +1,563 @@
+///| W3-1a integration tests in `packages/sqlite`: prepared single-table
+///| secondary/partial/INDEXED BY access, cache invalidation, S2/S4/S7 guards,
+///| and vm_steps parity.
+
+import "sqlite_sql"
+import "sqlite_ext"
+
+struct PtaTickFunc {
+  calls : Array[Int]
+  ret : Int64
+  det : Bool
+  mod2 : Bool
+}
+
+impl sqlite_ext::ScalarFunction for PtaTickFunc {
+  fn name(self : PtaTickFunc) -> String { if self.det { "pta_flip" } else { "pta_tick" } }
+  fn arity(self : PtaTickFunc) -> Int { 1 }
+  fn deterministic(self : PtaTickFunc) -> Bool { self.det }
+  fn call(self : PtaTickFunc, args : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    let _ = args
+    self.calls[0] = self.calls[0] + 1
+    let v = if self.mod2 { (self.calls[0] % 2).to_int64() } else { self.ret }
+    Ok(sqlite_sql::Value::Integer(v))
+  }
+  fn call_subtype(self : PtaTickFunc, args : Array[sqlite_ext::JsonArgument]) -> Result[sqlite_ext::JsonResult, sqlite_sql::SqlError] {
+    let _ = args
+    self.calls[0] = self.calls[0] + 1
+    let v = if self.mod2 { (self.calls[0] % 2).to_int64() } else { self.ret }
+    Ok(sqlite_ext::JsonResult::{ value: sqlite_sql::Value::Integer(v), json_subtype: false })
+  }
+}
+
+fn pta_run_rows(stmt : Stmt) -> String {
+  let rows : Array[String] = []
+  while true {
+    match must_db(stmt.step()) {
+      Row => {
+        let cols : Array[String] = []
+        for i in 0..<must_db(stmt.column_count()) {
+          cols.push(must_db(stmt.column_text(i)))
+        }
+        rows.push(cols.join("|"))
+      }
+      Done => break
+    }
+  }
+  rows.join("\n")
+}
+
+test "w3-1a T4c-1: subquery column collation/type change invalidates prepared stmt" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);" +
+      "CREATE INDEX idx_t_a ON t(a);" +
+      "INSERT INTO t VALUES(1, 'Alpha'), (2, 'alpha');" +
+      "CREATE TABLE u(b TEXT COLLATE BINARY);" +
+      "INSERT INTO u VALUES('ALPHA');",
+    ),
+  )
+  let stmt = must_db(db.prepare("SELECT id FROM t WHERE a = (SELECT b FROM u LIMIT 1) ORDER BY id"))
+  let r1 = pta_run_rows(stmt)
+  if r1 != "" { panic("before DDL expected empty, got: " + r1) }
+  must_db(stmt.reset())
+  must_db(
+    db.exec_all(
+      "DROP TABLE u;" +
+      "CREATE TABLE u(b TEXT COLLATE NOCASE);" +
+      "INSERT INTO u VALUES('alpha');",
+    ),
+  )
+  let r2 = pta_run_rows(stmt)
+  if r2 != "2" { panic("after DDL expected `2`, got: " + r2) }
+  // Also test TEXT -> INTEGER affinity change on u.b
+  must_db(stmt.reset())
+  must_db(
+    db.exec_all(
+      "INSERT INTO t VALUES(3, '42');" +
+      "DROP TABLE u;" +
+      "CREATE TABLE u(b INTEGER);" +
+      "INSERT INTO u VALUES(42);",
+    ),
+  )
+  let r3 = pta_run_rows(stmt)
+  if r3 != "3" { panic("after INT DDL expected `3`, got: " + r3) }
+}
+
+test "w3-1a T4c-2: explicit COLLATE comparison and unknown collation do not fail prematurely at prepare" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT);" +
+      "CREATE INDEX idx_t_a ON t(a);" +
+      "INSERT INTO t VALUES(1, NULL, NULL);",
+    ),
+  )
+  // Valid explicit COLLATE BINARY vs COLLATE NOCASE with index on `a`
+  let s1 = must_db(db.prepare("SELECT id FROM t WHERE a COLLATE BINARY = b COLLATE NOCASE"))
+  if pta_run_rows(s1) != "" { panic("expected empty on NULL row") }
+  must_db(s1.reset())
+  must_db(db.exec_all("INSERT INTO t VALUES(2, 'Abc', 'abc'), (3, 'abc', 'abc');"))
+  if pta_run_rows(s1) != "3" { panic("expected only exact BINARY match id=3") }
+  // Prepare with unknown collation in WHERE must not crash build_prepared_table_access
+  match db.prepare("SELECT id FROM t WHERE a COLLATE no_such_collation = 'abc'") {
+    Ok(s2) => {
+      match s2.step() {
+        Err(_) => ()
+        Ok(_) => panic("expected error for unknown collation at step")
+      }
+    }
+    Err(_) => ()
+  }
+}
+
+test "w3-1a nested INDEXED BY partial index, WITHOUT ROWID DESC LIMIT 1, S4 prepare-vs-step error, and volatile prefix" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE core_listed(id INTEGER PRIMARY KEY, grp INT, listed INT, score INT, label TEXT);" +
+      "CREATE INDEX idx_listed ON core_listed(grp, id) WHERE listed = 1;" +
+      "INSERT INTO core_listed VALUES" +
+      "  (1, 10, 1, 50, 'a'), (2, 10, 1, 90, 'b'), (3, 10, 0, 999, 'hidden')," +
+      "  (4, 20, 1, 30, 'c'), (5, 20, 1, 70, 'd');" +
+      "CREATE TABLE core_entry(k INT, seq INT, body TEXT, PRIMARY KEY(k, seq)) WITHOUT ROWID;" +
+      "INSERT INTO core_entry VALUES(10, 1, 'e1'), (10, 5, 'e5'), (20, 2, 'e2'), (20, 9, 'e9');" +
+      "CREATE TABLE driver(g INT);" +
+      "INSERT INTO driver VALUES(10), (20);",
+    ),
+  )
+  // 1 & 2: nested INDEXED BY partial index + non-index ORDER BY LIMIT 1 AND WITHOUT ROWID prefix eq + DESC LIMIT 1
+  let s_nested = must_db(
+    db.prepare(
+      "SELECT d.g," +
+      " (SELECT c.label FROM core_listed c INDEXED BY idx_listed WHERE c.grp = d.g AND c.listed = 1 ORDER BY c.score DESC LIMIT 1)," +
+      " (SELECT e.body FROM core_entry e WHERE e.k = d.g ORDER BY e.seq DESC LIMIT 1)" +
+      " FROM driver d ORDER BY d.g",
+    ),
+  )
+  let r_nested = pta_run_rows(s_nested)
+  if r_nested != "10|b|e5\n20|d|e9" { panic("nested INDEXED BY + WITHOUT ROWID mismatch: " + r_nested) }
+  // Re-run prepared statement to exercise warm PreparedTableAccess path
+  must_db(s_nested.reset())
+  if pta_run_rows(s_nested) != "10|b|e5\n20|d|e9" { panic("warm re-run mismatch") }
+
+  // 3 (S4): INDEXED BY partial index with ?1 = 1 AND listed = 1 must NOT throw at prepare(),
+  // succeeds when ?1 = 1, and MUST throw `no query solution` at step() when ?1 = 0 (folded by prepare_match_predicate)
+  let s_s4 = must_db(db.prepare("SELECT id FROM core_listed INDEXED BY idx_listed WHERE ?1 = 1 AND listed = 1 AND grp = ?2 ORDER BY id"))
+  must_db(s_s4.bind_int64(1, 1L))
+  must_db(s_s4.bind_int64(2, 10L))
+  if pta_run_rows(s_s4) != "1\n2" { panic("S4 expected `1\\n2` when ?1 = 1") }
+  must_db(s_s4.reset())
+  must_db(s_s4.bind_int64(1, 0L))
+  must_db(s_s4.bind_int64(2, 10L))
+  match s_s4.step() {
+    Err(e) => if !e.message.contains("no query solution") { panic("S4 expected `no query solution`, got: " + e.message) }
+    Ok(_) => panic("S4 expected error when ?1 = 0 with partial INDEXED BY")
+  }
+
+  // 4: fallible prefix before index column + ORDER BY ... LIMIT 1
+  let s_fallible = must_db(db.prepare("SELECT id FROM core_listed WHERE (1 / ?1) >= 0 AND grp = 10 ORDER BY score DESC LIMIT 1"))
+  must_db(s_fallible.bind_int64(1, 1L))
+  if pta_run_rows(s_fallible) != "3" { panic("fallible prefix with ?1=1 expected `3`") }
+  must_db(s_fallible.reset())
+  must_db(s_fallible.bind_int64(1, 0L))
+  if pta_run_rows(s_fallible) != "" { panic("SQLite 1/0 is NULL -> empty") }
+}
+
+test "w3-1a S2 (with match_virtual_table hook) and real FTS5 MATCH + secondary index" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT, v TEXT);" +
+      "CREATE INDEX idx_t_k ON t(k);" +
+      "INSERT INTO t VALUES(1, 'a', 'val_a'), (2, 'b', 'val_b');" +
+      "CREATE VIRTUAL TABLE docs USING fts5(body);" +
+      "INSERT INTO docs(rowid, body) VALUES(1, 'alpha needle'), (2, 'beta needle'), (3, 'alpha other');",
+    ),
+  )
+  // S2: (?1=1,'a') -> (?1=0,'a') -> (?1=1,'b')
+  let s = must_db(db.prepare("SELECT v FROM t WHERE ?1 = 1 AND k = ?2"))
+  for c in [(1L, "a", "val_a"), (0L, "a", ""), (1L, "b", "val_b")] {
+    let (flag, key, exp) = c
+    must_db(s.reset())
+    must_db(s.bind_int64(1, flag))
+    must_db(s.bind_text(2, key))
+    let got = pta_run_rows(s)
+    if got != exp { panic("S2 flag=" + flag.to_string() + " key=" + key + " expected `" + exp + "`, got `" + got + "`") }
+  }
+  // Real FTS5 MATCH ?1 + secondary index ?2 across step() switches
+  let sm = must_db(db.prepare("SELECT t.v FROM t WHERE t.k = ?2 AND t.id IN (SELECT rowid FROM docs WHERE docs MATCH ?1)"))
+  for c in [("alpha", "a", "val_a"), ("beta", "a", ""), ("beta", "b", "val_b"), ("alpha", "b", "")] {
+    let (kw, key, exp) = c
+    must_db(sm.reset())
+    must_db(sm.bind_text(1, kw))
+    must_db(sm.bind_text(2, key))
+    let got = pta_run_rows(sm)
+    if got != exp { panic("FTS5 MATCH kw=" + kw + " key=" + key + " expected `" + exp + "`, got `" + got + "`") }
+  }
+}
+
+test "w3-1a S7-1 (LIMIT ? sign toggle), S7-2 (volatile scalar key same sample), S7-3 (outer scope), vm_steps" (world : World) {
+  let db = must_db(Db::open(world, ":memory:"))
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_lim(id INTEGER PRIMARY KEY, a INT, b INT);" +
+      "CREATE INDEX idx_lim_a ON t_lim(a);" +
+      "CREATE INDEX idx_lim_b ON t_lim(b);" +
+      "INSERT INTO t_lim VALUES(1, 1, 30), (2, 1, 10), (3, 1, 20), (4, 2, 5);" +
+      "CREATE TABLE t_vol(k INT, pad INT);" +
+      "CREATE INDEX idx_vol_kp ON t_vol(k, pad);" +
+      "INSERT INTO t_vol VALUES(0,0),(1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7);" +
+      "CREATE TABLE o1(a INT, b INT);" +
+      "CREATE TABLE o2(b INT, a INT);" +
+      "INSERT INTO o1 VALUES(1, 2);" +
+      "INSERT INTO o2 VALUES(2, 1);",
+    ),
+  )
+  // S7-1 / M2: LIMIT ? alternating 1 and -1
+  let s_lim = must_db(db.prepare("SELECT id, b FROM t_lim WHERE a = ?1 ORDER BY b LIMIT ?2"))
+  for c in [(1L, "2|10"), (-1L, "2|10\n3|20\n1|30"), (1L, "2|10"), (-1L, "2|10\n3|20\n1|30")] {
+    let (lim, exp) = c
+    must_db(s_lim.reset())
+    must_db(s_lim.bind_int64(1, 1L))
+    must_db(s_lim.bind_int64(2, lim))
+    let got = pta_run_rows(s_lim)
+    if got != exp { panic("S7-1 LIMIT=" + lim.to_string() + " expected `" + exp + "`, got `" + got + "`") }
+  }
+  // S7-2 / M3: volatile scalar subquery key + residual filter share same random() sample across 20 runs
+  let s_vol1 = must_db(db.prepare("SELECT k FROM t_vol WHERE k = (SELECT abs(random()) % 8) AND pad >= 0"))
+  let s_vol2 = must_db(db.prepare("SELECT k FROM t_vol WHERE k = abs((SELECT random())) % 8 AND pad >= 0"))
+  for iter in 0..<20 {
+    must_db(s_vol1.reset())
+    let r1 = pta_run_rows(s_vol1)
+    if r1 == "" || r1.contains("\n") { panic("S7-2 direct KeyScalar iter " + iter.to_string() + " expected 1 row, got `" + r1 + "`") }
+    must_db(s_vol2.reset())
+    let r2 = pta_run_rows(s_vol2)
+    if r2 == "" || r2.contains("\n") { panic("S7-2 wrapped scalar iter " + iter.to_string() + " expected 1 row, got `" + r2 + "`") }
+  }
+  // S7-3 / M4: same-width differently-named outer tables o1(a, b) vs o2(b, a)
+  let s_o1 = must_db(db.prepare("SELECT (SELECT b FROM t_lim WHERE a = o1.a ORDER BY b LIMIT 1) FROM o1"))
+  let s_o2 = must_db(db.prepare("SELECT (SELECT b FROM t_lim WHERE a = o2.a ORDER BY b LIMIT 1) FROM o2"))
+  if pta_run_rows(s_o1) != "10" || pta_run_rows(s_o2) != "10" { panic("S7-3 outer scope mismatch") }
+  // vm_steps parity: single-table prepared query reports positive deterministic steps
+  let s_steps = must_db(db.prepare("SELECT b FROM t_lim WHERE a = ?1 ORDER BY b"))
+  must_db(s_steps.bind_int64(1, 1L))
+  let _ = pta_run_rows(s_steps)
+  let steps1 = s_steps.vm_steps()
+  must_db(s_steps.reset())
+  must_db(s_steps.bind_int64(1, 1L))
+  let _ = pta_run_rows(s_steps)
+  let steps2 = s_steps.vm_steps()
+  if steps1 <= 0L || (steps2 - steps1) != steps1 {
+    panic("vm_steps drift: first=" + steps1.to_string() + " delta=" + (steps2 - steps1).to_string())
+  }
+}
+
+test "w3-1a R2 P1-B and P1-C: LIMIT UDF 4 repros and WITHOUT ROWID wr2 secondary index" {
+  let db = must_db(Db::open_in_memory())
+  let tick_calls = [0]
+  let flip_calls = [0]
+  must_db(db.register_scalar(PtaTickFunc::{ calls: tick_calls, ret: 1L, det: false, mod2: true }))
+  must_db(db.register_scalar(PtaTickFunc::{ calls: flip_calls, ret: 2L, det: true, mod2: false }))
+  must_db(
+    db.exec_all(
+      "CREATE TABLE h(id INTEGER PRIMARY KEY, k INT, a INT, b TEXT);" +
+      "INSERT INTO h VALUES (1,1,1,'a'),(2,1,2,'b'),(3,2,1,'c'),(4,2,2,'d'),(5,NULL,1,'e')," +
+      "(6,3,NULL,'f'),(7,1,3,'g'),(8,2,3,'h'),(9,3,3,'1'),(10,7,2,'2');" +
+      "CREATE INDEX h_a ON h(a);" +
+      "CREATE TABLE wr2(k INT, a TEXT, v INT, PRIMARY KEY(k, a)) WITHOUT ROWID;" +
+      "CREATE INDEX wr2_v ON wr2(v);",
+    ),
+  )
+  for n in 1..=400 {
+    must_db(db.exec("INSERT INTO wr2 VALUES(" + (n % 50).to_string() + ",'a" + n.to_string() + "'," + (n % 100).to_string() + ")"))
+  }
+  // P1-B repro 1: LIMIT -pta_tick(0) -> -1 (6 rows, 1 call, never 0 rows / 2 calls)
+  let s_neg = must_db(db.prepare("SELECT id FROM h WHERE ?2 = 1 AND a > ?1 LIMIT -pta_tick(0)"))
+  // P1-B repro 2: LIMIT 1 - pta_tick(0) * 2 -> -1 (6 rows, 1 call, never 1 row / 2 calls)
+  let s_expr = must_db(db.prepare("SELECT id FROM h WHERE ?2 = 1 AND a > ?1 LIMIT 1 - pta_tick(0) * 2"))
+  // P1-B repro 3: static-false predicate LIMIT pta_tick(0) -> 0 rows, 1 call
+  let s_false = must_db(db.prepare("SELECT id FROM h WHERE ?2 = 1 AND a = ?1 LIMIT pta_tick(0)"))
+  // P1-B repro 4: key eval error LIMIT pta_flip(?2) OFFSET pta_tick(0) -> error, flip called once
+  let s_kerr = must_db(db.prepare("SELECT id FROM h WHERE a = json_extract(?1, '$.a') LIMIT pta_flip(?2) OFFSET pta_tick(0)"))
+  for iter in 0..<4 {
+    tick_calls[0] = 0
+    must_db(s_neg.reset())
+    must_db(s_neg.bind_int64(1, 1L))
+    must_db(s_neg.bind_int64(2, 1L))
+    let r_neg = pta_run_rows(s_neg)
+    if r_neg != "2\n4\n10\n7\n8\n9" || tick_calls[0] != 1 {
+      panic("P1-B repro 1 iter=" + iter.to_string() + " calls=" + tick_calls[0].to_string() + " rows=" + r_neg)
+    }
+    tick_calls[0] = 0
+    must_db(s_expr.reset())
+    must_db(s_expr.bind_int64(1, 1L))
+    must_db(s_expr.bind_int64(2, 1L))
+    let r_expr = pta_run_rows(s_expr)
+    if r_expr != "2\n4\n10\n7\n8\n9" || tick_calls[0] != 1 {
+      panic("P1-B repro 2 iter=" + iter.to_string() + " calls=" + tick_calls[0].to_string() + " rows=" + r_expr)
+    }
+    tick_calls[0] = 0
+    must_db(s_false.reset())
+    must_db(s_false.bind_int64(1, 1L))
+    must_db(s_false.bind_int64(2, 0L))
+    let r_false = pta_run_rows(s_false)
+    if r_false != "" || tick_calls[0] != 1 {
+      panic("P1-B repro 3 iter=" + iter.to_string() + " calls=" + tick_calls[0].to_string() + " rows=" + r_false)
+    }
+    flip_calls[0] = 0
+    tick_calls[0] = 0
+    let _ = s_kerr.reset()
+    must_db(s_kerr.bind_text(1, "bad"))
+    must_db(s_kerr.bind_int64(2, 0L))
+    match s_kerr.step() {
+      Err(_) => if flip_calls[0] != 1 { panic("P1-B repro 4 iter=" + iter.to_string() + " flip_calls=" + flip_calls[0].to_string()) }
+      Ok(_) => panic("P1-B repro 4 expected json_extract error")
+    }
+  }
+  // LIMIT -1 without ORDER BY stays on PreparedTableAccess (no fallback)
+  let s_lneg1 = must_db(db.prepare("SELECT id FROM h WHERE ?2 = 1 AND a = ?1 LIMIT -1"))
+  for _ in 0..<3 {
+    must_db(s_lneg1.reset())
+    must_db(s_lneg1.bind_int64(1, 1L))
+    must_db(s_lneg1.bind_int64(2, 1L))
+    if pta_run_rows(s_lneg1) != "1\n3\n5" { panic("LIMIT -1 mismatch") }
+  }
+  // P1-C: WITHOUT ROWID wr2 uses secondary index wr2_v (not full PK scan)
+  let s_wr = must_db(db.prepare("SELECT k, a FROM wr2 WHERE pta_tick(0) >= 0 AND ?2 = 1 AND v = ?1 ORDER BY k LIMIT 5"))
+  for iter in 0..<4 {
+    tick_calls[0] = 0
+    must_db(s_wr.reset())
+    must_db(s_wr.bind_int64(1, 7L))
+    must_db(s_wr.bind_int64(2, 1L))
+    let _ = pta_run_rows(s_wr)
+    if tick_calls[0] > 8 {
+      panic("P1-C wr2 fell back to full PK scan: iter=" + iter.to_string() + " tick_calls=" + tick_calls[0].to_string())
+    }
+  }
+  // R2.1 P0 guard: aggregates (count(*)/sum(k)) with static-false WHERE must never return 0 rows
+  let s_cnt = must_db(db.prepare("SELECT count(*) FROM h WHERE ?2 = 1 AND a = ?1"))
+  let s_sum = must_db(db.prepare("SELECT coalesce(sum(k), -1) FROM h WHERE ?2 = 1 AND a = ?1"))
+  for c in [(0L, "0", "-1"), (0L, "0", "-1"), (1L, "3", "3"), (0L, "0", "-1"), (1L, "3", "3")] {
+    let (flag, exp_cnt, exp_sum) = c
+    must_db(s_cnt.reset())
+    must_db(s_cnt.bind_int64(1, 1L))
+    must_db(s_cnt.bind_int64(2, flag))
+    let got_cnt = pta_run_rows(s_cnt)
+    if got_cnt != exp_cnt { panic("P0 agg count(*) flag=" + flag.to_string() + " expected `" + exp_cnt + "`, got `" + got_cnt + "`") }
+    must_db(s_sum.reset())
+    must_db(s_sum.bind_int64(1, 1L))
+    must_db(s_sum.bind_int64(2, flag))
+    let got_sum = pta_run_rows(s_sum)
+    if got_sum != exp_sum { panic("P0 agg sum(k) flag=" + flag.to_string() + " expected `" + exp_sum + "`, got `" + got_sum + "`") }
+  }
+}
+
+test "w3-1a R3 P0: plan_epoch invalidates lazy table_access on DROP/recreate/tx/SAVEPOINT/WITHOUT ROWID" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE d1(id INTEGER PRIMARY KEY, k INT, a INT, b TEXT);" +
+      "INSERT INTO d1 VALUES (1,1,1,'a'),(2,1,2,'b'),(3,2,1,'c'),(4,2,2,'d'),(5,NULL,1,'e'),(6,3,NULL,'f'),(7,1,3,'g'),(8,2,3,'h'),(9,3,3,'A'),(10,7,2,'B'),(11,1,2,'a'),(12,2,1,'b');" +
+      "CREATE INDEX d1_k ON d1(k); CREATE INDEX d1_a ON d1(a); CREATE INDEX d1_ka ON d1(k, a);" +
+      "CREATE TABLE w(id INTEGER PRIMARY KEY, k INT, v INT);" +
+      "INSERT INTO w VALUES (1,1,1),(2,2,2),(3,3,NULL),(4,NULL,3),(5,7,1);" +
+      "CREATE TABLE dw(k INT, a INT, v INT, PRIMARY KEY(k, a)) WITHOUT ROWID;" +
+      "INSERT INTO dw SELECT coalesce(k, 0), id, a FROM d1;" +
+      "CREATE INDEX dw_v ON dw(v);",
+    ),
+  )
+  let s1 = must_db(db.prepare("SELECT id FROM d1 WHERE ?1 = 1 AND k = ?2 ORDER BY id"))
+  let s8 = must_db(db.prepare("SELECT id FROM w WHERE id IN (SELECT id FROM d1 WHERE k = ?2) ORDER BY id"))
+  let s22 = must_db(db.prepare("SELECT id FROM d1 WHERE ?1 = 1 AND k > ?2 ORDER BY k DESC, id ASC"))
+  let s10 = must_db(db.prepare("SELECT k, a FROM dw WHERE ?1 = 1 AND v = ?2 ORDER BY k, a"))
+  let check_all = fn(tag : String) {
+    must_db(s1.reset()); must_db(s1.bind_int64(1, 1L)); must_db(s1.bind_int64(2, 1L))
+    let r1 = pta_run_rows(s1)
+    if r1 != "1\n2\n7\n11" { panic(tag + " s1=" + r1) }
+    must_db(s8.reset()); must_db(s8.bind_int64(2, 1L))
+    let r8 = pta_run_rows(s8)
+    if r8 != "1\n2" { panic(tag + " s8=" + r8) }
+    must_db(s22.reset()); must_db(s22.bind_int64(1, 1L)); must_db(s22.bind_int64(2, 1L))
+    let r22 = pta_run_rows(s22)
+    if r22 != "10\n6\n9\n3\n4\n8\n12" { panic(tag + " s22=" + r22) }
+    must_db(s10.reset()); must_db(s10.bind_int64(1, 1L)); must_db(s10.bind_int64(2, 2L))
+    let r10 = pta_run_rows(s10)
+    if r10 != "1|2\n1|11\n2|4\n7|10" { panic(tag + " s10=" + r10) }
+  }
+  // Execute 3 times so lazy PreparedTableAccess is built and warm
+  for i in 0..<3 { check_all("warm-" + i.to_string()) }
+  // 1. DROP INDEX
+  must_db(db.exec("DROP INDEX d1_k"))
+  check_all("drop-d1_k")
+  // 2. Recreate same name on different column
+  must_db(db.exec("CREATE INDEX d1_k ON d1(a)"))
+  check_all("recreate-col-a")
+  // 3. Recreate same name as partial index
+  must_db(db.exec_all("DROP INDEX d1_k; CREATE INDEX d1_k ON d1(k) WHERE a = 1;"))
+  check_all("recreate-partial")
+  // 4. Recreate same name with DESC direction
+  must_db(db.exec_all("DROP INDEX d1_k; CREATE INDEX d1_k ON d1(k DESC, a DESC);"))
+  check_all("recreate-desc")
+  // 5. BEGIN / DROP / recreate / COMMIT
+  must_db(db.exec_all("BEGIN; DROP INDEX d1_k; CREATE INDEX d1_k ON d1(a);"))
+  check_all("in-tx")
+  must_db(db.exec("COMMIT"))
+  check_all("after-commit")
+  // 6. SAVEPOINT / DROP / ROLLBACK TO / RELEASE
+  must_db(db.exec_all("SAVEPOINT sp; DROP INDEX d1_k;"))
+  check_all("in-savepoint-drop")
+  must_db(db.exec("ROLLBACK TO sp"))
+  check_all("after-rollback-to")
+  must_db(db.exec_all("DROP INDEX d1_k; RELEASE sp;"))
+  check_all("after-release-drop")
+  // 7. WITHOUT ROWID table index drop and recreate (different col & partial)
+  must_db(db.exec("DROP INDEX dw_v"))
+  check_all("drop-dw_v")
+  must_db(db.exec("CREATE INDEX dw_v ON dw(a)"))
+  check_all("dw_v-col-a")
+  must_db(db.exec_all("DROP INDEX dw_v; CREATE INDEX dw_v ON dw(v) WHERE a > 3;"))
+  check_all("dw_v-partial")
+}
+
+test "w3-1a R3 P1: fallible residual conjunct errors consistently across 1st..3rd executions" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t2(id INTEGER PRIMARY KEY, k INT, a INT, b TEXT, c);" +
+      "INSERT INTO t2 VALUES (1,3,5,NULL,3),(2,1,3,'B',1.5),(4,NULL,1,'c',1),(6,2,3,'b',2);" +
+      "CREATE INDEX t2_k ON t2(k); CREATE INDEX t2_b ON t2(b); CREATE INDEX t2_c ON t2(c);",
+    ),
+  )
+  for sql in [
+    "SELECT id FROM t2 WHERE b = json_extract(?1, '$.a') AND c IS ?2 AND b = ?3 + 1 ORDER BY k",
+    "SELECT id FROM t2 WHERE b = json_extract(?1, '$.a') AND c IS ?2 AND b = ?3 + 1",
+  ] {
+    let s = must_db(db.prepare(sql))
+    // Warm twice with valid JSON first, then run 3 times with malformed JSON '{' and non-matching c = 4
+    for _ in 0..<2 {
+      must_db(s.reset())
+      must_db(s.bind_text(1, "{\"a\":\"b\"}"))
+      must_db(s.bind_int64(2, 2L))
+      must_db(s.bind_int64(3, 5L))
+      let _ = pta_run_rows(s)
+    }
+    for iter in 0..<3 {
+      let _ = s.reset()
+      must_db(s.bind_text(1, "{"))
+      must_db(s.bind_int64(2, 4L))
+      must_db(s.bind_int64(3, 5L))
+      match s.step() {
+        Err(_) => ()
+        Ok(_) => panic("P1 regression: expected malformed JSON error on iter " + iter.to_string() + " for: " + sql)
+      }
+    }
+  }
+}
+
+test "w3-1a R3 mutations: BoolLit(false) shortcut (true/false, LIMIT/OFFSET, vm_steps, agg) and wr2 P1-C" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE h(id INTEGER PRIMARY KEY, a INT);" +
+      "CREATE INDEX h_a ON h(a);" +
+      "INSERT INTO h VALUES(1, 10), (2, 20), (3, 10);" +
+      "CREATE TABLE wr2(k INT, a TEXT, v INT, PRIMARY KEY(k, a)) WITHOUT ROWID;" +
+      "CREATE INDEX wr2_v ON wr2(v);" +
+      "INSERT INTO wr2 VALUES(30, 'a3', 7), (10, 'a1', 7), (20, 'a2', 7), (40, 'a4', 7), (50, 'a5', 7), (60, 'a6', 7), (5, 'a0', 9);",
+    ),
+  )
+  // 1. WHERE ?4 = 1 OR (?3 = 5 AND a = ?1): bind false first then true to kill false-cut-on-true-literal
+  let s_tf = must_db(db.prepare("SELECT id FROM h WHERE ?4 = 1 OR (?3 = 5 AND a = ?1) ORDER BY id"))
+  for c in [(10L, 0L, 0L, ""), (10L, 0L, 1L, "1\n2\n3"), (10L, 5L, 0L, "1\n3"), (10L, 0L, 0L, ""), (10L, 0L, 1L, "1\n2\n3")] {
+    let (a, f3, f4, exp) = c
+    must_db(s_tf.reset()); must_db(s_tf.bind_int64(1, a)); must_db(s_tf.bind_int64(3, f3)); must_db(s_tf.bind_int64(4, f4))
+    let got = pta_run_rows(s_tf)
+    if got != exp { panic("BoolLit true/false f3=" + f3.to_string() + " f4=" + f4.to_string() + " got=" + got) }
+  }
+  // 2. count(*) with WHERE ?1 = 1 alternating true/false never returns 0 rows
+  let s_agg = must_db(db.prepare("SELECT count(*) FROM h WHERE ?1 = 1"))
+  for c in [(0L, "0"), (1L, "3"), (0L, "0"), (1L, "3")] {
+    let (flag, exp) = c
+    must_db(s_agg.reset()); must_db(s_agg.bind_int64(1, flag))
+    let got = pta_run_rows(s_agg)
+    if got != exp { panic("agg WHERE ?1=1 flag=" + flag.to_string() + " got=" + got) }
+  }
+  // 3. vm_steps advances on BoolLit(false) shortcut: kills false-cut-no-step-tick
+  let s_tick = must_db(db.prepare("SELECT id FROM h WHERE ?1 = 1 AND a = ?2"))
+  must_db(s_tick.bind_int64(1, 1L)); must_db(s_tick.bind_int64(2, 10L))
+  let _ = pta_run_rows(s_tick)
+  must_db(s_tick.reset()); must_db(s_tick.bind_int64(1, 1L)); must_db(s_tick.bind_int64(2, 10L))
+  let _ = pta_run_rows(s_tick)
+  let steps_before = s_tick.vm_steps()
+  must_db(s_tick.reset()); must_db(s_tick.bind_int64(1, 0L)); must_db(s_tick.bind_int64(2, 10L))
+  if pta_run_rows(s_tick) != "" { panic("expected empty on ?1=0") }
+  if s_tick.vm_steps() <= steps_before { panic("BoolLit(false) shortcut must tick vm_steps") }
+  // 4. LIMIT 'abc' errors on BoolLit(false) shortcut: kills false-cut-limit-not-evaluated
+  let s_lim = must_db(db.prepare("SELECT id FROM h WHERE ?1 = 1 AND a = ?2 LIMIT ?3"))
+  for _ in 0..<2 {
+    must_db(s_lim.reset()); must_db(s_lim.bind_int64(1, 1L)); must_db(s_lim.bind_int64(2, 10L)); must_db(s_lim.bind_int64(3, 5L))
+    let _ = pta_run_rows(s_lim)
+  }
+  let _ = s_lim.reset(); must_db(s_lim.bind_int64(1, 0L)); must_db(s_lim.bind_int64(2, 10L)); must_db(s_lim.bind_text(3, "abc"))
+  match s_lim.step() {
+    Err(_) => ()
+    Ok(_) => panic("BoolLit(false) shortcut must evaluate LIMIT and reject 'abc'")
+  }
+  // 5. OFFSET 'abc' errors when LIMIT != 0, skipped when LIMIT = 0: kills false-cut-offset-not-evaluated & false-cut-offset-after-limit-zero
+  let s_off = must_db(db.prepare("SELECT id FROM h WHERE ?1 = 1 AND a = ?2 LIMIT ?3 OFFSET ?4"))
+  for _ in 0..<2 {
+    must_db(s_off.reset()); must_db(s_off.bind_int64(1, 1L)); must_db(s_off.bind_int64(2, 10L)); must_db(s_off.bind_int64(3, 5L)); must_db(s_off.bind_int64(4, 0L))
+    let _ = pta_run_rows(s_off)
+  }
+  let _ = s_off.reset(); must_db(s_off.bind_int64(1, 0L)); must_db(s_off.bind_int64(2, 10L)); must_db(s_off.bind_int64(3, 5L)); must_db(s_off.bind_text(4, "abc"))
+  match s_off.step() {
+    Err(_) => ()
+    Ok(_) => panic("BoolLit(false) shortcut must evaluate OFFSET when LIMIT != 0")
+  }
+  let _ = s_off.reset(); must_db(s_off.bind_int64(1, 0L)); must_db(s_off.bind_int64(2, 10L)); must_db(s_off.bind_int64(3, 0L)); must_db(s_off.bind_text(4, "abc"))
+  if pta_run_rows(s_off) != "" { panic("BoolLit(false) shortcut must skip OFFSET when LIMIT = 0") }
+  // 6. P1-C: wr2 WITHOUT ROWID + ORDER BY k LIMIT 5 exact rows & order across warm runs
+  let s_wr = must_db(db.prepare("SELECT k, a FROM wr2 WHERE ?2 = 1 AND v = ?1 ORDER BY k LIMIT 5"))
+  for _ in 0..<4 {
+    must_db(s_wr.reset()); must_db(s_wr.bind_int64(1, 7L)); must_db(s_wr.bind_int64(2, 1L))
+    let got = pta_run_rows(s_wr)
+    if got != "10|a1\n20|a2\n30|a3\n40|a4\n50|a5" { panic("wr2 P1-C rows mismatch: " + got) }
+  }
+}
+
+test "w3-1a R4 P1: NULL leading key with fallible trailing key errors consistently (top & correlated)" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t3(id INTEGER PRIMARY KEY, k INT, m TEXT);" +
+      "CREATE INDEX t3_km ON t3(k, m);" +
+      "INSERT INTO t3 VALUES(1, 1, 'a'), (2, 2, 'b');" +
+      "CREATE TABLE w3(id INTEGER PRIMARY KEY, k INT);" +
+      "INSERT INTO w3 VALUES(1, NULL);",
+    ),
+  )
+  // Top-level: warm 2x valid, then 3x (NULL, '{') must all error consistently
+  let s_top = must_db(db.prepare("SELECT id FROM t3 WHERE m = json_extract(?2, '$.a') AND k = ?1"))
+  for _ in 0..<2 {
+    must_db(s_top.reset()); must_db(s_top.bind_int64(1, 1L)); must_db(s_top.bind_text(2, "{\"a\":\"a\"}"))
+    if pta_run_rows(s_top) != "1" { panic("expected id=1 on valid json") }
+  }
+  for iter in 0..<3 {
+    let _ = s_top.reset(); must_db(s_top.bind_null(1)); must_db(s_top.bind_text(2, "{"))
+    match s_top.step() {
+      Err(_) => ()
+      Ok(_) => panic("R4 P1 top-level: expected malformed JSON error on iter " + iter.to_string())
+    }
+  }
+  // Correlated scalar subquery: w3.k = NULL with malformed json_extract(?1, '$.a') must error all 3x
+  let s_corr = must_db(db.prepare("SELECT w3.id, (SELECT id FROM t3 WHERE t3.m = json_extract(?1, '$.a') AND t3.k = w3.k LIMIT 1) FROM w3"))
+  for iter in 0..<3 {
+    let _ = s_corr.reset(); must_db(s_corr.bind_text(1, "{"))
+    match s_corr.step() {
+      Err(_) => ()
+      Ok(_) => panic("R4 P1 correlated: expected malformed JSON error on iter " + iter.to_string())
+    }
+  }
+}

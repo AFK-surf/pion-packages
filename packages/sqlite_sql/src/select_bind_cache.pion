@@ -24,6 +24,9 @@ pub struct PreparedSelectCore {
   bound_order_by : Array[BoundOrderByKey]
   fast_index : Option[PreparedSelectFastIndex]
   fast_scan : Option[PreparedTableScanFilter]
+  priv mut table_access_state : Int
+  priv mut table_access_epoch : Int64
+  priv mut table_access : Option[PreparedTableAccess]
   ///| Programs of `bound_where` and of the residual of either fast path.
   priv where_prog : ProgSlot
   priv index_prog : ProgSlot
@@ -480,6 +483,13 @@ fn build_select_core[C : ReadCatalog](
   let fast_scan = if with_fast && fast_index is None && resolved_where is Some(_) && stmt.from is Some(RefTable(_, _, _, _)) {
     build_prepared_table_scan_filter(catalog, stmt, schema_cols, proj_exprs, bound_proj_exprs, resolved_where, is_agg, has_window, ctx.ext)
   } else { None }
+  let table_access_state = if fast_index is Some(_) || is_agg || has_window || stmt.distinct ||
+  resolved_group_by.length() > 0 || resolved_having is Some(_) ||
+  !(stmt.from is Some(RefTable(None, _, _, hint)) && !(hint is NotIndexed)) {
+    2
+  } else {
+    0
+  }
   Ok(PreparedSelectCore::{
     table_aliases: ctx.table_aliases,
     schema_cols,
@@ -500,6 +510,9 @@ fn build_select_core[C : ReadCatalog](
     bound_order_by,
     fast_index,
     fast_scan,
+    table_access_state,
+    table_access_epoch: -1L,
+    table_access: None,
     where_prog: ProgSlot::new(),
     index_prog: ProgSlot::new(),
     scan_prog: ProgSlot::new(),
@@ -537,7 +550,8 @@ fn with_fast_path[C : ReadCatalog](
     )
   } else { None }
   if fast_index is None && fast_scan is None { return core }
-  PreparedSelectCore::{ ..core, fast_index, fast_scan }
+  let table_access_state = if fast_index is Some(_) { 2 } else { core.table_access_state }
+  PreparedSelectCore::{ ..core, fast_index, fast_scan, table_access_state, table_access_epoch: -1L, table_access: None }
 }
 
 fn build_prepared_select_fast_index[C : ReadCatalog](
@@ -596,6 +610,30 @@ fn build_prepared_select_fast_index[C : ReadCatalog](
   })
 }
 
+fn eval_select_limit_opt[C : ReadCatalog](
+  catalog : C, limit_expr : Option[Expr], params : QueryParams, eval_ctx : EvalCtx,
+) -> Result[Option[Int], SqlError] {
+  match limit_expr {
+    Some(le) => {
+      let v = parse_strict_limit_int(eval_expr_ctx(catalog, le, [], EvalRow::empty(), None, params, eval_ctx)?)?
+      Ok(if v < 0L { None } else if v > 2147483647L { Some(2147483647) } else { Some(v.to_int()) })
+    }
+    None => Ok(None)
+  }
+}
+
+fn eval_select_offset_n[C : ReadCatalog](
+  catalog : C, offset_expr : Option[Expr], params : QueryParams, eval_ctx : EvalCtx,
+) -> Result[Int, SqlError] {
+  match offset_expr {
+    Some(oe) => {
+      let v = parse_strict_limit_int(eval_expr_ctx(catalog, oe, [], EvalRow::empty(), None, params, eval_ctx)?)?
+      Ok(if v <= 0L { 0 } else if v > 2147483647L { 2147483647 } else { v.to_int() })
+    }
+    None => Ok(0)
+  }
+}
+
 fn try_execute_fast_select_rows[C : ReadCatalog](
   catalog : C,
   limit_expr : Option[Expr],
@@ -614,30 +652,13 @@ fn try_execute_fast_select_rows[C : ReadCatalog](
   }
   let eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(core.table_aliases)
   let eval_limit = fn() -> Result[Option[Int], SqlError] {
-    let stmt_lim = match limit_expr {
-      Some(le) => {
-        let lv = eval_expr_ctx(catalog, le, [], EvalRow::empty(), None, params, eval_ctx)?
-        let v = parse_strict_limit_int(lv)?
-        if v < 0L { None } else if v > 2147483647L { Some(2147483647) } else { Some(v.to_int()) }
-      }
-      None => None
-    }
-    match (stmt_lim, cap_opt) {
-      (Some(a), Some(b)) => Ok(Some(if a < b { a } else { b }))
-      (Some(a), None) => Ok(Some(a))
-      (None, Some(b)) => Ok(Some(b))
-      (None, None) => Ok(None)
-    }
-  }
-  let eval_offset = fn() -> Result[Int, SqlError] {
-    match offset_expr {
-      Some(oe) => {
-        let ov = eval_expr_ctx(catalog, oe, [], EvalRow::empty(), None, params, eval_ctx)?
-        let v = parse_strict_limit_int(ov)?
-        if v <= 0L { Ok(0) } else if v > 2147483647L { Ok(2147483647) } else { Ok(v.to_int()) }
-      }
-      None => Ok(0)
-    }
+    let stmt_lim = eval_select_limit_opt(catalog, limit_expr, params, eval_ctx)?
+    Ok(match (stmt_lim, cap_opt) {
+      (Some(a), Some(b)) => Some(if a < b { a } else { b })
+      (Some(a), None) => Some(a)
+      (None, Some(b)) => Some(b)
+      (None, None) => None
+    })
   }
   let eval_res = match pre_eval {
     Some(ev) => ev
@@ -649,7 +670,7 @@ fn try_execute_fast_select_rows[C : ReadCatalog](
       tick_vm_step(ext)?
       let limit_opt = eval_limit()?
       if limit_opt is Some(0) { return Ok(Some([])) }
-      let _ = eval_offset()?
+      let _ = eval_select_offset_n(catalog, offset_expr, params, eval_ctx)?
       return Ok(Some([]))
     }
     StaticReady(eq, lo, hi, lot, hit) => (eq, lo, hi, lot, hit)
@@ -659,15 +680,33 @@ fn try_execute_fast_select_rows[C : ReadCatalog](
   if limit_opt is Some(0) {
     return Ok(Some([]))
   }
-  let skip_rem = [eval_offset()?]
-  let residual = WhereFilter::from_opt(fi.bound_residual, core.schema_cols, slot=Some(core.index_prog))
+  let offset_n = eval_select_offset_n(catalog, offset_expr, params, eval_ctx)?
+  stream_prepared_index_rows(
+    catalog, core, fi.alias, fi.has_rid, fi.plan.index_name, fi.plan.is_range, fi.plan.reverse, fi.plan.has_tuple,
+    eq_prefix, lower, upper, lower_tuple, upper_tuple, fi.bound_residual, core.index_prog, fi.needed_mask,
+    fi.all_bound_cols, fi.proj_slots, limit_opt, offset_n, params, eval_ctx,
+  )
+}
+
+fn stream_prepared_index_rows[C : ReadCatalog](
+  catalog : C, core : PreparedSelectCore, alias : String, has_rid : Bool, index_name : String,
+  is_range : Bool, reverse : Bool, has_tuple : Bool, eq_prefix : Array[Value],
+  lower : Option[(Value, Bool)], upper : Option[(Value, Bool)],
+  lower_tuple : Option[(Array[Value], Bool)], upper_tuple : Option[(Array[Value], Bool)],
+  bound_residual : Option[Expr], residual_slot : ProgSlot, needed_mask : Option[Array[Bool]],
+  all_bound_cols : Bool, proj_slots : Array[Int], limit_opt : Option[Int], offset_n : Int,
+  params : QueryParams, eval_ctx : EvalCtx,
+) -> Result[Option[Array[Array[Value]]], SqlError] {
+  let ext = eval_ctx.ext
+  let skip_rem = [offset_n]
+  let residual = WhereFilter::from_opt(bound_residual, core.schema_cols, slot=Some(residual_slot))
   let out_rows : Array[Array[Value]] = []
   let visitor = fn(r : Row) -> Result[Bool, SqlError] {
     if limit_opt is Some(max_n) && out_rows.length() >= max_n { return Ok(false) }
     tick_vm_step(ext)?
     let mut er_opt : Option[EvalRow] = None
     if residual is Some(filter) {
-      let er = EvalRow::{ values: r.values, table_rowids: [(fi.alias, fi.has_rid, r.rowid)] }
+      let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
       if !filter.test(catalog, er, params, eval_ctx)? {
         return Ok(true)
       }
@@ -677,10 +716,10 @@ fn try_execute_fast_select_rows[C : ReadCatalog](
       skip_rem[0] = skip_rem[0] - 1
       return Ok(true)
     }
-    if fi.all_bound_cols {
+    if all_bound_cols {
       tick_vm_step(ext)?
-      let proj_row : Array[Value] = Array::with_capacity(fi.proj_slots.length())
-      for slot in fi.proj_slots {
+      let proj_row : Array[Value] = Array::with_capacity(proj_slots.length())
+      for slot in proj_slots {
         tick_vm_step(ext)?
         proj_row.push(r.values[slot])
       }
@@ -689,7 +728,7 @@ fn try_execute_fast_select_rows[C : ReadCatalog](
       tick_vm_step(ext)?
       let er = match er_opt {
         Some(e) => e
-        None => EvalRow::{ values: r.values, table_rowids: [(fi.alias, fi.has_rid, r.rowid)] }
+        None => EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
       }
       let proj_row : Array[Value] = Array::with_capacity(core.bound_proj_exprs.length())
       for pe in core.bound_proj_exprs {
@@ -708,7 +747,7 @@ fn try_execute_fast_select_rows[C : ReadCatalog](
       None => Ok(true)
     }
   }
-  if fi.plan.has_tuple {
+  if has_tuple {
     guard ext.seek_index_tuple_range is Some(tf) else { return Ok(None) }
     let lo_t = match lower_tuple {
       Some(_) => lower_tuple
@@ -718,23 +757,23 @@ fn try_execute_fast_select_rows[C : ReadCatalog](
       Some(_) => upper_tuple
       None => match upper { Some((v, incl)) => Some(([v], incl)); None => None }
     }
-    tf(fi.plan.index_name, eq_prefix, lo_t, hi_t, fi.plan.reverse, fi.needed_mask, visitor)?
-  } else if fi.plan.reverse {
+    tf(index_name, eq_prefix, lo_t, hi_t, reverse, needed_mask, visitor)?
+  } else if reverse {
     match ext.seek_index_range_reverse {
-      Some(rf) => rf(fi.plan.index_name, eq_prefix, lower, upper, fi.needed_mask, visitor)?
+      Some(rf) => rf(index_name, eq_prefix, lower, upper, needed_mask, visitor)?
       None => return Ok(None)
     }
   } else {
-    match (ext.seek_index_covering, fi.needed_mask) {
-      (Some(cf), Some(mask)) => cf(fi.plan.index_name, eq_prefix, lower, upper, mask, visitor)?
+    match (ext.seek_index_covering, needed_mask) {
+      (Some(cf), Some(mask)) => cf(index_name, eq_prefix, lower, upper, mask, visitor)?
       _ =>
-      if fi.plan.is_range || eq_prefix.length() == 0 {
+      if is_range || eq_prefix.length() == 0 {
         match ext.seek_index_range {
-          Some(f) => f(fi.plan.index_name, eq_prefix, lower, upper, visitor)?
-          None => default_seek_index_range(catalog, fi.plan.index_name, eq_prefix, lower, upper, visitor, eval_ctx)?
+          Some(f) => f(index_name, eq_prefix, lower, upper, visitor)?
+          None => default_seek_index_range(catalog, index_name, eq_prefix, lower, upper, visitor, eval_ctx)?
         }
       } else {
-        catalog.seek_index(fi.plan.index_name, eq_prefix, visitor)?
+        catalog.seek_index(index_name, eq_prefix, visitor)?
       }
     }
   }
@@ -856,9 +895,18 @@ pub fn execute_select_with_plan[C : ReadCatalog](
       if try_execute_fast_select(catalog, stmt, params, ext, core, fi)? is Some(res) {
         return Ok(res)
       }
-    } else if core.fast_scan is Some(fs) {
-      if try_execute_fast_table_scan(catalog, stmt, params, ext, core, fs)? is Some(res) {
-        return Ok(res)
+    } else {
+      if stmt.with_clause is None && stmt.compound_terms.length() == 0 && !core.has_subquery &&
+      (core.table_access_state == 1 || core.table_access is Some(_)) {
+        if try_execute_prepared_table_top(catalog, stmt, params, ext, plan, core)? is Some(res) {
+          return Ok(res)
+        }
+      }
+      if core.fast_scan is Some(fs) {
+        if core.table_access_state == 0 { core.table_access_state = 1 }
+        if try_execute_fast_table_scan(catalog, stmt, params, ext, core, fs)? is Some(res) {
+          return Ok(res)
+        }
       }
     }
   }

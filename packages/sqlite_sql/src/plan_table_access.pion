@@ -1,0 +1,406 @@
+///| Prepared single-table secondary/partial/`INDEXED BY` index access and slot
+///| projection plans for arbitrary `PreparedSelectCore` nodes.
+
+import "sqlite_verify_core"
+
+struct PreparedEqKey {
+  expr : Expr; source : KeySource; op : SargOp; facts : ExprFacts; conjunct_idx : Int
+  col_aff : Affinity; rhs_aff : Affinity; qcoll : sqlite_verify_core::Collation; key_can_be_null : Bool
+}
+
+struct PreparedRangeBound {
+  expr : Expr; col_aff : Affinity; rhs_aff : Affinity; qcoll : sqlite_verify_core::Collation
+  inclusive : Bool; is_outer_probe : Bool; conjunct_idx : Int; is_synthetic_not_null : Bool
+}
+
+struct PreparedTableAccess {
+  table_name : String; alias : String; has_rid : Bool; template : IndexPlan
+  all_where_safe : Bool; null_key_can_empty : Bool; safe_conjuncts : Array[Expr]; eq_keys : Array[PreparedEqKey]
+  lower_bound : Option[PreparedRangeBound]; upper_bound : Option[PreparedRangeBound]
+  bound_residual : Option[Expr]; residual_prog : ProgSlot; needed_mask : Option[Array[Bool]]
+  all_bound_cols : Bool; proj_slots : Array[Int]; can_stream_top : Bool
+  compiled_has_limit : Bool; compiled_order_by : Array[OrderByItem]; compiled_outer_cols : Array[Array[BoundCol]]
+}
+
+enum MaterializedAccess { AccessFallback; AccessEmpty; AccessReady(IndexPlan) }
+
+fn same_opt_expr(a : Option[Expr], b : Option[Expr]) -> Bool {
+  match (a, b) { (None, None) => true; (Some(x), Some(y)) => physical_equal(x, y); _ => false }
+}
+
+fn check_access_cache_valid(
+  core : PreparedSelectCore, ta : PreparedTableAccess, stmt : SelectStmt, cols : Array[BoundCol],
+  runtime_where : Option[Expr], is_agg : Bool, has_window : Bool, resolved_group_by : Array[Expr],
+  resolved_having : Option[Expr], plan_has_limit : Bool, plan_order_by : Array[OrderByItem], ctx : EvalCtx,
+) -> Bool {
+  if !same_opt_expr(runtime_where, core.resolved_where) || cols.length() != core.schema_cols.length() || ctx.covering_expressions is Some(_) { return false }
+  if cols.length() > 0 && !physical_equal(cols, core.schema_cols) &&
+  !ascii_eq_ignore_case(cols[0].table_alias, core.schema_cols[0].table_alias) { return false }
+  if ctx.outer_scopes.length() != ta.compiled_outer_cols.length() { return false }
+  for oi in 0..<ta.compiled_outer_cols.length() {
+    let (rcols, ccols) = (ctx.outer_scopes[oi].cols, ta.compiled_outer_cols[oi])
+    if !physical_equal(rcols, ccols) {
+      if rcols.length() != ccols.length() { return false }
+      for ci in 0..<rcols.length() {
+        if !ascii_eq_ignore_case(rcols[ci].table_alias, ccols[ci].table_alias) ||
+        !ascii_eq_ignore_case(rcols[ci].col_name, ccols[ci].col_name) { return false }
+      }
+    }
+  }
+  if ctx.prepared_plan is None || is_agg || has_window || stmt.distinct ||
+  resolved_group_by.length() > 0 || resolved_having is Some(_) { return false }
+  if plan_order_by.length() != ta.compiled_order_by.length() ||
+  (plan_order_by.length() > 0 && plan_has_limit != ta.compiled_has_limit) { return false }
+  for obi in 0..<plan_order_by.length() {
+    let (a, b) = (plan_order_by[obi], ta.compiled_order_by[obi])
+    let same_nulls = match (a.nulls, b.nulls) { (None, None) => true; (Some(First), Some(First)) => true; (Some(Last), Some(Last)) => true; _ => false }
+    if a.desc != b.desc || !same_nulls || !physical_equal(a.expr, b.expr) { return false }
+  }
+  true
+}
+
+fn needed_mask_with_expr(cols : Array[BoundCol], base : Array[Bool], expr : Option[Expr], allow_all_true : Bool = false) -> Option[Array[Bool]] {
+  let mask = Array::make(cols.length(), false)
+  for i, b in base { mask[i] = b }
+  if expr is Some(e) { (ColumnProjection::{ cols, needed: mask }).collect_expr(e) }
+  if allow_all_true || mask_has_false(mask) { Some(mask) } else { None }
+}
+
+fn has_earlier_subquery_conjunct(conjuncts : Array[Expr], cidx : Int) -> Bool {
+  for i in 0..<cidx { if i < conjuncts.length() && expr_has_subquery(conjuncts[i]) { return true } }
+  false
+}
+
+fn build_prepared_table_access[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, owner : SelectStmt, ctx : EvalCtx, schema_cols : Array[BoundCol],
+  bound_proj_exprs : Array[Expr], resolved_where : Option[Expr], resolved_group_by : Array[Expr],
+  resolved_having : Option[Expr], is_agg : Bool, has_window : Bool, has_subquery : Bool,
+  bound_order_by : Array[BoundOrderByKey], raw_order_by : Array[OrderByItem], written_has_limit : Bool,
+) -> Option[PreparedTableAccess] {
+  if is_agg || has_window || stmt.distinct || resolved_group_by.length() > 0 || resolved_having is Some(_) { return None }
+  guard stmt.from is Some(RefTable(None, table_name, alias_opt, hint)) && !(hint is NotIndexed) else { return None }
+  if is_sqlite_schema_name(table_name) || find_cte_in_list(ctx.ctes, table_name) is Some(_) ||
+  catalog.get_view(table_name) is Some(_) || ext_is_vtab(ctx.ext, table_name) { return None }
+  guard catalog.get_table(table_name) is Some(schema) else { return None }
+  let compiled_order_by = if raw_order_by.length() > 0 && select_order_by_safe_for_index(raw_order_by, owner.columns) { raw_order_by } else { [] }
+  if !(hint is IndexedBy(_)) && resolved_where is None && compiled_order_by.length() == 0 { return None }
+  let indexes = catalog.list_indexes(schema.name)
+  if indexes.length() == 0 { return None }
+  let alias = match alias_opt { Some(a) => a; None => schema.name }
+  let plan_ext = CatalogExtHooks::{ ..ctx.ext, on_vm_step: None, plan_probe: None }
+  let plan_ctx = EvalCtx::{ ..ctx, ext: plan_ext }
+  if !(hint is IndexedBy(_)) && extract_rowid_conjunct(schema, alias, resolved_where, schema_cols, plan_ext) is Some(_) { return None }
+  let forced_index : Option[String] = match hint {
+    IndexedBy(_) => match validate_index_hint(catalog, schema, alias, hint, resolved_where, schema_cols) { Ok(Some(ix)) => Some(ix.name); _ => return None }
+    _ => None
+  }
+  let proj = ColumnProjection::new(schema_cols)
+  for pe in bound_proj_exprs { proj.collect_expr(pe) }
+  for ob in bound_order_by {
+    match ob { OrderInputSlot(idx, _) if idx >= 0 && idx < proj.needed.length() => proj.needed[idx] = true; OrderExpr(e, _) => proj.collect_expr(e); _ => () }
+  }
+  let bound_full_where = match resolved_where { Some(rw) if schema_cols.length() > 0 => Some(prebind_expr_slots(rw, schema_cols)); _ => resolved_where }
+  let full_needed_mask = needed_mask_with_expr(schema_cols, proj.needed, bound_full_where, allow_all_true=schema_cols.length() > 0)
+  let outer_meta = execution_outer_meta(plan_ctx)
+  let outer_aliases : Array[String] = []
+  for m in outer_meta { for col in m.cols { if col.table_alias != "" && !str_array_contains_icase(outer_aliases, col.table_alias) { outer_aliases.push(col.table_alias) } } }
+  guard plan_secondary_index_access_runtime(
+    catalog, schema, alias, resolved_where, schema_cols, QueryParams::empty(), plan_ctx,
+    forced_index=forced_index, order_by=compiled_order_by, has_limit=written_has_limit,
+    select_for_covering=Some(stmt), needed_for_covering=full_needed_mask, outer_aliases=outer_aliases, eqp_mode=true,
+  ) is Ok((Some(plan), false)) else { return None }
+  if plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_) { return None }
+  if !(hint is IndexedBy(_)) && plan.eq_prefix.length() == 0 && !plan.is_range &&
+  (resolved_where is Some(_) || !(compiled_order_by.length() > 0 && plan.order_by_satisfied)) { return None }
+  let mut matched_ix : Option[IndexMeta] = None
+  for ix in indexes { if ascii_eq_ignore_case(ix.name, plan.index_name) { matched_ix = Some(ix); break } }
+  guard matched_ix is Some(ix) else { return None }
+  for ic in ix.columns { if !(strip_outer_collate(ic.expr) is Column(_, _)) { return None } }
+  let raw_conjuncts : Array[Expr] = []
+  if resolved_where is Some(w) { collect_and_conjuncts(w, raw_conjuncts) }
+  for c in raw_conjuncts {
+    match c {
+      InList(_, _, _) | InSubquery(_, _, _) => return None
+      Binary(Or, _, _) if !(hint is IndexedBy(_)) && index_or_beats_sec_plan(Some(plan)) => return None
+      _ => ()
+    }
+  }
+  if !(hint is IndexedBy(_)) && !schema.without_rowid {
+    if plan_rowid_range_access(
+      catalog, schema, alias, resolved_where, schema_cols, QueryParams::empty(), plan_ctx,
+      order_by=compiled_order_by, outer_aliases=outer_aliases, eqp_mode=true,
+    ) is Some(rp) && !(plan.eq_prefix.length() > 0 && !rp.order_by_satisfied) { return None }
+  }
+  let (safe_conjuncts, all_where_safe) = predicate_safe_index_prefix(catalog, resolved_where, schema_cols, QueryParams::empty(), plan_ctx, eqp_mode=true)
+  let sarg_list = sarg_terms(catalog, safe_conjuncts, schema_cols, outer_meta, plan_ctx.ctes, plan_ext, outer_aliases=outer_aliases, eqp_mode=true)
+  let is_partial = ix.where_clause is Some(_)
+  let consumed = Array::make(safe_conjuncts.length(), false)
+  let eq_keys : Array[PreparedEqKey] = []
+  let mut ci = 0
+  while ci < plan.eq_prefix.length() && ci < ix.columns.length() {
+    let ic = ix.columns[ci]
+    let col_aff = expr_affinity(ic.expr, schema_cols)
+    let v_aff = affinity_to_verify_index_aff(col_aff)
+    guard index_order_collation(ic, schema_cols) is Some(ix_coll) else { return None }
+    let key_can_be_null = match strip_outer_collate(ic.expr) { Column(_, cn) => indexed_column_can_be_null(schema, cn); _ => true }
+    let mut found : Option[PreparedEqKey] = None
+    for term in sarg_list {
+      if term.op is SargIs && term.value is NullLit {
+        if expr_matches_index_key(term.key, ic.expr, alias, schema_cols) {
+          found = Some(PreparedEqKey::{ expr: NullLit, source: KeySimple, op: SargIs, facts: term.facts, conjunct_idx: term.conj, col_aff, rhs_aff: AffNone, qcoll: ix_coll, key_can_be_null })
+          if term.conj >= 0 && term.conj < consumed.length() { consumed[term.conj] = true }
+          break
+        }
+        continue
+      }
+      if !expr_matches_index_key(term.key, ic.expr, alias, schema_cols) || term.source is KeyJoinExpr { continue }
+      if (term.source is KeyScalar(_) && !all_where_safe) || has_earlier_subquery_conjunct(safe_conjuncts, term.conj) { return None }
+      let (cmp_lhs, cmp_rhs) = if term.flipped { (term.value, term.key) } else { (term.key, term.value) }
+      guard pick_comparison_collation_ctx(cmp_lhs, cmp_rhs, schema_cols, plan_ctx) is Ok(qcoll) else { continue }
+      let rhs_aff = expr_affinity_ctx(catalog, term.value, schema_cols, plan_ctx)
+      if !sqlite_verify_core::index_usable(v_aff, ix_coll, qcoll, sqlite_verify_core::IndexPredicate::IndexEq, affinity_to_verify_index_aff(rhs_aff), is_partial, true) { continue }
+      found = Some(PreparedEqKey::{ expr: term.value, source: term.source, op: term.op, facts: term.facts, conjunct_idx: term.conj, col_aff, rhs_aff, qcoll, key_can_be_null })
+      if (term.source is KeySimple || term.source is KeyOuterCol) && term.conj >= 0 && term.conj < consumed.length() { consumed[term.conj] = true }
+      break
+    }
+    guard found is Some(ek) else { return None }
+    eq_keys.push(ek)
+    ci = ci + 1
+  }
+  if eq_keys.length() != plan.eq_prefix.length() { return None }
+  let mut lower_bound : Option[PreparedRangeBound] = None
+  let mut upper_bound : Option[PreparedRangeBound] = None
+  if ci < ix.columns.length() {
+    let ic = ix.columns[ci]
+    let col_aff = expr_affinity(ic.expr, schema_cols)
+    let v_aff = affinity_to_verify_index_aff(col_aff)
+    if outer_meta.length() > 0 {
+      for conj in raw_conjuncts {
+        match conj {
+          Binary(op, lhs, rhs) if op is Gt || op is Ge || op is Lt || op is Le => {
+            let re_opt = if expr_matches_index_col(lhs, ic.expr, alias) { Some(rhs) } else if expr_matches_index_col(rhs, ic.expr, alias) { Some(lhs) } else { None }
+            if re_opt is Some(re) && !expr_is_simple_const_or_param(strip_outer_collate(re)) &&
+            outer_column_layer_nonlocal(strip_outer_collate(re), outer_meta) is None &&
+            expr_only_refs_outer_or_const(re, schema_cols, outer_aliases) { return None }
+          }
+          Between(val_e, lo_e, hi_e, false) if expr_matches_index_col(val_e, ic.expr, alias) => {
+            if (!expr_is_simple_const_or_param(strip_outer_collate(lo_e)) && expr_only_refs_outer_or_const(lo_e, schema_cols, outer_aliases)) ||
+            (!expr_is_simple_const_or_param(strip_outer_collate(hi_e)) && expr_only_refs_outer_or_const(hi_e, schema_cols, outer_aliases)) { return None }
+          }
+          _ => ()
+        }
+      }
+    }
+    if (plan.lower is Some(_) || plan.upper is Some(_)) && index_order_collation(ic, schema_cols) is Some(ix_coll) {
+      for cidx, conj in safe_conjuncts {
+        match conj {
+          Binary(op, lhs, rhs) => {
+            let (mop_opt, rhs_e) = if expr_matches_index_col(lhs, ic.expr, alias) && expr_only_refs_outer_or_const(rhs, schema_cols, outer_aliases) { (Some(op), rhs) }
+            else if expr_matches_index_col(rhs, ic.expr, alias) && expr_only_refs_outer_or_const(lhs, schema_cols, outer_aliases) { (flip_cmp_op(op), lhs) }
+            else { (None, rhs) }
+            if mop_opt is Some(mop) && (mop is Gt || mop is Ge || mop is Lt || mop is Le) {
+              if has_earlier_subquery_conjunct(safe_conjuncts, cidx) { return None }
+              guard pick_comparison_collation_ctx(lhs, rhs, schema_cols, plan_ctx) is Ok(qcoll) else { continue }
+              let rhs_aff = expr_affinity_ctx(catalog, rhs_e, schema_cols, plan_ctx)
+              if !sqlite_verify_core::index_usable(v_aff, ix_coll, qcoll, binop_to_index_pred(mop), affinity_to_verify_index_aff(rhs_aff), is_partial, true) { continue }
+              let ri = strip_outer_collate(rhs_e)
+              let simple_or_outer = expr_is_simple_const_or_param(ri) || outer_column_layer_nonlocal(ri, outer_meta) is Some(_)
+              let safe_const = !simple_or_outer && predicate_probe_expr_safe(rhs_e, plan_ext, fn(_) { false }, allow_fallible=false)
+              let is_outer_probe = !simple_or_outer && !safe_const && predicate_is_safe_outer_probe(rhs_e, schema_cols, plan_ctx)
+              if simple_or_outer || safe_const || is_outer_probe {
+                let rb = PreparedRangeBound::{ expr: rhs_e, col_aff, rhs_aff, qcoll, inclusive: mop is Ge || mop is Le, is_outer_probe, conjunct_idx: cidx, is_synthetic_not_null: false }
+                if mop is Gt || mop is Ge { if lower_bound is Some(_) { return None }; lower_bound = Some(rb) }
+                else { if upper_bound is Some(_) { return None }; upper_bound = Some(rb) }
+                if expr_is_simple_const_or_param(rhs_e) { consumed[cidx] = true }
+              }
+            }
+          }
+          Between(val_e, low_e, high_e, false) if expr_matches_index_col(val_e, ic.expr, alias) &&
+          expr_only_refs_outer_or_const(low_e, schema_cols, outer_aliases) && expr_only_refs_outer_or_const(high_e, schema_cols, outer_aliases) => {
+            if has_earlier_subquery_conjunct(safe_conjuncts, cidx) { return None }
+            guard pick_comparison_collation_ctx(val_e, low_e, schema_cols, plan_ctx) is Ok(ql) && pick_comparison_collation_ctx(val_e, high_e, schema_cols, plan_ctx) is Ok(qh) else { continue }
+            let (la, ha) = (expr_affinity_ctx(catalog, low_e, schema_cols, plan_ctx), expr_affinity_ctx(catalog, high_e, schema_cols, plan_ctx))
+            if sqlite_verify_core::index_usable(v_aff, ix_coll, ql, sqlite_verify_core::IndexPredicate::IndexGe, affinity_to_verify_index_aff(la), is_partial, true) &&
+            sqlite_verify_core::index_usable(v_aff, ix_coll, qh, sqlite_verify_core::IndexPredicate::IndexLe, affinity_to_verify_index_aff(ha), is_partial, true) {
+              if lower_bound is Some(_) || upper_bound is Some(_) { return None }
+              lower_bound = Some(PreparedRangeBound::{ expr: low_e, col_aff, rhs_aff: la, qcoll: ql, inclusive: true, is_outer_probe: predicate_is_safe_outer_probe(low_e, schema_cols, plan_ctx), conjunct_idx: cidx, is_synthetic_not_null: false })
+              upper_bound = Some(PreparedRangeBound::{ expr: high_e, col_aff, rhs_aff: ha, qcoll: qh, inclusive: true, is_outer_probe: predicate_is_safe_outer_probe(high_e, schema_cols, plan_ctx), conjunct_idx: cidx, is_synthetic_not_null: false })
+              if expr_is_simple_const_or_param(low_e) && expr_is_simple_const_or_param(high_e) { consumed[cidx] = true }
+            }
+          }
+          _ => ()
+        }
+      }
+      if lower_bound is None && plan.lower is Some((Null, false)) && strip_outer_collate(ic.expr) is Column(_, name) && indexed_column_can_be_null(schema, name) {
+        for cidx, conj in safe_conjuncts {
+          let operand = match conj { IsNull(e, true) | Binary(IsNot, e, NullLit) => e; _ => continue }
+          if operand is Column(_, _) && expr_matches_index_col(operand, strip_outer_collate(ic.expr), alias) &&
+          expr_collation(operand, schema_cols) is Ok(Some(col_coll)) && collations_equal(col_coll, ix_coll) {
+            lower_bound = Some(PreparedRangeBound::{ expr: NullLit, col_aff, rhs_aff: AffNone, qcoll: ix_coll, inclusive: false, is_outer_probe: false, conjunct_idx: cidx, is_synthetic_not_null: true })
+            consumed[cidx] = true
+            break
+          }
+        }
+      }
+    }
+  }
+  if (lower_bound is Some(_)) != (plan.lower is Some(_)) || (upper_bound is Some(_)) != (plan.upper is Some(_)) { return None }
+  let used_key = Array::make(raw_conjuncts.length(), false)
+  for ek in eq_keys { if ek.conjunct_idx >= 0 && ek.conjunct_idx < used_key.length() { used_key[ek.conjunct_idx] = true } }
+  if lower_bound is Some(rb) && rb.conjunct_idx >= 0 && rb.conjunct_idx < used_key.length() { used_key[rb.conjunct_idx] = true }
+  if upper_bound is Some(rb) && rb.conjunct_idx >= 0 && rb.conjunct_idx < used_key.length() { used_key[rb.conjunct_idx] = true }
+  let mut keys_infallible = true
+  for i, c in raw_conjuncts { if !expr_facts(c, Some(plan_ext), fn(_) { ColRead::Local(0) }).allows(Infallible, 0) { if used_key[i] { keys_infallible = false } else { return None } } }
+  let mut all_consumed = all_where_safe && !is_partial
+  if all_consumed { for c in consumed { if !c { all_consumed = false; break } } }
+  let effective_where = if is_partial { residual_index_where(resolved_where, ix.where_clause, alias, schema_cols) } else { resolved_where }
+  let residual_opt = if all_consumed { None } else { index_scan_residual(plan, effective_where, plan_ext) }
+  let bound_residual = if schema_cols.length() == 0 { residual_opt } else { bind_opt_expr(residual_opt, schema_cols) }
+  let needed_mask = needed_mask_with_expr(schema_cols, proj.needed, bound_residual, allow_all_true=plan.is_covering && schema_cols.length() > 0)
+  let proj_slots : Array[Int] = []
+  let mut all_bound_cols = true
+  for pe in bound_proj_exprs { match pe { BoundColumn(idx) => proj_slots.push(idx); _ => { all_bound_cols = false; break } } }
+  let limit_is_simple = match stmt.limit { None => true; Some(le) => is_static_const_or_param(le) }
+  let can_stream_top = !has_subquery && stmt.with_clause is None && limit_is_simple &&
+  ((raw_order_by.length() == 0 && stmt.order_by.length() == 0) || (compiled_order_by.length() == raw_order_by.length() && plan.order_by_satisfied))
+  let compiled_outer_cols : Array[Array[BoundCol]] = []
+  for m in outer_meta { compiled_outer_cols.push(m.cols) }
+  Some(PreparedTableAccess::{
+    table_name: schema.name, alias, has_rid: !schema.without_rowid,
+    template: IndexPlan::{ ..plan, all_where_consumed: plan.all_where_consumed || all_consumed },
+    all_where_safe, null_key_can_empty: all_where_safe && keys_infallible, safe_conjuncts, eq_keys, lower_bound, upper_bound, bound_residual,
+    residual_prog: ProgSlot::new(), needed_mask, all_bound_cols, proj_slots, can_stream_top,
+    compiled_has_limit: written_has_limit, compiled_order_by, compiled_outer_cols,
+  })
+}
+
+fn eval_range_bound[C : ReadCatalog](
+  catalog : C, ta : PreparedTableAccess, rb : PreparedRangeBound, cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx,
+) -> Option[Option[(Value, Bool)]] {
+  if rb.is_synthetic_not_null { return Some(Some((Null, false))) }
+  if rb.is_outer_probe && !predicate_can_seek_after_prefix(catalog, ta.safe_conjuncts, rb.conjunct_idx, cols, params, ctx, false) { return None }
+  let res = if rb.is_outer_probe { eval_index_probe(catalog, rb.expr, params, ctx) } else { match bound_outer_column_value(strip_outer_collate(rb.expr), cols, ctx) { Some(v) => Ok(v); None => eval_expr_ctx(catalog, rb.expr, [], EvalRow::empty(), None, params, ctx) } }
+  guard res is Ok(v) else { return None }
+  if v.is_null() { return if ta.null_key_can_empty { Some(None) } else { None } }
+  match exact_index_seek_value(v, rb.col_aff, rb.rhs_aff, rb.qcoll) { Some(cv) => Some(Some((cv, rb.inclusive))); None => None }
+}
+
+fn materialize_table_access[C : ReadCatalog](
+  catalog : C, core : PreparedSelectCore, ta : PreparedTableAccess, params : QueryParams, ctx : EvalCtx,
+) -> Result[MaterializedAccess, SqlError] {
+  let eq_prefix : Array[Value] = Array::with_capacity(ta.eq_keys.length())
+  for key in ta.eq_keys {
+    let (bound_val, outer_bound) = match key.source {
+      KeySimple => (eval_simple_sarg_value(catalog, key.expr, params, ctx), false)
+      KeyOuterCol => match bound_outer_column_value(strip_outer_collate(key.expr), core.schema_cols, ctx) { Some(v) => (Ok(v), true); None => (eval_expr_ctx(catalog, key.expr, [], EvalRow::empty(), None, params, ctx), false) }
+      KeyOuterExpr => { if !key.facts.allows(Infallible, shape_json | shape_cast | shape_char | shape_residual_only) && !predicate_can_seek_after_prefix(catalog, ta.safe_conjuncts, key.conjunct_idx, core.schema_cols, params, ctx, false) { return Ok(AccessFallback) }; (eval_index_probe(catalog, key.expr, params, ctx), true) }
+      KeyRowFree => { if !predicate_can_seek_after_prefix(catalog, ta.safe_conjuncts, key.conjunct_idx, core.schema_cols, params, ctx, false) { return Ok(AccessFallback) }; (eval_index_probe(catalog, key.expr, params, ctx), false) }
+      KeyScalar(_) => { if !ta.all_where_safe { return Ok(AccessFallback) }; (eval_expr_ctx(catalog, key.expr, [], EvalRow::empty(), None, params, ctx), false) }
+      KeyJoinExpr => return Ok(AccessFallback)
+    }
+    if key.source is KeyScalar(_) && bound_val is Err(Runtime("interrupted")) { return Err(Runtime("interrupted")) }
+    guard bound_val is Ok(v) else { return Ok(AccessFallback) }
+    if v.is_null() {
+      if key.op is SargIs && key.key_can_be_null { eq_prefix.push(Null); continue }
+      return Ok(if ta.null_key_can_empty { AccessEmpty } else { AccessFallback })
+    }
+    guard safe_index_seek_value(v, key.col_aff) is Some(sv) else { return Ok(AccessFallback) }
+    if outer_bound && !values_equal(sv, apply_comparison_affinities(Null, key.col_aff, v, key.rhs_aff).1, key.qcoll) { return Ok(AccessFallback) }
+    eq_prefix.push(sv)
+  }
+  let lower = match ta.lower_bound {
+    Some(rb) => match eval_range_bound(catalog, ta, rb, core.schema_cols, params, ctx) { Some(Some(b)) => Some(b); Some(None) => return Ok(AccessEmpty); None => return Ok(AccessFallback) }
+    None => None
+  }
+  let upper = match ta.upper_bound {
+    Some(rb) => match eval_range_bound(catalog, ta, rb, core.schema_cols, params, ctx) { Some(Some(b)) => Some(b); Some(None) => return Ok(AccessEmpty); None => return Ok(AccessFallback) }
+    None => None
+  }
+  Ok(AccessReady(IndexPlan::{ ..ta.template, eq_prefix, lower, upper, lower_tuple: None, upper_tuple: None }))
+}
+
+fn resolve_prepared_table_access[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, core : PreparedSelectCore, ctx : EvalCtx,
+  plan_order_by : Array[OrderByItem], plan_has_limit : Bool,
+) -> Option[PreparedTableAccess] {
+  let cur_epoch = catalog.plan_epoch()
+  if core.table_access_state == 2 {
+    if core.table_access_epoch == cur_epoch { return core.table_access }
+    core.table_access = None; core.table_access_state = 1
+  }
+  if core.table_access_state == 0 { core.table_access_state = 1; return None }
+  core.table_access_state = 2; core.table_access_epoch = cur_epoch
+  let built = build_prepared_table_access(
+    catalog, stmt, stmt, ctx, core.schema_cols, core.bound_proj_exprs, core.resolved_where,
+    core.resolved_group_by, core.resolved_having, core.is_agg, core.has_window, core.has_subquery,
+    core.bound_order_by, plan_order_by, plan_has_limit,
+  )
+  core.table_access = built
+  built
+}
+
+fn try_execute_prepared_table_source[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, tref : TableRef, core : PreparedSelectCore,
+  cols : Array[BoundCol], flags : Array[(String, Bool)], resolved_where : Option[Expr],
+  is_agg : Bool, has_window : Bool, resolved_group_by : Array[Expr], resolved_having : Option[Expr],
+  plan_has_limit : Bool, plan_order_by : Array[OrderByItem], early_stop_limit : Option[Int64],
+  order_by_limit : Option[Int64], order_by_satisfied_box : Array[Bool], params : QueryParams, ctx : EvalCtx,
+) -> Result[Option[(BoundSource, Bool)], SqlError] {
+  guard tref is RefTable(None, _, _, _) && same_opt_expr(resolved_where, core.resolved_where) else { return Ok(None) }
+  guard resolve_prepared_table_access(catalog, stmt, core, ctx, plan_order_by, plan_has_limit) is Some(ta) else { return Ok(None) }
+  if !check_access_cache_valid(core, ta, stmt, cols, resolved_where, is_agg, has_window, resolved_group_by, resolved_having, plan_has_limit, plan_order_by, ctx) { return Ok(None) }
+  guard catalog.get_table(ta.table_name) is Some(schema) else { return Ok(None) }
+  match materialize_table_access(catalog, core, ta, params, ctx)? {
+    AccessFallback => Ok(None)
+    AccessEmpty => { order_by_satisfied_box[0] = ta.template.order_by_satisfied; Ok(Some((BoundSource::{ cols, table_rowid_flags: flags, rows: [], row_subtypes: [] }, true))) }
+    AccessReady(plan) => {
+      order_by_satisfied_box[0] = plan.order_by_satisfied
+      let eff_limit = if plan.order_by_satisfied { match early_stop_limit { Some(l) => Some(l); None => order_by_limit } } else { early_stop_limit }
+      let rows = scan_index_plan_rows(catalog, schema, ta.alias, ta.has_rid, cols, plan, ta.needed_mask, None, eff_limit, ta.bound_residual, Some(ta.residual_prog), params, ctx)?
+      Ok(Some((BoundSource::{ cols, table_rowid_flags: flags, rows, row_subtypes: [] }, true)))
+    }
+  }
+}
+
+fn try_execute_prepared_table_top[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, params : QueryParams, ext : CatalogExtHooks,
+  plan : PreparedSelectPlan, core : PreparedSelectCore,
+) -> Result[Option[QueryResult], SqlError] {
+  if core.is_agg || core.has_window || stmt.distinct || core.resolved_group_by.length() > 0 || core.resolved_having is Some(_) {
+    core.table_access_state = 2; core.table_access_epoch = catalog.plan_epoch()
+    return Ok(None)
+  }
+  if stmt.limit is Some(le) && !is_static_const_or_param(le) { return Ok(None) }
+  let eval_ctx = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan).with_table_aliases(core.table_aliases)
+  let runtime_where = match core.resolved_where {
+    Some(predicate) => if core.where_has_match && ext.match_virtual_table is Some(_) { Some(prepare_match_predicate(catalog, predicate, core.schema_cols, params, eval_ctx, true)?) } else { Some(predicate) }
+    None => None
+  }
+  if !same_opt_expr(runtime_where, core.resolved_where) {
+    if runtime_where is Some(BoolLit(false)) &&
+    stmt.from is Some(RefTable(None, tname, _, hint)) && !(hint is IndexedBy(_)) &&
+    !is_sqlite_schema_name(tname) && catalog.get_view(tname) is None && !ext_is_vtab(ext, tname) &&
+    !(stmt.offset is Some(oe) && !is_static_const_or_param(oe)) {
+      tick_vm_step(ext)?
+      let limit_opt = eval_select_limit_opt(catalog, stmt.limit, params, eval_ctx)?
+      if !(limit_opt is Some(0)) { let _ = eval_select_offset_n(catalog, stmt.offset, params, eval_ctx)? }
+      return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] }))
+    }
+    if core.table_access_state == 1 { core.table_access_state = 2; core.table_access_epoch = catalog.plan_epoch() }
+    return Ok(None)
+  }
+  let limit_opt = eval_select_limit_opt(catalog, stmt.limit, params, eval_ctx)?
+  guard resolve_prepared_table_access(catalog, stmt, core, eval_ctx, stmt.order_by, limit_opt is Some(_)) is Some(ta) else { return Ok(None) }
+  if !ta.can_stream_top || (ta.template.reverse && ext.seek_index_range_reverse is None) { return Ok(None) }
+  if !check_access_cache_valid(core, ta, stmt, core.schema_cols, runtime_where, core.is_agg, core.has_window, core.resolved_group_by, core.resolved_having, limit_opt is Some(_), stmt.order_by, eval_ctx) { return Ok(None) }
+  let iplan_opt = match materialize_table_access(catalog, core, ta, params, eval_ctx)? { AccessFallback => return Ok(None); AccessEmpty => None; AccessReady(p) => Some(p) }
+  tick_vm_step(ext)?
+  if limit_opt is Some(0) { return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] })) }
+  let offset_n = eval_select_offset_n(catalog, stmt.offset, params, eval_ctx)?
+  guard iplan_opt is Some(iplan) else { return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] })) }
+  match stream_prepared_index_rows(
+    catalog, core, ta.alias, ta.has_rid, iplan.index_name, iplan.is_range, iplan.reverse, false,
+    iplan.eq_prefix, iplan.lower, iplan.upper, None, None, ta.bound_residual, ta.residual_prog,
+    ta.needed_mask, ta.all_bound_cols, ta.proj_slots, limit_opt, offset_n, params, eval_ctx,
+  )? { Some(rows) => Ok(Some(QueryResult::{ columns: core.out_names, rows })); None => Ok(None) }
+}
