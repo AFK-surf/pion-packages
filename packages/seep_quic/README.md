@@ -66,4 +66,5 @@ A relay: `accept` a channel, write what `poll_transmit` returns while the channe
 - With symmetric NATs on both sides (or one, and a port filter on the other) the relay carries the connection for good.
 - The relay sees who talks to whom, when and how much, but no content. A client does not authenticate the relay beyond what its channel (TLS) does.
 - A relay admits every key that proves itself; its owner decides whom it serves.
+- Undecryptable Initial packets leave no server state; valid Initial packets decryptable under the public DCID (e.g. PADDING-only) occupy a handshake slot until idle timeout since `seep_quic` does not use Retry.
 - An `Endpoint` belongs to one thread.
