@@ -3046,7 +3046,7 @@ fn fire_triggers[C : ReadCatalog + WriteCatalog](
       let mut should_fire = true
       match compiled.when_clause {
         Some(w) => {
-          let (w_expr, w_ctx) = if compiled.template_id > 0 && ctx.constraint_cache is Some(cc) {
+          let (w_expr, w_ctx, w_lease) = if compiled.template_id > 0 && ctx.constraint_cache is Some(cc) {
             let epoch = catalog.plan_epoch()
             let cached_when = match cc.trigger_when_plans.get(compiled.template_id) {
               Some(cw) if cw.plan_epoch == epoch && cw.ext_sig.same(ctx.ext) => cw
@@ -3062,11 +3062,16 @@ fn fire_triggers[C : ReadCatalog + WriteCatalog](
               }
             }
             match cached_when.subq_plan {
-              Some(sp) => (cached_when.expr, EvalCtx::{ ..when_eval_ctx, prepared_plan: Some(sp), update_cache: Some(Array::make(sp.once_slots, None)) })
-              None => (cached_when.expr, when_eval_ctx)
+              Some(sp) => {
+                let (c, borrowed) = sp.acquire_update_cache()
+                (cached_when.expr, EvalCtx::{ ..when_eval_ctx, prepared_plan: Some(sp), update_cache: Some(c) }, Some((sp, borrowed)))
+              }
+              None => (cached_when.expr, when_eval_ctx, None)
             }
-          } else { (w, when_eval_ctx) }
-          if !eval_predicate(catalog, w_expr, empty_bcols, empty_erow, None, trig_params, w_ctx)? {
+          } else { (w, when_eval_ctx, None) }
+          let pred_res = eval_predicate(catalog, w_expr, empty_bcols, empty_erow, None, trig_params, w_ctx)
+          release_dml_eval_cache(w_lease)
+          if !pred_res? {
             should_fire = false
           }
         }
@@ -4264,14 +4269,30 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
   if fk_on && !fk_validated {
     fk_validate_parent_insert_schema(catalog, schema, is_multi_write)?
   }
-  let ins_eval_ctx_opt : Option[EvalCtx] = match pre_eval_ctx {
-    Some(_) => pre_eval_ctx
+  let (ins_eval_ctx_opt, lease) : (Option[EvalCtx], Option[(PreparedSelectPlan, Bool)]) = match pre_eval_ctx {
+    Some(_) => (pre_eval_ctx, None)
     None => if p.with_clause is Some(_) || p.subquery_plan is Some(_) || p.has_do_update || p.bound_ret is Some(_) || ins.source is SelectSource(_) {
-      Some(make_dml_eval_ctx(catalog, p.with_clause, p.subquery_plan, params, ext, [])?)
+      let (ec, l) = make_dml_eval_ctx(catalog, p.with_clause, p.subquery_plan, params, ext, [])?
+      (Some(ec), l)
     } else if p.precompiled.needs_eval_ctx {
-      Some(EvalCtx::empty().with_ext(ext))
-    } else { None }
+      (Some(EvalCtx::empty().with_ext(ext)), None)
+    } else { (None, None) }
   }
+  let res = exec_insert_rows_body(
+    catalog, ins, p, params, ext, ctx_opt, constraint_cache, pre_row_source,
+    ins_eval_ctx_opt, pre_upsert_ctx, trig_depth, eff_or, fk_on, is_multi_write, entry_ticked,
+  )
+  release_dml_eval_cache(lease)
+  res
+}
+
+fn exec_insert_rows_body[C : ReadCatalog + WriteCatalog](
+  catalog : C, ins : InsertStmt, p : PreparedInsertPlan, params : QueryParams, ext : CatalogExtHooks,
+  ctx_opt : Option[ExecCtx], constraint_cache : Option[ConstraintCache], pre_row_source : Option[InsertRowSource],
+  ins_eval_ctx_opt : Option[EvalCtx], pre_upsert_ctx : Option[EvalCtx],
+  trig_depth : Int, eff_or : Option[ConflictAction], fk_on : Bool, is_multi_write : Bool, entry_ticked : Bool,
+) -> Result[ExecResult, SqlError] {
+  let schema = p.schema
   let upsert_ctx_opt = match pre_upsert_ctx { Some(_) => pre_upsert_ctx; None => ins_eval_ctx_opt }
   let row_source : InsertRowSource = match pre_row_source {
     Some(rs) => rs
@@ -4286,7 +4307,8 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
   if trig_depth == 0 {
     catalog.set_stmt_fk_count(0L)
   }
-  let sp = catalog.begin_stmt_savepoint()?
+  let reuse_sp = trig_depth > 0 && p.can_reuse_outer_savepoint && !(eff_or is Some(Fail))
+  let sp_opt : Option[Int] = if reuse_sp { None } else { Some(catalog.begin_stmt_savepoint()?) }
   let ret_rows = if p.bound_ret is Some(_) { [] } else { p.precompiled.empty_ret_rows }
   let virtual_table = ext_is_vtab(ext, schema.name)
   let rc = p.precompiled.row_constraints
@@ -4556,12 +4578,14 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
     }
   }
   if row_err is Some(e) {
-    return finish_prepared_dml(catalog, sp, Err(e), p.ret_cols, ret_rows, stmt_changes, ensure_exec_ctx(lazy_ctx, ext, constraint_cache))
+    return finish_prepared_dml(catalog, sp_opt, Err(e), p.ret_cols, ret_rows, stmt_changes, ensure_exec_ctx(lazy_ctx, ext, constraint_cache))
   }
-  if trig_depth == 0 && fk_on && catalog.get_stmt_fk_count() != 0L {
-    return finish_dml_failure(catalog, sp, Abort, Constraint("FOREIGN KEY constraint failed"), stmt_changes, ensure_exec_ctx(lazy_ctx, ext, constraint_cache))
+  if sp_opt is Some(sp) {
+    if trig_depth == 0 && fk_on && catalog.get_stmt_fk_count() != 0L {
+      return finish_dml_failure(catalog, sp, Abort, Constraint("FOREIGN KEY constraint failed"), stmt_changes, ensure_exec_ctx(lazy_ctx, ext, constraint_cache))
+    }
+    commit_stmt_sp_or_rollback(catalog, sp)?
   }
-  commit_stmt_sp_or_rollback(catalog, sp)?
   if trig_depth == 0 {
     catalog.set_stmt_fk_count(0L)
     catalog.set_changes(stmt_changes)
