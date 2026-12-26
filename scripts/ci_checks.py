@@ -156,7 +156,7 @@ def check_select_plan_tree() -> list[str]:
 
 # Line budget for packages/sqlite_sql/src/exec.pion: it may only shrink as logic is split out;
 # lower this cap alongside extractions and never raise it.
-_EXEC_PION_MAX_LINES = 6049
+_EXEC_PION_MAX_LINES = 5715
 
 
 def check_exec_pion_frozen() -> list[str]:

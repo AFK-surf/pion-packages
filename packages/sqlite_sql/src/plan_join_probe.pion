@@ -1,0 +1,592 @@
+///| Precompiled FROM / LEFT & CROSS JOIN right-table probe plans and runtime join-probe helpers.
+
+import "sqlite_verify_core"
+
+enum JoinKey { JoinColumn(Int); JoinRowid(String); JoinValues(Array[Value]) }
+
+fn JoinKey::value(self : JoinKey, row : EvalRow, index : Int) -> Value {
+  match self {
+    JoinColumn(slot) => row.values[slot]
+    JoinValues(values) => values[index]
+    JoinRowid(alias) => {
+      for e in row.table_rowids { if ascii_eq_ignore_case(e.0, alias) && e.1 && e.2 is Some(id) { return Integer(id) } }
+      Null
+    }
+  }
+}
+
+fn unwrap_collate_join_expr(expr : Expr) -> Expr {
+  match expr { Collate(inner, _) => unwrap_collate_join_expr(inner); _ => expr }
+}
+
+fn resolve_join_key(expr : Expr, left : BoundSource, right : BoundSource, cols : Array[BoundCol]) -> Result[Option[(Bool, JoinKey, Affinity)], SqlError] {
+  match unwrap_collate_join_expr(expr) {
+    ColumnSlot(slot, _, _) | BoundColumn(slot) => {
+      if slot >= 0 && slot < cols.length() {
+        let in_l = slot < left.cols.length()
+        return Ok(Some((in_l, JoinColumn(if in_l { slot } else { slot - left.cols.length() }), cols[slot].affinity)))
+      }
+      Ok(None)
+    }
+    Column(qualifier, name) => {
+      if resolve_column_index(cols, qualifier, name)? is Some(slot) {
+        let in_l = slot < left.cols.length()
+        return Ok(Some((in_l, JoinColumn(if in_l { slot } else { slot - left.cols.length() }), cols[slot].affinity)))
+      }
+      if is_rowid_name(name) && qualifier is Some(alias) {
+        let mut found : Option[(Bool, JoinKey, Affinity)] = None
+        for src in [(true, left.table_rowid_flags), (false, right.table_rowid_flags)] {
+          for flag in src.1 {
+            if flag.1 && ascii_eq_ignore_case(flag.0, alias) {
+              if found is Some(_) { return Ok(None) }
+              found = Some((src.0, JoinRowid(alias), AffInteger))
+            }
+          }
+        }
+        return Ok(found)
+      }
+      Ok(None)
+    }
+    _ => Ok(None)
+  }
+}
+
+fn compare_value_tuples(a : Array[Value], b : Array[Value], colls : Array[sqlite_verify_core::Collation], enc : sqlite_verify_core::TextEnc) -> Int {
+  let mut i = 0
+  while i < a.length() && i < b.length() {
+    let c = compare_values(a[i], b[i], colls[i], enc)
+    if c != 0 { return c }
+    i = i + 1
+  }
+  if a.length() < b.length() { -1 } else if a.length() > b.length() { 1 } else { 0 }
+}
+
+fn distinct_key_tuples(tuples : Array[Array[Value]], colls : Array[sqlite_verify_core::Collation], enc : sqlite_verify_core::TextEnc) -> Array[Array[Value]] {
+  if tuples.length() < 2 { return tuples }
+  let indices : Array[Int] = []; for i in 0..<tuples.length() { indices.push(i) }
+  let sorted = merge_sort_by_index(indices, fn(a, b) { compare_value_tuples(tuples[a], tuples[b], colls, enc) })
+  let out : Array[Array[Value]] = []
+  for idx in sorted { let t = tuples[idx]; if out.length() == 0 || compare_value_tuples(out[out.length() - 1], t, colls, enc) != 0 { out.push(t) } }
+  out
+}
+
+enum CompiledProbeGuard { GuardDriverExpr(Expr, Expr); GuardIn(Array[Expr], Affinity, sqlite_verify_core::Collation) }
+enum CompiledDriverSrc { DriverCol(JoinKey); DriverExpr(Expr, Expr) }
+struct CompiledProbeLink { target_key : JoinKey; source : CompiledDriverSrc; source_aff : Affinity; target_aff : Affinity; coll : sqlite_verify_core::Collation; null_matches : Bool }
+enum CompiledProbeCol { CProbeDriver(CompiledDriverSrc, Affinity, Affinity, sqlite_verify_core::Collation, Bool); CProbeConst(Expr, Affinity, sqlite_verify_core::Collation, Bool); CProbeIn(Array[Expr], Affinity, sqlite_verify_core::Collation) }
+enum ProbeExecResult { ProbeFallback; ProbeSkip; ProbeHit(BoundSource, Bool) }
+
+enum PreparedRightProbe {
+  RightStaticAccess(PreparedTableAccess)
+  RightStaticRowid(String, String, Expr, Option[Expr], ProgSlot, Option[Array[Bool]])
+  RightDriverRowid(String, String, Option[Int64], Option[Array[Bool]], Array[CompiledProbeGuard], Array[CompiledProbeLink])
+  RightDriverIndex(String, String, IndexMeta, Option[Int64], Bool, Option[Array[Bool]], Bool, Option[(String, IndexMeta)], Array[CompiledProbeGuard], Array[CompiledProbeCol], Option[Expr], Array[Expr], Bool)
+}
+
+struct PreparedSubqueryStep { sub_ref : TableRef; cols : Array[BoundCol]; trivial_single_row_exprs : Option[Array[Expr]] }
+
+struct PreparedJoinStep {
+  join_ref : TableRef; compiled_where : Option[Expr]; compiled_hint_predicates : Option[Expr]; orig_on : Option[Expr]
+  expected_left_cols : Array[BoundCol]; right_cols : Array[BoundCol]; right_flags : Array[(String, Bool)]
+  combined_cols : Array[BoundCol]; combined_flags : Array[(String, Bool)]
+  right_nulls : Array[Value]; right_zero_subs : Array[Int]; right_null_rids : Array[(String, Bool, Option[Int64])]
+  static_predicates : Bool; left_where : Option[Expr]; right_where : Option[Expr]; left_hints : Option[Expr]; right_hints : Option[Expr]
+  left_order_by_matches : Bool; bound_cross_prefilter : Option[(Expr, Bool)]; probe : Option[PreparedRightProbe]; bound_on : Option[Expr]; on_prog : ProgSlot
+}
+
+struct PreparedFromPlan {
+  base_proj_map : Option[Map[String, Array[Bool]]]; alias_counts : Map[String, Int]
+  needs_driver_coverage : Bool; has_order_by : Bool; compiled_outer_cols : Array[Array[BoundCol]]
+  subquery_steps : Array[PreparedSubqueryStep]; join_steps : Array[PreparedJoinStep]
+}
+
+fn pick_best_probe_index[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, cols : Array[BoundCol], candidates : Array[IndexMeta],
+  hint_conjuncts : Array[Expr], eq_links : Array[CompiledProbeLink], const_eqs : Array[(Int, Expr, sqlite_verify_core::Collation, Bool)],
+  const_ins : Array[(Int, Array[Expr], sqlite_verify_core::Collation)], needed : Option[Array[Bool]],
+  partial_needed : (IndexMeta) -> Option[Array[Bool]], needs_sort : Bool, stat1_rows : Option[Int64], ctx : EvalCtx,
+) -> Option[(IndexMeta, Array[CompiledProbeCol], Option[Array[Bool]])] {
+  let mut best_ix : Option[IndexMeta] = None; let mut best_cols : Array[CompiledProbeCol] = []
+  let mut best_driver_cols = 0; let mut best_needed : Option[Array[Bool]] = None; let mut best_covering = false
+  for ix in candidates {
+    let is_partial = ix.where_clause is Some(_)
+    if ix.columns.length() == 0 || (ix.where_clause is Some(pw) && !partial_where_implied(pw, hint_conjuncts, alias, cols)) { continue }
+    let matched : Array[CompiledProbeCol] = []; let mut driver_col_count = 0; let mut ci = 0
+    while ci < ix.columns.length() {
+      let ic = ix.columns[ci]
+      guard index_order_collation(ic, cols) is Some(ix_coll) else { break }
+      let mut found_col : Option[CompiledProbeCol] = None
+      for link in eq_links {
+        if link.target_key is JoinColumn(slot) && slot >= 0 && slot < cols.length() &&
+        expr_matches_index_col(Column(Some(alias), cols[slot].col_name), ic.expr, alias) && collations_equal(ix_coll, link.coll) {
+          found_col = Some(CProbeDriver(link.source, link.source_aff, link.target_aff, link.coll, link.null_matches && indexed_column_can_be_null(schema, cols[slot].col_name)))
+          driver_col_count = driver_col_count + 1; break
+        }
+      }
+      if found_col is None {
+        for ceq in const_eqs {
+          let (slot, rhs_e, qcoll, null_matches) = ceq
+          if slot >= 0 && slot < cols.length() && expr_matches_index_col(Column(Some(alias), cols[slot].col_name), ic.expr, alias) &&
+          sqlite_verify_core::index_usable(affinity_to_verify_index_aff(cols[slot].affinity), ix_coll, qcoll, sqlite_verify_core::IndexPredicate::IndexEq, affinity_to_verify_index_aff(expr_affinity_ctx(catalog, rhs_e, cols, ctx)), is_partial, true) {
+            found_col = Some(CProbeConst(rhs_e, cols[slot].affinity, qcoll, null_matches && indexed_column_can_be_null(schema, cols[slot].col_name))); break
+          }
+        }
+      }
+      if found_col is None {
+        for cin in const_ins {
+          let (slot, items, qcoll) = cin
+          if slot >= 0 && slot < cols.length() && expr_matches_index_col(Column(Some(alias), cols[slot].col_name), ic.expr, alias) && collations_equal(ix_coll, qcoll) {
+            found_col = Some(CProbeIn(items, cols[slot].affinity, qcoll)); break
+          }
+        }
+      }
+      match found_col { Some(fc) => { matched.push(fc); ci = ci + 1 }; None => break }
+    }
+    if driver_col_count == 0 { continue }
+    let probe_needed = match (if is_partial { partial_needed(ix) } else { needed }) { Some(mask) if mask.length() == cols.length() => Some(mask); _ => None }
+    let covering = probe_needed is Some(mask) && index_covers_needed_cols(schema, ix, cols, mask)
+    let cand_full = ix.unique && matched.length() == ix.columns.length()
+    let prev_full = match best_ix { Some(prev) => prev.unique && best_cols.length() == prev.columns.length(); None => false }
+    let better = if matched.length() == 0 { false }
+    else if cand_full != prev_full {
+      let has_in = fn(cs : Array[CompiledProbeCol]) -> Bool { for c in cs { if c is CProbeIn(its, _, _) && its.length() > 0 { return true } }; false }
+      let cover_tie = !needs_sort && !schema.without_rowid && best_ix is Some(prev) && stat1_rows is None &&
+      covering != best_covering && matched.length() == best_cols.length() && has_in(matched) && has_in(best_cols) &&
+      read_stat1_for_index(catalog, schema.name, ix.name) is None && read_stat1_for_index(catalog, schema.name, prev.name) is None
+      if cover_tie { covering } else { cand_full }
+    } else if matched.length() != best_cols.length() { matched.length() > best_cols.length() }
+    else if driver_col_count != best_driver_cols { driver_col_count > best_driver_cols }
+    else if covering != best_covering { covering }
+    else { ix.unique && !(best_ix is Some(prev) && prev.unique) }
+    if better { best_ix = Some(ix); best_cols = matched; best_driver_cols = driver_col_count; best_covering = covering; best_needed = probe_needed }
+  }
+  match best_ix { Some(ix) if best_cols.length() > 0 => Some((ix, best_cols, best_needed)); _ => None }
+}
+
+fn materialize_probe_cols[C : ReadCatalog](
+  catalog : C, ccols : Array[CompiledProbeCol], driver : BoundSource, params : QueryParams, ctx : EvalCtx, left_keys : Array[JoinKeyResult],
+) -> Result[Option[Array[JoinProbeCol]], SqlError] {
+  let out : Array[JoinProbeCol] = []; let mut in_exp = 1
+  for cc in ccols {
+    match cc {
+      CProbeDriver(src, saff, taff, coll, nm) => {
+        let sk = match src { DriverCol(k) => k; DriverExpr(oe, be) => match join_driver_values_bound(catalog, oe, be, driver, params, ctx, left_keys)? { Some(v) => JoinValues(v); None => return Ok(None) } }
+        out.push(ProbeDriver(sk, saff, taff, coll, nm))
+      }
+      CProbeConst(rhs_e, col_aff, qcoll, nm) => match eval_expr_ctx(catalog, rhs_e, [], EvalRow::empty(), None, params, ctx) {
+        Ok(v) => if v.is_null() { out.push(ProbeConst(Null, qcoll, nm)) } else if safe_index_seek_value(v, col_aff) is Some(sv) { out.push(ProbeConst(sv, qcoll, false)) } else { return Ok(None) }
+        Err(_) => return Ok(None)
+      }
+      CProbeIn(items, col_aff, qcoll) => {
+        guard join_probe_in_keys(catalog, items, col_aff, qcoll, params, ctx) is Some(vals) else { return Ok(None) }
+        in_exp = in_exp * vals.length(); if in_exp > 64 { return Ok(None) }
+        out.push(ProbeIn(vals, qcoll))
+      }
+    }
+  }
+  Ok(Some(out))
+}
+
+fn execute_probe_index_cols[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, cols : Array[BoundCol], ix : IndexMeta,
+  best_cols : Array[JoinProbeCol], best_needed : Option[Array[Bool]], combined_pred : Option[Expr],
+  combined : Array[BoundCol], empty : BoundSource, driver : BoundSource, conjuncts : Array[Expr],
+  check_scalar : Bool, params : QueryParams, ctx : EvalCtx,
+) -> Result[Option[BoundSource], SqlError] {
+  let key_colls : Array[sqlite_verify_core::Collation] = []
+  for bc in best_cols {
+    key_colls.push(match bc {
+      ProbeDriver(key, _, _, coll, _) => { if key is JoinColumn(slot) { deferred_materialize_slot(ctx.deferred_rows, driver.cols, driver.rows, slot)? }; coll }
+      ProbeConst(_, coll, _) | ProbeIn(_, coll) => coll
+    })
+  }
+  let scalar_bound = if check_scalar && best_cols.length() < ix.columns.length() {
+    let outer = ctx.push_outer(driver.cols, make_null_eval_row(driver.cols.length(), driver.table_rowid_flags))
+    join_scalar_index_bound(catalog, predicate_join_scalar_range(catalog, conjuncts, cols, outer), ix.columns[best_cols.length()], alias, cols, outer)
+  } else { None }
+  let (tuples, sources) : (Array[Array[Value]], Array[Int]) = ([], [])
+  for index, row in driver.rows {
+    let mut partials : Array[Array[Value]] = [[]]
+    for bc in best_cols {
+      if partials.length() == 0 { break }
+      match bc {
+        ProbeDriver(source_key, source_aff, target_aff, _, null_matches) => {
+          let value = apply_comparison_affinities(Null, target_aff, join_key_value_deferred(source_key, driver.cols, row, index, ctx)?, source_aff).1
+          if value.is_null() && !null_matches { partials = []; break }
+          for p in partials { p.push(value) }
+        }
+        ProbeConst(value, _, null_matches) => { if value.is_null() && !null_matches { partials = []; break }; for p in partials { p.push(value) } }
+        ProbeIn(vals, _) => {
+          if vals.length() == 0 { partials = []; break }
+          if vals.length() == 1 { for p in partials { p.push(vals[0]) } }
+          else {
+            let expanded : Array[Array[Value]] = []
+            for p in partials { for v in vals { let copy : Array[Value] = []; for x in p { copy.push(x) }; copy.push(v); expanded.push(copy) } }
+            partials = expanded
+          }
+        }
+      }
+    }
+    for t in partials { tuples.push(t); if scalar_bound is Some(_) { sources.push(index) } }
+  }
+  if scalar_bound is Some(bound) && probe_join_scalar_ranges(catalog, schema, ix, empty, driver, tuples, sources, key_colls, bound, best_needed, params, ctx)? is Some(rows) { return Ok(Some(rows)) }
+  probe_index_tuples_with_residual(catalog, schema, alias, cols, ix, tuples, key_colls, best_needed, combined_pred, combined, empty, params, ctx)
+}
+
+fn probe_join_input[C : ReadCatalog](
+  catalog : C, target : TableRef, driver : BoundSource, cond : JoinCondition,
+  params : QueryParams, ctx : EvalCtx, cache : Array[JoinKeyResult],
+  hint_predicates : Option[Expr] = None, extra_where : Option[Expr] = None,
+  proj_map : Option[Map[String, Array[Bool]]] = None, probe_projection : Option[JoinProbeProjection] = None,
+  probed_index : Array[Option[(String, IndexMeta)]] = [None], needs_sort : Bool = false,
+) -> Result[Option[BoundSource], SqlError] {
+  guard target is RefTable(schema_name, name, alias_opt, hint) && !(hint is NotIndexed) &&
+  catalog.get_table(name) is Some(schema) && !ext_is_vtab(ctx.ext, name) else { return Ok(None) }
+  if schema_name is None && find_cte_in_list(ctx.ctes, name) is Some(_) { return Ok(None) }
+  let alias = alias_opt.unwrap_or(schema.name); let cols = table_bound_cols(schema, alias)
+  let empty = BoundSource::{ cols, table_rowid_flags: [(alias, !schema.without_rowid)], rows: [], row_subtypes: [] }
+  let forced_ix : Option[IndexMeta] = match hint {
+    IndexedBy(_) => { guard validate_index_hint(catalog, schema, alias, hint, hint_predicates, cols)? is Some(ix) else { return Err(Bind("no query solution")) }; Some(ix) }
+    _ => None
+  }
+  let combined_pred = match cond { JoinOn(on_e) => combine_opt_and(Some(on_e), extra_where); _ => extra_where }
+  guard combined_pred is Some(pred_expr) else { return Ok(None) }
+  if fold_boolean_short_circuit(pred_expr) is Some(folded) && is_false_literal(folded) { return Ok(None) }
+  let combined : Array[BoundCol] = []; for c in driver.cols { combined.push(c) }; for c in cols { combined.push(c) }
+  let conjuncts : Array[Expr] = []; collect_and_conjuncts(pred_expr, conjuncts)
+  let (eq_links, const_eqs, const_ins) = collect_join_probe_constraints(catalog, conjuncts, driver, empty, combined, params, ctx, cache)?
+  if eq_links.length() == 0 { return Ok(None) }
+  let driver_rows = driver.rows.length().to_int64()
+  let stat1_rows : Option[Int64] = match read_stat1_for_index(catalog, schema.name, "") { Some(s) if s.length() > 0 && s[0] > 0L => Some(s[0]); _ => None }
+  if forced_ix is None && stat1_rows is Some(sc) && driver_rows >= sc { return Ok(None) }
+  let needed = match proj_map { Some(pm) => pm.get(ascii_lower_string(alias)); None => None }
+  if forced_ix is None && (stat1_rows is Some(_) || driver_rows <= 100000L) {
+    if probe_join_rowid_input(catalog, schema, name, alias, empty, driver, eq_links, needed, ctx)? is Some(probed) { return Ok(Some(probed)) }
+  }
+  let clinks : Array[CompiledProbeLink] = []
+  for l in eq_links { clinks.push(CompiledProbeLink::{ target_key: l.target_key, source: DriverCol(l.source_key), source_aff: l.source_aff, target_aff: l.target_aff, coll: l.coll, null_matches: l.null_matches }) }
+  let hint_conjuncts : Array[Expr] = []; if hint_predicates is Some(hp) { collect_and_conjuncts(hp, hint_conjuncts) }
+  let partial_needed = fn(ix : IndexMeta) { match probe_projection { Some(p) => p.needed(alias, ix); None => needed } }
+  guard pick_best_probe_index(catalog, schema, alias, cols, match forced_ix { Some(ix) => [ix]; None => catalog.list_indexes(name) }, hint_conjuncts, clinks, const_eqs, const_ins, needed, partial_needed, needs_sort, stat1_rows, ctx) is Some((ix, ccols, best_needed)) else { return Ok(None) }
+  if forced_ix is None && stat1_rows is None && driver_rows >= (if ix.unique || ccols.length() >= 2 { 100000L } else { 1000L }) { return Ok(None) }
+  guard materialize_probe_cols(catalog, ccols, driver, params, ctx, cache)? is Some(best_cols) else { return Ok(None) }
+  if ix.where_clause is Some(_) && probe_projection is Some(_) { probed_index[0] = Some((alias, ix)) }
+  execute_probe_index_cols(catalog, schema, alias, cols, ix, best_cols, best_needed, combined_pred, combined, empty, driver, conjuncts, true, params, ctx)
+}
+
+fn right_where_has_unique_lookup[C : ReadCatalog](catalog : C, target : TableRef, right_where : Option[Expr], params : QueryParams, ctx : EvalCtx) -> Bool {
+  guard right_where is Some(rw) && target is RefTable(None, name, alias_opt, hint) && !(hint is IndexedBy(_)) && !(hint is NotIndexed) &&
+  catalog.get_table(name) is Some(schema) && !ext_is_vtab(ctx.ext, name) && find_cte_in_list(ctx.ctes, name) is None else { return false }
+  let alias = alias_opt.unwrap_or(schema.name)
+  if try_extract_rowid_lookup(schema, alias, Some(rw), params) is Some(_) { return true }
+  match plan_secondary_index_access(catalog, schema, alias, Some(rw), table_bound_cols(schema, alias), params, ctx) {
+    Some(plan) => plan.est_cost <= 1.0 && !plan.is_range && plan.eq_prefix.length() > 0; None => false
+  }
+}
+
+fn check_from_plan_valid(core : PreparedSelectCore, fp : PreparedFromPlan, resolved_where : Option[Expr], ctx : EvalCtx) -> Bool {
+  if !same_opt_expr(resolved_where, core.resolved_where) || ctx.covering_expressions is Some(_) || ctx.prepared_plan is None ||
+  ctx.outer_scopes.length() != fp.compiled_outer_cols.length() { return false }
+  for oi in 0..<fp.compiled_outer_cols.length() { if !match_left_cols(ctx.outer_scopes[oi].cols, fp.compiled_outer_cols[oi]) { return false } }
+  true
+}
+
+fn match_left_cols(actual : Array[BoundCol], expected : Array[BoundCol]) -> Bool {
+  if physical_equal(actual, expected) { return true }
+  if actual.length() != expected.length() { return false }
+  for i in 0..<actual.length() { if !ascii_eq_ignore_case(actual[i].table_alias, expected[i].table_alias) || !ascii_eq_ignore_case(actual[i].col_name, expected[i].col_name) { return false } }
+  true
+}
+
+fn find_prepared_subquery_step(fp : PreparedFromPlan, tref : TableRef) -> Option[PreparedSubqueryStep] {
+  for s in fp.subquery_steps { if physical_equal(s.sub_ref, tref) { return Some(s) } }; None
+}
+
+fn find_prepared_join_step(fp : PreparedFromPlan, tref : TableRef) -> Option[PreparedJoinStep] {
+  for s in fp.join_steps { if physical_equal(s.join_ref, tref) { return Some(s) } }; None
+}
+
+fn join_driver_values_bound[C : ReadCatalog](
+  catalog : C, orig_expr : Expr, bound : Expr, driver : BoundSource, params : QueryParams, ctx : EvalCtx, cache : Array[JoinKeyResult],
+) -> Result[Option[Array[Value]], SqlError] {
+  let mut cached : Option[JoinKeyResult] = None
+  for entry in cache { if exprs_structurally_eq(orig_expr, entry.expr) { cached = Some(entry); break } }
+  let entry = match cached { Some(e) => e; None => { let e = JoinKeyResult::{ expr: orig_expr, values: Array::make(driver.rows.length(), None) }; cache.push(e); e } }
+  let values : Array[Value] = []; let key_ctx = ctx.with_ext(CatalogExtHooks::{ ..ctx.ext, on_vm_step: None })
+  for index, row in driver.rows {
+    let res = match entry.values[index] {
+      Some(r) => r
+      None => {
+        tick_vm_step(ctx.ext)?
+        let r = eval_expr_ctx(catalog, bound, driver.cols, row, None, params, key_ctx.with_row_subtypes(if index < driver.row_subtypes.length() { driver.row_subtypes[index] } else { [] }))
+        entry.values[index] = Some(r); r
+      }
+    }
+    match res { Ok(v) => values.push(v); Err(_) => return Ok(None) }
+  }
+  Ok(Some(values))
+}
+
+fn resolve_prepared_from_plan[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, tref : TableRef, core : PreparedSelectCore, plan_order_by : Array[OrderByItem], ctx : EvalCtx, visited_views : Array[String],
+) -> Option[PreparedFromPlan] {
+  let cur_epoch = catalog.plan_epoch()
+  if core.from_plan_state == 2 { if core.from_plan_epoch == cur_epoch { return core.from_plan }; core.from_plan = None; core.from_plan_state = 1 }
+  if core.from_plan_state == 0 { core.from_plan_state = 1; return None }
+  core.from_plan_state = 2; core.from_plan_epoch = cur_epoch
+  let plan_ctx = EvalCtx::{ ..ctx, ext: CatalogExtHooks::{ ..ctx.ext, on_vm_step: None, plan_probe: None } }
+  let built = build_prepared_from_plan(catalog, stmt, tref, core, plan_order_by, plan_ctx, visited_views)
+  core.from_plan = built; built
+}
+
+fn build_prepared_from_plan[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, tref : TableRef, core : PreparedSelectCore, plan_order_by : Array[OrderByItem], plan_ctx : EvalCtx, visited_views : Array[String],
+) -> Option[PreparedFromPlan] {
+  if core.where_has_match { return None }
+  let base_proj_map = build_select_table_projections(catalog, stmt, tref, core.schema_cols, core.proj_exprs, core.aliases, core.resolved_where, core.resolved_group_by, core.resolved_having)
+  let alias_counts : Map[String, Int] = Map::new(); count_from_aliases(tref, alias_counts)
+  let mut needs_driver_coverage = false
+  if leftmost_join_table(tref) is RefTable(_, lname, _, lhint) && !(lhint is NotIndexed) && core.resolved_where is Some(w) && predicate_is_pure_infallible_no_ext(w) {
+    for ix in catalog.list_indexes(lname) { if ix.where_clause is Some(_) { needs_driver_coverage = true; break } }
+  }
+  let outer_meta = execution_outer_meta(plan_ctx); let compiled_outer_cols : Array[Array[BoundCol]] = []
+  for m in outer_meta { compiled_outer_cols.push(m.cols) }
+  let (subquery_steps, join_steps) : (Array[PreparedSubqueryStep], Array[PreparedJoinStep]) = ([], [])
+  collect_prepared_from_steps(catalog, stmt, tref, core, core.resolved_where, None, plan_order_by, base_proj_map, alias_counts, needs_driver_coverage, stmt.order_by.length() > 0, outer_meta, plan_ctx, visited_views, subquery_steps, join_steps)
+  Some(PreparedFromPlan::{ base_proj_map, alias_counts, needs_driver_coverage, has_order_by: stmt.order_by.length() > 0, compiled_outer_cols, subquery_steps, join_steps })
+}
+
+fn collect_prepared_from_steps[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, tref : TableRef, core : PreparedSelectCore, step_where : Option[Expr], step_hints : Option[Expr],
+  step_order_by : Array[OrderByItem], base_proj_map : Option[Map[String, Array[Bool]]], alias_counts : Map[String, Int],
+  needs_driver_coverage : Bool, has_order_by : Bool, outer_meta : Array[OuterMeta], plan_ctx : EvalCtx,
+  visited_views : Array[String], subquery_steps : Array[PreparedSubqueryStep], join_steps : Array[PreparedJoinStep],
+) -> Unit {
+  match tref {
+    RefSubquery(sub, alias_opt) => if planned_core(sub, plan_ctx.planned_cores()) is Some(sub_core) {
+      let alias = alias_opt.unwrap_or(""); let cols : Array[BoundCol] = []
+      for i in 0..<sub_core.out_names.length() {
+        let (aff, coll) = if i < sub_core.out_meta.length() { sub_core.out_meta[i] } else { (AffNone, sqlite_verify_core::Collation::Binary) }
+        cols.push(BoundCol::{ table_alias: alias, col_name: sub_core.out_names[i], affinity: aff, collation: coll, hidden_unqualified: false, hidden_star: false, het_compound_scalar: false })
+      }
+      let trivial = if sub.values_rows is None && sub.with_clause is None && sub.compound_terms.length() == 0 && sub.from is None &&
+      sub.where_clause is None && sub.group_by.length() == 0 && sub.having is None && sub.order_by.length() == 0 && sub.limit is None &&
+      sub.offset is None && !sub.distinct && !sub_core.is_agg && !sub_core.has_window && sub.update_cache_slot is None { Some(sub_core.bound_proj_exprs) } else { None }
+      subquery_steps.push(PreparedSubqueryStep::{ sub_ref: tref, cols, trivial_single_row_exprs: trivial })
+    }
+    RefJoin(left_ref, join_type, right_ref, cond) => {
+      let on_expr = match cond { JoinOn(e) => Some(e); _ => None }
+      let base_hints = combine_opt_and(step_where, step_hints)
+      let left_hints = if join_type is Left { base_hints } else { combine_opt_and(base_hints, on_expr) }
+      let right_hints = if join_type is Left {
+        match base_hints { Some(bh) if where_rejects_null_right(catalog, bh, left_ref, right_ref, plan_ctx, visited_views) => combine_opt_and(base_hints, on_expr); _ => on_expr }
+      } else { combine_opt_and(base_hints, on_expr) }
+      let is_rtvf = match right_ref {
+        RefTableValued(_, _, _) => true
+        RefTable(None, tn, _, NoIndexHint) => find_cte_in_list(plan_ctx.ctes, tn) is None && !is_sqlite_schema_name(tn) && catalog.get_table(tn) is None && catalog.get_view(tn) is None && pragma_table_function_columns(tn) is Some(_)
+        _ => false
+      }
+      let static_predicates = !is_rtvf && !needs_driver_coverage && !(left_ref is RefTable(_, _, _, _) && step_where is Some(w) && expr_has_subquery(w))
+      let left_where = if static_predicates {
+        match nested_join_probe_where(catalog, tref, step_where, plan_ctx, visited_views) { Some(nw) => Some(nw); None => join_left_predicate(catalog, left_ref, right_ref, step_where, plan_ctx, alias_counts, join_cond=cond) }
+      } else { None }
+      let right_where = if join_type is Left { None } else { join_source_where(right_ref, step_where, plan_ctx, alias_counts) }
+      let left_ob_matches = (join_type is Inner || join_type is Cross || join_type is Left) && order_by_matches_left(catalog, left_ref, right_ref, step_order_by, plan_ctx)
+      if static_predicates {
+        collect_prepared_from_steps(catalog, stmt, left_ref, core, left_where, left_hints, if left_ob_matches { step_order_by } else { [] }, base_proj_map, alias_counts, needs_driver_coverage, has_order_by, outer_meta, plan_ctx, visited_views, subquery_steps, join_steps)
+      }
+      if !(join_type is Left || join_type is Cross) || is_rtvf || join_cond_has_rowid_in_subquery(catalog, right_ref, cond, plan_ctx) { return }
+      guard bind_from_schema_ctx(catalog, Some(left_ref), outer_meta, plan_ctx.ctes, visited_views, plan_ctx.ext) is Ok((left_cols, left_flags)) &&
+      bind_from_schema_ctx(catalog, Some(right_ref), outer_meta, plan_ctx.ctes, visited_views, plan_ctx.ext) is Ok((right_cols, right_flags)) else { return }
+      let combined_cols : Array[BoundCol] = []; for c in left_cols { combined_cols.push(c) }
+      match cond {
+        JoinUsing(names) => { for rc in right_cols { let mut is_u = false; for un in names { if ascii_eq_ignore_case(rc.col_name, un) { is_u = true; break } }; combined_cols.push(BoundCol::{ ..rc, hidden_unqualified: rc.hidden_unqualified || is_u, het_compound_scalar: false }) } }
+        _ => { for rc in right_cols { combined_cols.push(rc) } }
+      }
+      let combined_flags : Array[(String, Bool)] = []; for f in left_flags { combined_flags.push(f) }; for f in right_flags { combined_flags.push(f) }
+      let right_null_rids : Array[(String, Bool, Option[Int64])] = []; for f in right_flags { right_null_rids.push((f.0, f.1, None)) }
+      let bound_cross_prefilter : Option[(Expr, Bool)] = if join_type is Cross && cond is NoJoinCond && is_prefilterable_cross_left(left_ref, plan_ctx) && is_plain_table_ref(catalog, right_ref, plan_ctx) {
+        match extract_cross_join_left_prefilter(catalog, left_cols, right_ref, step_where, plan_ctx, alias_counts) { Some(pred) => Some((prebind_expr_slots(pred, left_cols), !(right_ref is RefTable(_, _, _, IndexedBy(_))))); None => None }
+      } else { None }
+      let on_has_match = match on_expr { Some(e) => where_needs_match_prep(e); None => false }
+      let (probe, sel_partial) = if cond is JoinUsing(_) || on_has_match { (None, None) } else {
+        build_prepared_right_probe(catalog, stmt, join_type, right_ref, cond, on_expr, step_where, right_where, right_hints, left_cols, left_flags, right_cols, right_flags, combined_cols, base_proj_map, alias_counts, has_order_by && !left_ob_matches, core, plan_ctx, visited_views)
+      }
+      let bound_on : Option[Expr] = if cond is JoinUsing(_) || on_has_match { None } else {
+        match partial_index_join_condition(catalog, right_ref, cond, selected=sel_partial) { JoinOn(rem) => Some(prebind_expr_slots(rem, combined_cols)); _ => None }
+      }
+      join_steps.push(PreparedJoinStep::{
+        join_ref: tref, compiled_where: step_where, compiled_hint_predicates: step_hints, orig_on: on_expr,
+        expected_left_cols: left_cols, right_cols, right_flags, combined_cols, combined_flags,
+        right_nulls: Array::make(right_cols.length(), Value::Null), right_zero_subs: Array::make(right_cols.length(), 0), right_null_rids,
+        static_predicates, left_where, right_where, left_hints, right_hints, left_order_by_matches: left_ob_matches,
+        bound_cross_prefilter, probe, bound_on, on_prog: ProgSlot::new(),
+      })
+    }
+    _ => ()
+  }
+}
+
+fn build_prepared_right_probe[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, join_type : JoinType, right_ref : TableRef, cond : JoinCondition,
+  on_expr : Option[Expr], step_where : Option[Expr], right_where : Option[Expr], right_hints : Option[Expr],
+  left_cols : Array[BoundCol], left_flags : Array[(String, Bool)], right_cols : Array[BoundCol], right_flags : Array[(String, Bool)],
+  combined_cols : Array[BoundCol], base_proj_map : Option[Map[String, Array[Bool]]], alias_counts : Map[String, Int],
+  compiled_needs_sort : Bool, core : PreparedSelectCore, plan_ctx : EvalCtx, visited_views : Array[String],
+) -> (Option[PreparedRightProbe], Option[(String, IndexMeta)]) {
+  guard is_plain_table_ref(catalog, right_ref, plan_ctx) && right_ref is RefTable(None, rname, ralias_opt, rhint) &&
+  !(rhint is NotIndexed) && catalog.get_table(rname) is Some(rschema) else { return (None, None) }
+  let ralias = ralias_opt.unwrap_or(rschema.name)
+  let rneeded = match base_proj_map { Some(pm) => pm.get(ascii_lower_string(ralias)); None => None }
+  let dummy_left = BoundSource::{ cols: left_cols, table_rowid_flags: left_flags, rows: [], row_subtypes: [] }
+  let dummy_right = BoundSource::{ cols: right_cols, table_rowid_flags: right_flags, rows: [], row_subtypes: [] }
+  let right_only_pred = if join_type is Left { independent_left_join_where(catalog, dummy_left, right_ref, on_expr, plan_ctx, alias_counts) } else if on_expr is None { right_where } else { None }
+  if right_only_pred is Some(pred) && !expr_has_volatile_call_with_catalog(catalog, pred, plan_ctx.ext, visited_views) {
+    let synth = SelectStmt::{ distinct: false, columns: [], from: Some(right_ref), where_clause: Some(pred), group_by: [], having: None, windows: [], order_by: [], limit: None, offset: None, values_rows: None, with_clause: None, compound_terms: [], update_cache_slot: None, plan_slot: None }
+    if build_prepared_table_access(catalog, synth, synth, plan_ctx, right_cols, [], Some(pred), [], None, false, false, expr_has_subquery(pred), [], [], false, hint_where=right_hints, base_needed=rneeded, use_select_for_covering=false) is Some(ta) {
+      return (Some(RightStaticAccess(ta)), None)
+    }
+    if !(rhint is IndexedBy(_)) && !rschema.without_rowid && extract_rowid_conjunct(rschema, ralias, Some(pred), right_cols, plan_ctx.ext) is Some((cidx, key_expr, conjuncts)) {
+      let mut rest_ok = true
+      for i, c in conjuncts { if i != cidx && !expr_facts(c, Some(plan_ctx.ext), fn(_) { ColRead::Local(0) }).allows(Infallible, 0) { rest_ok = false; break } }
+      if rest_ok {
+        let skip = Array::make(conjuncts.length(), false); skip[cidx] = true
+        let bound_res = bind_opt_expr(combine_conjuncts_and(conjuncts, skip), right_cols)
+        return (Some(RightStaticRowid(rschema.name, ralias, key_expr, bound_res, ProgSlot::new(), match rneeded { Some(m) => needed_mask_with_expr(right_cols, m, bound_res); None => None })), None)
+      }
+    }
+  }
+  let combined_pred = match cond { JoinOn(on_e) => combine_opt_and(Some(on_e), if join_type is Left { None } else { step_where }); _ => if join_type is Left { None } else { step_where } }
+  guard combined_pred is Some(pred_expr) else { return (None, None) }
+  if fold_boolean_short_circuit(pred_expr) is Some(folded) && is_false_literal(folded) { return (None, None) }
+  let (conjuncts, guards, eq_links, const_eqs, const_ins) : (Array[Expr], Array[CompiledProbeGuard], Array[CompiledProbeLink], Array[(Int, Expr, sqlite_verify_core::Collation, Bool)], Array[(Int, Array[Expr], sqlite_verify_core::Collation)]) = ([], [], [], [], [])
+  collect_and_conjuncts(pred_expr, conjuncts)
+  for conj in conjuncts {
+    let mut key_ready = false
+    match (index_equality_operands(conj), conj) {
+      (Some((op, lhs, rhs)), _) => {
+        let lk = match resolve_join_key(lhs, dummy_left, dummy_right, combined_cols) { Ok(v) => v; Err(_) => return (None, None) }
+        let rk = match resolve_join_key(rhs, dummy_left, dummy_right, combined_cols) { Ok(v) => v; Err(_) => return (None, None) }
+        let link_opt : Option[(CompiledDriverSrc, Affinity, JoinKey, Affinity)] =
+        if lk is Some((true, sk, saff)) && rk is Some((false, tk, taff)) { Some((DriverCol(sk), saff, tk, taff)) }
+        else if rk is Some((true, sk, saff)) && lk is Some((false, tk, taff)) { Some((DriverCol(sk), saff, tk, taff)) }
+        else {
+          let (e, tk, taff) = if lk is Some((false, tk, taff)) { (rhs, tk, taff) } else if rk is Some((false, tk, taff)) { (lhs, tk, taff) } else { (NullLit, JoinColumn(-1), AffNone) }
+          if !(tk is JoinColumn(-1)) && bound_join_driver_expr(e, combined_cols, left_cols.length(), plan_ctx) is Some(be) {
+            guards.push(GuardDriverExpr(e, be)); Some((DriverExpr(e, be), expr_affinity_ctx(catalog, e, combined_cols, plan_ctx), tk, taff))
+          } else { None }
+        }
+        match link_opt {
+          Some((src, saff, tk, taff)) => {
+            key_ready = true
+            if !((saff.is_numeric() && !taff.is_numeric()) || (saff is AffText && taff is AffNone)) && pick_comparison_collation_ctx(lhs, rhs, combined_cols, plan_ctx) is Ok(coll) {
+              eq_links.push(CompiledProbeLink::{ target_key: tk, source: src, source_aff: saff, target_aff: taff, coll, null_matches: op is Is })
+            }
+          }
+          None => {
+            let tc = if expr_is_simple_const_or_param(strip_outer_collate(rhs)) && lk is Some((false, JoinColumn(slot), _)) { Some((slot, rhs)) }
+            else if expr_is_simple_const_or_param(strip_outer_collate(lhs)) && rk is Some((false, JoinColumn(slot), _)) { Some((slot, lhs)) } else { None }
+            if tc is Some((slot, rhs_e)) && pick_comparison_collation_ctx(lhs, rhs, combined_cols, plan_ctx) is Ok(coll) { const_eqs.push((slot, rhs_e, coll, op is Is)) }
+          }
+        }
+      }
+      (_, InList(lhs, items, false)) if items.length() <= 64 => {
+        if resolve_join_key(lhs, dummy_left, dummy_right, combined_cols) is Ok(Some((false, JoinColumn(slot), _))) &&
+        pick_comparison_collation_ctx(lhs, NullLit, combined_cols, plan_ctx) is Ok(coll) { const_ins.push((slot, items, coll)) }
+      }
+      _ => ()
+    }
+    if !key_ready && !predicate_is_pure_infallible_no_ext(conj) {
+      match conj {
+        Binary(op, _, _) if op is Eq || op is Is => if bound_join_driver_expr(conj, combined_cols, left_cols.length(), plan_ctx) is Some(be) { guards.push(GuardDriverExpr(conj, be)) } else { break }
+        InList(lhs, items, false) if predicate_is_pure_infallible_no_ext(lhs) => if pick_comparison_collation_ctx(lhs, NullLit, combined_cols, plan_ctx) is Ok(coll) { guards.push(GuardIn(items, expr_affinity_ctx(catalog, lhs, combined_cols, plan_ctx), coll)) } else { break }
+        _ => break
+      }
+    }
+  }
+  if eq_links.length() == 0 { return (None, None) }
+  let forced_ix : Option[IndexMeta] = match rhint { IndexedBy(_) => match validate_index_hint(catalog, rschema, ralias, rhint, right_hints, right_cols) { Ok(Some(ix)) => Some(ix); _ => return (None, None) }; _ => None }
+  let stat1_rows : Option[Int64] = match read_stat1_for_index(catalog, rschema.name, "") { Some(s) if s.length() > 0 && s[0] > 0L => Some(s[0]); _ => None }
+  if forced_ix is None && !rschema.without_rowid {
+    for link in eq_links {
+      if (match link.target_key { JoinRowid(_) => true; JoinColumn(s) => rschema.rowid_alias_col is Some(pk) && pk == s; _ => false }) {
+        return (Some(RightDriverRowid(rschema.name, ralias, stat1_rows, rneeded, guards, eq_links)), None)
+      }
+    }
+  }
+  let hint_conjuncts : Array[Expr] = []; if right_hints is Some(hp) { collect_and_conjuncts(hp, hint_conjuncts) }
+  let partial_needed = fn(ix : IndexMeta) {
+    match stmt.from {
+      Some(root_tref) => match build_select_table_projections(catalog, stmt, root_tref, core.schema_cols, core.proj_exprs, core.aliases, core.resolved_where, core.resolved_group_by, core.resolved_having, selected=Some((ralias, ix))) { Some(pm) => pm.get(ascii_lower_string(ralias)); None => rneeded }
+      None => rneeded
+    }
+  }
+  guard pick_best_probe_index(catalog, rschema, ralias, right_cols, match forced_ix { Some(ix) => [ix]; None => catalog.list_indexes(rschema.name) }, hint_conjuncts, eq_links, const_eqs, const_ins, rneeded, partial_needed, compiled_needs_sort, stat1_rows, plan_ctx) is Some((ix, best_cols, best_needed)) else { return (None, None) }
+  let sel_partial : Option[(String, IndexMeta)] = if ix.where_clause is Some(_) { Some((ralias, ix)) } else { None }
+  (Some(RightDriverIndex(rschema.name, ralias, ix, stat1_rows, forced_ix is Some(_), best_needed, compiled_needs_sort, sel_partial, guards, best_cols, combined_pred, conjuncts, best_cols.length() < ix.columns.length())), sel_partial)
+}
+
+fn eval_probe_guards[C : ReadCatalog](catalog : C, guards : Array[CompiledProbeGuard], driver : BoundSource, params : QueryParams, ctx : EvalCtx, left_keys : Array[JoinKeyResult]) -> Result[Bool, SqlError] {
+  for g in guards {
+    match g {
+      GuardDriverExpr(oe, be) => if join_driver_values_bound(catalog, oe, be, driver, params, ctx, left_keys)? is None { return Ok(false) }
+      GuardIn(items, aff, coll) => if join_probe_in_keys(catalog, items, aff, coll, params, ctx) is None { return Ok(false) }
+    }
+  }
+  Ok(true)
+}
+
+fn execute_prepared_right_probe[C : ReadCatalog](
+  catalog : C, step : PreparedJoinStep, probe : PreparedRightProbe, join_type : JoinType, driver : BoundSource,
+  join_needs_sort : Bool, params : QueryParams, ctx : EvalCtx, left_keys : Array[JoinKeyResult], probed_index : Array[Option[(String, IndexMeta)]],
+) -> Result[ProbeExecResult, SqlError] {
+  match probe {
+    RightStaticAccess(ta) => {
+      guard catalog.get_table(ta.table_name) is Some(schema) else { return Ok(ProbeFallback) }
+      match materialize_table_access(catalog, step.right_cols, ta, params, ctx)? {
+        AccessFallback => Ok(ProbeFallback)
+        AccessEmpty => Ok(ProbeHit(BoundSource::{ cols: step.right_cols, table_rowid_flags: step.right_flags, rows: [], row_subtypes: [] }, true))
+        AccessReady(iplan) => {
+          let rows = scan_index_plan_rows(catalog, schema, ta.alias, ta.has_rid, step.right_cols, iplan, ta.needed_mask, None, None, ta.bound_residual, Some(ta.residual_prog), params, ctx)?
+          Ok(ProbeHit(BoundSource::{ cols: step.right_cols, table_rowid_flags: step.right_flags, rows, row_subtypes: [] }, false))
+        }
+      }
+    }
+    RightStaticRowid(tname, ralias, key_expr, bound_res, res_prog, needed) => {
+      guard eval_expr_ctx(catalog, key_expr, [], EvalRow::empty(), None, params, ctx) is Ok(kv) else { return Ok(ProbeFallback) }
+      if kv.is_null() { return Ok(ProbeHit(BoundSource::{ cols: step.right_cols, table_rowid_flags: step.right_flags, rows: [], row_subtypes: [] }, true)) }
+      let rows : Array[EvalRow] = []
+      if rowid_eq_key_value(kv) is Some(rid) && fetch_row_by_rowid(catalog, tname, rid, needed, ctx.ext)? is Some(row) {
+        let er = EvalRow::{ values: row.values, table_rowids: [(ralias, true, row.rowid)] }
+        if (match bound_res { Some(re) => WhereFilter::new(re, step.right_cols, slot=Some(res_prog)).test(catalog, er, params, ctx)?; None => true }) { rows.push(er) }
+      }
+      Ok(ProbeHit(BoundSource::{ cols: step.right_cols, table_rowid_flags: step.right_flags, rows, row_subtypes: [] }, join_type is Left))
+    }
+    RightDriverRowid(tname, ralias, stat1_rows, needed, guards, clinks) => {
+      let driver_rows = driver.rows.length().to_int64()
+      if (stat1_rows is Some(sc) && driver_rows >= sc) || (stat1_rows is None && driver_rows > 100000L) { return Ok(ProbeSkip) }
+      if !eval_probe_guards(catalog, guards, driver, params, ctx, left_keys)? { return Ok(ProbeFallback) }
+      guard catalog.get_table(tname) is Some(schema) else { return Ok(ProbeFallback) }
+      let eq_links : Array[JoinProbeLink] = []
+      for cl in clinks {
+        let sk = match cl.source { DriverCol(k) => k; DriverExpr(oe, be) => match join_driver_values_bound(catalog, oe, be, driver, params, ctx, left_keys)? { Some(v) => JoinValues(v); None => return Ok(ProbeFallback) } }
+        eq_links.push(JoinProbeLink::{ target_key: cl.target_key, source_key: sk, source_aff: cl.source_aff, target_aff: cl.target_aff, coll: cl.coll, null_matches: cl.null_matches })
+      }
+      let empty = BoundSource::{ cols: step.right_cols, table_rowid_flags: step.right_flags, rows: [], row_subtypes: [] }
+      match probe_join_rowid_input(catalog, schema, tname, ralias, empty, driver, eq_links, needed, ctx)? { Some(p) => Ok(ProbeHit(p, false)); None => Ok(ProbeSkip) }
+    }
+    RightDriverIndex(tname, ralias, ix, stat1_rows, is_forced, needed, compiled_needs_sort, sel_partial, guards, ccols, combined_pred, conjuncts, check_scalar) => {
+      if !is_forced && join_needs_sort != compiled_needs_sort { return Ok(ProbeFallback) }
+      let driver_rows = driver.rows.length().to_int64()
+      if !is_forced && ((stat1_rows is Some(sc) && driver_rows >= sc) || (stat1_rows is None && driver_rows >= (if ix.unique || ccols.length() >= 2 { 100000L } else { 1000L }))) { return Ok(ProbeSkip) }
+      if !eval_probe_guards(catalog, guards, driver, params, ctx, left_keys)? { return Ok(ProbeFallback) }
+      guard catalog.get_table(tname) is Some(schema) else { return Ok(ProbeFallback) }
+      guard materialize_probe_cols(catalog, ccols, driver, params, ctx, left_keys)? is Some(best_cols) else { return Ok(ProbeFallback) }
+      if sel_partial is Some(_) { probed_index[0] = sel_partial }
+      let empty = BoundSource::{ cols: step.right_cols, table_rowid_flags: step.right_flags, rows: [], row_subtypes: [] }
+      match execute_probe_index_cols(catalog, schema, ralias, step.right_cols, ix, best_cols, needed, combined_pred, step.combined_cols, empty, driver, conjuncts, check_scalar, params, ctx)? {
+        Some(p) => Ok(ProbeHit(p, false)); None => Ok(ProbeSkip)
+      }
+    }
+  }
+}
