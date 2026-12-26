@@ -239,3 +239,306 @@ test "a hard link with its own WAL sees what a write-back changes" (world : Worl
   for suffix in ["", "-wal", "-shm"] { let _ = fs::remove_file(world, link + suffix) }
   peer_done(world, dir, path, [a, b])
 }
+
+fn read_disk_change_counter(world : World, path : String) -> UInt {
+  guard fs::read_file(world, path) is Ok(bytes) && bytes.length() >= 28 else { panic("read main header") }
+  (bytes[24].to_int().to_uint() << 24) | (bytes[25].to_int().to_uint() << 16) | (bytes[26].to_int().to_uint() << 8) | bytes[27].to_int().to_uint()
+}
+
+test "truncate_checkpoint_keeps_warm_page_cache_and_zero_reads" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let path = dir + "/warm_trunc.db"
+  let db = peer_open(world, path)
+  must_db(db.exec_all("PRAGMA journal_mode=WAL; PRAGMA cache_size=-4000; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, body TEXT);" +
+    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<120) INSERT INTO t SELECT i, 1, printf('%.*c', 3500, 'x') FROM n;"))
+  guard query_int(db, "SELECT sum(v + 0*length(body)) FROM t") == 120L else { panic("warm sum") }
+  peer_checkpoint(db, CKPT_PASSIVE)
+  let _ = db.io_stats(reset=true)
+  let _ = db.cache_misses(reset=true)
+  let ckpt = must_db(db.wal_checkpoint(mode=CKPT_TRUNCATE))
+  guard ckpt.busy == 0 && ckpt.log == 0 && ckpt.checkpointed == 0 else { panic("expected (0, 0, 0) truncate checkpoint") }
+  let ckpt_io = db.io_stats()
+  guard ckpt_io.read_ops <= 1L && ckpt_io.read_bytes <= 100L else {
+    panic("truncate checkpoint performed page reads: ops=" + ckpt_io.read_ops.to_string() + " bytes=" + ckpt_io.read_bytes.to_string())
+  }
+  let _ = db.io_stats(reset=true)
+  let _ = db.cache_misses(reset=true)
+  guard query_int(db, "SELECT sum(v + 0*length(body)) FROM t") == 120L else { panic("post-truncate sum") }
+  let post_misses = db.cache_misses()
+  let post_io = db.io_stats()
+  guard post_misses == 0L && post_io.read_bytes == 0L else {
+    panic("post-truncate scan lost warm cache: misses=" + post_misses.to_string() + " read_bytes=" + post_io.read_bytes.to_string())
+  }
+  let _ = db.io_stats(reset=true)
+  let _ = db.cache_misses(reset=true)
+  must_db(db.exec("UPDATE t SET v = v + 1 WHERE id = 1"))
+  let upd_io = db.io_stats()
+  guard db.cache_misses() == 0L && upd_io.read_bytes < 4096L else {
+    panic("post-truncate update lost warm cache: misses=" + db.cache_misses().to_string() + " bytes=" + upd_io.read_bytes.to_string())
+  }
+  peer_checkpoint(db, CKPT_TRUNCATE)
+  guard query_int(db, "SELECT sum(v + 0*length(body)) FROM t") == 121L else { panic("updated sum") }
+  peer_done(world, dir, path, [db])
+}
+
+test "closing_secondary_writable_handle_skips_checkpoint_and_last_writer_cleans_sidecars" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  for vfs in ["unix-excl", "unix"] {
+    let path = dir + "/sec_" + vfs + ".db"
+    let a = peer_open(world, path, vfs=vfs)
+    must_db(a.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, body TEXT);" +
+      "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20) INSERT INTO t SELECT i, 1, printf('%.*c', 1000, 'a') FROM n;"))
+    let b = peer_open(world, path, vfs=vfs)
+    guard query_int(a, "SELECT sum(v + 0*length(body)) FROM t") == 20L else { panic("warm a") }
+    guard fs::lstat(world, path + "-wal") is Ok(before) && before.size > 0L else { panic("expected non-empty wal before b.close") }
+    must_db(b.close())
+    guard fs::lstat(world, path + "-wal") is Ok(after_b) && after_b.size > 0L else {
+      panic("secondary writable handle b.close() prematurely truncated wal for vfs=" + vfs)
+    }
+    let _ = a.io_stats(reset=true)
+    let _ = a.cache_misses(reset=true)
+    guard query_int(a, "SELECT sum(v + 0*length(body)) FROM t") == 20L else { panic("a after b.close") }
+    guard a.cache_misses() == 0L else { panic("a lost warm cache after b.close for vfs=" + vfs) }
+    if vfs == "unix-excl" {
+      guard a.io_stats().read_bytes == 0L else { panic("a read bytes under unix-excl after b.close") }
+    } else {
+      guard a.io_stats().read_bytes < 4096L else { panic("a read pages under unix after b.close") }
+    }
+    guard must_db(a.pragma_text("integrity_check")) == "ok" else { panic("integrity") }
+    must_db(a.close())
+    guard fs::lstat(world, path + "-wal") is Err(_) else { panic("last writer did not remove -wal for vfs=" + vfs) }
+    guard fs::lstat(world, path + "-shm") is Err(_) else { panic("last writer did not remove -shm for vfs=" + vfs) }
+    for suffix in ["", "-wal", "-shm"] { let _ = fs::remove_file(world, path + suffix) }
+  }
+  // c1 opens in DELETE mode and executes no statements; c2 switches to WAL and writes, closes first; c1 closes last and must clean sidecars.
+  let path2 = dir + "/delete_last.db"
+  let init2 = peer_open(world, path2)
+  must_db(init2.exec_all("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);"))
+  must_db(init2.close())
+  let c1 = peer_open(world, path2)
+  let c2 = peer_open(world, path2)
+  must_db(c2.exec_all("PRAGMA journal_mode=WAL; UPDATE t SET v = 20 WHERE id = 1;"))
+  must_db(c2.close())
+  guard fs::lstat(world, path2 + "-wal") is Ok(w2) && w2.size > 0L else { panic("c2 should skip close checkpoint while c1 is open") }
+  must_db(c1.close())
+  guard fs::lstat(world, path2 + "-wal") is Err(_) else { panic("c1 last writer did not remove -wal") }
+  guard fs::lstat(world, path2 + "-shm") is Err(_) else { panic("c1 last writer did not remove -shm") }
+  let check2 = peer_open(world, path2)
+  guard query_int(check2, "SELECT v FROM t WHERE id = 1") == 20L else { panic("c1 close lost wal frames") }
+  guard must_db(check2.pragma_text("integrity_check")) == "ok" else { panic("check2 integrity") }
+  must_db(check2.close())
+  // d1 opens in DELETE mode; d2 switches to WAL, writes, truncates (leaving 0-byte -wal), closes first; d1 closes last and must remove 0-byte orphan sidecars.
+  let path3 = dir + "/zero_orphan.db"
+  let init3 = peer_open(world, path3)
+  must_db(init3.exec_all("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 30);"))
+  must_db(init3.close())
+  let d1 = peer_open(world, path3)
+  let d2 = peer_open(world, path3)
+  must_db(d2.exec_all("PRAGMA journal_mode=WAL; UPDATE t SET v = 40 WHERE id = 1;"))
+  peer_checkpoint(d2, CKPT_TRUNCATE)
+  must_db(d2.close())
+  guard fs::lstat(world, path3 + "-wal") is Ok(w3) && w3.size == 0L else { panic("expected 0-byte -wal after d2.close while d1 is open") }
+  must_db(d1.close())
+  guard fs::lstat(world, path3 + "-wal") is Err(_) else { panic("d1 last writer did not remove 0-byte orphan -wal") }
+  guard fs::lstat(world, path3 + "-shm") is Err(_) else { panic("d1 last writer did not remove orphan -shm") }
+  let check3 = peer_open(world, path3)
+  guard query_int(check3, "SELECT v FROM t WHERE id = 1") == 40L else { panic("d1 close data mismatch") }
+  guard must_db(check3.pragma_text("integrity_check")) == "ok" else { panic("check3 integrity") }
+  must_db(check3.close())
+  for p in [path2, path3] {
+    for suffix in ["", "-wal", "-shm"] { let _ = fs::remove_file(world, p + suffix) }
+  }
+  let _ = fs::remove_all(world, dir)
+}
+
+test "close_file_checkpoint_restores_passive_backfill_without_rewriting_main" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let path = dir + "/restore_bf.db"
+  let a = peer_open(world, path)
+  must_db(a.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT);" +
+    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50) INSERT INTO t SELECT i, printf('%.*c', 3500, 'z') FROM n;"))
+  let b = peer_open(world, path)
+  peer_checkpoint(b, CKPT_PASSIVE)
+  must_db(b.close())
+  guard fs::lstat(world, path + "-wal") is Ok(w_after_b) && w_after_b.size > 0L else {
+    panic("expected non-empty wal after b.close so a.close exercises restore_wal_backfill")
+  }
+  let _ = a.io_stats(reset=true)
+  must_db(a.close())
+  let close_io = a.io_stats()
+  guard close_io.write_bytes == 0L else {
+    panic("a.close() rewrote already-backfilled pages to main: write_bytes=" + close_io.write_bytes.to_string())
+  }
+  guard fs::lstat(world, path + "-wal") is Err(_) else { panic("a.close() did not remove -wal") }
+  let check = peer_open(world, path)
+  guard query_int(check, "SELECT count(*) FROM t") == 50L else { panic("row count") }
+  peer_done(world, dir, path, [check])
+}
+
+test "peer_commit_plus_truncate_still_invalidates_other_connection_warm_cache" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let path = dir + "/peer_trunc.db"
+  let (a, b) = peer_pair(world, path)
+  let v0 = must_db(a.pragma_int("data_version"))
+  must_db(b.exec("UPDATE t SET v = 5 WHERE id <= 60"))
+  peer_checkpoint(b, CKPT_TRUNCATE)
+  guard query_int(a, "SELECT sum(v) FROM t") == 300L else { panic("a read stale cache after peer commit + truncate") }
+  let v1 = must_db(a.pragma_int("data_version"))
+  guard v1 > v0 else { panic("a data_version did not advance: " + v0.to_string() + " -> " + v1.to_string()) }
+  peer_done(world, dir, path, [a, b])
+}
+
+test "warm_wal_commits_do_zero_main_file_preads" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let path = dir + "/zero_pread.db"
+  let db = peer_open(world, path)
+  must_db(db.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 0);"))
+  must_db(db.exec("UPDATE t SET v = 1 WHERE id = 1"))
+  let _ = db.io_stats(reset=true)
+  for i in 0..<29 {
+    if i % 2 == 0 {
+      must_db(db.exec_all("BEGIN IMMEDIATE; UPDATE t SET v = v + 1 WHERE id = 1; COMMIT;"))
+    } else {
+      must_db(db.exec("UPDATE t SET v = v + 1 WHERE id = 1"))
+    }
+  }
+  let stats = db.io_stats()
+  guard stats.read_ops == 0L && stats.read_bytes == 0L else {
+    panic("warm WAL commits performed reads: ops=" + stats.read_ops.to_string() + " bytes=" + stats.read_bytes.to_string())
+  }
+  guard query_int(db, "SELECT v FROM t WHERE id = 1") == 30L else { panic("expected 30") }
+  peer_done(world, dir, path, [db])
+}
+
+test "passive_backfill_resets_epoch_bumped_page1_for_external_checkpoint_visibility" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let path = dir + "/cc_bump.db"
+  let a = peer_open(world, path)
+  must_db(a.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, pad TEXT); INSERT INTO t VALUES(1, 10, 'hello');"))
+  peer_checkpoint(a, CKPT_TRUNCATE)
+  let b = peer_open(world, path)
+  let c = peer_open(world, path)
+  // Two commits in the same epoch so connection a caches epoch_bumped_page1 = true.
+  must_db(a.exec("UPDATE t SET v = 11 WHERE id = 1"))
+  must_db(a.exec("UPDATE t SET v = 12 WHERE id = 1"))
+  peer_checkpoint(b, CKPT_PASSIVE)
+  let c1 = read_disk_change_counter(world, path)
+  // Pin a reader snapshot so a's next commit must append in the same epoch without recycling.
+  must_db(c.exec("BEGIN"))
+  guard query_int(c, "SELECT v FROM t WHERE id = 1") == 12L else { panic("pinned reader") }
+  must_db(a.exec("UPDATE t SET v = 13 WHERE id = 1"))
+  must_db(c.exec("COMMIT"))
+  peer_checkpoint(b, CKPT_TRUNCATE)
+  let c2 = read_disk_change_counter(world, path)
+  guard c2 == c1 + 1U else {
+    panic("change_counter did not advance after passive backfill + leaf update: c1=" + c1.to_string() + " c2=" + c2.to_string())
+  }
+  guard query_int(a, "SELECT v FROM t WHERE id = 1") == 13L else { panic("expected 13") }
+  // Also verify self-backfill: connection a itself runs PASSIVE checkpoint, then commits a leaf update in the same epoch.
+  must_db(a.exec("UPDATE t SET v = 14 WHERE id = 1"))
+  must_db(a.exec("UPDATE t SET v = 15 WHERE id = 1"))
+  peer_checkpoint(a, CKPT_PASSIVE)
+  let c3 = read_disk_change_counter(world, path)
+  must_db(c.exec("BEGIN"))
+  guard query_int(c, "SELECT v FROM t WHERE id = 1") == 15L else { panic("pinned reader self-backfill") }
+  must_db(a.exec("UPDATE t SET v = 16 WHERE id = 1"))
+  must_db(c.exec("COMMIT"))
+  peer_checkpoint(a, CKPT_TRUNCATE)
+  let c4 = read_disk_change_counter(world, path)
+  guard c4 > c3 else {
+    panic("change_counter did not advance after self passive backfill + leaf update: c3=" + c3.to_string() + " c4=" + c4.to_string())
+  }
+  guard query_int(a, "SELECT v FROM t WHERE id = 1") == 16L else { panic("expected 16") }
+  peer_done(world, dir, path, [a, b, c])
+}
+
+test "hard_link_alias_does_not_skip_close_checkpoint_for_distinct_wal_path" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  for vfs in ["unix", "unix-excl"] {
+    let main_path = dir + "/main_" + vfs + ".db"
+    let alias_path = dir + "/alias_" + vfs + ".db"
+    let init = peer_open(world, main_path, vfs=vfs)
+    must_db(init.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);"))
+    must_db(init.close())
+    guard fs::hard_link(world, main_path, alias_path) is Ok(_) else { panic("hard link") }
+    let c1 = peer_open(world, main_path, vfs=vfs)
+    let c2 = peer_open(world, alias_path, vfs=vfs)
+    must_db(c1.exec("UPDATE t SET v = 42 WHERE id = 1"))
+    must_db(c1.close())
+    must_db(c2.close())
+    match fs::lstat(world, main_path + "-wal") {
+      Err(_) => ()
+      Ok(meta) if meta.size == 0L => ()
+      Ok(meta) => panic("main -wal left uncheckpointed after hard-link closes for vfs=" + vfs + " size=" + meta.size.to_string())
+    }
+    let a2 = peer_open(world, alias_path, vfs=vfs)
+    guard query_int(a2, "SELECT v FROM t WHERE id = 1") == 42L else {
+      panic("alias missed committed value after hard-link close for vfs=" + vfs)
+    }
+    must_db(a2.exec("WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<41) INSERT INTO t SELECT i, i*10 FROM n;"))
+    must_db(a2.close())
+    let m2 = peer_open(world, main_path, vfs=vfs)
+    guard query_int(m2, "SELECT count(*) FROM t") == 41L else { panic("main row count mismatch for vfs=" + vfs) }
+    guard query_int(m2, "SELECT v FROM t WHERE id = 1") == 42L else { panic("main row 1 mismatch for vfs=" + vfs) }
+    guard must_db(m2.pragma_text("integrity_check")) == "ok" else { panic("integrity_check failed for vfs=" + vfs) }
+    must_db(m2.close())
+    for p in [main_path, alias_path] {
+      for suffix in ["", "-wal", "-shm"] { let _ = fs::remove_file(world, p + suffix) }
+    }
+  }
+  let _ = fs::remove_all(world, dir)
+}
+
+test "rollback_mode_close_removes_unreplayable_orphan_wal_sidecar" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  for vfs in ["unix", "unix-excl"] {
+    for case_idx in 0..<2 {
+      let path = dir + "/orphan_" + vfs + "_" + case_idx.to_string() + ".db"
+      let init = peer_open(world, path, vfs=vfs)
+      must_db(init.exec_all("PRAGMA journal_mode=DELETE; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 77);"))
+      must_db(init.close())
+      let garbage = if case_idx == 0 { Bytes::new(5000) } else { "x".to_bytes() }
+      guard fs::write_file(world, path + "-wal", garbage) is Ok(_) else { panic("write orphan -wal") }
+      let db = peer_open(world, path, vfs=vfs)
+      if case_idx == 1 {
+        guard query_int(db, "SELECT v FROM t WHERE id = 1") == 77L else { panic("read with orphan -wal") }
+      }
+      must_db(db.close())
+      guard fs::lstat(world, path + "-wal") is Err(_) else {
+        panic("orphan -wal was not removed on rollback-mode close for vfs=" + vfs + " case=" + case_idx.to_string())
+      }
+      let check = peer_open(world, path, vfs=vfs)
+      guard query_int(check, "SELECT v FROM t WHERE id = 1") == 77L else { panic("reopen data mismatch") }
+      guard must_db(check.pragma_text("integrity_check")) == "ok" else { panic("reopen integrity_check") }
+      must_db(check.close())
+      for suffix in ["", "-wal", "-shm"] { let _ = fs::remove_file(world, path + suffix) }
+    }
+  }
+  let _ = fs::remove_all(world, dir)
+}
+
+test "shared_unix_handle_reopens_replaced_wal_inode_between_statements" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let path = dir + "/wal_reopen.db"
+  let a = peer_open(world, path, vfs="unix")
+  must_db(a.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);"))
+  peer_checkpoint(a, CKPT_TRUNCATE)
+  guard query_int(a, "SELECT v FROM t WHERE id = 1") == 10L else { panic("initial read on a") }
+  // Replace -wal with a new inode between a's statements while a holds its previous wal fd.
+  guard fs::remove_file(world, path + "-wal") is Ok(_) else { panic("unlink old -wal") }
+  let b = peer_open(world, path, vfs="unix")
+  must_db(b.exec("UPDATE t SET v = 99 WHERE id = 1"))
+  guard query_int(a, "SELECT v FROM t WHERE id = 1") == 99L else {
+    panic("a read stale unlinked -wal inode instead of reopened -wal")
+  }
+  peer_done(world, dir, path, [a, b])
+}
