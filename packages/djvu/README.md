@@ -37,6 +37,18 @@ rotation).
 - Three-layer composition (`Photo`, `Compound`, `Bilevel`, `Blank`) with 1/16-step bilinear
   background upsampling, nearest-sample `FG44` foreground, gamma LUT (`gamma_x10`), and
   display orientation rotation (`1`/`6`/`2`/`5`).
+- **v0.3 Immutable `Send` API & Streaming Exact Target Rendering**:
+  - `ImmutableDocument` is a read-only, `Send` document handle without mutable cache state,
+    safe to share across worker threads via `spawn` and `Channel`.
+  - `prepare_page(page)` parses page metadata and chunk slices into an immutable `Send`
+    `PreparedPage` (metadata only, zero large bitmap buffers; each `render_into` call decodes
+    the page's compressed layers on demand).
+  - `decode_shared_dict(dict_id, is_cancelled)` decodes a shared `Djbz` chunk once into an
+    immutable `Send` 1-bit `SharedDictionary` that can be reused across pages and threads.
+  - `render_into` / `render_into_with` stream-compose any display-oriented `SrcRect` directly
+    into a caller-supplied RGBA8 buffer (`dst`, `dst_offset`, `dst_stride`, `dst_w`, `dst_h`)
+    with exact rational box filtering, avoiding full-page RGBA, rotated RGBA, and `Int`
+    `blit_indices` allocations.
 
 ## Verification Coverage
 
