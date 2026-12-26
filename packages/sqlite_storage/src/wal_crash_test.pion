@@ -122,7 +122,8 @@ test "WAL synchronous orders new headers and discarded tails before frames" {
   }
 }
 
-fn wal_crash_scenario(writer : WalWriter, first : Int, end : Int, checkpoint : Option[CheckpointMode]) -> Result[Unit, StorageError] {
+fn wal_crash_scenario(writer : WalWriter, first : Int, end : Int, checkpoint : Option[CheckpointMode], wrap : Bool) -> Result[Unit, StorageError] {
+  if wrap { let _ = writer.checkpoint(CheckpointPassive)? }
   if checkpoint is Some(mode) {
     let (busy, _, _) = writer.checkpoint(mode)?
     if busy { return Err(Io("unexpected busy WAL checkpoint")) }
@@ -146,10 +147,10 @@ fn wal_count_rows(writer : WalWriter) -> Int {
   count
 }
 
-fn wal_scan_crashes(world : World, dir : String, stats : StringBuilder, name : String, main : ImmBytes, wal : ImmBytes, first : Int, end : Int, checkpoint : Option[CheckpointMode]) -> Int {
+fn wal_scan_crashes(world : World, dir : String, stats : StringBuilder, name : String, main : ImmBytes, wal : ImmBytes, first : Int, end : Int, checkpoint : Option[CheckpointMode], wrap : Bool = false) -> Int {
   let baseline = crash_store(main, wal, KeepCompleted, 0)
   let clean_writer = must_write(WalWriter::open(baseline as dyn WalStorage, 512), "open unfaulted WAL")
-  must_write(wal_crash_scenario(clean_writer, first, end, checkpoint), "run unfaulted WAL")
+  must_write(wal_crash_scenario(clean_writer, first, end, checkpoint, wrap), "run unfaulted WAL")
   let calls = baseline.calls
   require_write(calls > 0, "crash scan has work: " + name)
   let mut total = 0
@@ -159,7 +160,7 @@ fn wal_scan_crashes(world : World, dir : String, stats : StringBuilder, name : S
       if cut is TearWrite && operation != "wal.header" && operation != "wal.frame" && operation != "main.write" { continue }
       let fault = crash_store(main, wal, cut, point)
       let writer = must_write(WalWriter::open(fault as dyn WalStorage, 512), "open faulted WAL")
-      require_write(wal_crash_scenario(writer, first, end, checkpoint) is Err(Io("injected WAL crash")) &&
+      require_write(wal_crash_scenario(writer, first, end, checkpoint, wrap) is Err(Io("injected WAL crash")) &&
         fault.calls == point, "crash at " + name + " " + point.to_string() + " " + operation)
       require_write(writer.snapshot() is Err(Io("SQLite WAL writer must be reopened")), "failed writer cannot publish a snapshot")
       let main_after = if cut is LoseUnsynced { fault.durable_main } else { file_image(fault.live.main) }
@@ -204,10 +205,11 @@ test "SQLite 3.55 WAL crash scan checks both engines at every write and fence" (
   let full = wal_scan_crashes(world, dir, stats, "full", main, wal, 77, 77, Some(CheckpointFull))
   let restart = wal_scan_crashes(world, dir, stats, "restart", main, wal, 77, 77, Some(CheckpointRestart))
   let truncate = wal_scan_crashes(world, dir, stats, "truncate", main, wal, 77, 77, Some(CheckpointTruncate))
+  let wrap = wal_scan_crashes(world, dir, stats, "passive-then-wrap", main, wal, 77, 79, None, wrap=true)
   must_write(writer.checkpoint(CheckpointRestart), "establish a stale WAL tail after reset")
   let reuse = wal_scan_crashes(world, dir, stats, "append-after-restart", file_image(memory.main), file_image(memory.wal), 77, 121, None)
   must_write(writer.close(), "close crash seed")
-  require_write(first + append + passive + full + restart + truncate + reuse > 100, "scan count covers all WAL stages")
+  require_write(first + append + passive + full + restart + truncate + reuse + wrap > 100, "scan count covers all WAL stages")
   let output = match env_get(world, "SQLITE_WAL_CRASH_STATS") { Some(path) => path; None => fs::join(dir, "summary.stats") }
   require_write(fs::write_file(world, output, stats.to_string().to_bytes()) is Ok(_), "write WAL crash scan summary")
   require_write(fs::remove_all(world, dir) is Ok(_), "remove WAL crash fixtures")
@@ -341,4 +343,82 @@ test "short coalesced backfill run does not overwrite untouched neighbor pages" 
     }
   }
   must_write(writer.close(), "close writer")
+}
+
+test "WAL writer sync discards a nonempty torn header before appending" {
+  let empty = ImmBytes::from_string("")
+  let image = crash_store(empty, empty, KeepCompleted, 0)
+  let writer = must_write(WalWriter::open(image as dyn WalStorage, 512), "open writer before a peer writes")
+  must_write(image.live.wal_write(0L, Bytes::new(16)), "leave a short WAL header")
+  require_write(must_write(writer.sync_to_disk(), "sync writer after header tear"), "short WAL does not change mode")
+  let tx = must_write(writer.begin(), "begin on recovered writer")
+  must_write(tx.insert_row(1U, 1L, [Int(1L)], false), "stage row after a torn header")
+  image.trace.truncate(0)
+  must_write(tx.commit_wal(), "replace torn header")
+  require_write(image.trace[0] == "wal.truncate", "discard torn header before publishing")
+  must_write(writer.close(), "close torn-header fixture")
+}
+
+test "WAL tail recovery discards invalid frames and reuses old-salt space" {
+  let empty = ImmBytes::from_string("")
+  let seed = MemoryStorage::new(empty, empty)
+  let writer = must_write(WalWriter::open(seed as dyn WalStorage, 512), "open WAL tail fixture")
+  let original = must_write(writer.begin(), "begin committed prefix")
+  must_write(original.insert_row(1U, 1L, [Int(1L)], false), "stage committed row")
+  must_write(original.commit_wal(), "write committed prefix")
+  let main = file_image(seed.main)
+  let wal = file_image(seed.wal)
+  let payload = must_write(seed.read_wal(56L, 512), "read committed payload")
+  let rolling = writer.index.frames[0].rolling
+  let (bad_checksum, _) = encode_wal_frame(writer.stamp, 1U, 1U, payload, rolling)
+  bad_checksum[16] = (bad_checksum[16].to_int() ^ 1).to_byte()
+  let (uncommitted, _) = encode_wal_frame(writer.stamp, 1U, 0U, payload, rolling)
+  let old_stamp = WalHeader::{ ..writer.stamp, salt1: writer.stamp.salt1 - 1U }
+  let (old_frame, _) = encode_wal_frame(old_stamp, 1U, 1U, payload, rolling)
+  must_write(writer.close(), "close WAL tail fixture")
+
+  let cases = [
+    ("whole frame with bad checksum", bad_checksum, 0, true),
+    ("whole uncommitted frame", uncommitted, 0, true),
+    ("whole zero frame", Bytes::new(old_frame.length()), 0, true),
+    ("old salts in whole frames", old_frame, old_frame.length(), false),
+    ("old salts at the size limit", old_frame, 42, false),
+  ]
+  for entry in cases {
+    let (label, tail, extra, discard) = entry
+    for sync in [false, true] {
+      let image = crash_store(main, wal, KeepCompleted, 0)
+      let storage = image as dyn WalStorage
+      let reopened = if sync {
+        Some(must_write(WalWriter::open(storage, 512), "open clean WAL before peer update"))
+      } else { None }
+      let end = wal.length().to_int64()
+      must_write(image.live.wal_write(end, tail), "install tail: " + label)
+      if extra > 0 {
+        must_write(image.live.wal_write(end + tail.length().to_int64(), old_frame.slice(0, extra)), "extend stale allocation")
+      }
+      let writer = match reopened {
+        Some(writer) => {
+          require_write(must_write(writer.sync_to_disk(), "refresh WAL tail"), "refresh current WAL")
+          writer
+        }
+        None => must_write(WalWriter::open(storage, 512), "open WAL with tail")
+      }
+      require_write(writer.frame_count() == 1 && writer.discard_tail == discard, "classify WAL tail: " + label)
+      let original_length = image.live.wal_len()
+      let tx = must_write(writer.begin(), "begin next WAL commit")
+      must_write(tx.insert_row(1U, 1L, [Int(2L)], true), "stage replacement row")
+      image.trace.truncate(0)
+      must_write(tx.commit_wal(), "commit after recovery")
+      if discard {
+        require_write(image.trace[0] == "wal.truncate", "truncate invalid tail before writing: " + label)
+      } else {
+        for op in image.trace { require_write(op != "wal.truncate", "retain old-salt allocation: " + label) }
+        require_write(image.live.wal_len() == original_length, "reuse old-salt allocation: " + label)
+      }
+      let recovered = must_write(Pager::open(image.live as dyn Storage), "recover next WAL commit")
+      require_write(wal_test_first(recovered) == 2L, "recover replacement row: " + label)
+      must_write(writer.close(), "close recovered WAL")
+    }
+  }
 }

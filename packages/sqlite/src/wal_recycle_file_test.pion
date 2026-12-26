@@ -894,7 +894,7 @@ test "commit_hook rejects Db::close with SQLITE_BUSY and commit-sensitive PRAGMA
   io_test_cleanup(world, dir, path)
 }
 
-test "autocheckpoint with pinned peer reader advances prefix backfill without overwriting reader page" (world : World) {
+fn autockpt_prefix_releases_lock(world : World, explicit : Bool) -> Unit {
   let dir = io_test_dir(world)
   let path = dir + "/autockpt-prefix.db"
   let a = must_db(Db::open(world, path))
@@ -917,7 +917,9 @@ test "autocheckpoint with pinned peer reader advances prefix backfill without ov
   // Push WAL past wal_autocheckpoint=6 with writes to t2; a cannot take exclusive WAL reader lock
   // and must run passive prefix backfill up to b's watermark without overwriting t2 in main.
   for i in 1..=6 {
+    if explicit { must_db(a.exec("BEGIN IMMEDIATE")) }
     must_db(a.exec("UPDATE t2 SET v=" + (200 + i).to_string() + " WHERE id=1"))
+    if explicit { must_db(a.exec("COMMIT")) }
   }
   // Inspect main DB file alone (without -wal) to verify prefix backfill actually advanced t1 to 103
   // while leaving t2 at 200.
@@ -938,11 +940,21 @@ test "autocheckpoint with pinned peer reader advances prefix backfill without ov
   }
   must_db(b.exec("COMMIT"))
   guard query_int(b, "SELECT v FROM t2 WHERE id=1") == 206L else { panic("b should see t2=206 after commit") }
+  must_db(b.set_busy_timeout(0))
+  let released = must_db(b.wal_checkpoint(mode=CKPT_TRUNCATE))
+  guard released.busy == 0 && released.log == 0 && wal_file_size(world, path) == 0L else {
+    panic("autocheckpoint prefix retained its checkpoint lock")
+  }
   guard must_db(a.pragma_text("integrity_check")) == "ok" else { panic("integrity") }
   must_db(b.close())
   must_db(a.close())
   let _ = fs::remove_file(world, main_only)
   io_test_cleanup(world, dir, path)
+}
+
+test "autocheckpoint prefix releases its lock on explicit and automatic commits" (world : World) {
+  autockpt_prefix_releases_lock(world, true)
+  autockpt_prefix_releases_lock(world, false)
 }
 
 test "PASSIVE checkpoint while own read snapshot is open avoids fast path and preserves data_version bump" (world : World) {
@@ -977,4 +989,224 @@ test "PASSIVE checkpoint while own read snapshot is open avoids fast path and pr
   must_db(b.close())
   must_db(a.close())
   io_test_cleanup(world, dir, path)
+}
+
+fn seed_large_wal(db : Db) -> Unit {
+  must_db(db.exec_all(
+    "PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;" +
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, pad BLOB);" +
+    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<60) " +
+    "INSERT INTO t SELECT i, 0, zeroblob(3500) FROM n;",
+  ))
+}
+
+test "WAL wrap preserves the file length and advances the peer version" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/wrap.db"
+  let a = must_db(Db::open(world, path))
+  seed_large_wal(a)
+  let b = must_db(Db::open(world, path))
+  let c = must_db(Db::open(world, path))
+  must_db(b.exec("PRAGMA wal_autocheckpoint=0"))
+  let peak = wal_file_size(world, path)
+  guard peak > 160000L else { panic("WAL seed too small") }
+  let mut version = query_int(c, "PRAGMA data_version")
+  for round in 0..<20 {
+    let ck = must_db(c.wal_checkpoint())
+    guard ck.busy == 0 && ck.log > 0 && ck.checkpointed == ck.log else { panic("full passive backfill") }
+    guard fs::read_file(world, path + "-wal") is Ok(old) else { panic("old WAL") }
+    let writer = if round % 2 == 0 { a } else { b }
+    if round % 2 == 0 {
+      must_db(writer.exec_all("BEGIN IMMEDIATE; UPDATE t SET v=v+1 WHERE id=1; COMMIT;"))
+    } else {
+      must_db(writer.exec("UPDATE t SET v=v+1 WHERE id=1"))
+    }
+    must_db(writer.exec("UPDATE t SET v=99 WHERE 1=0 RETURNING v"))
+    guard fs::read_file(world, path + "-wal") is Ok(current) else { panic("wrapped WAL") }
+    guard rev_be32(current, 12) == rev_be32(old, 12) + 1U && rev_be32(current, 16) == rev_be32(old, 16) + 1U else {
+      panic("WAL epoch did not advance")
+    }
+    guard wal_file_size(world, path) == peak else { panic("wrap did not reuse WAL extents") }
+    guard query_int(c, "SELECT v FROM t WHERE id=1") == (round + 1).to_int64() else { panic("peer missed wrapped commit") }
+    let next = query_int(c, "PRAGMA data_version")
+    guard next > version else { panic("peer data_version did not advance") }
+    version = next
+  }
+  let _ = query_int(c, "PRAGMA journal_size_limit=0")
+  let full = must_db(c.wal_checkpoint(mode=CKPT_FULL))
+  guard full.busy == 0 && full.log > 0 && wal_file_size(world, path) == 32L + 4120L * full.log.to_int64() else {
+    panic("FULL must trim only obsolete WAL bytes")
+  }
+  must_db(c.close())
+  must_db(b.close())
+  must_db(a.close())
+  io_test_cleanup(world, dir, path)
+}
+
+test "WAL journal size limit caps wrap and restart while passive retains active frames" (world : World) {
+  for limit in [65536L, 0L] {
+    let dir = io_test_dir(world)
+    let path = dir + "/limit-" + limit.to_string() + ".db"
+    let a = must_db(Db::open(world, path))
+    let _ = query_int(a, "PRAGMA journal_size_limit=" + limit.to_string())
+    seed_large_wal(a)
+    let b = must_db(Db::open(world, path))
+    let _ = query_int(b, "PRAGMA journal_size_limit=0")
+    let peak = wal_file_size(world, path)
+    guard peak > 200000L else { panic("WAL seed too small") }
+    let read = must_db(b.prepare("SELECT v FROM t ORDER BY id"))
+    guard must_db(read.step()) is Row && must_db(read.column_int64(0)) == 0L else { panic("pinned read") }
+    must_db(a.exec("UPDATE t SET v=1 WHERE id=60"))
+    let pinned = wal_file_size(world, path)
+    let _ = must_db(a.wal_checkpoint())
+    guard wal_file_size(world, path) == pinned else { panic("PASSIVE damaged a pinned WAL") }
+    for row in 2..=60 {
+      guard must_db(read.step()) is Row && must_db(read.column_int64(0)) == 0L else {
+        panic("pinned read changed at row " + row.to_string())
+      }
+    }
+    guard must_db(read.step()) is Done else { panic("extra rows") }
+    must_db(read.finalize())
+    let ck = must_db(b.wal_checkpoint())
+    guard ck.busy == 0 && ck.log == ck.checkpointed && wal_file_size(world, path) == pinned else {
+      panic("PASSIVE must leave physical WAL intact")
+    }
+    for round in 0..<3 {
+      must_db(a.exec("UPDATE t SET v=v+1 WHERE id=1"))
+      let next = must_db(b.wal_checkpoint())
+      let expected = if limit == 0L { 32L + 4120L * next.log.to_int64() } else { limit }
+      guard next.log > 0 && next.log == next.checkpointed && wal_file_size(world, path) == expected else {
+        panic("wrap did not apply exact journal size limit, round " + round.to_string())
+      }
+    }
+    must_db(a.exec("INSERT INTO t SELECT id+60, v, pad FROM t WHERE id<=60"))
+    guard wal_file_size(world, path) > 200000L else { panic("RESTART fixture did not regrow WAL") }
+    let restarted = must_db(a.wal_checkpoint(mode=CKPT_RESTART))
+    guard restarted.busy == 0 && wal_file_size(world, path) == (if limit == 0L { 32L } else { limit }) else {
+      panic("RESTART did not apply journal size limit")
+    }
+    a.set_commit_hook(Some(fn() { true }))
+    guard a.exec("UPDATE t SET v=999 WHERE id=1") is Err(e) && e.code == SQLITE_CONSTRAINT else {
+      panic("autocommit was not vetoed")
+    }
+    a.set_commit_hook(None)
+    must_db(b.set_busy_timeout(0))
+    let truncated = must_db(b.wal_checkpoint(mode=CKPT_TRUNCATE))
+    guard truncated.busy == 0 && wal_file_size(world, path) == 0L else { panic("veto retained locks") }
+    guard must_db(b.pragma_text("integrity_check")) == "ok" else { panic("integrity after truncation") }
+    must_db(b.close())
+    must_db(a.close())
+    io_test_cleanup(world, dir, path)
+  }
+}
+
+test "background passive checkpoint advances during explicit and automatic WAL DML" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/passive-writer.db"
+  let writer = must_db(Db::open(world, path))
+  must_db(writer.exec_all(
+    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA journal_size_limit=131072;" +
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);",
+  ))
+  let requests : Channel[Unit] = Channel::new(0)
+  let replies : Channel[(Int, Int, Int)] = Channel::new(0)
+  let insert = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20) " +
+  "INSERT INTO t(v) SELECT zeroblob(600) FROM n;"
+  scope(world, fn(s : Scope) {
+    spawn(s, fn() {
+      let worker = must_db(Db::open(world, path))
+      must_db(worker.set_busy_timeout(0))
+      for i in 0..<60 {
+        let _ = requests.recv()
+        let ck = must_db(worker.wal_checkpoint())
+        let _ = replies.send((ck.busy, ck.log, ck.checkpointed))
+      }
+      must_db(worker.close())
+    })
+    let mut sent = false
+    let mut failures = 0
+    writer.set_progress_handler(100, Some(fn() {
+      if !sent {
+        sent = true
+        let _ = requests.send(())
+        if replies.recv() is Some((busy, log, backfilled)) {
+          if busy != 0 || log <= 0 || backfilled != log { failures = failures + 1 }
+        }
+      }
+      false
+    }))
+    let mut epoch_changes = 0
+    for round in 0..<60 {
+      guard fs::read_file(world, path + "-wal") is Ok(before) else { panic("WAL before insert") }
+      let explicit = round % 2 == 0
+      if explicit { must_db(writer.exec("BEGIN IMMEDIATE")) }
+      sent = false
+      must_db(writer.exec(insert))
+      guard sent else { panic("DML did not reach progress handler") }
+      if explicit { must_db(writer.exec("COMMIT")) }
+      guard fs::read_file(world, path + "-wal") is Ok(after) else { panic("WAL after insert") }
+      if before.slice(12, 20) != after.slice(12, 20) { epoch_changes = epoch_changes + 1 }
+      guard after.length() <= 131072 else { panic("WAL grew beyond expected peak") }
+    }
+    writer.set_progress_handler(0, None)
+    guard failures == 0 && epoch_changes > 1 else { panic("background checkpoint reported BUSY or prevented WAL wrap") }
+  })
+  guard query_int(writer, "SELECT count(*) FROM t") == 1200L else { panic("lost concurrent commits") }
+  guard must_db(writer.pragma_text("integrity_check")) == "ok" else { panic("integrity after concurrent backfill") }
+  must_db(writer.close())
+  io_test_cleanup(world, dir, path)
+}
+
+test "C SQLite reads and appends a three-frame wrap over old WAL salts" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/pion.db"
+  let db = must_db(Db::open(world, path))
+  seed_large_wal(db)
+  let ck = must_db(db.wal_checkpoint())
+  guard ck.busy == 0 && ck.log >= 30 && ck.checkpointed == ck.log else { panic("backfill old WAL generation") }
+  let peak = wal_file_size(world, path)
+  guard fs::read_file(world, path + "-wal") is Ok(old) else { panic("read old WAL") }
+  must_db(db.exec("UPDATE t SET v=1 WHERE id IN (1,60)"))
+  guard fs::read_file(world, path + "-wal") is Ok(mixed) else { panic("read mixed WAL") }
+  let salt = rev_be32(mixed, 16)
+  guard mixed.length().to_int64() == peak && salt == rev_be32(old, 16) + 1U &&
+  rev_be32(mixed, 32 + 2 * 4120 + 8) == salt &&
+  rev_be32(mixed, 32 + 3 * 4120 + 8) == rev_be32(old, 16) else {
+    panic("expected three live frames followed by the previous WAL generation")
+  }
+  let drive =
+  #|import shutil, sqlite3, subprocess, sys
+  #|from pathlib import Path
+  #|root, cli = sys.argv[1:]
+  #|root = Path(root)
+  #|def copy_wal(source, target):
+  #|    for suffix in ("", "-wal"):
+  #|        shutil.copyfile(root / (source + suffix), root / (target + suffix))
+  #|copy_wal("pion.db", "c.db")
+  #|if cli:
+  #|    sql = """PRAGMA wal_autocheckpoint=0;
+  #|PRAGMA integrity_check;
+  #|SELECT count(*), sum(v) FROM t;
+  #|UPDATE t SET v=5 WHERE id=2;
+  #|.shell cp c.db result.db && cp c.db-wal result.db-wal
+  #|"""
+  #|    out = subprocess.check_output([cli, "-batch", "-bail", "c.db"], cwd=root, input=sql, text=True)
+  #|    assert out.splitlines() == ["0", "ok", "60|2"], out
+  #|else:
+  #|    db = sqlite3.connect(root / "c.db", isolation_level=None)
+  #|    db.execute("PRAGMA wal_autocheckpoint=0")
+  #|    assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+  #|    assert db.execute("SELECT count(*), sum(v) FROM t").fetchone() == (60, 2)
+  #|    db.execute("UPDATE t SET v=5 WHERE id=2")
+  #|    copy_wal("c.db", "result.db")
+  #|    db.close()
+  let oracle = match env_get(world, "SQLITE_STORAGE_ORACLE") { Some(cli) => cli; None => "" }
+  guard proc_exec(world, ["python3", "-c", drive, dir, oracle]) == 0 else { panic("C SQLite mixed WAL") }
+  let result = must_db(Db::open(world, dir + "/result.db"))
+  guard query_int(result, "SELECT sum(v) FROM t") == 7L &&
+  query_int(result, "SELECT count(*) FROM t") == 60L &&
+  must_db(result.pragma_text("integrity_check")) == "ok" else { panic("Pion did not recover C append") }
+  must_db(result.close())
+  must_db(db.close())
+  guard fs::remove_all(world, dir) is Ok(_) else { panic("remove mixed WAL fixture") }
 }
