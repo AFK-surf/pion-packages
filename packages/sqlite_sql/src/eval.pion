@@ -989,7 +989,11 @@ fn expr_affinity_ctx[C : ReadCatalog](
     Cast(_, type_name) => derive_affinity(type_name)
     Collate(inner, _) => expr_affinity_ctx(catalog, inner, cols, ctx)
     Unary(Plus, _) => AffNone
-    Subquery(sub) => select_first_col_affinity_in_ctx(catalog, sub, ctx)
+    Subquery(sub) => {
+      let target = if sub.compound_terms.length() > 0 { sub.compound_terms[sub.compound_terms.length() - 1].1 } else { sub }
+      if target.values_rows is Some(vrows) { return values_rightmost_affinity(catalog, vrows, cols, ctx) }
+      select_first_col_affinity_in_ctx(catalog, sub, ctx)
+    }
     _ => AffNone
   }
 }
@@ -1087,25 +1091,167 @@ fn eval_ctx_with_outer_meta(
   ctx
 }
 
-fn table_ref_has_compound_source(tr : TableRef) -> Bool {
-  match tr {
-    RefSubquery(sub, _) => select_has_compound_source(sub)
-    RefJoin(l, _, r, _) => table_ref_has_compound_source(l) || table_ref_has_compound_source(r)
+fn expr_data_type_mask[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Int {
+  match expr {
+    Collate(inner, _) | Unary(Plus, inner) => expr_data_type_mask(catalog, inner, cols, ctx)
+    NullLit => 0
+    StringLit(_) => 2
+    BlobLit(_) => 4
+    Binary(Concat, _, _) => 6
+    Param(_) | Call(_, _, _, _) | WindowCall(_, _, _, _, _, _, _) => 7
+    Column(_, _) | BoundColumn(_) | ColumnSlot(_, _, _) | Subquery(_) | Cast(_, _) | RowValue(_) => {
+      let aff = expr_affinity_ctx(catalog, expr, cols, ctx)
+      if aff.is_numeric() { 5 } else if aff.eq(AffText) { 6 } else { 7 }
+    }
+    Case(_, whens, else_e) => {
+      let mut res = 0
+      for pair in whens { res = res | expr_data_type_mask(catalog, pair.1, cols, ctx) }
+      match else_e { Some(e) => res | expr_data_type_mask(catalog, e, cols, ctx); None => res }
+    }
+    _ => 1
+  }
+}
+
+fn values_rightmost_affinity[C : ReadCatalog](
+  catalog : C,
+  vrows : Array[Array[Expr]],
+  outer_cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Affinity {
+  if vrows.length() == 1 && vrows[0].length() == 1 { expr_affinity_ctx(catalog, vrows[0][0], outer_cols, ctx) } else { AffNone }
+}
+
+fn is_simple_values_const(e : Expr) -> Bool {
+  match e {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) => true
+    Unary(Minus, IntLit(_)) | Unary(Minus, RealLit(_)) => true
     _ => false
   }
 }
 
-fn select_has_compound_source(sub : SelectStmt) -> Bool {
-  if sub.compound_terms.length() > 0 { return true }
-  if sub.with_clause is Some(wc) {
-    for cte in wc.ctes {
-      if select_has_compound_source(cte.query) { return true }
+fn append_compound_arm[C : ReadCatalog](
+  catalog : C,
+  arm : SelectStmt,
+  in_view : Bool,
+  has_with : Bool,
+  outer_scopes : Array[OuterMeta],
+  ctes : Array[CteTable],
+  visited_views : Array[String],
+  eval_ctx : EvalCtx,
+  ext : CatalogExtHooks,
+  arms : Array[(Array[Expr], Array[BoundCol], Array[Affinity], Int)],
+) -> Unit {
+  if arm.values_rows is Some(vrows) {
+    if vrows.length() == 0 {
+      arms.push(([], [], [], 7))
+      return
     }
+    if vrows.length() > 1 && !in_view && !has_with {
+      let mut all_const = true
+      for row in vrows {
+        for e in row {
+          if !is_simple_values_const(e) { all_const = false; break }
+        }
+        if !all_const { break }
+      }
+      if all_const {
+        arms.push(([], [], [], 7))
+        return
+      }
+    }
+    for row in vrows {
+      let affs : Array[Affinity] = []
+      for e in row { affs.push(expr_affinity_ctx(catalog, e, [], eval_ctx)) }
+      arms.push((row, [], affs, 0))
+    }
+    return
   }
-  match sub.from {
-    Some(tr) => table_ref_has_compound_source(tr)
-    None => false
+  if planned_core(arm, eval_ctx.planned_cores()) is Some(core) {
+    let affs : Array[Affinity] = []
+    for m in core.out_meta { affs.push(m.0) }
+    arms.push((core.proj_exprs, core.schema_cols, affs, 0))
+    return
   }
+  guard bind_from_schema_ctx(catalog, arm.from, outer_scopes, ctes, visited_views, ext) is Ok((acols, _)) &&
+  expand_select_list(arm.columns, acols) is Ok((_, aexprs, _)) else {
+    arms.push(([], [], [], 7))
+    return
+  }
+  let affs : Array[Affinity] = []
+  for e in aexprs { affs.push(expr_affinity_ctx(catalog, e, acols, eval_ctx)) }
+  arms.push((aexprs, acols, affs, 0))
+}
+
+fn resolve_compound_cols_meta[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  outer_scopes : Array[OuterMeta],
+  ctes : Array[CteTable],
+  visited_views : Array[String],
+  eval_ctx : EvalCtx,
+  cols : Array[BoundCol],
+  ext : CatalogExtHooks,
+  in_view~ : Bool = false,
+  arm0~ : Option[(Array[Expr], Array[BoundCol])] = None,
+) -> Unit {
+  if stmt.compound_terms.length() == 0 { return }
+  let has_with = stmt.with_clause is Some(_)
+  let (eff_ctes, eff_ctx) = match stmt.with_clause {
+    Some(wc) if arm0 is None && eval_ctx.planned_cores().length() == 0 =>
+    match bind_with_cte_stubs(catalog, wc, Some(stmt), outer_scopes, ctes, visited_views, ext) {
+      Ok(local_ctes) => (local_ctes, EvalCtx::{ ..eval_ctx, ctes: local_ctes })
+      Err(_) => (ctes, eval_ctx)
+    }
+    _ => (ctes, eval_ctx)
+  }
+  let arms : Array[(Array[Expr], Array[BoundCol], Array[Affinity], Int)] = []
+  match arm0 {
+    Some((e0, c0)) => {
+      let a0 : Array[Affinity] = []
+      for c in cols { a0.push(c.affinity) }
+      arms.push((e0, c0, a0, 0))
+    }
+    None => append_compound_arm(catalog, stmt, in_view, has_with, outer_scopes, eff_ctes, visited_views, eff_ctx, ext, arms)
+  }
+  for term in stmt.compound_terms {
+    append_compound_arm(catalog, term.1, in_view, has_with, outer_scopes, eff_ctes, visited_views, eff_ctx, ext, arms)
+  }
+  if arms.length() <= 1 { return }
+  for i in 0..<cols.length() {
+    let mut m = 0
+    let mut ai = 0
+    let mut aff = if i < arms[0].2.length() { arms[0].2[i] } else { AffNone }
+    while (aff is AffNone) && ai + 1 < arms.length() {
+      m = m | (if arms[ai].3 != 0 { arms[ai].3 } else if i < arms[ai].0.length() { expr_data_type_mask(catalog, arms[ai].0[i], arms[ai].1, eff_ctx) } else { 0 })
+      ai = ai + 1
+      aff = if i < arms[ai].2.length() { arms[ai].2[i] } else { AffNone }
+    }
+    if aff.eq(AffText) || aff.is_numeric() {
+      for j in (ai + 1)..<arms.length() {
+        m = m | (if arms[j].3 != 0 { arms[j].3 } else if i < arms[j].0.length() { expr_data_type_mask(catalog, arms[j].0[i], arms[j].1, eff_ctx) } else { 0 })
+      }
+      if aff.eq(AffText) && (m & 1) != 0 { aff = AffBlob } else if aff.is_numeric() && (m & 2) != 0 { aff = AffBlob }
+    }
+    if !aff.eq(cols[i].affinity) { cols[i] = BoundCol::{ ..cols[i], affinity: aff } }
+  }
+}
+
+fn resolve_recursive_cte_cols_meta[C : ReadCatalog](
+  catalog : C,
+  cte : CteDef,
+  body_ctx : EvalCtx,
+  visited_views : Array[String],
+  bcols : Array[BoundCol],
+) -> Unit {
+  let rec_ctes : Array[CteTable] = []
+  for c in body_ctx.ctes { rec_ctes.push(c) }
+  rec_ctes.push(CteTable::{ name: cte.name, columns: bcols, rows: [], row_subtypes: [] })
+  resolve_compound_cols_meta(catalog, cte.query, execution_outer_meta(body_ctx), rec_ctes, visited_views, body_ctx.with_ctes(rec_ctes), bcols, body_ctx.ext)
 }
 
 ///| Precomputed left-operand comparison metadata for `CASE base_e WHEN we` loops,
@@ -1597,8 +1743,9 @@ pub fn eval_expr_sub[C : ReadCatalog](
         return Ok((Null, 0))
       }
       let laff = expr_affinity_ctx(catalog, val_e, cols, ctx)
-      let (raff, rcoll) =
+      let (meta_aff, rcoll) =
       if meta.length() > 0 { meta[0] } else { (AffNone, sqlite_verify_core::Collation::Binary) }
+      let raff = if sub.compound_terms.length() > 0 { select_first_col_affinity_in_ctx(catalog, sub, sub_ctx) } else { meta_aff }
       let coll = pick_in_subquery_collation(val_e, sub, rcoll, cols, ctx)?
       if res.rows.length() > 8 && sub.update_cache_slot is Some(slot) &&
       ctx.update_cache is Some(cache) && cache[slot] is Some(QueryRows(_, _, _, indexes)) {
