@@ -1,0 +1,92 @@
+///| W3-1b unit tests in `sqlite_sql`: lazy `from_plan` build on 2nd execution,
+///| `plan_epoch` invalidation on DDL, outer-scope guard, and `#3` chat-head shape.
+
+test "w3-1b lazy from_plan build on 2nd exec and plan_epoch invalidation" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE thread(station TEXT, id TEXT, last INT, json TEXT)",
+    "CREATE UNIQUE INDEX idx_thread_pk ON thread(station, id)",
+    "CREATE TABLE chat(station TEXT, archived INT, thread TEXT, ord INT, id TEXT, json TEXT)",
+    "CREATE INDEX chat_thread ON chat(station, archived, thread, ord, id)",
+    "CREATE UNIQUE INDEX idx_chat_pk ON chat(station, archived, id)",
+    "CREATE TABLE entry(station TEXT, thread TEXT, n INT)",
+    "CREATE INDEX idx_entry ON entry(station, thread, n)",
+    "INSERT INTO thread VALUES('s1', 't1', 10, '{\"t\":1}'), ('s1', 't2', 20, '{\"t\":2}')",
+    "INSERT INTO chat VALUES('s1', 0, 't1', 1, 'c1', '{\"c\":1}')",
+    "INSERT INTO entry VALUES('s1', 't1', 5), ('s1', 't1', 9)",
+  ] { let _ = must_exec(cat, sql) }
+  let sql =
+  "WITH listed AS (SELECT id FROM chat INDEXED BY chat_thread WHERE station = ?1 AND archived = 0 AND thread = ?2 ORDER BY ord, id LIMIT 1) " +
+  "SELECT t.id, t.last, (SELECT n FROM entry WHERE station = ?1 AND thread = ?2 ORDER BY n DESC LIMIT 1), c.id, c.json " +
+  "FROM (SELECT 1) AS seed " +
+  "LEFT JOIN thread AS t ON t.station = ?1 AND t.id = ?2 " +
+  "LEFT JOIN chat AS c ON c.station = ?1 AND c.archived = 0 AND c.id = (SELECT id FROM listed)"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse failed") }
+  let ext = cat.ext_hooks()
+  guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic("prepare failed") }
+  // Outer core is the last core (or find the core with RefJoin)
+  let mut join_core : Option[PreparedSelectCore] = None
+  for c in plan.cores { if c.from_plan_state == 0 { join_core = Some(c) } }
+  guard join_core is Some(jc) else { panic("expected a core with from_plan_state == 0") }
+  if jc.from_plan is Some(_) { panic("expected from_plan None right after prepare") }
+  let cases : Array[(String, String, String)] = [
+    ("s1", "t1", "T:t1\tI:10\tI:9\tT:c1\tT:{\"c\":1}"),
+    ("s1", "t2", "T:t2\tI:20\tNULL\tNULL\tNULL"),
+    ("s1", "t9", "NULL\tNULL\tNULL\tNULL\tNULL"),
+  ]
+  for round in 0..<5 {
+    for ci, c in cases {
+      let params = QueryParams::from_positional([Value::Text(c.0), Value::Text(c.1)])
+      let got = match execute_select_with_plan(cat, stmt, params, ext, plan) {
+        Ok(r) => astra_rows_str(r.rows)
+        Err(e) => panic("exec failed: " + e.to_string())
+      }
+      if got != c.2 { panic("round=" + round.to_string() + " case=" + ci.to_string() + ": expected `" + c.2 + "`, got `" + got + "`") }
+      if round == 0 && ci == 0 && jc.from_plan is Some(_) {
+        panic("expected 0 from_plan builds on 1st cold execution")
+      }
+    }
+  }
+  guard jc.from_plan is Some(_) else { panic("expected from_plan materialized after 2nd execution") }
+  let epoch_before = jc.from_plan_epoch
+  // Drop and rebuild index with same name on different column -> must invalidate from_plan_epoch
+  let _ = must_exec(cat, "DROP INDEX idx_thread_pk")
+  let _ = must_exec(cat, "CREATE INDEX idx_thread_pk ON thread(station, last)")
+  let p1 = QueryParams::from_positional([Value::Text("s1"), Value::Text("t1")])
+  let got_after = match execute_select_with_plan(cat, stmt, p1, ext, plan) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("exec after DDL failed: " + e.to_string())
+  }
+  if got_after != cases[0].2 { panic("after DDL expected `" + cases[0].2 + "`, got `" + got_after + "`") }
+  if jc.from_plan_epoch == epoch_before { panic("expected from_plan_epoch to advance after DDL") }
+}
+
+test "w3-1b check_from_plan_valid rejects same-width differently-named outer scope" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE o1(a INT, b INT)",
+    "CREATE TABLE o2(b INT, a INT)",
+    "CREATE TABLE l(k INT)",
+    "CREATE TABLE r(k INT, v TEXT)",
+    "CREATE INDEX idx_r_k ON r(k)",
+    "INSERT INTO o1 VALUES(1, 2)",
+    "INSERT INTO o2 VALUES(2, 1)",
+    "INSERT INTO l VALUES(1)",
+    "INSERT INTO r VALUES(1, 'v1'), (2, 'v2')",
+  ] { let _ = must_exec(cat, sql) }
+  let ext = cat.ext_hooks()
+  guard parse_stmt("SELECT r.v FROM l LEFT JOIN r ON r.k = l.k") is Ok(Select(stmt)) else { panic("parse failed") }
+  guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic("prepare failed") }
+  guard cat.get_table("o1") is Some(o1s) && cat.get_table("o2") is Some(o2s) else { panic("missing tables") }
+  let o1_cols = table_bound_cols(o1s, "o1")
+  let o2_cols = table_bound_cols(o2s, "o2")
+  let ctx1 = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan).push_outer(o1_cols, EvalRow::empty())
+  let ctx2 = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan).push_outer(o2_cols, EvalRow::empty())
+  let core = plan.cores[0]
+  core.from_plan_state = 1
+  guard stmt.from is Some(tref) && resolve_prepared_from_plan(cat, stmt, tref, core, [], ctx1, []) is Some(fp) else {
+    panic("expected from_plan built")
+  }
+  if !check_from_plan_valid(core, fp, core.resolved_where, ctx1) { panic("expected valid for o1") }
+  if check_from_plan_valid(core, fp, core.resolved_where, ctx2) { panic("expected invalid for o2(b,a)") }
+}

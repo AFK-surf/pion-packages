@@ -1,0 +1,334 @@
+///| W3-1b end-to-end integration tests in `packages/sqlite`:
+///| - Hard Clause 1: lazy `from_plan` `plan_epoch` invalidation across DROP INDEX,
+///|   same-name index rebuild (other col / partial / COLLATE NOCASE / DESC),
+///|   BEGIN-COMMIT, SAVEPOINT-ROLLBACK TO, WITHOUT ROWID, and INTEGER PRIMARY KEY.
+///| - Hard Clause 2: per-key `trailing_keys_infallible` (R4 P1 JSON error, BETWEEN
+///|   upper-bound JSON error, trailing NULL key fast-empty without recomputing UDF).
+///| - M8: ON conjunct evaluation order, error & volatile UDF call count parity,
+///|   residual ON NULL extension, 0-row left zero right reads, S4 partial INDEXED BY.
+///| - Real `#3` chat-head & `#8` json_each CROSS JOIN end-to-end shapes.
+
+import "sqlite_sql"
+import "sqlite_ext"
+
+struct W31bBoomFunc {
+  calls : Array[Int]
+  fail_on : Int64
+}
+
+impl sqlite_ext::ScalarFunction for W31bBoomFunc {
+  fn name(self : W31bBoomFunc) -> String { "w31b_boom" }
+  fn arity(self : W31bBoomFunc) -> Int { 1 }
+  fn deterministic(self : W31bBoomFunc) -> Bool { true }
+  fn call(self : W31bBoomFunc, args : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    self.calls[0] = self.calls[0] + 1
+    match args[0] {
+      Integer(v) if v == self.fail_on => Err(sqlite_sql::SqlError::Runtime("w31b boom"))
+      _ => Ok(sqlite_sql::Value::Integer(1L))
+    }
+  }
+  fn call_subtype(self : W31bBoomFunc, args : Array[sqlite_ext::JsonArgument]) -> Result[sqlite_ext::JsonResult, sqlite_sql::SqlError] {
+    let v = self.call([args[0].value])?
+    Ok(sqlite_ext::JsonResult::{ value: v, json_subtype: false })
+  }
+}
+
+struct W31bCountFunc {
+  calls : Array[Int]
+  vol : Bool
+}
+
+impl sqlite_ext::ScalarFunction for W31bCountFunc {
+  fn name(self : W31bCountFunc) -> String { if self.vol { "w31b_next_id" } else { "w31b_count" } }
+  fn arity(self : W31bCountFunc) -> Int { if self.vol { 0 } else { 1 } }
+  fn deterministic(self : W31bCountFunc) -> Bool { !self.vol }
+  fn call(self : W31bCountFunc, args : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    self.calls[0] = self.calls[0] + 1
+    if self.vol { Ok(sqlite_sql::Value::Integer(self.calls[0].to_int64())) } else { Ok(args[0]) }
+  }
+  fn call_subtype(self : W31bCountFunc, args : Array[sqlite_ext::JsonArgument]) -> Result[sqlite_ext::JsonResult, sqlite_sql::SqlError] {
+    let vals : Array[sqlite_sql::Value] = []
+    for a in args { vals.push(a.value) }
+    let v = self.call(vals)?
+    Ok(sqlite_ext::JsonResult::{ value: v, json_subtype: false })
+  }
+}
+
+fn w31b_rows(stmt : Stmt) -> String {
+  let rows : Array[String] = []
+  while true {
+    match must_db(stmt.step()) {
+      Row => {
+        let cols : Array[String] = []
+        for i in 0..<must_db(stmt.column_count()) {
+          cols.push(if must_db(stmt.column_type(i)) is Null { "NULL" } else { must_db(stmt.column_text(i)) })
+        }
+        rows.push(cols.join("|"))
+      }
+      Done => break
+    }
+  }
+  rows.join("\n")
+}
+
+test "w3-1b Hard Clause 1: plan_epoch invalidation across DROP INDEX, same-name rebuild, BEGIN-COMMIT, SAVEPOINT-ROLLBACK, WITHOUT ROWID, and IPK" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE l(k INT, tag TEXT);" +
+      "CREATE TABLE r(id INTEGER PRIMARY KEY, k INT, k2 INT, flag INT, tag TEXT, v TEXT);" +
+      "CREATE INDEX ix_r ON r(k);" +
+      "CREATE TABLE r_wr(k TEXT, s TEXT, v TEXT, PRIMARY KEY(k, s)) WITHOUT ROWID;" +
+      "CREATE INDEX ix_rwr ON r_wr(s);" +
+      "INSERT INTO l VALUES(1, 'alpha'), (2, 'beta');" +
+      "INSERT INTO r VALUES(10, 1, 2, 1, 'Alpha', 'v1'), (20, 2, 1, 0, 'beta', 'v2');" +
+      "INSERT INTO r_wr VALUES('a', 's1', 'w1'), ('b', 's2', 'w2');",
+    ),
+  )
+  // 1. LEFT JOIN (driver_col_count == 0) + driver_col_count > 0 + CROSS JOIN + WITHOUT ROWID + IPK
+  let s_left_static = must_db(db.prepare("SELECT l.k, r.v FROM l LEFT JOIN r ON r.k = ?1 ORDER BY l.k"))
+  let s_left_drv = must_db(db.prepare("SELECT l.k, r.v FROM l LEFT JOIN r ON r.k = l.k ORDER BY l.k"))
+  let s_cross = must_db(db.prepare("SELECT l.k, r.v FROM l CROSS JOIN r WHERE r.k = l.k ORDER BY l.k"))
+  let s_indexed = must_db(db.prepare("SELECT l.k, r.v FROM l LEFT JOIN r INDEXED BY ix_r ON r.k = l.k ORDER BY l.k"))
+  let s_wr = must_db(db.prepare("SELECT l.k, r_wr.v FROM l LEFT JOIN r_wr ON r_wr.s = ?1 ORDER BY l.k"))
+  let s_ipk = must_db(db.prepare("SELECT l.k, r.v FROM l LEFT JOIN r ON r.id = ?1 ORDER BY l.k"))
+  // Warm up >= 3 times so from_plan_state == 2
+  for _ in 0..<3 {
+    must_db(s_left_static.reset()); must_db(s_left_static.bind_int64(1, 1L))
+    if w31b_rows(s_left_static) != "1|v1\n2|v1" { panic("warm left_static") }
+    must_db(s_left_drv.reset())
+    if w31b_rows(s_left_drv) != "1|v1\n2|v2" { panic("warm left_drv") }
+    must_db(s_cross.reset())
+    if w31b_rows(s_cross) != "1|v1\n2|v2" { panic("warm cross") }
+    must_db(s_indexed.reset())
+    if w31b_rows(s_indexed) != "1|v1\n2|v2" { panic("warm indexed") }
+    must_db(s_wr.reset()); must_db(s_wr.bind_text(1, "s1"))
+    if w31b_rows(s_wr) != "1|w1\n2|w1" { panic("warm wr") }
+    must_db(s_ipk.reset()); must_db(s_ipk.bind_int64(1, 10L))
+    if w31b_rows(s_ipk) != "1|v1\n2|v1" { panic("warm ipk") }
+  }
+  // ① DROP INDEX -> non-indexed stmts still return exact results; INDEXED BY fails with no such index
+  must_db(db.exec_all("DROP INDEX ix_r; DROP INDEX ix_rwr;"))
+  must_db(s_left_static.reset()); must_db(s_left_static.bind_int64(1, 1L))
+  if w31b_rows(s_left_static) != "1|v1\n2|v1" { panic("after DROP INDEX left_static") }
+  must_db(s_left_drv.reset())
+  if w31b_rows(s_left_drv) != "1|v1\n2|v2" { panic("after DROP INDEX left_drv") }
+  must_db(s_cross.reset())
+  if w31b_rows(s_cross) != "1|v1\n2|v2" { panic("after DROP INDEX cross") }
+  must_db(s_wr.reset()); must_db(s_wr.bind_text(1, "s1"))
+  if w31b_rows(s_wr) != "1|w1\n2|w1" { panic("after DROP INDEX wr") }
+  must_db(s_indexed.reset())
+  match s_indexed.step() { Err(_) => (); Ok(_) => panic("expected error for dropped INDEXED BY ix_r") }
+
+  // ② Same-name rebuild: other column, partial index, COLLATE NOCASE, DESC
+  must_db(db.exec_all("CREATE INDEX ix_r ON r(k2); CREATE INDEX ix_rwr ON r_wr(v);"))
+  must_db(s_left_drv.reset())
+  if w31b_rows(s_left_drv) != "1|v1\n2|v2" { panic("same-name other col") }
+  must_db(db.exec_all("DROP INDEX ix_r; CREATE INDEX ix_r ON r(k) WHERE flag = 1;"))
+  must_db(s_left_drv.reset())
+  if w31b_rows(s_left_drv) != "1|v1\n2|v2" { panic("same-name partial") }
+  must_db(db.exec_all("DROP INDEX ix_r; CREATE INDEX ix_r ON r(tag COLLATE NOCASE DESC);"))
+  must_db(s_left_static.reset()); must_db(s_left_static.bind_int64(1, 2L))
+  if w31b_rows(s_left_static) != "1|v2\n2|v2" { panic("same-name nocase desc") }
+
+  // ③ BEGIN -> CREATE/DROP INDEX -> execute -> COMMIT
+  must_db(db.exec_all("BEGIN; DROP INDEX ix_r; CREATE INDEX ix_r ON r(k DESC);"))
+  must_db(s_cross.reset())
+  if w31b_rows(s_cross) != "1|v1\n2|v2" { panic("inside BEGIN") }
+  must_db(db.exec_all("COMMIT;"))
+  must_db(s_cross.reset())
+  if w31b_rows(s_cross) != "1|v1\n2|v2" { panic("after COMMIT") }
+
+  // ④ SAVEPOINT -> DROP/rebuild -> execute -> ROLLBACK TO -> RELEASE -> execute
+  must_db(s_left_drv.reset())
+  let _ = w31b_rows(s_left_drv)
+  must_db(db.exec_all("SAVEPOINT sp; DROP INDEX ix_r; CREATE INDEX ix_r ON r(k2);"))
+  must_db(s_left_drv.reset())
+  if w31b_rows(s_left_drv) != "1|v1\n2|v2" { panic("inside SAVEPOINT") }
+  must_db(db.exec_all("ROLLBACK TO sp; RELEASE sp;"))
+  must_db(s_left_drv.reset())
+  if w31b_rows(s_left_drv) != "1|v1\n2|v2" { panic("after ROLLBACK TO sp") }
+  // Also IPK + SAVEPOINT
+  must_db(db.exec_all("SAVEPOINT sp2; DELETE FROM r WHERE id = 10;"))
+  must_db(s_ipk.reset()); must_db(s_ipk.bind_int64(1, 10L))
+  if w31b_rows(s_ipk) != "1|NULL\n2|NULL" { panic("ipk inside savepoint") }
+  must_db(db.exec_all("ROLLBACK TO sp2; RELEASE sp2;"))
+  must_db(s_ipk.reset()); must_db(s_ipk.bind_int64(1, 10L))
+  if w31b_rows(s_ipk) != "1|v1\n2|v1" { panic("ipk after rollback") }
+}
+
+test "w3-1b Hard Clause 2: per-key trailing_keys_infallible preserves JSON errors and skips fallback on trailing NULL" {
+  let db = must_db(Db::open_in_memory())
+  let udf_calls = [0]
+  must_db(db.register_scalar(W31bCountFunc::{ calls: udf_calls, vol: false }))
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t(k INT, m INT, v TEXT);" +
+      "CREATE INDEX ix_km ON t(k, m);" +
+      "INSERT INTO t VALUES(1, 2, 'ok');" +
+      "CREATE TABLE empty_tbl(x INT);",
+    ),
+  )
+  // 1. R4 P1 counterexample: m = json_extract(?2, '$.a') AND k = ?1 -> (NULL, '{') must error malformed JSON
+  let s1 = must_db(db.prepare("SELECT v FROM t WHERE m = json_extract(?2, '$.a') AND k = ?1"))
+  for _ in 0..<2 {
+    must_db(s1.reset()); must_db(s1.bind_int64(1, 1L)); must_db(s1.bind_text(2, "{\"a\":2}"))
+    if w31b_rows(s1) != "ok" { panic("s1 warm hit") }
+  }
+  must_db(s1.reset()); must_db(s1.bind_null(1)); must_db(s1.bind_text(2, "{"))
+  match s1.step() { Err(_) => (); Ok(_) => panic("expected malformed JSON error for (NULL, '{')") }
+
+  // 2. BETWEEN upper bound JSON error preserved: a BETWEEN ?1 AND json_extract(?2, '$.a') -> (NULL, '{')
+  let s2 = must_db(db.prepare("SELECT v FROM t WHERE k BETWEEN ?1 AND json_extract(?2, '$.a')"))
+  for _ in 0..<2 {
+    must_db(s2.reset()); must_db(s2.bind_int64(1, 1L)); must_db(s2.bind_text(2, "{\"a\":5}"))
+    if w31b_rows(s2) != "ok" { panic("s2 warm hit") }
+  }
+  must_db(s2.reset()); must_db(s2.bind_null(1)); must_db(s2.bind_text(2, "{"))
+  match s2.step() { Err(_) => (); Ok(_) => panic("expected malformed JSON error for BETWEEN (NULL, '{')") }
+
+  // 3. Trailing NULL key returns empty via AccessEmpty without recomputing leading UDF
+  let s3 = must_db(db.prepare("SELECT v FROM t WHERE k = w31b_count(?1) AND m = (SELECT x FROM empty_tbl)"))
+  for _ in 0..<2 {
+    must_db(s3.reset()); must_db(s3.bind_int64(1, 1L))
+    if w31b_rows(s3) != "" { panic("s3 warm empty") }
+  }
+  udf_calls[0] = 0
+  must_db(s3.reset()); must_db(s3.bind_int64(1, 1L))
+  if w31b_rows(s3) != "" { panic("s3 3rd empty") }
+  if udf_calls[0] != 1 { panic("expected w31b_count called exactly once on AccessEmpty, got " + udf_calls[0].to_string()) }
+}
+
+test "w3-1b M8: ON order/error/volatile parity, residual NULL extension, 0-row left 0 reads, and S4 partial INDEXED BY" {
+  let db = must_db(Db::open_in_memory())
+  let boom_calls = [0]
+  let vol_calls = [0]
+  must_db(db.register_scalar(W31bBoomFunc::{ calls: boom_calls, fail_on: 2L }))
+  must_db(db.register_scalar(W31bCountFunc::{ calls: vol_calls, vol: true }))
+  must_db(
+    db.exec_all(
+      "CREATE TABLE a(x INT, keep INT);" +
+      "CREATE TABLE b(id INT, v TEXT);" +
+      "CREATE INDEX ix_b_id ON b(id);" +
+      "INSERT INTO b VALUES(1, 'b1'), (2, 'b2'), (3, 'b3');",
+    ),
+  )
+  // 1. Both ON orders with 0, 1, 3 left rows
+  let s_ord1 = must_db(db.prepare("SELECT a.x, b.v FROM a LEFT JOIN b ON w31b_boom(a.x) AND b.id = ?1 ORDER BY a.x"))
+  let s_ord2 = must_db(db.prepare("SELECT a.x, b.v FROM a LEFT JOIN b ON b.id = ?1 AND w31b_boom(a.x) ORDER BY a.x"))
+  // 0 rows: neither errors, 0 right reads
+  for _ in 0..<3 {
+    let r0 = db.io_stats().read_ops
+    must_db(s_ord1.reset()); must_db(s_ord1.bind_int64(1, 1L))
+    if w31b_rows(s_ord1) != "" { panic("0-row ord1") }
+    let r1 = db.io_stats().read_ops
+    if r1 != r0 { panic("0-row left must do 0 right reads") }
+    must_db(s_ord2.reset()); must_db(s_ord2.bind_int64(1, 1L))
+    if w31b_rows(s_ord2) != "" { panic("0-row ord2") }
+  }
+  // 1 row (x=1, no boom) + 3 rows (x=1,2,3 -> boom on x=2)
+  must_db(db.exec_all("INSERT INTO a VALUES(1, 1);"))
+  for _ in 0..<3 {
+    must_db(s_ord1.reset()); must_db(s_ord1.bind_int64(1, 1L))
+    if w31b_rows(s_ord1) != "1|b1" { panic("1-row ord1") }
+    must_db(s_ord2.reset()); must_db(s_ord2.bind_int64(1, 1L))
+    if w31b_rows(s_ord2) != "1|b1" { panic("1-row ord2") }
+  }
+  must_db(db.exec_all("INSERT INTO a VALUES(2, 0), (3, 1);"))
+  for _ in 0..<3 {
+    let _ = s_ord1.reset(); must_db(s_ord1.bind_int64(1, 1L))
+    match s_ord1.step() { Err(_) => (); Ok(_) => panic("3-row ord1 must error on x=2") }
+    let _ = s_ord2.reset(); must_db(s_ord2.bind_int64(1, 1L))
+    match s_ord2.step() { Err(_) => (); Ok(_) => panic("3-row ord2 must error on x=2") }
+  }
+  // 2. Multi-row left + volatile UDF in ON
+  let s_vol = must_db(db.prepare("SELECT a.x, b.v FROM a LEFT JOIN b ON b.id = w31b_next_id() ORDER BY a.x"))
+  vol_calls[0] = 0
+  let r_cold = w31b_rows(s_vol)
+  let c_cold = vol_calls[0]
+  for _ in 0..<3 {
+    vol_calls[0] = 0
+    must_db(s_vol.reset())
+    let r_warm = w31b_rows(s_vol)
+    if r_warm != r_cold || vol_calls[0] != c_cold {
+      panic("volatile UDF parity mismatch: cold=(" + r_cold + "," + c_cold.to_string() + ") warm=(" + r_warm + "," + vol_calls[0].to_string() + ")")
+    }
+  }
+  // 3. Residual left ON predicate NULL-extends keep=0 instead of dropping row
+  let s_res = must_db(db.prepare("SELECT a.x, b.v FROM a LEFT JOIN b ON b.id = ?1 AND a.keep = 1 ORDER BY a.x"))
+  for _ in 0..<3 {
+    must_db(s_res.reset()); must_db(s_res.bind_int64(1, 1L))
+    if w31b_rows(s_res) != "1|b1\n2|NULL\n3|b1" { panic("residual ON NULL extension failed") }
+  }
+  // 4. S4: json_each(?1) CROSS JOIN t INDEXED BY ix_partial switching ?2=1 -> ?2=0 (incl. empty [])
+  must_db(
+    db.exec_all(
+      "CREATE TABLE p(a TEXT, flag INT, v TEXT);" +
+      "CREATE INDEX ix_p ON p(a) WHERE flag = 1;" +
+      "INSERT INTO p VALUES('k1', 1, 'v1'), ('k2', 0, 'v2');",
+    ),
+  )
+  let s_s4 = must_db(db.prepare("SELECT p.v FROM json_each(?1) CROSS JOIN p INDEXED BY ix_p WHERE p.a = json_each.value AND (?2 = 1 AND p.flag = 1)"))
+  for _ in 0..<3 {
+    must_db(s_s4.reset()); must_db(s_s4.bind_text(1, "[\"k1\"]")); must_db(s_s4.bind_int64(2, 1L))
+    if w31b_rows(s_s4) != "v1" { panic("S4 warm hit") }
+  }
+  must_db(s_s4.reset()); must_db(s_s4.bind_text(1, "[]")); must_db(s_s4.bind_int64(2, 0L))
+  match s_s4.step() { Err(_) => (); Ok(_) => panic("S4 must error no query solution when ?2=0 even with empty json_each") }
+}
+
+test "w3-1b R2: RightStaticAccess preserves covering index choice and SELECT * non-NULL parity across exec 1/2/3" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE a(id INTEGER PRIMARY KEY, x INT, y TEXT, z TEXT);" +
+      "CREATE TABLE b(id INTEGER PRIMARY KEY, k INT, m TEXT, v TEXT, w INT);" +
+      "CREATE INDEX b_k ON b(k);" +
+      "CREATE INDEX b_km ON b(k, m);" +
+      "CREATE TABLE b3(id INTEGER PRIMARY KEY, k INT, m TEXT);" +
+      "CREATE INDEX b3_k ON b3(k);" +
+      "CREATE INDEX b3_km ON b3(k, m);" +
+      "INSERT INTO a VALUES(1, 10, 'a1', 'z1'), (2, 20, 'a2', 'z2');" +
+      "INSERT INTO b VALUES(1, 1, 'b', 'v1', 100), (2, 1, 'c', 'v2', 200), (8, 1, 'B', 'v8', 800);" +
+      "INSERT INTO b3 VALUES(1, 1, 'b'), (2, 1, 'c'), (8, 1, 'B');",
+    ),
+  )
+  // 1. LEFT JOIN without LIMIT: exec 1/2/3 must match b_km covering order (8,'B' before 1,'b' before 2,'c')
+  let s1 = must_db(db.prepare("SELECT a.id, b.id, b.m FROM a LEFT JOIN b ON b.k = ?1"))
+  must_db(s1.bind_int64(1, 1L))
+  let e1 = w31b_rows(s1)
+  if e1 != "1|8|B\n1|1|b\n1|2|c\n2|8|B\n2|1|b\n2|2|c" { panic("R2 s1 cold unexpected: " + e1) }
+  for run in 2..=3 {
+    must_db(s1.reset()); must_db(s1.bind_int64(1, 1L))
+    let got = w31b_rows(s1)
+    if got != e1 { panic("R2 s1 run=" + run.to_string() + " mismatch: " + got) }
+  }
+  // 2. LEFT JOIN with LIMIT ?2 OFFSET 2
+  let s2 = must_db(db.prepare("SELECT a.id, b.id, b.m FROM a LEFT JOIN b ON b.k = ?1 LIMIT ?2 OFFSET 2"))
+  must_db(s2.bind_int64(1, 1L)); must_db(s2.bind_int64(2, 3L))
+  let e2 = w31b_rows(s2)
+  for run in 2..=3 {
+    must_db(s2.reset()); must_db(s2.bind_int64(1, 1L)); must_db(s2.bind_int64(2, 3L))
+    let got = w31b_rows(s2)
+    if got != e2 { panic("R2 s2 run=" + run.to_string() + " mismatch: " + got) }
+  }
+  // 3. CROSS JOIN with LIMIT 2
+  let s3 = must_db(db.prepare("SELECT a.id, b.id, b.m FROM a CROSS JOIN b WHERE b.k = ?1 LIMIT 2"))
+  must_db(s3.bind_int64(1, 1L))
+  let e3 = w31b_rows(s3)
+  for run in 2..=3 {
+    must_db(s3.reset()); must_db(s3.bind_int64(1, 1L))
+    let got = w31b_rows(s3)
+    if got != e3 { panic("R2 s3 run=" + run.to_string() + " mismatch: " + got) }
+  }
+  // 4. 3-column narrow table with SELECT * (rneeded = None): row order & all columns non-NULL across exec 1/2/3
+  let s4 = must_db(db.prepare("SELECT * FROM a LEFT JOIN b3 ON b3.k = ?1"))
+  must_db(s4.bind_int64(1, 1L))
+  let e4 = w31b_rows(s4)
+  if e4.contains("NULL") || e4 == "" { panic("R2 s4 SELECT * unexpected NULL/empty: " + e4) }
+  for run in 2..=3 {
+    must_db(s4.reset()); must_db(s4.bind_int64(1, 1L))
+    let got = w31b_rows(s4)
+    if got != e4 { panic("R2 s4 run=" + run.to_string() + " mismatch: " + got) }
+  }
+}
