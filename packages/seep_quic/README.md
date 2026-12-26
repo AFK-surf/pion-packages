@@ -21,6 +21,13 @@ this binary frame protocol at WebSocket path `/v1/pkt`) live in
 `relay_vectors.json` and are verified byte-for-byte by `relay_vectors_test.pion`
 for cross-language implementations.
 
+When a `/v1/pkt` relay closes an old session with `RelayError::Replaced`, the
+WebSocket host sends a Close frame with code `4009` (`relay_close_replaced`) and
+reason `"replaced"`. On receiving code `4009`, the client host should call
+`RelayClient::close_with_reason(RelayError::Replaced)` and avoid immediately
+reconnecting automatically, so two clients with the same key do not keep
+replacing each other.
+
 ## Quick start
 
 ```pion
