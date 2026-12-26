@@ -75,3 +75,174 @@ test "empty application send clears stale pacing deferral without consuming a fu
   if !(!conn.pace_deferred && history.deadline == later) { panic("preserve delayed ACK") }
   c.abort()
 }
+
+///| What `coarse_run` saw.
+struct CoarseRun {
+  mut done : Bool
+  mut ms : Int64
+  mut most : Int64
+  ///| The event loop found data that only pacing held back.
+  mut held : Bool
+}
+
+///| A path from the client to the server whose two ends wake every `tick` ms only: a datagram arrives at the first
+///| wakeup at least `delay` ms after it left.
+struct CoarseLink {
+  net : Net
+  tick : Int64
+  delay : Int64
+  ///| Bytes per ms the path carries to the server (0: no limit), and the bytes that may wait for it.
+  rate : Int64
+  queue : Int64
+  ///| Drop every so many datagrams to the server (0: none).
+  drop_every : Int
+  mut drop_next : Bool
+  mut count : Int
+  mut free_at : Int64
+  up : Array[(Int64, Bytes)]
+  down : Array[(Int64, Bytes)]
+  sink : Sink
+}
+
+fn CoarseLink::new(tag : Int, tick : Int64, delay : Int64) -> CoarseLink {
+  let net = h_net(tag)
+  net.start()
+  net.client.conn.rtt = RttState::initial()
+  net.client.conn.rtt.sample(max_i64(tick, 2L * delay) * 1000L, 0L)
+  CoarseLink::{
+    net, tick, delay, rate: 0L, queue: 0L, drop_every: 0, drop_next: false, count: 0, free_at: 0L, up: [], down: [],
+    sink: Sink::new(),
+  }
+}
+
+fn CoarseLink::cubic(self : CoarseLink) -> Cubic {
+  match self.net.client.conn.cubic { Some(c) => c; None => panic("CUBIC is the default") }
+}
+
+fn CoarseLink::send_up(self : CoarseLink) -> Unit {
+  for w in self.net.to_server {
+    self.count += 1
+    if self.drop_next || self.drop_every > 0 && self.count % self.drop_every == 0 {
+      self.drop_next = false
+      continue
+    }
+    let mut at = self.net.now
+    if self.rate > 0L {
+      // `free_at` counts bytes, so that small packets do not round up to a whole millisecond.
+      let free = max_i64(self.free_at, at * self.rate)
+      if free - at * self.rate > self.queue { continue }
+      self.free_at = free + w.data.length().to_int64()
+      at = self.free_at / self.rate
+    }
+    self.up.push((at + self.delay, w.data))
+  }
+  self.net.to_server = []
+}
+
+///| The datagrams of `queue` that arrived by `now`, taken out of it.
+fn coarse_arrived(queue : Array[(Int64, Bytes)], now : Int64) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  let kept : Array[(Int64, Bytes)] = []
+  for entry in queue {
+    let (at, data) = entry
+    if at <= now { out.push(data) } else { kept.push(entry) }
+  }
+  queue.clear()
+  for entry in kept { queue.push(entry) }
+  out
+}
+
+///| One wakeup of both ends, the sender first.
+fn CoarseLink::step(self : CoarseLink, src : Source, run : CoarseRun) -> Unit {
+  let net = self.net
+  net.now = net.now + self.tick
+  let to_client = PathAddr::new(net.client_local, qhx(server_addr))
+  for data in coarse_arrived(self.down, net.now) {
+    net.take_client(net.client.receive_with_meta(data, to_client, EcnCodepoint::NotEct, net.now))
+  }
+  src.pump_client(net.client)
+  net.take_client(net.client.poll(net.now))
+  let conn = net.client.conn
+  if conn.pace_at > conn.now && conn.spaces[2].has_pending() { run.held = true }
+  self.send_up()
+  let to_server = PathAddr::new(qhx(server_addr), net.client_seen(net.client_local))
+  for data in coarse_arrived(self.up, net.now) { net.take_server(net.ep.receive(data, to_server, EcnCodepoint::NotEct, net.now)) }
+  net.take_server(net.ep.poll(net.now))
+  for w in net.to_client { self.down.push((net.now + self.delay, w.data)) }
+  net.to_client = []
+  while net.seen_s < net.server_events.length() {
+    let (_, e) = net.server_events[net.seen_s]
+    self.sink.absorb(e)
+    net.seen_s = net.seen_s + 1
+  }
+  run.ms = run.ms + self.tick
+  run.most = max_i64(run.most, conn.cc.cwnd_bytes())
+  if src.sent == src.total && self.sink.finished(src.id) { run.done = true }
+}
+
+fn CoarseLink::run(self : CoarseLink, src : Source, budget_ms : Int64) -> CoarseRun {
+  let run = CoarseRun::{ done: false, ms: 0L, most: 0L, held: false }
+  while run.ms < budget_ms && !run.done { self.step(src, run) }
+  if self.sink.corrupt { panic("the data arrives as it was sent") }
+  run
+}
+
+test "a sender whose event loop wakes every 33 ms leaves the initial window, and stops near its send buffer" {
+  let link = CoarseLink::new(120, 33L, 0L)
+  let buffer = link.net.client.conn.streams.send_buffer_limit.to_int64()
+  if !(buffer == 262144L && link.cubic().cwnd_bytes() < 20000L) { panic("the default buffer and window: a precondition") }
+  let run = link.run(Source::{ id: open_bidi(link.net.client), total: 4000000, sent: 0 }, 8000L)
+  if !run.held { panic("pacing holds data back: a precondition") }
+  if !run.done { panic("4 MB in 8 s: " + link.sink.got(0UL).to_string() + " bytes, window " + run.most.to_string()) }
+  if !(run.most > 120000L) { panic("the window grows well past its start: " + run.most.to_string()) }
+  // Growth ends once the window is twice the demand. The acknowledgements of one wakeup all count at one instant,
+  // and so does the flight that leaves then: at most two flights more.
+  if !(run.most <= 4L * buffer) { panic("a window that the send buffer cannot fill does not grow: " + run.most.to_string()) }
+}
+
+test "a sender whose event loop wakes every 33 ms grows its window again after a loss" {
+  let link = CoarseLink::new(121, 33L, 0L)
+  let src = Source::{ id: open_bidi(link.net.client), total: 16000000, sent: 0 }
+  let run = CoarseRun::{ done: false, ms: 0L, most: 0L, held: false }
+  let cubic = link.cubic()
+  cubic.window = 60000L
+  link.step(src, run)
+  link.drop_next = true
+  while cubic.window < cubic.threshold && run.ms < 3000L { link.step(src, run) }
+  let reduced = cubic.cwnd_bytes()
+  if !(cubic.threshold == reduced && reduced < run.most) { panic("one loss ends slow start") }
+  run.held = false
+  let until = run.ms + 6000L
+  while run.ms < until && !run.done { link.step(src, run) }
+  if !run.held { panic("pacing holds data back: a precondition") }
+  if !(cubic.threshold == reduced) { panic("no other loss") }
+  if !(cubic.cwnd_bytes() >= reduced * 5L / 4L) { panic("congestion avoidance grows: " + reduced.to_string() + " to " + cubic.cwnd_bytes().to_string()) }
+}
+
+test "small writes that pacing spreads out do not grow a large window" {
+  let link = CoarseLink::new(122, 5L, 50L)
+  let cubic = link.cubic()
+  cubic.window = 120000L
+  let run = CoarseRun::{ done: false, ms: 0L, most: 0L, held: false }
+  let src = Source::{ id: open_bidi(link.net.client), total: 4000000, sent: 0 }
+  // 20 kB every 300 ms: more than one burst, a sixth of the window.
+  for _ in 0..<20 {
+    let _ = require_ok(link.net.client.write_stream(src.id, pattern(src.id, src.sent, 20000), false))
+    src.sent = src.sent + 20000
+    let idle = Source::{ id: src.id, total: src.sent, sent: src.sent }
+    for _ in 0..<60 { link.step(idle, run) }
+  }
+  if !run.held { panic("pacing holds data back: a precondition") }
+  if !(link.sink.got(src.id) == 400000) { panic("all of it arrives") }
+  if !(cubic.cwnd_bytes() == 120000L) { panic("an application-limited window stays: " + cubic.cwnd_bytes().to_string()) }
+}
+
+test "a lossy 5 Mbit/s, 40 ms path completes with a window that its losses keep down" {
+  let link = CoarseLink::{ ..CoarseLink::new(123, 5L, 20L), rate: 625L, queue: 50000L, drop_every: 150 }
+  let run = link.run(Source::{ id: open_bidi(link.net.client), total: 2000000, sent: 0 }, 12000L)
+  if !run.done { panic("2 MB in 12 s: " + link.sink.got(0UL).to_string()) }
+  let cubic = link.cubic()
+  if !(cubic.recovery_start > 0L && cubic.threshold < run.most) { panic("losses reduce the window") }
+  // The path holds 25 kB and its queue 50 kB; the window never runs far beyond them.
+  if !(run.most <= 200000L && cubic.cwnd_bytes() < run.most) { panic("bounded by losses: " + run.most.to_string()) }
+}

@@ -9,9 +9,9 @@ integer BBRv1 and opt-in BBRv3 are also available), unreliable datagrams
 Loss-based controllers grow the window only while it limits sending (RFC 9002 §7.8), BBRv1
 paces directly from its bottleneck-bandwidth estimate, and the sender paces 1-RTT packets with a
 token bucket (RFC 9002 §7.7) that charges each packet's bytes: ten packets back to back after
-idle, then a byte budget of one 1 ms quantum of the pacing rate, between 10 and 256 full-MTU
-packets' worth, capped at 10 ms of the rate but always room for one full packet, so smaller packets
-burst more (about 511 of 600 B with no rate) and very slow paths fewer than ten full ones; it waits
+idle, then up to 10 ms of the pacing rate earned while an event loop slept, between 10 and 256
+full-MTU packets' worth, so smaller packets burst more (about 511 of 600 B with no rate). Data that
+only pacing holds back fills the CUBIC window as far as the send buffer could; the sender waits
 only when the bucket is empty (no pacing on paths whose RTT is below the 1 µs clock).
 
 Multipath QUIC (draft-ietf-quic-multipath-17), QUIC address discovery and the NAT traversal
