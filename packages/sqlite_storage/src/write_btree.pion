@@ -3,6 +3,7 @@ import "sqlite_verify_core"
 enum TreeKey {
   Row(Int64)
   IndexValues(Array[SqlValue], Array[IndexTerm], Int)
+  IndexPrefix(Array[SqlValue], Array[IndexTerm], Int)
 }
 
 fn tx_encoding(tx : WriteTxn) -> sqlite_verify_core::TextEnc {
@@ -16,7 +17,7 @@ fn payload_cell(tx : WriteTxn, payload : Bytes, key : TreeKey) -> Result[(Bytes,
   let prefix_len = varint_size(length)
   let rowid_len = match key {
     Row(id) => varint_size(id.to_uint64())
-    IndexValues(_, _, _) => 0
+    IndexValues(_, _, _) | IndexPrefix(_, _, _) => 0
   }
   let local = checked(sqlite_verify_core::local_payload(usable, length, key is Row(_)))?
   let payload_start = prefix_len + rowid_len
@@ -25,7 +26,7 @@ fn payload_cell(tx : WriteTxn, payload : Bytes, key : TreeKey) -> Result[(Bytes,
   let next_at = put_varint(data, 0, length)
   match key {
     Row(id) => { let _ = put_varint(data, next_at, id.to_uint64()) }
-    IndexValues(_, _, _) => ()
+    IndexValues(_, _, _) | IndexPrefix(_, _, _) => ()
   }
   payload.blit_to(data, 0, payload_start, local)
   let mut first_ovfl = 0U
@@ -179,6 +180,18 @@ fn lower_slot(pager : Pager, page : BtreePage, key : TreeKey) -> Result[(Int, Bo
         }
       }
     }
+    IndexPrefix(values, terms, mode) => {
+      while low < high {
+        let mid = low + (high - low) / 2
+        let cmp = compare_index_slot(pager, page, mid, values, terms, false, mode)?
+        if cmp < 0 {
+          low = mid + 1
+        } else {
+          high = mid
+          equal = cmp == 0
+        }
+      }
+    }
   }
   Ok((low, equal))
 }
@@ -202,10 +215,21 @@ fn can_mutate_dirty_page_inplace(tx : WriteTxn, page_no : UInt, existing : Bytes
   true
 }
 
-fn try_replace_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, cell : Bytes, table : Bool, payload_len : Int) -> Result[Bool, StorageError] {
+fn expected_leaf_cell_len(usable : Int, key : TreeKey, payload_len : Int) -> Result[Int, StorageError] {
+  let len_u64 = payload_len.to_int64().to_uint64()
+  let table = key is Row(_)
+  let local = checked(sqlite_verify_core::local_payload(usable, len_u64, table))?
+  let rowid_len = match key { Row(id) => varint_size(id.to_uint64()); IndexValues(_, _, _) | IndexPrefix(_, _, _) => 0 }
+  Ok(varint_size(len_u64) + rowid_len + local + (if local < payload_len { 4 } else { 0 }))
+}
+
+fn try_replace_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, key : TreeKey, payload : Bytes, local_cell : Option[Bytes]) -> Result[Bool, StorageError] {
   let usable = tx.base.header.usable
-  let new_local = checked(sqlite_verify_core::local_payload(usable, payload_len.to_int64().to_uint64(), table))?
-  if new_local < payload_len { return Ok(false) }
+  let table = key is Row(_)
+  let new_cell_len = match local_cell {
+    Some(c) => c.length()
+    None => expected_leaf_cell_len(usable, key, payload.length())?
+  }
   let at = cell_start(page, slot, usable)?
   let (old_len, next) = read_varint_fast(page.bytes, at, usable)?
   let mut payload_start = next
@@ -214,14 +238,25 @@ fn try_replace_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, cell : 
     payload_start = row_end
   }
   let old_local = checked(sqlite_verify_core::local_payload(usable, old_len, table))?
-  if old_local.to_int64().to_uint64() < old_len { return Ok(false) }
-  let old_cell_len = (payload_start + old_local) - at
+  let old_has_ovfl = old_local.to_int64().to_uint64() < old_len
+  let old_cell_len = (payload_start + old_local + (if old_has_ovfl { 4 } else { 0 })) - at
   if old_cell_len < 4 || at + old_cell_len > usable { return Ok(false) }
-  if cell.length() != old_cell_len { return Ok(false) }
-  if tx.single_record_edit { tx.undo = None }
+  if new_cell_len != old_cell_len { return Ok(false) }
+  if old_has_ovfl {
+    free_payload(tx, page.bytes.slice(at, at + old_cell_len), page.number, table)?
+  }
+  let (cell, first_ovfl) = match local_cell {
+    Some(c) => (c, 0U)
+    None => payload_cell(tx, payload, key)?
+  }
+  if tx.has_ptrmap && first_ovfl != 0U {
+    ptrmap_put(tx, first_ovfl, ptrmap_overflow1, page.number)?
+  }
+  if tx.single_record_edit && !old_has_ovfl && first_ovfl == 0U { tx.undo = None }
   let (buf, need_stage) = match tx.dirty.get(page.number) {
     Some(existing) if can_mutate_dirty_page_inplace(tx, page.number, existing) => (existing, false)
-    _ => (page.bytes.slice(0, page.bytes.length()), true)
+    Some(existing) => (existing.slice(0, existing.length()), true)
+    None => (page.bytes.slice(0, page.bytes.length()), true)
   }
   cell.blit_to(buf, 0, at, old_cell_len)
   if need_stage { tx.stage(page.number, buf) }
@@ -271,8 +306,8 @@ fn try_delete_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, is_root 
     payload_start = row_end
   }
   let local = checked(sqlite_verify_core::local_payload(usable, length, table))?
-  if local.to_int64().to_uint64() < length { return Ok(false) }
-  let end = payload_start + local
+  let old_has_ovfl = local.to_int64().to_uint64() < length
+  let end = payload_start + local + (if old_has_ovfl { 4 } else { 0 })
   if end - at < 4 { return Ok(false) }
   let cell_len = end - at
   if at + cell_len > usable { return Err(Corrupt) }
@@ -318,10 +353,14 @@ fn try_delete_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, is_root 
     let capacity = usable - (offset + 8)
     if live_after < capacity / 3 { return Ok(false) }
   }
-  if tx.single_record_edit { tx.undo = None }
+  if old_has_ovfl {
+    free_payload(tx, page.bytes.slice(at, at + cell_len), page.number, table)?
+  }
+  if tx.single_record_edit && !old_has_ovfl { tx.undo = None }
   let (buf, need_stage) = match tx.dirty.get(page.number) {
     Some(existing) if can_mutate_dirty_page_inplace(tx, page.number, existing) => (existing, false)
-    _ => (page.bytes.slice(0, page.bytes.length()), true)
+    Some(existing) => (existing.slice(0, existing.length()), true)
+    None => (page.bytes.slice(0, page.bytes.length()), true)
   }
   if page.count == 1 {
     put16(buf, offset + 1, 0)
@@ -365,13 +404,19 @@ fn try_delete_leaf_inplace(tx : WriteTxn, page : BtreePage, slot : Int, is_root 
   Ok(true)
 }
 
-fn insert_node(tx : WriteTxn, pager : Pager, number : UInt, key : TreeKey, payload : Bytes, local_cell : Option[(Bytes, Int)], replace : Bool, depth : Int, rightmost : Bool) -> Result[Option[(WriteNode, Bool)], StorageError] {
+fn insert_node(tx : WriteTxn, pager : Pager, number : UInt, key : TreeKey, payload : Bytes, local_cell : Option[Bytes], replace : Bool, depth : Int, rightmost : Bool) -> Result[Option[(WriteNode, Bool)], StorageError] {
   if depth >= 64 { return Err(Corrupt) }
   let table = key is Row(_)
   let page = read_node(pager, number, table, depth == 0)?
   let (slot, found) = lower_slot(pager, page, key)?
   if page.kind.interior() {
-    if found && !table { return Err(Io("duplicate SQLite key")) }
+    if found && !table {
+      if !replace { return Err(Io("duplicate SQLite key")) }
+      let (_, node) = read_write_node(tx, number, false, depth == 0)?
+      free_payload(tx, node.cells[slot], number, false)?
+      let (cell, _) = match local_cell { Some(c) => (c, 0U); None => payload_cell(tx, payload, key)? }
+      return Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [cell]), new_cell_start: slot, new_cell_count: 1 }, false)))
+    }
     let child_number = child_at(page, slot, tx.base.header.usable)?
     if child_number <= 1U || child_number == number || child_number > tx.page_count || !valid_page_number(tx.base.header.page_size, child_number) {
       return Err(Corrupt)
@@ -384,18 +429,13 @@ fn insert_node(tx : WriteTxn, pager : Pager, number : UInt, key : TreeKey, paylo
   }
   if found {
     if !replace { return Err(Io("duplicate SQLite key")) }
-    if local_cell is Some((cell, payload_len)) {
-      if try_replace_leaf_inplace(tx, page, slot, cell, table, payload_len)? { return Ok(None) }
-      let (_, node) = read_write_node(tx, number, table, depth == 0)?
-      free_payload(tx, node.cells[slot], number, table)?
-      return Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [cell]), new_cell_start: slot, new_cell_count: 1 }, rightmost && slot == page.count)))
-    }
+    if try_replace_leaf_inplace(tx, page, slot, key, payload, local_cell)? { return Ok(None) }
     let (_, node) = read_write_node(tx, number, table, depth == 0)?
     free_payload(tx, node.cells[slot], number, table)?
-    let (cell, _) = payload_cell(tx, payload, key)?
+    let (cell, _) = match local_cell { Some(c) => (c, 0U); None => payload_cell(tx, payload, key)? }
     return Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [cell]), new_cell_start: slot, new_cell_count: 1 }, rightmost && slot == page.count)))
   }
-  let (cell, first_ovfl) = match local_cell { Some((c, _)) => (c, 0U); None => payload_cell(tx, payload, key)? }
+  let (cell, first_ovfl) = match local_cell { Some(c) => (c, 0U); None => payload_cell(tx, payload, key)? }
   if try_insert_leaf_inplace(tx, page, slot, cell, first_ovfl)? { return Ok(None) }
   let (_, node) = read_write_node(tx, number, table, depth == 0)?
   Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 0, [cell]), new_cell_start: slot, new_cell_count: 1 }, rightmost && slot == page.count)))
@@ -474,10 +514,14 @@ fn insert_record(tx : WriteTxn, root : UInt, key : TreeKey, values : Array[SqlVa
   let usable = tx.base.header.usable
   let table = key is Row(_)
   let max_local = if table { usable - 35 } else { (usable - 12) * 64 / 255 - 23 }
-  let rowid_opt = match key { Row(id) => Some(id); IndexValues(_, _, _) => None }
+  let rowid_opt = match key { Row(id) => Some(id); IndexValues(_, _, _) | IndexPrefix(_, _, _) => None }
   let pager = tx.view()
-  let local_cell = encode_record_local_cell(values, tx_encoding(tx), rowid_opt, max_local)?
-  let payload = match local_cell { Some(_) => Bytes::new(0); None => encode_record(values, tx_encoding(tx))? }
+  let mut local_cell : Option[Bytes] = None
+  let mut payload = Bytes::new(0)
+  match encode_record_local_cell(values, tx_encoding(tx), rowid_opt, max_local)? {
+    Inline(cell) => local_cell = Some(cell)
+    NeedsOverflow(header_size, total_len) => payload = encode_record_with_measured(values, tx_encoding(tx), header_size, total_len)?
+  }
   if insert_node(tx, pager, root, key, payload, local_cell, replace, 0, true)? is Some((node, rightmost_append)) {
     store_root(tx, root, node, rightmost_append)?
   }
@@ -554,6 +598,19 @@ pub fn WriteTxn::insert_entry(self : WriteTxn, root : UInt, values : Array[SqlVa
   self.single_record_edit = root != 1U
   let mode = choose_index_compare(values, terms, self.base.header.encoding)
   end_edit(self, before, insert_record(self, root, IndexValues(values, terms, mode), values, false))
+}
+
+pub fn WriteTxn::replace_entry(self : WriteTxn, root : UInt, values : Array[SqlValue], terms : Array[IndexTerm], key_len : Int = -1) -> Result[Unit, StorageError] {
+  if root <= 1U || values.length() == 0 || values.length() != terms.length() { return Err(Corrupt) }
+  let klen = if key_len > 0 && key_len < values.length() { key_len } else { values.length() }
+  let exact = klen == values.length()
+  let key_vals = if exact { values } else { array_range(values, 0, klen) }
+  let key_terms = if exact { terms } else { array_range(terms, 0, klen) }
+  let before = begin_edit(self)?
+  self.single_record_edit = root != 1U
+  let mode = choose_index_compare(key_vals, key_terms, self.base.header.encoding)
+  let tkey = if exact { TreeKey::IndexValues(key_vals, key_terms, mode) } else { TreeKey::IndexPrefix(key_vals, key_terms, mode) }
+  end_edit(self, before, insert_record(self, root, tkey, values, true))
 }
 
 pub fn WriteTxn::delete_entry(self : WriteTxn, root : UInt, values : Array[SqlValue], terms : Array[IndexTerm]) -> Result[Bool, StorageError] {
