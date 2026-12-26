@@ -934,6 +934,42 @@ fn Db::refresh_file(
   Ok(())
 }
 
+fn Db::autocheckpoint_prefix(self : Db, file : FileConnection, wal : sqlite_storage::WalWriter) -> Result[Unit, SqliteError] {
+  let storage = file.storage
+  if sql_result(storage_result(storage.lock(WalCkpt, 0)))? {
+    storage.restore_wal_backfill(wal)
+    let (other_min, has_other_writer) = storage.passive_wal_safe_frame()
+    let run_ckpt = fn() {
+      wal.checkpoint(
+        sqlite_storage::CheckpointMode::CheckpointPassive,
+        sync_mode=self.catalog.wal_sync_mode(),
+        external_min_reader=other_min,
+        allow_main_truncate=!has_other_writer,
+      )
+    }
+    let ckpt_res = sql_result(storage_result(match file.native_file {
+      Some(native) => native.write_back(run_ckpt)
+      None => run_ckpt()
+    }))
+    let unlock_res = sql_result(storage_result(storage.unlock_wal_ckpt()))
+    if ckpt_res is Err(err) {
+      self.catalog.failed = true
+      let _ = unlock_res
+      return Err(err)
+    }
+    storage.record_wal_backfill(wal)
+    unlock_res?
+  }
+  Ok(())
+}
+
+fn Db::mark_wal_commit(self : Db, file : FileConnection) -> Unit {
+  if self.catalog.journal_mode == "wal" && self.catalog.commit_hook is None &&
+  self.locking_mode != "exclusive" && !file.exclusive_lock && !file.exclusive_tx && file.native_file is Some(native) {
+    native.mark_wal_commit()
+  }
+}
+
 fn Db::with_file_view[T](
   self : Db, file : FileConnection, reserve : Bool, exclusive : Bool, use_writer : Bool,
   action : () -> Result[T, SqliteError],
@@ -1038,30 +1074,7 @@ fn Db::with_file_view[T](
     if result is Ok(_) && checkpoint_locked && !self.catalog.failed && self.catalog.writer is Wal(wal) {
       storage.record_wal_backfill(wal)
     } else if result is Ok(_) && !checkpoint_locked && !self.catalog.failed && exclusive && self.catalog.journal_mode == "wal" && self.catalog.wal_autocheckpoint > 0 && self.catalog.writer is Wal(wal) && wal.frame_count() >= self.catalog.wal_autocheckpoint {
-      if sql_result(storage_result(storage.lock(WalCkpt, 0)))? {
-        storage.restore_wal_backfill(wal)
-        let (other_min, has_other_writer) = storage.passive_wal_safe_frame()
-        let run_ckpt = fn() {
-          wal.checkpoint(
-            sqlite_storage::CheckpointMode::CheckpointPassive,
-            sync_mode=self.catalog.wal_sync_mode(),
-            external_min_reader=other_min,
-            allow_main_truncate=!has_other_writer,
-          )
-        }
-        let ckpt_res = sql_result(storage_result(match file.native_file {
-          Some(native) => native.write_back(run_ckpt)
-          None => run_ckpt()
-        }))
-        let unlock_res = sql_result(storage_result(storage.unlock_wal_ckpt()))
-        if ckpt_res is Err(err) {
-          self.catalog.failed = true
-          let _ = unlock_res
-          return Err(err)
-        }
-        storage.record_wal_backfill(wal)
-        unlock_res?
-      }
+      self.autocheckpoint_prefix(file, wal)?
     }
     // The reserved writer's uncommitted pages have no new on-disk version.
     // Capture it when this transaction publishes or rolls back instead.
@@ -1766,13 +1779,17 @@ fn Db::run_statement(
   let use_writer = (writes || auto_vacuum_write) && !self.is_readonly()
   let staged = self.active_returning_stmts > 0 || (activity is Some(_) && returns_rows(stmt))
   let exclusive_start = !self.is_readonly() && stmt is BeginTx(Exclusive)
+  let dml = stmt is Insert(_) || stmt is Update(_) || stmt is Delete(_)
+  let defer_wal_autocommit = dml && use_writer && !self.catalog.in_transaction() && !staged &&
+  self.catalog.journal_mode == "wal" && !file.exclusive_lock && !file.exclusive_tx
   let exclusive = (commits && self.catalog.txn is Some(_)) ||
-  (use_writer && !self.catalog.in_transaction() && !staged) || (journal_mode && !self.is_readonly()) || (auto_vacuum_write && !self.catalog.in_transaction() && !staged)
+  (use_writer && !self.catalog.in_transaction() && !staged && !defer_wal_autocommit) || (journal_mode && !self.is_readonly()) || (auto_vacuum_write && !self.catalog.in_transaction() && !staged)
   // Resolve the current journal mode under the file view before granting a
   // long exclusive lock. WAL uses only the normal writer reservation.
   self.with_file_view(file, use_writer || starts_write, exclusive, use_writer, fn() {
+    if commits && exclusive { self.mark_wal_commit(file) }
     let keep_exclusive = exclusive_start && self.catalog.journal_mode != "wal"
-    if keep_exclusive { self.lock_budget_ms = self.lock_file_view_budget(file, true, self.lock_budget_ms)? }
+    if keep_exclusive || (defer_wal_autocommit && self.catalog.journal_mode != "wal") { self.lock_budget_ms = self.lock_file_view_budget(file, true, self.lock_budget_ms)? }
     let result = self.run_unlocked(stmt, params, activity, step_counter, select_cache, dml_cache)
     if result is Ok(_) && keep_exclusive { file.exclusive_tx = true }
     result
@@ -1967,24 +1984,46 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
     self.read_tx = false
     self.write_tx_reserved = false
     if catalog.txn is Some(_) && self.active_returning_stmts == 0 {
-      // An empty RETURNING may still have opened a write transaction. In
-      // rollback mode, its publication needs the same lock as other commits.
-      if self.file is Some(file) && !catalog.wal_checkpoint_allowed {
-        match self.lock_file_view_budget(file, true, self.lock_budget_ms) {
-          Ok(left_ms) => { self.lock_budget_ms = left_ms }
+      // OR FAIL can publish earlier successful DML edits; other failures roll back.
+      let publishes = completed || stmt is Insert(_) || stmt is Update(_) || stmt is Delete(_)
+      let commit = publishes && catalog.error is None && !undone
+      if commit && self.file is Some(file) && !(file.main_lock is MainExclusive) {
+        let storage = file.storage
+        let prepare = fn() -> Result[Bool, SqliteError] {
+          self.lock_budget_ms = self.lock_file_view_budget(file, true, self.lock_budget_ms)?
+          self.mark_wal_commit(file)
+          if catalog.journal_mode == "wal" && self.active_readers == 0 {
+            return sql_result(storage_result(storage.lock_wal_readers(true, 0)))
+          }
+          Ok(false)
+        }
+        let locked = match prepare() {
+          Ok(locked) => locked
           Err(error) => {
             let _ = catalog.finish_txn(false)
             return Err(error)
           }
         }
+        let previous = catalog.wal_checkpoint_allowed
+        catalog.wal_checkpoint_allowed = locked
+        if locked && catalog.writer is Wal(wal) { storage.restore_wal_backfill(wal) }
+        let finish = sql_result(catalog.finish_txn(true))
+        catalog.wal_checkpoint_allowed = previous
+        if locked {
+          if finish is Ok(_) && !catalog.failed && catalog.writer is Wal(wal) { storage.record_wal_backfill(wal) }
+          let release = sql_result(storage_result(storage.unlock_wal_checkpoint()))
+          finish?
+          release?
+        } else {
+          finish?
+          if !catalog.failed && catalog.journal_mode == "wal" && catalog.wal_autocheckpoint > 0 &&
+          catalog.writer is Wal(wal) && wal.frame_count() >= catalog.wal_autocheckpoint {
+            self.autocheckpoint_prefix(file, wal)?
+          }
+        }
+      } else {
+        sql_result(catalog.finish_txn(commit))?
       }
-      // The executor restores statement pages for ABORT. For OR FAIL,
-      // earlier successful edits remain staged and get committed. FAIL also
-      // comes from a constraint or a trigger, so the rule is by statement:
-      // only these three can keep part of their work. Any other kind that
-      // fails, a new one included, publishes nothing.
-      let publishes = completed || stmt is Insert(_) || stmt is Update(_) || stmt is Delete(_)
-      sql_result(catalog.finish_txn(publishes && catalog.error is None && !undone))?
     }
   }
   sql_result(result)
@@ -2170,7 +2209,11 @@ fn Db::passive_wal_checkpoint(self : Db, file : FileConnection) -> Result[Checkp
     }
   }
   if !had_main {
-    match self.lock_file_view(file, false, 0) {
+    let wait = match file.native_file {
+      Some(native) if native.has_active_wal_commit() => 50
+      _ => 0
+    }
+    match self.lock_file_view(file, false, wait) {
       Ok(_) => ()
       Err(e) if e.code == SQLITE_BUSY => {
         cleanup()?
@@ -2616,6 +2659,7 @@ fn Db::connection_pragma(self : Db, name : String, arg : Option[sqlite_sql::Prag
     "journal_size_limit" => {
       if expr is Some(value) && pragma_int_arg(value) is Some(lim) {
         self.journal_size_limit = if lim < -1L { -1L } else { lim }
+        self.catalog.set_journal_size_limit(self.journal_size_limit)
       }
       Some(self.pragma_result(["journal_size_limit"], [[sqlite_sql::Value::Integer(self.journal_size_limit)]]))
     }
