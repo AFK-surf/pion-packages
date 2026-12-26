@@ -1,5 +1,3 @@
-import "base64"
-import "crypto"
 import "dstate_sync"
 
 /// Leave room for the signed log and the largest stream header.
@@ -72,23 +70,31 @@ fn bounded_range(store : dstate_sync::SyncStore, range : DotRange) -> Result[dst
 ///| Keeps exact causal ranges together with their live dots. Advancing a range
 ///| never publishes context for a live cell that belongs to a later fragment.
 struct DeltaPager {
-  snapshot : dstate_sync::SyncStore
+  snapshot : dstate_sync::PagingSnapshot
   ranges : Array[DotRange]
   budget : Int
   mut index : Int
   mut lower : Int64
 }
 
-fn DeltaPager::from_store(snapshot : dstate_sync::SyncStore, budget : Int) -> Result[DeltaPager, SeepError] {
-  let ranges = context_ranges(snapshot.causal_context())?
+fn DeltaPager::from_store(store : dstate_sync::SyncStore, budget : Int) -> Result[DeltaPager, SeepError] {
+  let snapshot = store.paging_snapshot()
+  DeltaPager::from_snapshot(snapshot, snapshot.causal_context(), budget)
+}
+
+fn DeltaPager::from_snapshot(
+  snapshot : dstate_sync::PagingSnapshot, context : dstate_sync::DotContext, budget : Int,
+) -> Result[DeltaPager, SeepError] {
+  let ranges = context_ranges(context)?
   Ok(DeltaPager::{snapshot, ranges, budget, index: 0, lower: if ranges.length() == 0 { 0L } else { ranges[0].lo }})
 }
 
 fn DeltaPager::with_budget(batch : dstate_sync::DeltaBatch, budget : Int) -> Result[DeltaPager, SeepError] {
-  let snapshot = dstate_sync::SyncStore::new()
-  if snapshot.apply_batch_checked(batch).is_err() { return Err(SeepError::InvalidFrame) }
-  let ranges = context_ranges(batch.ctx)?
-  Ok(DeltaPager::{snapshot, ranges, budget, index: 0, lower: if ranges.length() == 0 { 0L } else { ranges[0].lo }})
+  let empty = dstate_sync::SyncStore::new()
+  guard empty.prepare_batch_checked(batch) is Ok(prepared) && prepared.paging_snapshot() is Ok(snapshot) else {
+    return Err(SeepError::InvalidFrame)
+  }
+  DeltaPager::from_snapshot(snapshot, batch.ctx, budget)
 }
 
 fn DeltaPager::new(batch : dstate_sync::DeltaBatch) -> Result[DeltaPager, SeepError] {
@@ -96,10 +102,6 @@ fn DeltaPager::new(batch : dstate_sync::DeltaBatch) -> Result[DeltaPager, SeepEr
 }
 
 fn DeltaPager::has_more(self : DeltaPager) -> Bool { self.index < self.ranges.length() }
-
-fn pager_birth_key(entity_key : String, clock : dstate_sync::RecordClock) -> String {
-  entity_key + "|" + base64::hex_encode(clock.actor_id) + ":" + clock.dev_seq.to_string()
-}
 
 ///| Single-pass cursor pager: packs as many pure-deletion ranges and live dots
 ///| into one page as fit within `self.budget`, stopping immediately at budget
@@ -109,7 +111,7 @@ fn DeltaPager::take(self : DeltaPager) -> Result[dstate_sync::DeltaBatch, SeepEr
   let page_ranges : Array[(Bytes, Int64, Int64)] = []
   let page_entities : Array[(String, dstate_sync::EntityLifecycle)] = []
   let page_cells : Array[dstate_sync::Cell] = []
-  let seen_births : Map[String, Bool] = Map::new()
+  let seen_births : Map[String, Array[dstate_sync::RecordClock]] = Map::new()
   // Header: 4B range count + 4B entity count + 4B cell count.
   let mut used_bytes = 12
 
@@ -120,7 +122,8 @@ fn DeltaPager::take(self : DeltaPager) -> Result[dstate_sync::DeltaBatch, SeepEr
 
     // Fast path: pure-deletion range (no live dots in [lo, hi]). Reserve 40 bytes per range
     // (a distinct actor's binary DotContext entry takes up to ~38 bytes).
-    if !self.snapshot.has_live_dots_in_range(offered.actor, lo, hi) {
+    let cursor = self.snapshot.cursor(offered.actor, lo, hi)
+    if !cursor.has_more() {
       if used_bytes + 40 > self.budget {
         if page_ranges.length() > 0 { break }
         return Err(SeepError::Limit)
@@ -138,29 +141,31 @@ fn DeltaPager::take(self : DeltaPager) -> Result[dstate_sync::DeltaBatch, SeepEr
       return Err(SeepError::Limit)
     }
 
-    let items = self.snapshot.live_entries_in_range_sorted(offered.actor, lo, hi)
     let mut cur_bytes = used_bytes + 40
     let mut accepted_hi = lo - 1L
     let mut took_all = true
 
-    for item in items {
-      let (seq, ents, cells) = item
-      let new_ents : Array[(String, dstate_sync::EntityLifecycle, String)] = []
+    while cursor.take() is Some((seq, ents, cells)) {
+      let new_ents : Array[(String, dstate_sync::EntityLifecycle)] = []
       let mut step_bytes = 0
       for ent in ents {
         let (ekey, life) = ent
-        let bkey = pager_birth_key(ekey, life.birth_ver)
-        if seen_births.get(bkey).is_none() {
-          // Also deduplicate within the same seq step.
-          let mut dup = false
-          for prev in new_ents {
-            if prev.2 == bkey { dup = true; break }
+        let clock = life.birth_ver
+        let births = match seen_births.get(ekey) {
+          Some(existing) => existing
+          None => { let fresh : Array[dstate_sync::RecordClock] = []; seen_births.set(ekey, fresh); fresh }
+        }
+        let mut duplicate = false
+        for previous in births {
+          if previous.dev_seq == clock.dev_seq && previous.actor_id == clock.actor_id {
+            duplicate = true
+            break
           }
-          if !dup {
-            let cost = measure_entity_bytes(ekey, life, self.budget)?
-            step_bytes = step_bytes + cost
-            new_ents.push((ekey, life, bkey))
-          }
+        }
+        if !duplicate {
+          step_bytes = step_bytes + measure_entity_bytes(ekey, life, self.budget)?
+          births.push(clock)
+          new_ents.push(ent)
         }
       }
       for cell in cells {
@@ -179,10 +184,7 @@ fn DeltaPager::take(self : DeltaPager) -> Result[dstate_sync::DeltaBatch, SeepEr
         }
         return Err(SeepError::Limit)
       }
-      for ent in new_ents {
-        seen_births.set(ent.2, true)
-        page_entities.push((ent.0, ent.1))
-      }
+      for ent in new_ents { page_entities.push(ent) }
       for cell in cells {
         page_cells.push(cell)
       }
