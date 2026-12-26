@@ -212,3 +212,91 @@ test "SQLite 3.55 WAL crash scan checks both engines at every write and fence" (
   require_write(fs::write_file(world, output, stats.to_string().to_bytes()) is Ok(_), "write WAL crash scan summary")
   require_write(fs::remove_all(world, dir) is Ok(_), "remove WAL crash fixtures")
 }
+
+struct PageBoundaryTearStorage {
+  live : MemoryStorage
+  mut fail_write_call : Int
+  mut write_calls : Int
+  tear_bytes : Int
+}
+
+impl WritableStorage for PageBoundaryTearStorage {
+  fn reader(self : PageBoundaryTearStorage) -> dyn Storage { self.live as dyn Storage }
+  fn file_len(self : PageBoundaryTearStorage) -> Result[Int64, StorageError] { self.live.file_len() }
+  fn write_at(self : PageBoundaryTearStorage, offset : Int64, data : Bytes) -> Result[Unit, StorageError] {
+    self.write_calls = self.write_calls + 1
+    if self.write_calls == self.fail_write_call {
+      let cut = if self.tear_bytes < data.length() { self.tear_bytes } else { data.length() / 2 }
+      self.live.write_at(offset, data.slice(0, cut))?
+      return Err(Io("injected coalesced page tear"))
+    }
+    self.live.write_at(offset, data)
+  }
+  fn truncate(self : PageBoundaryTearStorage, length : Int64) -> Result[Unit, StorageError] { self.live.truncate(length) }
+  fn sync(self : PageBoundaryTearStorage) -> Result[Unit, StorageError] { self.live.sync() }
+  fn journal_len(self : PageBoundaryTearStorage) -> Result[Int64, StorageError] { self.live.journal_len() }
+  fn journal_read(self : PageBoundaryTearStorage, offset : Int64, length : Int) -> Result[Bytes, StorageError] { self.live.journal_read(offset, length) }
+  fn journal_write(self : PageBoundaryTearStorage, offset : Int64, data : Bytes) -> Result[Unit, StorageError] { self.live.journal_write(offset, data) }
+  fn journal_truncate(self : PageBoundaryTearStorage, length : Int64) -> Result[Unit, StorageError] { self.live.journal_truncate(length) }
+  fn journal_sync(self : PageBoundaryTearStorage) -> Result[Unit, StorageError] { self.live.journal_sync() }
+  fn journal_delete(self : PageBoundaryTearStorage) -> Result[Unit, StorageError] { self.live.journal_delete() }
+  fn journal_dir_sync(self : PageBoundaryTearStorage) -> Result[Unit, StorageError] { self.live.journal_dir_sync() }
+}
+
+impl WalStorage for PageBoundaryTearStorage {
+  fn writable(self : PageBoundaryTearStorage) -> dyn WritableStorage { self as dyn WritableStorage }
+  fn wal_claim(self : PageBoundaryTearStorage) -> Result[Unit, StorageError] { self.live.wal_claim() }
+  fn wal_release(self : PageBoundaryTearStorage) -> Unit { self.live.wal_release() }
+  fn wal_random_word(self : PageBoundaryTearStorage) -> Result[UInt, StorageError] { self.live.wal_random_word() }
+  fn wal_write(self : PageBoundaryTearStorage, offset : Int64, data : Bytes) -> Result[Unit, StorageError] { self.live.wal_write(offset, data) }
+  fn wal_truncate(self : PageBoundaryTearStorage, length : Int64) -> Result[Unit, StorageError] { self.live.wal_truncate(length) }
+  fn wal_sync(self : PageBoundaryTearStorage) -> Result[Unit, StorageError] { self.live.wal_sync() }
+}
+
+test "coalesced 32-page backfill tear at page boundary recovers identically in Pion and C SQLite" (world : World) {
+  let dir = write_fixture_dir(world)
+  let source = fs::join(dir, "coalesce.db")
+  c_sql(world, source, wal_create_sql())
+  let empty = ImmBytes::from_string("")
+  let seed = MemoryStorage::new(fixture_image(world, source).to_imm(), empty)
+  let writer = must_write(WalWriter::open(seed as dyn WalStorage, 512), "open WAL seed")
+  // 260 rows on 512-byte pages span > 70 contiguous dirty pages (> 2 full 32-page runs + tail).
+  must_write(wal_stage_rows(writer, 1, 261).commit_wal(), "commit >70 dirty pages")
+  let main_img = file_image(seed.main)
+  let wal_img = file_image(seed.wal)
+  must_write(writer.close(), "close seed")
+
+  // Verify coalescing actually reduces main.write calls dramatically.
+  let probe = PageBoundaryTearStorage::{ live: MemoryStorage::new(main_img, wal_img), fail_write_call: 0, write_calls: 0, tear_bytes: 0 }
+  let pw = must_write(WalWriter::open(probe as dyn WalStorage, 512), "open probe")
+  let _ = must_write(pw.checkpoint(CheckpointTruncate), "full coalesced checkpoint")
+  require_write(probe.write_calls > 1 && probe.write_calls <= 10, "coalesced main writes expected <=10, got " + probe.write_calls.to_string())
+  must_write(pw.close(), "close probe")
+
+  // Tear at 3-page boundary (1536 B) and mid-page (1736 B) on first 32-page chunk and second chunk.
+  for tear in [3 * 512, 3 * 512 + 200] {
+    for call_idx in [1, 2] {
+      let fault = PageBoundaryTearStorage::{ live: MemoryStorage::new(main_img, wal_img), fail_write_call: call_idx, write_calls: 0, tear_bytes: tear }
+      let fw = must_write(WalWriter::open(fault as dyn WalStorage, 512), "open tear writer")
+      require_write(fw.checkpoint(CheckpointTruncate) is Err(Io("injected coalesced page tear")), "expected tear error")
+      let main_after = file_image(fault.live.main)
+      let wal_after = file_image(fault.live.wal)
+      let rec = MemoryStorage::new(main_after, wal_after)
+      let rw = must_write(WalWriter::open(rec as dyn WalStorage, 512), "reopen after coalesced tear")
+      wal_assert_pion_rows(rw, 260)
+      let _ = must_write(rw.checkpoint(CheckpointTruncate), "finish checkpoint after tear")
+      wal_assert_pion_rows(rw, 260)
+      must_write(rw.close(), "close recovered")
+
+      let path = fs::join(dir, "tear-" + call_idx.to_string() + "-" + tear.to_string() + ".db")
+      require_write(fs::write_file(world, path, main_after.to_bytes()) is Ok(_), "write torn main")
+      require_write(fs::write_file(world, path + "-wal", wal_after.to_bytes()) is Ok(_), "write torn wal")
+      wal_assert_c_rows(world, path, 260)
+    }
+  }
+  // Also verify C SQLite reads the cleanly truncated coalesced database (including 31/32/33 page runs).
+  let clean_path = fs::join(dir, "clean-coalesced.db")
+  require_write(fs::write_file(world, clean_path, file_image(probe.live.main).to_bytes()) is Ok(_), "write clean main")
+  wal_assert_c_rows(world, clean_path, 260)
+  require_write(fs::remove_all(world, dir) is Ok(_), "remove coalesced tear fixtures")
+}
