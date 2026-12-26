@@ -27,7 +27,6 @@ PARENT_SHA = "2" * 40
 PR_HEAD_SHA = "3" * 40
 PREV_SHA = "4" * 40
 TREE_SHA = "5" * 40
-PION_REV = "b0c6c09c006da5fcb7d11fd93f533542337ca038"
 PR_RUN_ID = 9001
 PREV_RUN_ID = 8001
 CUR_RUN_ID = 9999
@@ -36,6 +35,7 @@ BUCKET = "2026-12-26-h12"
 
 SQLITE_WF = REPO_ROOT / ".github" / "workflows" / "sqlite-platforms.yml"
 CI_WF = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+PION_REV = sqlite_main_reuse.parse_pion_rev(CI_WF.read_text(encoding="utf-8"))
 JOB_NAMES = [
     "SQLite Linux ARM64 (unit + C interop)",
     "SQLite Windows x86_64 (sqlite_storage + 2-process lock/kill)",
