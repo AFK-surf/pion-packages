@@ -1,4 +1,4 @@
-# Seep 0.3
+# Seep
 
 Seep synchronizes causal state and content-addressed blobs across mutually authenticated
 byte streams or through a passive object store. Use `SeepEngine::step` to drive
@@ -7,22 +7,20 @@ return effects, and use a host-supplied monotonic clock.
 
 ## Cryptographic suite
 
-Both sync versions use the same cryptographic suite:
-
 | Use | Primitive |
 |---|---|
 | Record and blob AEAD | ChaCha20-Poly1305 (through `crypto_accel`: SIMD on native hosts, the same constant-time Pion code on Wasm32) |
 | Content hash, record hash, KDF, MAC | BLAKE3 (hash, `derive_key`, keyed mode) |
 | Key exchange and static envelopes | `X25519MLKEM768` (TLS group `0x11EC`): `ml-kem-768` key or ciphertext first, X25519 last |
-| Roster (governance) signatures | ML-DSA-87 |
-| TLS raw public keys, blind segments, seal approvals | Ed25519 |
+| Roster (governance) and Connect `ReleaseHead` signatures | ML-DSA-87 |
+| TLS raw public keys, blind segment headers and `SealApproval` (1-byte `sig_alg`) | Ed25519 |
 
 TLS 1.3 keeps its own RFC 8446 key schedule (`TLS_CHACHA20_POLY1305_SHA256`). The
 hybrid KEM protects recorded traffic and stored envelopes against a future quantum
-adversary; Ed25519 authenticates live sessions and blind segments only, while
-ML-DSA-87 keeps the roster verifiable by a device that was offline for years. The
-measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95 for 32 B to
-4 MiB).
+adversary; Ed25519 authenticates live sessions, blind segments and seal approvals
+only, while ML-DSA-87 keeps the roster and Connect release heads verifiable by a
+device that was offline for years. The measured AEAD choice is in `bench/aead`
+(native and Wasm32 p50/p95 for 32 B to 4 MiB).
 
 ## Host contract
 
@@ -67,27 +65,28 @@ connections require mutual Ed25519 RPK TLS 1.3 with `X25519MLKEM768` and no resu
 - **Application domain.** `BLAKE3-derive_key("seep/3 app domain", "seep/3" ||
   UTF-8 application ID || big-endian major version)`. Every label, group id,
   fingerprint and key of v3 is new: v1 and v2 identities, groups, rosters and
-  invitations are not accepted. Both sync versions use the same identity domain
-  and SNI `seep.local`. `ctrl_disc_key(group)` is a group-fixed control discovery key
-  and `ctrl_slot(group, peer_fp)` gives every (historical) member its own control
-  relay slot; neither depends on the epoch.
+  invitations are not accepted. Sync (`seep/5`) and pairing (`seep/pair-4`) share
+  the same identity domain and SNI `seep.local`. `ctrl_disc_key(group)` is a
+  group-fixed control discovery key and `ctrl_slot(group, peer_fp)` gives every
+  (historical) member its own control relay slot; neither depends on the epoch.
 - **Identity.** `DeviceCard` is `ed25519 (32) || ml-dsa-87 (2,592) || ml-kem-768
   (1,184) || x25519 (32)` = 3,840 bytes, with no self-signature: TLS
   `CertificateVerify` proves the Ed25519 key online, pairing carries the card inside
   that channel, and the ML-DSA-87 signature of the admitting operation endorses the
-  whole card. The fingerprint is `BLAKE3-derive_key("seep/3 device fingerprint",
-  ed25519)` and the actor id its first 16 bytes. `identity.bin` is 161 bytes:
-  `0x03 || domain id || ed25519 seed || ml-dsa-87 seed || kem seed`, checked against
-  the domain before any key is derived.
-- **Membership (v3 causal roster with explicit anchors).** The roster is a DAG of
+  whole card. The fingerprint is `BLAKE3-derive_key("seep/4 device fingerprint",
+  tls_key || governance_key || kem_key)` and the actor id its first 16 bytes.
+  `identity.bin` is 161 bytes: `0x04 || domain id || ed25519 seed || ml-dsa-87 seed
+  || kem seed`, checked against the domain before any key is derived (older version
+  bytes return `LegacyFormat`).
+- **Membership (v4 causal roster with explicit anchors).** The roster is a DAG of
   signed operations
-  `"SRO3" || group || signer_fp || signer_grant || anchor_epoch[32] || parent_count u16 ||
+  `"SRO4" || group || signer_fp || signer_grant || anchor_epoch[32] || parent_count u16 ||
   sorted parents || kind || payload_len u32 || payload` followed by an ML-DSA-87
   signature over `label("seep/3/sign") || domain || body` (`label` is a u32 big-endian
   length and the ASCII bytes)
   (`op_id = BLAKE3-derive_key("seep/3 roster op", domain || body)`). Kinds:
-  `0 Genesis` (founder card, first-epoch envelope, `confirm32`; its id is the founder
-  grant and the first epoch), `1 Admit(invite, role, card, Welcome envelope)` (the
+  `0 Genesis` (32-byte `seed`, founder card, first-epoch envelope, `confirm32`; its id
+  is the founder grant and first epoch), `1 Admit(invite, role, card, Welcome envelope)` (the
   device is active at once, no rotation), `2 Revoke(target_fp, target_grant[, checkpoint])`,
   `3 Leave`, `4 EpochAdvance(count u16, role bitmap, envelopes sorted by fp,
   confirm32)` (recipients are exactly the alive members of the anchored view, both
@@ -146,11 +145,11 @@ connections require mutual Ed25519 RPK TLS 1.3 with `X25519MLKEM768` and no resu
     derived from the 64-byte hybrid secret, the encapsulation, the recipient key and
     the AAD `(purpose, domain, group, parents frontier digest, recipient fp, key
     level, epoch id)`. `confirm32 = BLAKE3-keyed(derive(K_read, "epoch-confirm",
-    group), unsigned bytes)` commits to every envelope and is checked in constant
-    time before a key is used; a writer checks the `K_read` it derives. `EpochRepair`
-    is a local limiter: one repair rotation per bad epoch and a cool-down for a
-    signer whose epochs failed twice in a row. Removal is `Revoke` followed by
-    `EpochAdvance` in one local transaction.
+    group), BLAKE3-derive_key("seep/4 epoch unsigned", unsigned bytes without confirm32))`
+    commits to every envelope and is checked in constant time before a key is used;
+    a writer checks the `K_read` it derives. `EpochRepair` is a local limiter: one
+    repair rotation per bad epoch and a cool-down for a signer whose epochs failed
+    twice in a row. Removal is `Revoke` followed by `EpochAdvance` in one local transaction.
   - **Storage & checkpoints.** `encode` writes v4 (`group_id || 0x04 || count u32 || ops || pin`, Genesis first) or v5 (`group_id || 0x05 || checkpoint || post_count u32 || post_ops || pin`, checkpoint-rooted); older files return `LegacyFormat`.
     A roster is at most 32 MiB (op <= 320,000 B; local admissions stop at 12 MiB). `truncate_to(epoch_id)` is never triggered automatically on sync:
     the host invokes it by budget policy with a lagged cut point (`select_checkpoint_epoch` / `should_checkpoint`, keeping `min_tail_ops >= 8`).
@@ -224,10 +223,11 @@ connections require mutual Ed25519 RPK TLS 1.3 with `X25519MLKEM768` and no resu
   60 dials per rolling minute per IP and 256 streams. On
   `RelayAction::Reply(conn, RelayReply::Matched)`, both TCP and WebSocket hosts
   send a 1-byte binary readiness frame `[0x01]` (`meet_ready_byte`) to each
-  endpoint before switching to transparent byte forwarding; client `meet/1`
-  adapters consume `[0x01]` before feeding subsequent bytes to `SeepEngine` or
-  `PairingSession` (which also strip any leading in-flight `[0x00]` keepalive
-  bytes).
+  endpoint before switching to transparent byte forwarding. `meet/1` serves
+  pairing (`PairingSession`) and Connect share bootstrap (`ShareCapability::bootstrap_slot`)
+  only — live sync runs over outer `seep_quic` `seep/5` streams and `/v1/pkt` rather
+  than feeding `meet/1` to `SeepEngine`. Client adapters consume `[0x01]` (stripping
+  leading in-flight `[0x00]` keepalives) before forwarding to `PairingSession` or share bootstrap.
 
 ## Passive storage
 
@@ -247,7 +247,7 @@ The 97-byte v2 capability (130 base64url chars; v1 rejected with `LegacyFormat`)
 holds version `2`, 32-byte share/job ID, 32-byte bearer secret, and
 `BLAKE3("seep/share-2 pubkey", mldsa87_pk)`. Writers keep the ML-DSA-87 signing
 seed in protected credentials. Each 7,336-byte `ReleaseHead` holds `SSH2`,
-big-endian flags (bit 0 = expiry, bit 1 reserved), job ID, version, `tree_root`,
+1-byte flags (bit 0 = expiry, bit 1 reserved), job ID, version, `tree_root`,
 `table_root`, expiry in Unix ms, 2,592-byte ML-DSA-87 pubkey, and 4,627-byte
 signature; receivers check the pubkey hash before verifying the signature.
 `ShareSwarm` enforces monotonic `max_installed_version` anti-rollback (highest

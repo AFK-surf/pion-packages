@@ -13,6 +13,11 @@ A pure Pion, I/O-free endpoint that connects two peers by public key and keeps t
 - **Relay.** `RelayServer` and `RelayClient` exchange binary messages over any ordered message channel (a WebSocket, say). The client signs `BLAKE3.derive_key("seep/4 relay challenge", challenge)`, never the challenge itself. 512 datagrams are queued for a client, for 200 ms at most; more are dropped, for that client only. A Ping every 15 s must be answered in 5 s, and `PeerGone` tells who heard from a client that it left.
 
 The wire formats are in the headers of `src/relay.pion` and `src/probe.pion`.
+Deterministic relay wire-format conformance vectors (challenge authentication,
+forwarding frames, Ping/Pong/PeerGone, and rejection cases; hosts typically mount
+this binary frame protocol at WebSocket path `/v1/pkt`) live in
+`relay_vectors.json` and are verified byte-for-byte by `relay_vectors_test.pion`
+for cross-language implementations.
 
 ## Quick start
 
