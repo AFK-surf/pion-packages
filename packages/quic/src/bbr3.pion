@@ -27,6 +27,11 @@ pub fn Bbr3Config::gate_lower_bounds_on_loss_thresh(self : Bbr3Config) -> Bool {
   self.gate_lower_bounds_on_loss_thresh
 }
 
+///| Whether BBRv3 controls the congestion of this connection.
+pub fn QuicConnection::uses_bbr3(self : QuicConnection) -> Bool {
+  self.bbr is Some(bbr) && bbr.v3 is Some(_)
+}
+
 enum Bbr3Phase {
   Startup
   Drain
@@ -48,6 +53,26 @@ val struct Bbr3Sample {
   inflight_at_send : Int64
   packet_number : UInt64
   lost_since_send : Int64
+}
+
+///| The model before a response to loss, to go back to if the packets were only late.
+val struct Bbr3BeforeLoss {
+  phase : Bbr3Phase
+  window : Int64
+  bw_shortterm : Int64
+  inflight_shortterm : Int64
+  inflight_longterm : Int64
+}
+
+///| A loss rate above the threshold that ended Startup or ProbeBW_UP: the bytes counted as lost, found while `Bbr3::lost`
+///| went from `from` to `to`. Only packets sent before `end_pn` can add to this loss.
+struct Bbr3LossExit {
+  before : Bbr3BeforeLoss
+  from : Int64
+  mut to : Int64
+  mut lost : Int64
+  mut inflight : Int64
+  end_pn : UInt64
 }
 
 struct Bbr3 {
@@ -95,6 +120,13 @@ struct Bbr3 {
   mut extra_acked : Int64
   mut extra_acked_previous : Int64
   mut ack_rounds : Int
+  /// The model when the last recovery began, `lost` before it, and its lost packets not yet known to be late.
+  mut recovery_before : Option[Bbr3BeforeLoss]
+  mut recovery_from : Int64
+  mut recovery_lost : Int
+  mut loss_exit : Option[Bbr3LossExit]
+  /// Responses to loss taken back.
+  mut undone : Int64
 }
 
 fn Bbr3::new(config : Bbr3Config, seed : Int64) -> Bbr3 {
@@ -108,6 +140,7 @@ fn Bbr3::new(config : Bbr3Config, seed : Int64) -> Bbr3 {
     inflight_shortterm: bbr_max_window, inflight_longterm: bbr_max_window, probe_up_rounds: 0,
     probe_acked: 0L, cwnd_limited_this_round: false, cwnd_limited: false, loss_events: 0, last_lost: None, in_recovery: false, recovery_end_pn: 0UL, recovery_round_end: 0L, lost: 0L, full_bw: 0L, full_bw_rounds: 0, filled_pipe: false,
     ack_epoch_at: -1L, ack_epoch_bytes: 0L, extra_acked: 0L, extra_acked_previous: 0L, ack_rounds: 0,
+    recovery_before: None, recovery_from: 0L, recovery_lost: 0, loss_exit: None, undone: 0L,
   }
 }
 
@@ -139,7 +172,68 @@ fn Bbr3::start_down(self : Bbr3, now : Int64, delivered : Int64) -> Unit {
   self.last_lost = None
 }
 
-fn Bbr3::note_loss(self : Bbr3, packet : SentPacket, now : Int64, delivered : Int64, next_pn : UInt64, mtu : Int64) -> Unit {
+fn Bbr3::before_loss(self : Bbr3, window : Int64) -> Bbr3BeforeLoss {
+  Bbr3BeforeLoss::{
+    phase: self.phase, window, bw_shortterm: self.bw_shortterm, inflight_shortterm: self.inflight_shortterm,
+    inflight_longterm: self.inflight_longterm,
+  }
+}
+
+///| Persistent congestion: nothing done before it is undone.
+fn Bbr3::keep_loss_response(self : Bbr3) -> Unit {
+  self.recovery_before = None
+  self.loss_exit = None
+}
+
+///| A packet of `size` bytes, lost when `lost` reached `mark`, arrived after all.
+fn Bbr3::forgive_loss(self : Bbr3, size : Int64, mark : Int64) -> Unit {
+  if self.recovery_before is Some(_) && mark > self.recovery_from { self.recovery_lost -= 1 }
+  if self.loss_exit is Some(exit) && mark > exit.from && mark <= exit.to { exit.lost -= size }
+}
+
+///| Take back the responses to loss that the packets still missing do not justify. Returns the congestion window.
+fn Bbr3::undo_spurious_loss(self : Bbr3, window : Int64) -> Int64 {
+  let mut restored = window
+  if self.loss_exit is Some(exit) && !self.loss_too_high(exit.lost, exit.inflight) {
+    let before = exit.before
+    self.loss_exit = None
+    self.undone += 1L
+    self.inflight_longterm = max_i64(self.inflight_longterm, before.inflight_longterm)
+    // Go on where the loss ended it, unless the model has moved on by itself.
+    let resumes = self.phase is Bbr3Phase::Drain || self.phase is Bbr3Phase::Down || self.phase is Bbr3Phase::Cruise
+    if resumes {
+      self.phase = before.phase
+      self.full_bw_rounds = 0
+      if before.phase is Bbr3Phase::Startup {
+        self.filled_pipe = false
+        self.full_bw = 0L
+      } else {
+        self.full_bw = self.max_bandwidth()
+        self.advance_bandwidth = false
+        self.bw_shortterm = bbr_max_bw_bps
+        self.inflight_shortterm = bbr_max_window
+      }
+      restored = max_i64(restored, before.window)
+    }
+  }
+  if self.recovery_before is Some(before) && self.recovery_lost == 0 {
+    self.recovery_before = None
+    self.undone += 1L
+    self.in_recovery = false
+    self.loss_events = 0
+    self.last_lost = None
+    self.bw_shortterm = max_i64(self.bw_shortterm, before.bw_shortterm)
+    self.inflight_shortterm = max_i64(self.inflight_shortterm, before.inflight_shortterm)
+    if self.phase is Bbr3Phase::ProbeRtt { self.saved_window = max_i64(self.saved_window, before.window) }
+    else { restored = max_i64(restored, before.window) }
+  }
+  restored
+}
+
+fn Bbr3::note_loss(
+  self : Bbr3, packet : SentPacket, now : Int64, delivered : Int64, next_pn : UInt64, mtu : Int64, window : Int64 = 0L,
+) -> Unit {
+  let lost_before_packet = self.lost
   self.lost = self.lost + packet.size
   // The first loss of a round starts the round over: the bounds come down one whole round trip
   // later, by what was delivered since.
@@ -150,12 +244,24 @@ fn Bbr3::note_loss(self : Bbr3, packet : SentPacket, now : Int64, delivered : In
     self.in_recovery = true
     self.recovery_end_pn = next_pn
     self.recovery_round_end = self.next_round_delivered
+    self.recovery_before = Some(self.before_loss(window))
+    self.recovery_from = lost_before_packet
+    self.recovery_lost = 0
   }
+  self.recovery_lost += 1
   if !(self.last_lost is Some(previous) && packet.number == previous + 1UL) && self.loss_events < 6 {
     self.loss_events += 1
   }
   self.last_lost = Some(packet.number)
-  if self.phase is Bbr3Phase::Up && self.loss_too_high(self.lost - packet.bbr3_lost_at_send, packet.bbr3_inflight_at_send) {
+  if self.loss_exit is Some(exit) && packet.number < exit.end_pn {
+    exit.to = self.lost
+    exit.lost += packet.size
+    exit.inflight = max_i64(exit.inflight, packet.bbr3_inflight_at_send)
+  } else if self.phase is Bbr3Phase::Up && self.loss_too_high(self.lost - packet.bbr3_lost_at_send, packet.bbr3_inflight_at_send) {
+    self.loss_exit = Some(Bbr3LossExit::{
+      before: self.before_loss(window), from: packet.bbr3_lost_at_send, to: self.lost,
+      lost: self.lost - packet.bbr3_lost_at_send, inflight: packet.bbr3_inflight_at_send, end_pn: next_pn,
+    })
     if !packet.is_app_limited {
       let threshold = self.config.loss_threshold_bps
       let before = min_i64(max_i64(0L, packet.bbr3_inflight_at_send - packet.size), bbr_max_window)
@@ -239,6 +345,7 @@ fn Bbr3::advance_mode(self : Bbr3, sample : Bbr3Sample, round_start : Bool, rate
       let reno_rounds = min_i64(62L + self.probe_seed % 2L, min_i64(bdp, window) / mtu)
       if sample.now_us - self.probe_started_at >= self.probe_wait_us ||
       (reno_rounds > 0L && self.rounds_since_probe >= reno_rounds) {
+        self.loss_exit = None
         self.phase = Bbr3Phase::Refill
         self.bw_shortterm = bbr_max_bw_bps
         self.inflight_shortterm = bbr_max_window
@@ -324,7 +431,7 @@ fn Bbr3::pace_delay(self : Bbr3, size : Int64, first_window : Int64, smoothed_rt
   bbr_pacing_delay_us(size, self.pacing_rate, 1L, 1L, first_window, smoothed_rtt_us)
 }
 
-fn Bbr3::on_ack(self : Bbr3, sample : Bbr3Sample, window : Int64, flight : Int64, mtu : Int64, first_window : Int64, smoothed_rtt_us : Int64) -> Int64 {
+fn Bbr3::on_ack(self : Bbr3, sample : Bbr3Sample, window : Int64, flight : Int64, mtu : Int64, first_window : Int64, smoothed_rtt_us : Int64, next_pn : UInt64) -> Int64 {
   let round_start = sample.prior_delivered >= self.next_round_delivered
   if round_start {
     self.next_round_delivered = sample.delivered
@@ -347,6 +454,10 @@ fn Bbr3::on_ack(self : Bbr3, sample : Bbr3Sample, window : Int64, flight : Int64
   self.update_bandwidth(sample, round_start, rate, window)
   if sample.packet_number >= self.recovery_end_pn { self.in_recovery = false }
   if startup_high_loss {
+    self.loss_exit = Some(Bbr3LossExit::{
+      before: self.before_loss(window), from: self.lost - sample.lost_since_send, to: self.lost,
+      lost: sample.lost_since_send, inflight: sample.inflight_at_send, end_pn: next_pn,
+    })
     let delivered = sample.delivered - sample.prior_delivered
     let estimated = bbr_bdp_bytes(self.max_bandwidth(), self.min_rtt_us)
     self.inflight_longterm = max_i64(4L * mtu, max_i64(estimated, max_i64(latest_inflight, delivered)))
@@ -371,8 +482,9 @@ fn Bbr3::on_ack(self : Bbr3, sample : Bbr3Sample, window : Int64, flight : Int64
     let rtt = min_i64(bbr_max_rtt_us, max_i64(1000L, smoothed_rtt_us))
     self.pacing_rate = first_window * 2773000L / rtt
   }
-  // Keep pacing until a valid delivery sample arrives, even if Startup has ended.
-  if new_rate > 0L && (self.filled_pipe || !(self.phase is Bbr3Phase::Startup) || new_rate > self.pacing_rate) {
+  // Keep pacing until a valid delivery sample arrives, even if Startup has ended. Until the pipe was full once, the
+  // rate only goes up, in ProbeRtt too: a path that carried nothing but keep-alives knows no bandwidth yet.
+  if new_rate > 0L && (self.filled_pipe || new_rate > self.pacing_rate) {
     self.pacing_rate = new_rate
   }
   let window_gain = if self.phase is Bbr3Phase::Up { 225L } else { 200L }
