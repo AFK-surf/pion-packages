@@ -40,6 +40,7 @@ fn lock_rank(level : LockLevel) -> Int {
 
 struct InodeLock {
   mut n_open : Int
+  writable_wal_paths : Map[String, Int]
   mut n_shared : Int
   mut reserved_owner : Int64
   mut pending_owner : Int64
@@ -59,6 +60,8 @@ struct InodeLock {
   mut process_wal_path : Option[String]
   mut has_wal_aliases : Bool
   mut process_version : Option[(String, FileVersion)]
+  mut process_wal_salt : Option[(String, Int64)]
+  mut process_main_header : Option[(Int64, Bool, UInt, UInt)]
   mut backfill : Option[WalBackfill]
   // On POSIX, closing any fd for an inode drops all fcntl locks for the
   // process on that inode; on Windows, closing the lock-owning handle drops
@@ -96,9 +99,9 @@ struct InodeLock {
 
 fn InodeLock::new() -> InodeLock {
   InodeLock::{
-    n_open: 0, n_shared: 0, reserved_owner: 0L, pending_owner: 0L, exclusive_owner: 0L, wal_commit_owner: 0L,
+    n_open: 0, writable_wal_paths: Map::new(), n_shared: 0, reserved_owner: 0L, pending_owner: 0L, exclusive_owner: 0L, wal_commit_owner: 0L,
     os_level: 0, os_has_pending: false, os_has_reserved: false, os_shared_mode: 0,
-    os_lock_fd: None, process_lock_fd: None, process_generation: 0L, process_wal_path: None, has_wal_aliases: false, process_version: None,
+    os_lock_fd: None, process_lock_fd: None, process_generation: 0L, process_wal_path: None, has_wal_aliases: false, process_version: None, process_wal_salt: None, process_main_header: None,
     backfill: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
     wal_ckpt_owner: 0L, wal_reader_marks: Map::new(), reserved_wal_frame: 0,
     wal_shm_users: 0, wal_shm_exclusive: false, wal_shm_stale_present: false, wal_guard_fd: None,
@@ -128,10 +131,12 @@ fn LockRegistry::invalidate_process_version(self : LockRegistry, inode : InodeLo
 // whose latest frame is < safe after releasing in-process MainShared while
 // peers sample versions, read, and append commits with preserve_frames = true.
 // Invalidate before I/O so short writes and failed truncates are covered.
-fn FileStorage::invalidate_process_version(self : FileStorage) -> Unit {
+fn FileStorage::invalidate_process_version(self : FileStorage, clear_wal_salt : Bool = false, clear_main_header : Bool = false) -> Unit {
   LOCK_REGISTRY.with_lock(fn(reg) {
     if reg.inodes.get(self.inode_key) is Some(inode) {
       inode.local_write_gen = inode.local_write_gen + 1L
+      if clear_wal_salt { inode.process_wal_salt = None }
+      if clear_main_header { inode.process_main_header = None }
       if inode.process_lock_fd is Some(_) {
         reg.invalidate_process_version(inode)
       }
@@ -209,10 +214,13 @@ fn release_wal_guard_fd(world : World, inode : InodeLock) -> Unit {
 // for a commit: moving committed WAL frames home changes the file, not the
 // commit. An alias with another -wal path does see new content in the file.
 fn FileStorage::main_file_changes(self : FileStorage) -> Unit {
-  if !self.writing_back { return self.invalidate_process_version() }
+  if !self.writing_back { return self.invalidate_process_version(clear_main_header=true) }
   LOCK_REGISTRY.with_lock(fn(reg) {
-    if reg.inodes.get(self.inode_key) is Some(inode) && inode.process_lock_fd is Some(_) {
-      if inode.has_wal_aliases { reg.invalidate_process_version(inode) } else { inode.process_version = None }
+    if reg.inodes.get(self.inode_key) is Some(inode) {
+      inode.process_main_header = None
+      if inode.process_lock_fd is Some(_) {
+        if inode.has_wal_aliases { reg.invalidate_process_version(inode) } else { inode.process_version = None }
+      }
     }
   })
 }
@@ -227,14 +235,23 @@ pub fn FileStorage::write_back[T](self : FileStorage, checkpoint : () -> T) -> T
   result
 }
 
-fn safe_close_main_fd(world : World, key : String, file : fs::File, writable : Bool, decrement_open : Bool) -> Result[Unit, ioerr::IoError] {
+fn safe_close_main_fd(world : World, key : String, wal_path : String, file : fs::File, writable : Bool, decrement_open : Bool) -> Result[Unit, ioerr::IoError] {
   let mut close_result : Result[Unit, ioerr::IoError] = Ok(())
   LOCK_REGISTRY.with_lock(fn(reg) {
     match reg.inodes.get(key) {
       Some(inode) => {
         if decrement_open && inode.n_open > 0 { inode.n_open = inode.n_open - 1 }
+        if decrement_open && writable {
+          match inode.writable_wal_paths.get(wal_path) {
+            Some(n) if n > 1 => inode.writable_wal_paths.set(wal_path, n - 1)
+            Some(_) => { let _ = inode.writable_wal_paths.remove(wal_path) }
+            None => ()
+          }
+        }
         if inode.n_open == 0 && inode.process_lock_fd is Some(fd) {
           inode.process_version = None
+          inode.process_wal_salt = None
+          inode.process_main_header = None
           close_result = fs::unlock_range(world, fd, SHARED_FIRST, SHARED_SIZE)
           inode.process_lock_fd = None
           inode.os_level = 0
@@ -588,7 +605,7 @@ fn open_pooled_main_file(world : World, path : String, writable : Bool, create :
             return Ok((canonical, ReadFile::{ file, size: fmeta.size, dev: fmeta.dev, ino: fmeta.ino }))
           }
           _ => {
-            let _ = safe_close_main_fd(world, key, file, writable, false)
+            let _ = safe_close_main_fd(world, key, "", file, writable, false)
           }
         }
       }
@@ -600,7 +617,7 @@ fn open_pooled_main_file(world : World, path : String, writable : Bool, create :
   let canonical = match file_io(fs::canonicalize(world, path)) {
     Ok(canonical) => canonical
     Err(error) => {
-      let _ = safe_close_main_fd(world, inode_key_for_readfile(main, path), main.file, writable, false)
+      let _ = safe_close_main_fd(world, inode_key_for_readfile(main, path), "", main.file, writable, false)
       return Err(error)
     }
   }
@@ -1148,6 +1165,8 @@ fn FileStorage::lock_process_exclusive(self : FileStorage, reg : LockRegistry, i
   let fd = self.main.file
   if !file_io(fs::try_lock_range(self.world, fd, SHARED_FIRST, SHARED_SIZE))? { return Ok(false) }
   inode.process_lock_fd = Some(fd)
+  inode.process_wal_salt = None
+  inode.process_main_header = None
   reg.invalidate_process_version(inode)
   inode.os_level = 4
   inode.os_shared_mode = 2
@@ -1618,7 +1637,21 @@ fn FileStorage::version_under_process_lock(self : FileStorage, inode : InodeLock
   if !inode.has_wal_aliases && prior is Some(prev) && prev.process_generation is Some(g) && g == inode.process_generation {
     return Ok(prev)
   }
-  let sampled = self.sample_version_against(None, true, inode.shm_node is Some(_))?
+  let meta_prior = if inode.has_wal_aliases { None } else { prior }
+  let cached_wal_salt = if !inode.has_wal_aliases {
+    match inode.process_wal_salt {
+      Some((wp, salt)) if wp == self.wal_path => Some(salt)
+      _ => None
+    }
+  } else { None }
+  let cached_main_header = if !inode.has_wal_aliases { inode.process_main_header } else { None }
+  let sampled = self.sample_version_against(meta_prior, true, inode.shm_node is Some(_), cached_wal_salt=cached_wal_salt, cached_main_header=cached_main_header)?
+  inode.process_wal_salt = if !inode.has_wal_aliases && sampled.wal_len >= 32L {
+    Some((self.wal_path, sampled.wal_salt))
+  } else { None }
+  inode.process_main_header = if !inode.has_wal_aliases && sampled.main_len >= 100L {
+    Some((sampled.main_len, sampled.main_is_wal, sampled.change_counter, sampled.version_valid_for))
+  } else { None }
   let version = FileVersion::{ ..record_version_shm(inode, sampled), process_generation: Some(inode.process_generation) }
   inode.process_version = Some((self.wal_path, version))
   Ok(version)
@@ -1629,7 +1662,7 @@ fn record_version_shm(inode : InodeLock, version : FileVersion) -> FileVersion {
   FileVersion::{ ..version, shm_gen: inode.last_shm_gen, shm_hdr: inode.last_shm_hdr, local_write_gen: inode.local_write_gen }
 }
 
-fn FileStorage::sample_version_against(self : FileStorage, prior : Option[FileVersion], check_wal : Bool, shm_node_present : Bool) -> Result[FileVersion, StorageError] {
+fn FileStorage::sample_version_against(self : FileStorage, prior : Option[FileVersion], check_wal : Bool, shm_node_present : Bool, cached_wal_salt : Option[Int64] = None, cached_main_header : Option[(Int64, Bool, UInt, UInt)] = None) -> Result[FileVersion, StorageError] {
   let main_meta = file_io(fs::file_metadata(self.world, self.main.file))?
   let main_len = main_meta.size
   let now_ms = clock_now_ms(self.world)
@@ -1684,9 +1717,12 @@ fn FileStorage::sample_version_against(self : FileStorage, prior : Option[FileVe
   let wal_len = match wal_info { Some((file, _, _, _, _)) => file.size; None => 0L }
   let (write_ver, read_ver, change_counter, version_valid_for) = if main_len < 100L {
     (0, 0, 0U, 0U)
+  } else if cached_main_header is Some((clen, cwal, ccc, cvvf)) && clen == main_len {
+    let v = if cwal { 2 } else { 1 }
+    (v, v, ccc, cvvf)
   } else if main_meta_same {
     match prior {
-      Some(prev) => (if check_wal { 2 } else { 1 }, if check_wal { 2 } else { 1 }, prev.change_counter, prev.version_valid_for)
+      Some(prev) => (if prev.main_is_wal { 2 } else { 1 }, if prev.main_is_wal { 2 } else { 1 }, prev.change_counter, prev.version_valid_for)
       None => (0, 0, 0U, 0U)
     }
   } else if self.main_prefix is Some(hdr) {
@@ -1718,6 +1754,8 @@ fn FileStorage::sample_version_against(self : FileStorage, prior : Option[FileVe
           match prior { Some(prev) => prev.wal_salt; None => 0L }
         } else if self.wal_header is Some(hdr) {
           (be32(hdr, 16).to_int64() << 32) | be32(hdr, 20).to_int64()
+        } else if cached_wal_salt is Some(s) {
+          s
         } else {
           let sb = read_file_at(self, file, 16L, 8)?
           (be32(sb, 0).to_int64() << 32) | be32(sb, 4).to_int64()
@@ -1765,14 +1803,15 @@ fn FileStorage::sample_version_against(self : FileStorage, prior : Option[FileVe
 
 fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bool, shared : Bool = false, unix_excl : Bool = false, wal_shm : Bool = false) -> Result[FileStorage, StorageError] {
   let key = inode_key_for_readfile(main, path)
+  let wal_path = path + "-wal"
   let wal = if wal_shm {
     None
   } else {
-    match open_file(world, path + "-wal") {
+    match open_file(world, wal_path) {
       Ok(file) => Some(file)
       Err(error) => {
         if !ioerr::is_not_found(error) {
-          let _ = safe_close_main_fd(world, key, main.file, writable, false)
+          let _ = safe_close_main_fd(world, key, wal_path, main.file, writable, false)
           return Err(Io(error.to_string()))
         }
         None
@@ -1792,6 +1831,9 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
     handle_id = reg.next_id
     reg.next_id = reg.next_id + 1L
     inode.n_open = inode.n_open + 1
+    if writable {
+      inode.writable_wal_paths.set(wal_path, inode.writable_wal_paths.get(wal_path).unwrap_or(0) + 1)
+    }
     if !inode.os_open_lock {
       if fs::try_lock_range_shared(world, main.file, PION_OPEN_BYTE, 1L) is Ok(true) {
         inode.os_open_lock = true
@@ -1801,11 +1843,11 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
   })
   if mode_conflict {
     if wal is Some(wf) { let _ = fs::close(world, wf.file) }
-    let _ = safe_close_main_fd(world, key, main.file, writable, false)
+    let _ = safe_close_main_fd(world, key, wal_path, main.file, writable, false)
     return Err(Io("cannot mix pion_wal_shm and exclusive WAL modes on the same database in one process"))
   }
   Ok(FileStorage::{
-    world, io_counter: IoCounter::new(), main, main_path: path, inode_key: key, handle_id, wal, wal_path: path + "-wal",
+    world, io_counter: IoCounter::new(), main, main_path: path, inode_key: key, handle_id, wal, wal_path,
     shm_path: path + "-shm", wal_writer: None, wal_fd_verified: false, wal_dir_pending: false, wal_claimed: false,
     journal_path: path + "-journal", writable, shared, unix_excl,
     main_lock_level: LockNone, main_view_level: 0, writing_back: false, main_prefix: None, wal_header: None, has_reservation: false,
@@ -1839,6 +1881,25 @@ pub fn FileStorage::try_acquire_open_lock(self : FileStorage) -> Result[Bool, St
     }
   })
   result
+}
+
+/// True when at least one other writable FileStorage handle in this process
+/// currently keeps the same database inode and WAL path open.
+pub fn FileStorage::has_other_writable_open(self : FileStorage) -> Bool {
+  let mut other = false
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(self.inode_key) is Some(inode) {
+      let self_count = if self.writable && !self.closed { 1 } else { 0 }
+      other = inode.writable_wal_paths.get(self.wal_path).unwrap_or(0) > self_count
+    }
+  })
+  other
+}
+
+/// True when this handle has an open WAL fd or an on-disk `-wal` regular file exists.
+pub fn FileStorage::has_wal_sidecar(self : FileStorage) -> Bool {
+  if self.wal_writer is Some(_) || self.wal is Some(_) { return true }
+  fs::lstat(self.world, self.wal_path) is Ok(meta) && meta.kind is File
 }
 
 /// True when this handle is the only open FileStorage for this database in the
@@ -1888,7 +1949,7 @@ pub fn FileStorage::remove_wal_sidecars(self : FileStorage) -> Result[Unit, Stor
   if self.wal_claimed { return Err(Io("SQLite storage is busy")) }
   // Guardrail 1: never unlink -shm (or -wal) while a process -shm node is active.
   if has_shm_node(self.inode_key) { return Err(Io("SQLite storage is busy")) }
-  self.invalidate_process_version()
+  self.invalidate_process_version(clear_wal_salt=true)
   self.wal_header = None
   if self.wal_writer is Some(file) {
     self.wal_writer = None
@@ -1933,7 +1994,7 @@ pub fn FileStorage::close(self : FileStorage) -> Result[Unit, StorageError] {
   // RESERVED never outlives EXCLUSIVE: a failed commit may leave its journal hot.
   let res_unlock = self.release_reservation()
   let main_unlock = self.unlock_main()
-  let main = safe_close_main_fd(self.world, self.inode_key, self.main.file, self.writable, true)
+  let main = safe_close_main_fd(self.world, self.inode_key, self.wal_path, self.main.file, self.writable, true)
   let wal = match self.wal {
     Some(file) => fs::close(self.world, file.file)
     None => Ok(())
@@ -2227,18 +2288,17 @@ fn same_inode(rf : ReadFile, meta : fs::Metadata) -> Bool {
 }
 
 fn current_wal_with_times(storage : FileStorage) -> Result[Option[(ReadFile, Int64, Int, Int64, Int)], StorageError] {
-  if !storage.shared {
+  let pinned = !storage.shared || (storage.wal_fd_verified && (storage.main_view_level > 0 || storage.wal_shm_acquired))
+  if pinned {
     if storage.wal_writer is Some(file) {
       let meta = file_io(fs::file_metadata(storage.world, file.file))?
       return Ok(Some((ReadFile::{ file: file.file, size: meta.size, dev: meta.dev, ino: meta.ino }, meta.mtime_ms, meta.mtime_nsec, meta.ctime_ms, meta.ctime_nsec)))
     }
-    return match storage.wal {
-      Some(file) => {
-        let meta = file_io(fs::file_metadata(storage.world, file.file))?
-        Ok(Some((file, meta.mtime_ms, meta.mtime_nsec, meta.ctime_ms, meta.ctime_nsec)))
-      }
-      None => Ok(None)
+    if storage.wal is Some(file) {
+      let meta = file_io(fs::file_metadata(storage.world, file.file))?
+      return Ok(Some((ReadFile::{ file: file.file, size: meta.size, dev: meta.dev, ino: meta.ino }, meta.mtime_ms, meta.mtime_nsec, meta.ctime_ms, meta.ctime_nsec)))
     }
+    if !storage.shared { return Ok(None) }
   }
   let disk_meta = match fs::lstat(storage.world, storage.wal_path) {
     Ok(meta) => {
@@ -2366,15 +2426,18 @@ impl WalStorage for FileStorage {
   }
 
   fn wal_write(self : FileStorage, offset : Int64, data : Bytes) -> Result[Unit, StorageError] {
-    self.invalidate_process_version()
+    self.invalidate_process_version(clear_wal_salt=offset < 32L)
     if offset < 32L { self.wal_header = None }
     write_file_at(self, writable_wal(self)?, offset, data)?
+    if offset == 0L && data.length() >= 32 && self.main_view_level > 0 && self.wal_shm_acquired {
+      self.wal_header = Some(data.slice(0, 32))
+    }
     self.io_counter.complete_wal_write(offset, data)
     Ok(())
   }
 
   fn wal_truncate(self : FileStorage, length : Int64) -> Result[Unit, StorageError] {
-    self.invalidate_process_version()
+    self.invalidate_process_version(clear_wal_salt=length < 32L)
     if length < 32L { self.wal_header = None }
     let file = writable_wal(self)?
     file_io(fs::set_len(self.world, file, length))
