@@ -10,6 +10,7 @@ A pure Pion, I/O-free endpoint that connects two peers by public key and keeps t
 - **NAT traversal.** Peers tell each other their addresses over the connection and punch at the same time, in rounds that follow quickly at first and then every 5 s. The accepting side is followed when its NAT assigns it another port, once it has answered a small challenge there.
 - **Address probes.** `probe_reply` is a stateless responder: 35 bytes in, at most 35 out. An endpoint asks at its start, after a network change, when the last direct path is gone, and every 10 s at most while there is only the relay.
 - **Double dial.** When both dial each other at once, both keep the connection dialed by the lesser key; the other one ends with `Superseded`.
+- **Restart.** `close_all` ends every connection; send what it queues before closing the sockets, and the peers know at once. A peer that crashed instead is let in at its second dial at the latest, if its old connection receives no new authenticated packet in between; forged and replayed ones do not count.
 - **Relay.** `RelayServer` and `RelayClient` exchange binary messages over any ordered message channel (a WebSocket, say). The client signs `BLAKE3.derive_key("seep/4 relay challenge", challenge)`, never the challenge itself. 512 datagrams are queued for a client, for 200 ms at most; more are dropped, for that client only. A Ping every 15 s must be answered in 5 s, and `PeerGone` tells who heard from a client that it left.
 
 The wire formats are in the headers of `src/relay.pion` and `src/probe.pion`.
