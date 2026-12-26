@@ -1,0 +1,1587 @@
+// Seeded multi-node deterministic full-stack chaos simulator ("mini-VOPR")
+// exercising SeepEngine <-> seep_quic::Endpoint over a virtual UDP/Relay switch.
+import "crypto"
+import "dstate_sync"
+import "netaddr"
+import "quic"
+import "seep_quic"
+import "tls13"
+
+let vopr_relay_url : String = "https://relay.vopr.test./"
+
+// ---------------------------------------------------------------------------
+// Deterministic 64-bit PRNG (SplitMix64) and QUIC entropy source
+// ---------------------------------------------------------------------------
+
+struct VoprRng {
+  mut state : UInt64
+}
+
+fn VoprRng::new(seed : UInt64) -> VoprRng {
+  VoprRng::{ state: seed }
+}
+
+fn VoprRng::next_u64(self : VoprRng) -> UInt64 {
+  self.state = self.state + 0x9e3779b97f4a7c15UL
+  let mut z = self.state
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9UL
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebUL
+  z ^ (z >> 31)
+}
+
+fn VoprRng::next_int(self : VoprRng, bound : Int) -> Int {
+  if bound <= 1 { return 0 }
+  (self.next_u64() % bound.to_int64().to_uint64()).to_int()
+}
+
+fn VoprRng::next_range(self : VoprRng, lo : Int, hi : Int) -> Int {
+  if hi <= lo { return lo }
+  lo + self.next_int(hi - lo + 1)
+}
+
+fn VoprRng::chance_pct(self : VoprRng, pct : Int) -> Bool {
+  if pct <= 0 { return false }
+  if pct >= 100 { return true }
+  self.next_int(100) < pct
+}
+
+fn vopr_random_bytes(rng : VoprRng, len : Int) -> Bytes {
+  let out = Bytes::new(len)
+  let mut i = 0
+  while i < len {
+    let mut w = rng.next_u64()
+    for _ in 0..<8 {
+      if i >= len { break }
+      out[i] = (w & 0xffUL).to_int().to_byte()
+      w = w >> 8
+      i = i + 1
+    }
+  }
+  out
+}
+
+struct VoprEntropy {
+  seed : Bytes
+  mut counter : UInt64
+}
+
+impl quic::EntropySource for VoprEntropy {
+  fn random_bytes(self : VoprEntropy, length : Int) -> Bytes {
+    let out = Bytes::new(length)
+    let mut at = 0
+    while at < length {
+      self.counter = self.counter + 1UL
+      let block = Bytes::new(self.seed.length() + 8)
+      self.seed.blit_to(block, 0, 0, self.seed.length())
+      for i in 0..<8 {
+        block[self.seed.length() + i] = ((self.counter >> ((7 - i) * 8)) & 0xffUL).to_int().to_byte()
+      }
+      let d = crypto::sha256(block)
+      let take = if length - at < 32 { length - at } else { 32 }
+      d.blit_to(out, 0, at, take)
+      at = at + take
+    }
+    out
+  }
+}
+
+fn vopr_fail(seed : UInt64, msg : String) -> Unit {
+  panic("mini-VOPR seed=" + seed.to_string() + ": " + msg)
+}
+
+fn vopr_parse_addr(text : String, seed : UInt64) -> netaddr::SocketAddr {
+  match netaddr::SocketAddr::parse(text) {
+    Some(a) => a
+    None => {
+      vopr_fail(seed, "bad socket addr " + text)
+      panic("unreachable")
+    }
+  }
+}
+
+fn vopr_sa_eq(a : netaddr::SocketAddr, b : netaddr::SocketAddr) -> Bool {
+  a.port() == b.port() && a.ip().eq(b.ip())
+}
+
+fn vopr_secret_key(identity : DeviceIdentity, seed : UInt64) -> seep_quic::SecretKey {
+  match seep_quic::SecretKey::from_seed(identity.tls_seed) {
+    Ok(sk) => sk
+    Err(e) => {
+      vopr_fail(seed, "secret key: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+}
+
+fn vopr_tick_step(rng : VoprRng) -> Int64 {
+  match rng.next_int(3) {
+    0 => 5000L
+    1 => 33000L
+    _ => 100000L
+  }
+}
+
+fn vopr_blob_key(digest : Bytes) -> String {
+  chunk_key(ChunkRequest::{ digest, index: 0 })
+}
+
+// ---------------------------------------------------------------------------
+// Simulator types
+// ---------------------------------------------------------------------------
+
+struct VoprPacket {
+  deliver_at_us : Int64
+  to : Int
+  from : Int
+  is_relay : Bool
+  src_addr : netaddr::SocketAddr
+  src_id : seep_quic::EndpointId
+  ecn : Int
+  data : Bytes
+}
+
+struct VoprBlobSpec {
+  blob_ref : dstate_sync::BlobRef
+  manifest : dstate_sync::PackedBlobManifest
+  chunk_count : Int
+  chunks : Array[Bytes]
+}
+
+struct VoprNode {
+  index : Int
+  identity : DeviceIdentity
+  mut endpoint : seep_quic::Endpoint
+  mut addr : netaddr::SocketAddr
+  mut incarnation : Int
+  mut engine : SeepEngine
+  mut stored_roster : SignedRoster
+  disk : dstate_sync::SyncStore
+  blob_chunks : Map[String, Bytes]
+  manifests : Map[String, dstate_sync::PackedBlobManifest]
+  mut tick_step_us : Int64
+  mut next_tick_us : Int64
+  mut online : Bool
+  mut restart_at_us : Int64
+  // Active transport <-> engine mapping
+  peer_conn : Map[Int, UInt64]
+  conn_peer : Map[UInt64, Int]
+  conn_stream : Map[UInt64, Int]
+  qstream_sid : Map[(UInt64, UInt64), Int]
+  closed_qstreams : Map[(UInt64, UInt64), Bool]
+  stream_conn : Map[Int, (UInt64, UInt64)]
+  pending_tx : Map[Int, Array[Bytes]]
+  pending_tx_off : Map[Int, Int]
+  need_reopen : Map[UInt64, Bool]
+  dial_cooldown_until : Map[Int, Int64]
+  mut next_stream_id : Int
+  mut seq : Int64
+  mut max_cwnd_seen : Int64
+  mut fault_count : Int
+  mut last_fault : String
+  mut relay_rx_count : Int64
+  mut direct_rx_count : Int64
+}
+
+struct VoprStats {
+  seed : UInt64
+  nodes : Int
+  mut virtual_ms : Int64
+  mut packets_sent : Int64
+  mut packets_dropped : Int64
+  mut packets_reordered : Int64
+  mut relay_packets : Int64
+  mut relay_rx : Int64
+  mut direct_rx : Int64
+  mut partitions : Int
+  mut udp_blocks : Int
+  mut graceful_restarts : Int
+  mut crash_restarts : Int
+  mut low_graceful_restarts : Int
+  mut low_crash_restarts : Int
+  mut high_graceful_restarts : Int
+  mut high_crash_restarts : Int
+  mut roster_rotations : Int
+  mut delta_mutations : Int
+  mut tombstones : Int
+  mut blobs_seeded : Int
+  mut max_cwnd : Int64
+}
+
+struct VoprSim {
+  seed : UInt64
+  rng : VoprRng
+  domain : AppDomain
+  nodes : Array[VoprNode]
+  oracle : dstate_sync::SyncStore
+  blobs : Array[VoprBlobSpec]
+  known_entities : Array[String]
+  mut now_us : Int64
+  mut loss_pct : Int
+  mut reorder_pct : Int
+  base_one_way_us : Int64
+  partition_blocked : Array[Bool]
+  udp_blocked : Array[Bool]
+  mut packets : Array[VoprPacket]
+  stats : VoprStats
+}
+
+fn vopr_make_endpoint(
+  identity : DeviceIdentity,
+  rng : VoprRng,
+  addr : netaddr::SocketAddr,
+  now_us : Int64,
+  seed : UInt64,
+) -> seep_quic::Endpoint {
+  let cfg = seep_quic::EndpointConfig::{
+    ..seep_quic::EndpointConfig::new(vopr_secret_key(identity, seed), [seep_alpn]),
+    relay_url: Some(vopr_relay_url),
+    holepunch_interval_ms: 1000L,
+    path_keep_alive_ms: 500L,
+    path_idle_timeout_ms: 2000L,
+    connection_idle_timeout_ms: 8000L,
+  }
+  let ent = VoprEntropy::{ seed: vopr_random_bytes(rng, 32), counter: 0UL }
+  let ep = match seep_quic::Endpoint::new(cfg, ent) {
+    Ok(e) => e
+    Err(e) => {
+      vopr_fail(seed, "Endpoint::new: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+  ep.set_local_addrs(now_us, [addr])
+  ep
+}
+
+fn vopr_make_engine(
+  domain : AppDomain,
+  identity : DeviceIdentity,
+  roster : SignedRoster,
+  store : dstate_sync::SyncStore,
+  send_hwm : Int,
+  seed : UInt64,
+) -> SeepEngine {
+  let keys = match roster.open_epoch(identity) {
+    Ok(k) => k
+    Err(e) => {
+      vopr_fail(seed, "open_epoch: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+  let eng = match SeepEngine::new(domain, identity, roster.copy(), keys, store) {
+    Ok(e) => e
+    Err(e) => {
+      vopr_fail(seed, "SeepEngine::new: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+  if eng.set_send_high_water(send_hwm).is_err() {
+    vopr_fail(seed, "set_send_high_water failed")
+  }
+  eng.offer_limit = 512
+  eng
+}
+
+fn VoprSim::new(seed : UInt64) -> VoprSim {
+  let rng = VoprRng::new(seed)
+  let domain = test_domain()
+  let n = 5 + rng.next_int(2) // 5 or 6 nodes
+  let base_tag = 10000 + rng.next_int(50000)
+  let ids : Array[DeviceIdentity] = []
+  for i in 0..<n {
+    ids.push(test_identity(domain, base_tag + i * 7))
+  }
+  let roster = test_roster(domain, ids)
+  let now_us = 1000000L
+  let send_hwm = 32768 + rng.next_int(3) * 16384 // 32 KiB, 48 KiB, or 64 KiB
+  let nodes : Array[VoprNode] = []
+  let mut has_fast = false
+  let mut has_slow = false
+  for i in 0..<n {
+    let mut step = vopr_tick_step(rng)
+    if i == n - 2 && !has_fast { step = 5000L }
+    if i == n - 1 && !has_slow { step = if rng.next_int(2) == 0 { 33000L } else { 100000L } }
+    if step == 5000L { has_fast = true }
+    if step >= 33000L { has_slow = true }
+    let addr = vopr_parse_addr("10.77.0." + (10 + i).to_string() + ":" + (40000 + i * 100).to_string(), seed)
+    let ep = vopr_make_endpoint(ids[i], rng, addr, now_us, seed)
+    let store = dstate_sync::SyncStore::new()
+    let eng = vopr_make_engine(domain, ids[i], roster, store, send_hwm, seed)
+    nodes.push(VoprNode::{
+      index: i,
+      identity: ids[i],
+      endpoint: ep,
+      addr,
+      incarnation: 0,
+      engine: eng,
+      stored_roster: roster.copy(),
+      disk: dstate_sync::SyncStore::new(),
+      blob_chunks: Map::new(),
+      manifests: Map::new(),
+      tick_step_us: step,
+      next_tick_us: now_us + rng.next_range(1, 50).to_int64() * 1000L,
+      online: true,
+      restart_at_us: 0L,
+      peer_conn: Map::new(),
+      conn_peer: Map::new(),
+      conn_stream: Map::new(),
+      qstream_sid: Map::new(),
+      closed_qstreams: Map::new(),
+      stream_conn: Map::new(),
+      pending_tx: Map::new(),
+      pending_tx_off: Map::new(),
+      need_reopen: Map::new(),
+      dial_cooldown_until: Map::new(),
+      next_stream_id: 1,
+      seq: 1L,
+      max_cwnd_seen: 0L,
+      fault_count: 0,
+      last_fault: "",
+      relay_rx_count: 0L,
+      direct_rx_count: 0L,
+    })
+  }
+  let part : Array[Bool] = []
+  for _ in 0..<(n * n) { part.push(false) }
+  let udp_b : Array[Bool] = []
+  for _ in 0..<n { udp_b.push(false) }
+  let stats = VoprStats::{
+    seed,
+    nodes: n,
+    virtual_ms: 0L,
+    packets_sent: 0L,
+    packets_dropped: 0L,
+    packets_reordered: 0L,
+    relay_packets: 0L,
+    relay_rx: 0L,
+    direct_rx: 0L,
+    partitions: 0,
+    udp_blocks: 0,
+    graceful_restarts: 0,
+    crash_restarts: 0,
+    low_graceful_restarts: 0,
+    low_crash_restarts: 0,
+    high_graceful_restarts: 0,
+    high_crash_restarts: 0,
+    roster_rotations: 0,
+    delta_mutations: 0,
+    tombstones: 0,
+    blobs_seeded: 0,
+    max_cwnd: 0L,
+  }
+  VoprSim::{
+    seed,
+    rng,
+    domain,
+    nodes,
+    oracle: dstate_sync::SyncStore::new(),
+    blobs: [],
+    known_entities: [],
+    now_us,
+    loss_pct: rng.next_range(1, 5),
+    reorder_pct: 5,
+    base_one_way_us: rng.next_range(5, 18).to_int64() * 1000L,
+    partition_blocked: part,
+    udp_blocked: udp_b,
+    packets: [],
+    stats,
+  }
+}
+
+fn VoprSim::find_by_addr(self : VoprSim, addr : netaddr::SocketAddr) -> Int {
+  for i in 0..<self.nodes.length() {
+    if self.nodes[i].online && vopr_sa_eq(self.nodes[i].addr, addr) {
+      return i
+    }
+  }
+  -1
+}
+
+fn VoprSim::find_by_id(self : VoprSim, id : seep_quic::EndpointId) -> Int {
+  for i in 0..<self.nodes.length() {
+    if self.nodes[i].endpoint.id() == id {
+      return i
+    }
+  }
+  -1
+}
+
+fn VoprSim::is_partitioned(self : VoprSim, from : Int, to : Int) -> Bool {
+  let n = self.nodes.length()
+  self.partition_blocked[from * n + to]
+}
+
+fn VoprSim::set_partition(self : VoprSim, from : Int, to : Int, blocked : Bool) -> Unit {
+  let n = self.nodes.length()
+  self.partition_blocked[from * n + to] = blocked
+}
+
+fn VoprSim::clear_partitions(self : VoprSim) -> Unit {
+  for i in 0..<self.partition_blocked.length() {
+    self.partition_blocked[i] = false
+  }
+}
+
+fn VoprSim::peer_endpoint_addr(self : VoprSim, peer_idx : Int) -> seep_quic::EndpointAddr {
+  let peer = self.nodes[peer_idx]
+  seep_quic::EndpointAddr::new(peer.endpoint.id())
+  .with_addrs([peer.addr])
+  .with_relay(vopr_relay_url)
+}
+
+fn VoprSim::enqueue_packet(
+  self : VoprSim,
+  from : Int,
+  to : Int,
+  is_relay : Bool,
+  ecn : Int,
+  data : Bytes,
+) -> Unit {
+  self.stats.packets_sent = self.stats.packets_sent + 1L
+  if is_relay { self.stats.relay_packets = self.stats.relay_packets + 1L }
+  if to < 0 || !self.nodes[to].online {
+    self.stats.packets_dropped = self.stats.packets_dropped + 1L
+    return
+  }
+  if self.is_partitioned(from, to) {
+    self.stats.packets_dropped = self.stats.packets_dropped + 1L
+    return
+  }
+  if !is_relay && (self.udp_blocked[from] || self.udp_blocked[to]) {
+    self.stats.packets_dropped = self.stats.packets_dropped + 1L
+    return
+  }
+  if self.rng.chance_pct(self.loss_pct) {
+    self.stats.packets_dropped = self.stats.packets_dropped + 1L
+    return
+  }
+  let mut delay = self.base_one_way_us + self.rng.next_range(0, 4).to_int64() * 1000L
+  if is_relay { delay = delay + 8000L }
+  if self.rng.chance_pct(self.reorder_pct) {
+    self.stats.packets_reordered = self.stats.packets_reordered + 1L
+    delay = delay + self.rng.next_range(15, 75).to_int64() * 1000L
+  }
+  self.packets.push(VoprPacket::{
+    deliver_at_us: self.now_us + delay,
+    to,
+    from,
+    is_relay,
+    src_addr: self.nodes[from].addr,
+    src_id: self.nodes[from].endpoint.id(),
+    ecn,
+    data,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Engine <-> Endpoint stream bridging
+// ---------------------------------------------------------------------------
+
+fn VoprSim::cleanup_stream(self : VoprSim, node_idx : Int, sid : Int, notify_engine : Bool) -> Unit {
+  let node = self.nodes[node_idx]
+  if node.stream_conn.get(sid) is Some((handle, qsid)) {
+    if node.conn_stream.get(handle) == Some(sid) {
+      let _ = node.conn_stream.remove(handle)
+    }
+    let _ = node.qstream_sid.remove((handle, qsid))
+    node.closed_qstreams.set((handle, qsid), true)
+    let _ = node.stream_conn.remove(sid)
+  }
+  let _ = node.pending_tx.remove(sid)
+  let _ = node.pending_tx_off.remove(sid)
+  if notify_engine {
+    let effs = node.engine.step(SeepEvent::StreamClosed(sid), self.now_us / 1000L)
+    self.handle_engine_effects(node_idx, effs)
+  }
+}
+
+fn VoprSim::cleanup_conn(self : VoprSim, node_idx : Int, handle : UInt64) -> Unit {
+  let node = self.nodes[node_idx]
+  let _ = node.need_reopen.remove(handle)
+  if node.conn_stream.get(handle) is Some(sid) {
+    self.cleanup_stream(node_idx, sid, true)
+  }
+  if node.conn_peer.get(handle) is Some(peer_idx) {
+    if node.peer_conn.get(peer_idx) == Some(handle) {
+      let _ = node.peer_conn.remove(peer_idx)
+    }
+    let _ = node.conn_peer.remove(handle)
+  }
+}
+
+fn VoprSim::open_engine_stream_for_conn(
+  self : VoprSim,
+  node_idx : Int,
+  handle : UInt64,
+  peer_idx : Int,
+  outbound : Bool,
+  existing_qsid : Option[UInt64],
+) -> Option[Int] {
+  let node = self.nodes[node_idx]
+  if node.conn_stream.get(handle) is Some(existing) {
+    return Some(existing)
+  }
+  let peer = self.nodes[peer_idx]
+  let qsid = match existing_qsid {
+    Some(q) => q
+    None => match node.endpoint.open_stream(handle, true) {
+      Ok(q) => q
+      Err(_) => return None
+    }
+  }
+  let label = self.domain.exporter_label()
+  let ctx = Some(node.stored_roster.group_id())
+  let ekm = match node.endpoint.export_keying_material(handle, label, ctx, 32) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let sid = node.next_stream_id
+  node.next_stream_id = sid + 1
+  node.conn_stream.set(handle, sid)
+  node.qstream_sid.set((handle, qsid), sid)
+  node.stream_conn.set(sid, (handle, qsid))
+  node.pending_tx.set(sid, [])
+  node.pending_tx_off.set(sid, 0)
+  let expected_fp = if outbound { Some(peer.identity.card.fingerprint) } else { None }
+  let effs = node.engine.step(SeepEvent::OpenStream(StreamOpen::{
+    stream_id: sid,
+    outbound,
+    expected_fingerprint: expected_fp,
+    peer_tls_key: peer.identity.card.tls_key,
+    exporter_secret: ekm,
+  }), self.now_us / 1000L)
+  self.handle_engine_effects(node_idx, effs)
+  Some(sid)
+}
+
+fn VoprSim::flush_stream_tx(self : VoprSim, node_idx : Int, sid : Int) -> Unit {
+  let node = self.nodes[node_idx]
+  guard node.stream_conn.get(sid) is Some((handle, qsid)) else { return }
+  guard node.pending_tx.get(sid) is Some(queue) else { return }
+  let mut off = node.pending_tx_off.get(sid).unwrap_or(0)
+  let mut total_written = 0
+  let mut idx = 0
+  while idx < queue.length() {
+    let buf = queue[idx]
+    let rem = buf.length() - off
+    if rem <= 0 {
+      idx = idx + 1
+      off = 0
+      continue
+    }
+    match node.endpoint.write_stream_slice(handle, qsid, buf, off, rem, false) {
+      Ok(n) => {
+        if n <= 0 { break }
+        total_written = total_written + n
+        off = off + n
+        if off >= buf.length() {
+          idx = idx + 1
+          off = 0
+        } else {
+          break
+        }
+      }
+      Err(_) => break
+    }
+  }
+  if idx > 0 {
+    let rest : Array[Bytes] = []
+    for k in idx..<queue.length() {
+      rest.push(queue[k])
+    }
+    node.pending_tx.set(sid, rest)
+  }
+  node.pending_tx_off.set(sid, off)
+  if total_written > 0 {
+    node.endpoint.flush(self.now_us)
+    let effs = node.engine.step(SeepEvent::BytesWritten(sid, total_written), self.now_us / 1000L)
+    self.handle_engine_effects(node_idx, effs)
+  }
+}
+
+fn VoprSim::handle_engine_effects(self : VoprSim, node_idx : Int, initial : Array[SeepEffect]) -> Unit {
+  let node = self.nodes[node_idx]
+  let mut queue = initial
+  let mut guard_steps = 0
+  while queue.length() > 0 {
+    guard_steps = guard_steps + 1
+    if guard_steps > 2048 {
+      vopr_fail(self.seed, "node " + node_idx.to_string() + " engine effect loop did not settle")
+    }
+    let next_queue : Array[SeepEffect] = []
+    for eff in queue {
+      match eff {
+        SeepEffect::Write(sid, data) => {
+          if node.pending_tx.get(sid) is Some(q) {
+            q.push(data)
+          }
+        }
+        SeepEffect::Close(sid) => {
+          if node.stream_conn.get(sid) is Some((handle, qsid)) {
+            let _ = node.endpoint.reset_stream(handle, qsid, 0UL)
+            let _ = node.endpoint.stop_sending(handle, qsid, 0UL)
+            node.endpoint.flush(self.now_us)
+            let _ = node.conn_stream.remove(handle)
+            let _ = node.qstream_sid.remove((handle, qsid))
+            node.closed_qstreams.set((handle, qsid), true)
+            let _ = node.stream_conn.remove(sid)
+            let _ = node.pending_tx.remove(sid)
+            let _ = node.pending_tx_off.remove(sid)
+            // Schedule a fresh engine stream on the live QUIC connection if we are the opener.
+            if node.conn_peer.get(handle) is Some(peer_idx) {
+              if node.endpoint.id().less(self.nodes[peer_idx].endpoint.id()) {
+                node.need_reopen.set(handle, true)
+              }
+            }
+          }
+        }
+        SeepEffect::PersistDelta(token, batch, _, added_refs, _) => {
+          if node.disk.apply_batch_checked(batch).is_err() {
+            vopr_fail(self.seed, "node " + node_idx.to_string() + " disk apply_batch_checked failed")
+          }
+          for e in node.engine.step(SeepEvent::DurableAck(token, true), self.now_us / 1000L) {
+            next_queue.push(e)
+          }
+          for r in added_refs {
+            for e in node.engine.step(SeepEvent::WantBlob(r), self.now_us / 1000L) {
+              next_queue.push(e)
+            }
+          }
+        }
+        SeepEffect::PersistChunk(token, chunk, _, data) => {
+          let k = chunk_key(chunk)
+          node.blob_chunks.set(k, data)
+          for e in node.engine.step(SeepEvent::DurableAck(token, true), self.now_us / 1000L) {
+            next_queue.push(e)
+          }
+        }
+        SeepEffect::ReadChunk(token, chunk, _, length, expected_hash) => {
+          let k = chunk_key(chunk)
+          match node.blob_chunks.get(k) {
+            Some(data) => {
+              let slice = data.slice(0, length)
+              if crypto::blake3(slice) != expected_hash {
+                vopr_fail(self.seed, "node " + node_idx.to_string() + " chunk hash mismatch on ReadChunk")
+              }
+              for e in node.engine.step(SeepEvent::ChunkRead(token, slice), self.now_us / 1000L) {
+                next_queue.push(e)
+              }
+            }
+            None => vopr_fail(self.seed, "node " + node_idx.to_string() + " ReadChunk missing chunk " + k)
+          }
+        }
+        SeepEffect::LoadBlob(digest) => {
+          let bk = vopr_blob_key(digest)
+          match node.manifests.get(bk) {
+            Some(manifest) => {
+              let bits = self.node_blob_bits(node_idx, manifest)
+              for e in node.engine.step(SeepEvent::RegisterBlob(manifest, bits, false), self.now_us / 1000L) {
+                next_queue.push(e)
+              }
+            }
+            None => {
+              for e in node.engine.step(SeepEvent::BlobUnavailable(digest), self.now_us / 1000L) {
+                next_queue.push(e)
+              }
+            }
+          }
+        }
+        SeepEffect::ResolveLocalChunks(token, manifest) => {
+          node.manifests.set(vopr_blob_key(manifest.digest), manifest)
+          let bits = self.node_blob_bits(node_idx, manifest)
+          for e in node.engine.step(SeepEvent::LocalChunksResolved(token, bits), self.now_us / 1000L) {
+            next_queue.push(e)
+          }
+        }
+        SeepEffect::PersistRoster(token, roster) => {
+          node.stored_roster = roster.copy()
+          for e in node.engine.step(SeepEvent::DurableAck(token, true), self.now_us / 1000L) {
+            next_queue.push(e)
+          }
+        }
+        SeepEffect::RosterUpdated(_) => ()
+        SeepEffect::Authenticated(_, _) => ()
+        SeepEffect::FallbackDial(_) => ()
+        SeepEffect::Fault(_, err) => {
+          node.fault_count = node.fault_count + 1
+          node.last_fault = err.to_string()
+        }
+      }
+    }
+    queue = next_queue
+  }
+}
+
+fn VoprSim::node_blob_bits(self : VoprSim, node_idx : Int, manifest : dstate_sync::PackedBlobManifest) -> Bytes {
+  let node = self.nodes[node_idx]
+  let count = manifest.chunk_count()
+  let blen = (count + 7) / 8
+  let bits = Bytes::new(if blen == 0 { 1 } else { blen })
+  for c in 0..<count {
+    let k = chunk_key(ChunkRequest::{ digest: manifest.digest, index: c })
+    if node.blob_chunks.get(k).is_some() {
+      let byte_idx = c / 8
+      let bit = 1 << (c % 8)
+      bits[byte_idx] = (bits[byte_idx].to_int() | bit).to_byte()
+    }
+  }
+  bits
+}
+
+fn VoprSim::drain_endpoint_outputs(self : VoprSim, node_idx : Int) -> Unit {
+  let node = self.nodes[node_idx]
+  let events : Array[seep_quic::Event] = []
+  while true {
+    match node.endpoint.poll_output() {
+      Some(seep_quic::Output::Udp(dst, ecn, data)) => {
+        let to = self.find_by_addr(dst)
+        self.enqueue_packet(node_idx, to, false, ecn, data)
+      }
+      Some(seep_quic::Output::Relay(url, dst_id, data)) => {
+        if url == vopr_relay_url {
+          let to = self.find_by_id(dst_id)
+          self.enqueue_packet(node_idx, to, true, 0, data)
+        }
+      }
+      Some(seep_quic::Output::Event(ev)) => events.push(ev)
+      None => break
+    }
+  }
+  for ev in events {
+    match ev {
+      seep_quic::Event::Connected(handle, peer_id, _) => {
+        let peer_idx = self.find_by_id(peer_id)
+        if peer_idx >= 0 {
+          if node.peer_conn.get(peer_idx) is Some(old_h) && old_h != handle {
+            self.cleanup_conn(node_idx, old_h)
+          }
+          node.peer_conn.set(peer_idx, handle)
+          node.conn_peer.set(handle, peer_idx)
+          if node.endpoint.id().less(peer_id) {
+            let _ = self.open_engine_stream_for_conn(node_idx, handle, peer_idx, true, None)
+          }
+        }
+      }
+      seep_quic::Event::StreamData(handle, qsid, data, _) => {
+        if data.length() > 0 && node.closed_qstreams.get((handle, qsid)).is_none() {
+          let sid_opt = match node.qstream_sid.get((handle, qsid)) {
+            Some(sid) => Some(sid)
+            None => match node.conn_peer.get(handle) {
+              Some(peer_idx) => {
+                if node.conn_stream.get(handle) is Some(old_sid) {
+                  self.cleanup_stream(node_idx, old_sid, true)
+                }
+                self.open_engine_stream_for_conn(node_idx, handle, peer_idx, false, Some(qsid))
+              }
+              None => None
+            }
+          }
+          if sid_opt is Some(sid) {
+            let effs = node.engine.step(SeepEvent::BytesReceived(sid, data), self.now_us / 1000L)
+            self.handle_engine_effects(node_idx, effs)
+          }
+        }
+      }
+      seep_quic::Event::Writable(handle) => {
+        if node.conn_stream.get(handle) is Some(sid) {
+          self.flush_stream_tx(node_idx, sid)
+        }
+      }
+      seep_quic::Event::StreamReset(handle, qsid, _) => {
+        if node.conn_stream.get(handle) is Some(sid) {
+          if node.stream_conn.get(sid) is Some((h, q)) && h == handle && q == qsid {
+            self.cleanup_stream(node_idx, sid, true)
+            if node.conn_peer.get(handle) is Some(peer_idx) {
+              if node.endpoint.id().less(self.nodes[peer_idx].endpoint.id()) {
+                node.need_reopen.set(handle, true)
+              }
+            }
+          }
+        }
+      }
+      seep_quic::Event::StopSending(handle, qsid, _) => {
+        if node.conn_stream.get(handle) is Some(sid) {
+          if node.stream_conn.get(sid) is Some((h, q)) && h == handle && q == qsid {
+            self.cleanup_stream(node_idx, sid, true)
+            if node.conn_peer.get(handle) is Some(peer_idx) {
+              if node.endpoint.id().less(self.nodes[peer_idx].endpoint.id()) {
+                node.need_reopen.set(handle, true)
+              }
+            }
+          }
+        }
+      }
+      seep_quic::Event::Closed(handle, _, _) => {
+        self.cleanup_conn(node_idx, handle)
+      }
+      seep_quic::Event::ConnectFailed(handle, _) => {
+        self.cleanup_conn(node_idx, handle)
+      }
+      seep_quic::Event::Superseded(old_h, _by_h) => {
+        self.cleanup_conn(node_idx, old_h)
+      }
+      seep_quic::Event::ConnectionPath(_, _) => ()
+      seep_quic::Event::LocalAddrs(_) => ()
+      seep_quic::Event::Datagram(_, _) => ()
+    }
+  }
+}
+
+fn VoprSim::ensure_mesh_dials(self : VoprSim, node_idx : Int, allow_both_dirs : Bool) -> Unit {
+  let node = self.nodes[node_idx]
+  if !node.online { return }
+  let my_id = node.endpoint.id()
+  for j in 0..<self.nodes.length() {
+    if j == node_idx { continue }
+    let peer = self.nodes[j]
+    let peer_id = peer.endpoint.id()
+    if !allow_both_dirs && !my_id.less(peer_id) { continue }
+    if node.peer_conn.get(j).is_some() { continue }
+    let cool = node.dial_cooldown_until.get(j).unwrap_or(0L)
+    if self.now_us < cool { continue }
+    let target = self.peer_endpoint_addr(j)
+    let _ = node.endpoint.add_peer_addr(self.now_us, target, seep_quic::AddrSource::Discovery)
+    match node.endpoint.connect(self.now_us, target, seep_alpn) {
+      Ok(h) => {
+        node.peer_conn.set(j, h)
+        node.conn_peer.set(h, j)
+        node.dial_cooldown_until.set(j, self.now_us + 1500000L)
+      }
+      Err(seep_quic::EndpointError::AlreadyConnected(h)) => {
+        node.peer_conn.set(j, h)
+        node.conn_peer.set(h, j)
+      }
+      Err(_) => {
+        node.dial_cooldown_until.set(j, self.now_us + 1000000L)
+      }
+    }
+  }
+}
+
+fn VoprSim::tick_node(self : VoprSim, node_idx : Int, allow_both_dirs : Bool) -> Unit {
+  let node = self.nodes[node_idx]
+  if !node.online { return }
+
+  // 1. Deliver all packets due for this node up to now_us.
+  let remaining : Array[VoprPacket] = []
+  let due : Array[VoprPacket] = []
+  for pkt in self.packets {
+    if pkt.to == node_idx && pkt.deliver_at_us <= self.now_us {
+      due.push(pkt)
+    } else {
+      remaining.push(pkt)
+    }
+  }
+  self.packets = remaining
+  // Deliver due packets in ascending deliver_at_us order so slow ticks preserve reordering.
+  for i in 1..<due.length() {
+    let cur = due[i]
+    let mut j = i
+    while j > 0 && due[j - 1].deliver_at_us > cur.deliver_at_us {
+      due[j] = due[j - 1]
+      j = j - 1
+    }
+    due[j] = cur
+  }
+  for pkt in due {
+    if pkt.is_relay {
+      node.relay_rx_count = node.relay_rx_count + 1L
+      self.stats.relay_rx = self.stats.relay_rx + 1L
+      node.endpoint.handle_relay(self.now_us, vopr_relay_url, pkt.src_id, pkt.data)
+    } else {
+      node.direct_rx_count = node.direct_rx_count + 1L
+      self.stats.direct_rx = self.stats.direct_rx + 1L
+      node.endpoint.handle_udp(self.now_us, pkt.src_addr, pkt.ecn, pkt.data)
+    }
+  }
+
+  // 2. Drive QUIC timers.
+  let mut timer_spins = 0
+  while timer_spins < 32 {
+    timer_spins = timer_spins + 1
+    match node.endpoint.next_timeout_us() {
+      Some(t) => {
+        if t <= self.now_us {
+          node.endpoint.handle_timeout(self.now_us)
+        } else {
+          break
+        }
+      }
+      None => break
+    }
+  }
+
+  // 3. Drain endpoint outputs & handle events.
+  self.drain_endpoint_outputs(node_idx)
+
+  // 4. Re-open any engine streams closed by roster/epoch transitions on live QUIC conns.
+  let reopen_handles = node.need_reopen.keys()
+  for h in reopen_handles {
+    let _ = node.need_reopen.remove(h)
+    if node.conn_peer.get(h) is Some(peer_idx) && node.conn_stream.get(h).is_none() {
+      let _ = self.open_engine_stream_for_conn(node_idx, h, peer_idx, true, None)
+    }
+  }
+
+  // 5. Ensure mesh connections exist (re-dialing dropped/restarted peers).
+  self.ensure_mesh_dials(node_idx, allow_both_dirs)
+
+  // 6. Drive SeepEngine timer if due.
+  let now_ms = self.now_us / 1000L
+  if node.engine.next_deadline_ms() is Some(dl) && dl <= now_ms {
+    let effs = node.engine.step(SeepEvent::Timer, now_ms)
+    self.handle_engine_effects(node_idx, effs)
+  }
+
+  // 7. Flush pending stream writes -> BytesWritten -> endpoint.flush.
+  let sids = node.pending_tx.keys()
+  for sid in sids {
+    self.flush_stream_tx(node_idx, sid)
+  }
+  node.endpoint.flush(self.now_us)
+
+  // 8. Drain any newly produced packets/events.
+  self.drain_endpoint_outputs(node_idx)
+
+  // 9. Sample QUIC cwnd across all active connections.
+  for h in node.conn_peer.keys() {
+    if node.endpoint.connection_stats(h) is Some(st) {
+      if st.congestion_window > node.max_cwnd_seen {
+        node.max_cwnd_seen = st.congestion_window
+      }
+      if st.congestion_window > self.stats.max_cwnd {
+        self.stats.max_cwnd = st.congestion_window
+      }
+    }
+  }
+
+  // 10. Advance node's own coarse/asymmetric wakeup schedule.
+  node.next_tick_us = self.now_us + node.tick_step_us
+}
+
+// ---------------------------------------------------------------------------
+// Chaos & workload actions
+// ---------------------------------------------------------------------------
+
+fn VoprSim::mutate_delta_burst(self : VoprSim, node_idx : Int, entity_count : Int, payload_size : Int) -> Unit {
+  let node = self.nodes[node_idx]
+  if !node.online { return }
+  let actor = node.identity.card.actor_id()
+  let tmp = node.disk.clone()
+  let prev_ctx = tmp.causal_context()
+  for k in 0..<entity_count {
+    let key = "doc-n" + node_idx.to_string() + "-s" + node.seq.to_string() + "-" + k.to_string()
+    let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, self.now_us / 1000L + node.seq, node.seq, actor)
+    node.seq = node.seq + 1L
+    let _ = tmp.apply_local_entity(key, dstate_sync::EntityLifecycle::live(birth))
+    let cclk = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, self.now_us / 1000L + node.seq, node.seq, actor)
+    node.seq = node.seq + 1L
+    let body = vopr_random_bytes(self.rng, payload_size)
+    let _ = tmp.apply_local_cell(dstate_sync::Cell::new(key, "body", birth, cclk, dstate_sync::CellValue::Bytes(body)))
+    self.known_entities.push(key)
+  }
+  let delta = dstate_sync::extract_delta_ctx(tmp, prev_ctx)
+  if self.oracle.apply_batch_checked(delta).is_err() {
+    vopr_fail(self.seed, "oracle apply_batch_checked failed on mutate_delta_burst")
+  }
+  let effs = node.engine.step(SeepEvent::LocalDelta(delta), self.now_us / 1000L)
+  self.handle_engine_effects(node_idx, effs)
+  self.stats.delta_mutations = self.stats.delta_mutations + entity_count
+}
+
+fn VoprSim::mutate_tombstone(self : VoprSim, node_idx : Int) -> Unit {
+  let node = self.nodes[node_idx]
+  if !node.online || self.known_entities.length() == 0 { return }
+  let key = self.known_entities[self.rng.next_int(self.known_entities.length())]
+  if !node.disk.is_live(key) { return }
+  let actor = node.identity.card.actor_id()
+  let tmp = node.disk.clone()
+  let prev_ctx = tmp.causal_context()
+  let dot = dstate_sync::Dot::new(actor, node.seq)
+  node.seq = node.seq + 1L
+  if self.rng.next_int(2) == 0 {
+    let _ = tmp.remove_local_entity(key, dot)
+  } else {
+    let _ = tmp.remove_local_field(key, "body", dot)
+  }
+  let delta = dstate_sync::extract_delta_ctx(tmp, prev_ctx)
+  if self.oracle.apply_batch_checked(delta).is_err() {
+    vopr_fail(self.seed, "oracle apply_batch_checked failed on mutate_tombstone")
+  }
+  let effs = node.engine.step(SeepEvent::LocalDelta(delta), self.now_us / 1000L)
+  self.handle_engine_effects(node_idx, effs)
+  self.stats.tombstones = self.stats.tombstones + 1
+}
+
+fn VoprSim::seed_multichunk_blob(self : VoprSim, node_idx : Int, nchunks : Int, chunk_size : Int) -> Unit {
+  let node = self.nodes[node_idx]
+  if !node.online { return }
+  let total = nchunks * chunk_size
+  let payload = Bytes::new(total)
+  let seed_byte = self.rng.next_int(251) + 1
+  for c in 0..<nchunks {
+    let off = c * chunk_size
+    payload[off] = ((seed_byte + c) & 0xff).to_byte()
+    payload[off + 1] = ((self.blobs.length() + 17) & 0xff).to_byte()
+    payload[off + chunk_size - 1] = ((c * 31 + seed_byte) & 0xff).to_byte()
+  }
+  let manifest = fixed_chunks_manifest(payload, chunk_size)
+  guard manifest.blob_ref() is Ok(blob_ref) else {
+    vopr_fail(self.seed, "manifest.blob_ref failed")
+    return
+  }
+  let chunks : Array[Bytes] = []
+  for c in 0..<nchunks {
+    let slice = payload.slice(c * chunk_size, (c + 1) * chunk_size)
+    chunks.push(slice)
+    let k = chunk_key(ChunkRequest::{ digest: manifest.digest, index: c })
+    node.blob_chunks.set(k, slice)
+  }
+  node.manifests.set(vopr_blob_key(manifest.digest), manifest)
+  let effs1 = node.engine.step(SeepEvent::RegisterBlob(manifest, full_bits(nchunks), true), self.now_us / 1000L)
+  self.handle_engine_effects(node_idx, effs1)
+
+  // Attach BlobRef into CRDT state so peers learn and WantBlob automatically via PersistDelta.
+  let actor = node.identity.card.actor_id()
+  let tmp = node.disk.clone()
+  let prev_ctx = tmp.causal_context()
+  let key = "blob-doc-" + self.blobs.length().to_string()
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, self.now_us / 1000L + node.seq, node.seq, actor)
+  node.seq = node.seq + 1L
+  let _ = tmp.apply_local_entity(key, dstate_sync::EntityLifecycle::live(birth))
+  let cclk = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, self.now_us / 1000L + node.seq, node.seq, actor)
+  node.seq = node.seq + 1L
+  let _ = tmp.apply_local_cell(dstate_sync::Cell::new(key, "blob", birth, cclk, dstate_sync::CellValue::BlobRef(blob_ref)))
+  let delta = dstate_sync::extract_delta_ctx(tmp, prev_ctx)
+  if self.oracle.apply_batch_checked(delta).is_err() {
+    vopr_fail(self.seed, "oracle apply_batch_checked failed on seed_multichunk_blob")
+  }
+  let effs2 = node.engine.step(SeepEvent::LocalDelta(delta), self.now_us / 1000L)
+  self.handle_engine_effects(node_idx, effs2)
+
+  self.blobs.push(VoprBlobSpec::{ blob_ref, manifest, chunk_count: nchunks, chunks })
+  self.stats.blobs_seeded = self.stats.blobs_seeded + 1
+}
+
+fn VoprSim::rotate_epoch(self : VoprSim, admin_idx : Int) -> Unit {
+  let node = self.nodes[admin_idx]
+  if !node.online { return }
+  let next_roster = node.engine.roster()
+  let next_key = vopr_random_bytes(self.rng, 32)
+  let nonce_tag = 20000 + self.rng.next_int(50000)
+  let _ = rotate(next_roster, node.identity, next_key, nonce_tag)
+  let next_keys = match next_roster.open_epoch(node.identity) {
+    Ok(k) => k
+    Err(e) => {
+      vopr_fail(self.seed, "rotate open_epoch: " + e.to_string())
+      return
+    }
+  }
+  node.stored_roster = next_roster.copy()
+  let effs = node.engine.step(SeepEvent::RosterChanged(next_roster, next_keys), self.now_us / 1000L)
+  self.handle_engine_effects(admin_idx, effs)
+  self.stats.roster_rotations = self.stats.roster_rotations + 1
+}
+
+fn VoprSim::take_node_down(self : VoprSim, node_idx : Int, graceful : Bool) -> Unit {
+  let node = self.nodes[node_idx]
+  if !node.online { return }
+  if graceful {
+    node.endpoint.close_all(self.now_us, 0UL, "shutdown")
+    self.drain_endpoint_outputs(node_idx)
+    self.stats.graceful_restarts = self.stats.graceful_restarts + 1
+  } else {
+    self.stats.crash_restarts = self.stats.crash_restarts + 1
+  }
+  // Track key-order direction relative to peers.
+  let my_id = node.endpoint.id()
+  let mut lesser_peers = 0
+  let mut greater_peers = 0
+  for j in 0..<self.nodes.length() {
+    if j == node_idx { continue }
+    if my_id.less(self.nodes[j].endpoint.id()) { greater_peers = greater_peers + 1 }
+    else { lesser_peers = lesser_peers + 1 }
+  }
+  if greater_peers >= lesser_peers {
+    if graceful { self.stats.low_graceful_restarts = self.stats.low_graceful_restarts + 1 }
+    else { self.stats.low_crash_restarts = self.stats.low_crash_restarts + 1 }
+  } else {
+    if graceful { self.stats.high_graceful_restarts = self.stats.high_graceful_restarts + 1 }
+    else { self.stats.high_crash_restarts = self.stats.high_crash_restarts + 1 }
+  }
+
+  // Clear volatile transport/stream state; keep durable disk, stored_roster, and blob_chunks.
+  node.peer_conn.clear()
+  node.conn_peer.clear()
+  node.conn_stream.clear()
+  node.qstream_sid.clear()
+  node.closed_qstreams.clear()
+  node.stream_conn.clear()
+  node.pending_tx.clear()
+  node.pending_tx_off.clear()
+  node.need_reopen.clear()
+  node.dial_cooldown_until.clear()
+  node.online = false
+  // Restart strictly within < 5 s (200 ms .. 3800 ms) to exercise rival_window_us.
+  let gap_ms = self.rng.next_range(200, 3800)
+  node.restart_at_us = self.now_us + gap_ms.to_int64() * 1000L
+}
+
+fn VoprSim::bring_node_up(self : VoprSim, node_idx : Int) -> Unit {
+  let node = self.nodes[node_idx]
+  if node.online { return }
+  node.incarnation = node.incarnation + 1
+  let new_port = 40000 + node_idx * 100 + node.incarnation
+  node.addr = vopr_parse_addr("10.77.0." + (10 + node_idx).to_string() + ":" + new_port.to_string(), self.seed)
+  node.endpoint = vopr_make_endpoint(node.identity, self.rng, node.addr, self.now_us, self.seed)
+  let send_hwm = 32768 + self.rng.next_int(3) * 16384
+  node.engine = vopr_make_engine(self.domain, node.identity, node.stored_roster, node.disk.clone(), send_hwm, self.seed)
+  // Re-register persisted blobs and re-want any incomplete blobs referenced in durable disk.
+  for spec in self.blobs {
+    let bk = vopr_blob_key(spec.manifest.digest)
+    if node.manifests.get(bk) is Some(m) {
+      let bits = self.node_blob_bits(node_idx, m)
+      let effs = node.engine.step(SeepEvent::RegisterBlob(m, bits, false), self.now_us / 1000L)
+      self.handle_engine_effects(node_idx, effs)
+    }
+  }
+  for key in node.disk.sorted_entity_keys() {
+    for cell in node.disk.all_cells(key) {
+      if cell.value is dstate_sync::CellValue::BlobRef(r) {
+        let effs = node.engine.step(SeepEvent::WantBlob(r), self.now_us / 1000L)
+        self.handle_engine_effects(node_idx, effs)
+      }
+    }
+  }
+  node.online = true
+  node.next_tick_us = self.now_us + 5000L
+  // Announce new address to peers and dial proactively so silent-crash rival resolution triggers.
+  let my_addr = self.peer_endpoint_addr(node_idx)
+  for j in 0..<self.nodes.length() {
+    if j != node_idx && self.nodes[j].online {
+      let _ = self.nodes[j].endpoint.add_peer_addr(self.now_us, my_addr, seep_quic::AddrSource::Discovery)
+    }
+  }
+  self.ensure_mesh_dials(node_idx, true)
+  self.drain_endpoint_outputs(node_idx)
+}
+
+fn VoprSim::pick_low_key_node(self : VoprSim) -> Int {
+  let mut best = 0
+  for i in 1..<self.nodes.length() {
+    if self.nodes[i].endpoint.id().less(self.nodes[best].endpoint.id()) {
+      best = i
+    }
+  }
+  best
+}
+
+fn VoprSim::pick_high_key_node(self : VoprSim) -> Int {
+  let mut best = 0
+  for i in 1..<self.nodes.length() {
+    if self.nodes[best].endpoint.id().less(self.nodes[i].endpoint.id()) {
+      best = i
+    }
+  }
+  best
+}
+
+// ---------------------------------------------------------------------------
+// Convergence & invariant verification
+// ---------------------------------------------------------------------------
+
+fn VoprSim::is_converged(self : VoprSim) -> Bool {
+  let n = self.nodes.length()
+  for i in 0..<n {
+    if !self.nodes[i].online { return false }
+    if self.nodes[i].engine.leases.length() != 0 { return false }
+    if self.nodes[i].engine.reads.length() != 0 { return false }
+    if self.nodes[i].engine.has_missing_chunks() { return false }
+    if self.nodes[i].engine.has_pending_work() { return false }
+  }
+  let tip0 = self.nodes[0].engine.roster().tip()
+  let proj0 = self.nodes[0].engine.snapshot().canonical_projection()
+  let ctx0 = self.nodes[0].engine.causal_context()
+  for i in 0..<n {
+    let eng = self.nodes[i].engine
+    if eng.roster().tip() != tip0 { return false }
+    if eng.snapshot().canonical_projection() != proj0 { return false }
+    if !eng.causal_context().equals(ctx0) { return false }
+    if self.nodes[i].disk.canonical_projection() != proj0 { return false }
+    for spec in self.blobs {
+      for c in 0..<spec.chunk_count {
+        let k = chunk_key(ChunkRequest::{ digest: spec.manifest.digest, index: c })
+        if self.nodes[i].blob_chunks.get(k).is_none() { return false }
+      }
+    }
+  }
+  true
+}
+
+fn VoprSim::assert_invariants(self : VoprSim, phase : String) -> Unit {
+  let n = self.nodes.length()
+  // 1. Zero unexpected SeepEffect::Fault.
+  for i in 0..<n {
+    if self.nodes[i].fault_count != 0 {
+      vopr_fail(
+        self.seed,
+        phase + ": node " + i.to_string() + " emitted SeepEffect::Fault (" + self.nodes[i].fault_count.to_string() + "): " + self.nodes[i].last_fault,
+      )
+    }
+  }
+  // 2. Bounded QUIC cwnd (default send_buffer_limit is 256 KiB; 4x = 1 MiB hard ceiling).
+  let max_allowed_cwnd : Int64 = 4L * 262144L
+  if self.stats.max_cwnd > max_allowed_cwnd {
+    vopr_fail(
+      self.seed,
+      phase + ": QUIC cwnd exceeded bound: max_cwnd=" + self.stats.max_cwnd.to_string() + " > " + max_allowed_cwnd.to_string(),
+    )
+  }
+  // 3. Roster, canonical_projection, causal_context, oracle, and disk byte-for-byte equality.
+  let tip0 = self.nodes[0].engine.roster().tip()
+  let proj0 = self.nodes[0].engine.snapshot().canonical_projection()
+  let ctx0 = self.nodes[0].engine.causal_context()
+  if proj0 != self.oracle.canonical_projection() {
+    vopr_fail(self.seed, phase + ": converged canonical_projection diverged from oracle")
+  }
+  if !ctx0.equals(self.oracle.causal_context()) {
+    vopr_fail(self.seed, phase + ": converged causal_context diverged from oracle")
+  }
+  for i in 0..<n {
+    let node = self.nodes[i]
+    if !node.online {
+      vopr_fail(self.seed, phase + ": node " + i.to_string() + " still offline")
+    }
+    if node.engine.roster().tip() != tip0 {
+      vopr_fail(self.seed, phase + ": node " + i.to_string() + " roster tip diverged")
+    }
+    if node.engine.snapshot().canonical_projection() != proj0 {
+      vopr_fail(self.seed, phase + ": node " + i.to_string() + " canonical_projection diverged")
+    }
+    if !node.engine.causal_context().equals(ctx0) {
+      vopr_fail(self.seed, phase + ": node " + i.to_string() + " causal_context diverged")
+    }
+    if node.disk.canonical_projection() != proj0 {
+      vopr_fail(self.seed, phase + ": node " + i.to_string() + " durable disk diverged from engine")
+    }
+    // 4. All blobs byte-for-byte identical.
+    for b_idx, spec in self.blobs {
+      for c in 0..<spec.chunk_count {
+        let k = chunk_key(ChunkRequest::{ digest: spec.manifest.digest, index: c })
+        match node.blob_chunks.get(k) {
+          Some(got) => {
+            if got != spec.chunks[c] {
+              vopr_fail(self.seed, phase + ": node " + i.to_string() + " blob " + b_idx.to_string() + " chunk " + c.to_string() + " content mismatch")
+            }
+          }
+          None => vopr_fail(self.seed, phase + ": node " + i.to_string() + " missing blob " + b_idx.to_string() + " chunk " + c.to_string())
+        }
+      }
+    }
+    // 5. No leaked leases, reads, or excess connection handles at steady state.
+    if node.engine.leases.length() != 0 {
+      vopr_fail(self.seed, phase + ": node " + i.to_string() + " leaked leases=" + node.engine.leases.length().to_string())
+    }
+    if node.engine.reads.length() != 0 {
+      vopr_fail(self.seed, phase + ": node " + i.to_string() + " leaked reads=" + node.engine.reads.length().to_string())
+    }
+    if phase == "post-quiet" && node.endpoint.connection_count() > n - 1 {
+      let sb = StringBuilder::new()
+      sb.write_string(
+        phase + ": node " + i.to_string() + " leaked QUIC connections=" + node.endpoint.connection_count().to_string() +
+        " (max " + (n - 1).to_string() + ") tracked_conn_peer=" + node.conn_peer.length().to_string() +
+        " tracked_peer_conn=" + node.peer_conn.length().to_string() +
+        " eng_conns=" + node.engine.connections.length().to_string() +
+        " virtual_ms=" + ((self.now_us - 1000000L) / 1000L).to_string() + " handles:",
+      )
+      for h in node.conn_peer.keys() {
+        let p = node.conn_peer.get(h).unwrap_or(-1)
+        let rem = node.endpoint.remote_id(h).is_some()
+        sb.write_string(" (h=" + h.to_string() + ",p=" + p.to_string() + ",conn=" + rem.to_string() + ")")
+      }
+      sb.write_string(" ep_handles:")
+      for h_i in 0..<40 {
+        let h = h_i.to_int64().to_uint64()
+        if node.endpoint.connection_stats(h) is Some(st) {
+          let rem = match node.endpoint.remote_id(h) {
+            Some(id) => self.find_by_id(id).to_string()
+            None => "none"
+          }
+          sb.write_string(" [h=" + h.to_string() + ",rem=" + rem + ",tx=" + st.packets_sent.to_string() + "]")
+        }
+      }
+      vopr_fail(self.seed, sb.to_string())
+    }
+    if node.engine.connections.length() > n - 1 {
+      vopr_fail(
+        self.seed,
+        phase + ": node " + i.to_string() + " leaked engine connections=" + node.engine.connections.length().to_string(),
+      )
+    }
+  }
+}
+
+fn VoprSim::step_to(self : VoprSim, target_us : Int64, allow_both_dirs : Bool) -> Unit {
+  let mut guard_iters = 0
+  while self.now_us < target_us {
+    guard_iters = guard_iters + 1
+    if guard_iters > 200000 {
+      vopr_fail(self.seed, "discrete event loop exceeded iteration budget")
+    }
+    let mut next_t = target_us
+    for node in self.nodes {
+      if node.online {
+        if node.next_tick_us < next_t { next_t = node.next_tick_us }
+      } else {
+        if node.restart_at_us < next_t { next_t = node.restart_at_us }
+      }
+    }
+    if next_t < self.now_us { next_t = self.now_us }
+    self.now_us = next_t
+    for i in 0..<self.nodes.length() {
+      if !self.nodes[i].online && self.nodes[i].restart_at_us <= self.now_us {
+        self.bring_node_up(i)
+      }
+    }
+    for i in 0..<self.nodes.length() {
+      if self.nodes[i].online && self.nodes[i].next_tick_us <= self.now_us {
+        self.tick_node(i, allow_both_dirs)
+      }
+    }
+  }
+}
+
+fn vopr_run_seed(seed : UInt64) -> VoprStats {
+  let sim = VoprSim::new(seed)
+  let n = sim.nodes.length()
+  let start_us = sim.now_us
+
+  // Initial workload on multiple nodes before full mesh settles.
+  sim.mutate_delta_burst(0, 12, 1024)
+  sim.mutate_delta_burst(1, 10, 768)
+  sim.seed_multichunk_blob(0, 3, 65536) // 192 KiB (3 chunks)
+  sim.seed_multichunk_blob(2, 4, 65536) // 256 KiB (4 chunks)
+
+  // Phase 1: Chaos schedule (0 .. 11 s virtual time).
+  // Step 1a: Let initial connections form under loss/reordering and asymmetric ticks.
+  sim.step_to(start_us + 1500000L, false)
+
+  // Step 1b: Block UDP on 1-2 nodes (forcing Relay path) + concurrent writes/tombstones.
+  let udp_victim = sim.rng.next_int(n)
+  sim.udp_blocked[udp_victim] = true
+  sim.stats.udp_blocks = sim.stats.udp_blocks + 1
+  sim.mutate_delta_burst(udp_victim, 8, 1024)
+  sim.mutate_tombstone(0)
+  sim.mutate_tombstone(1)
+  sim.step_to(start_us + 3200000L, false)
+
+  // Step 1c: Asymmetric network partition (one-way & split) + epoch rotation.
+  let split = 2
+  for i in 0..<split {
+    for j in split..<n {
+      sim.set_partition(i, j, true)
+      if sim.rng.next_int(2) == 0 {
+        // Sometimes symmetric, sometimes one-way asymmetric partition.
+        sim.set_partition(j, i, true)
+      }
+    }
+  }
+  sim.stats.partitions = sim.stats.partitions + 1
+  sim.mutate_delta_burst(split, 10, 1024)
+  sim.mutate_tombstone(split)
+  sim.rotate_epoch(0)
+  sim.step_to(start_us + 5200000L, false)
+
+  // Step 1d: Heal partition, unblock UDP (direct recovery), trigger <5s restarts in BOTH key orders.
+  sim.clear_partitions()
+  sim.udp_blocked[udp_victim] = false
+  sim.nodes[udp_victim].endpoint.on_network_change(sim.now_us)
+
+  let low_node = sim.pick_low_key_node()
+  let high_node = sim.pick_high_key_node()
+  let first_graceful = sim.rng.next_int(2) == 0
+  // Restart one direction gracefully and the other via silent crash!
+  sim.take_node_down(low_node, first_graceful)
+  sim.mutate_delta_burst(high_node, 6, 512)
+  sim.step_to(start_us + 7500000L, true)
+
+  // Ensure low_node is back up, then take high_node down with the opposite shutdown mode.
+  sim.take_node_down(high_node, !first_graceful)
+  sim.seed_multichunk_blob(1, 3, 65536) // 192 KiB (3 chunks)
+  sim.mutate_tombstone(0)
+  // Randomly jitter one node's tick step to 100 ms to test mid-flight coalescing.
+  let slow_idx = sim.rng.next_int(n)
+  sim.nodes[slow_idx].tick_step_us = 100000L
+  sim.step_to(start_us + 11500000L, true)
+
+  // Phase 2: Heal & convergence (keep asymmetric 5/33/100ms ticks, clear loss/reorder/partitions).
+  sim.clear_partitions()
+  for i in 0..<n { sim.udp_blocked[i] = false }
+  sim.loss_pct = 0
+  sim.reorder_pct = 0
+
+  // Ensure all offline nodes finish their <5s restart.
+  for node in sim.nodes {
+    if !node.online && node.restart_at_us > sim.now_us {
+      sim.step_to(node.restart_at_us + 100000L, true)
+    }
+  }
+
+  // Pump in 500 ms windows until converged or deadline (60 s virtual time).
+  let deadline_us = sim.now_us + 60000000L
+  let mut converged = false
+  while sim.now_us < deadline_us {
+    sim.step_to(sim.now_us + 500000L, false)
+    if sim.is_converged() {
+      converged = true
+      break
+    }
+  }
+  if !converged {
+    // Print detailed diagnostics on non-convergence.
+    let sb = StringBuilder::new()
+    sb.write_string("did not converge within 60s virtual time:")
+    let tip0 = sim.nodes[0].engine.roster().tip()
+    let proj0 = sim.nodes[0].engine.snapshot().canonical_projection()
+    for i in 0..<n {
+      let nd = sim.nodes[i]
+      sb.write_string(
+        " [n" + i.to_string() +
+        " conns=" + nd.endpoint.connection_count().to_string() +
+        " eng_conns=" + nd.engine.connections.length().to_string() +
+        " leases=" + nd.engine.leases.length().to_string() +
+        " missing=" + nd.engine.has_missing_chunks().to_string() +
+        " pending=" + nd.engine.has_pending_work().to_string() +
+        " tip_eq=" + (nd.engine.roster().tip() == tip0).to_string() +
+        " proj_eq=" + (nd.engine.snapshot().canonical_projection() == proj0).to_string() +
+        " faults=" + nd.fault_count.to_string() + "]",
+      )
+    }
+    vopr_fail(seed, sb.to_string())
+  }
+  sim.assert_invariants("post-convergence")
+
+  // Phase 3: Quiet-period check (past connection_idle_timeout_ms) to confirm stability and zero leaks.
+  sim.step_to(sim.now_us + 9000000L, false)
+  sim.assert_invariants("post-quiet")
+
+  sim.stats.virtual_ms = (sim.now_us - start_us) / 1000L
+  sim.stats
+}
+
+// ---------------------------------------------------------------------------
+// Default CI gate: 12 fixed seeds covering the full fault matrix (< 10 s)
+// ---------------------------------------------------------------------------
+
+test "mini-VOPR: 12 seeded multi-node chaos runs converge with zero faults and bounded cwnd" {
+  let seeds : Array[UInt64] = [
+    53UL,
+    0x5ee00001UL,
+    0x5ee00002UL,
+    0x5ee00003UL,
+    0x5ee00004UL,
+    0x5ee00005UL,
+    0x5ee00006UL,
+    0x5ee00007UL,
+    0x5ee00008UL,
+    0x5ee00009UL,
+    0x5ee0000aUL,
+    0x5ee0000bUL,
+  ]
+  let mut total_low_graceful = 0
+  let mut total_low_crash = 0
+  let mut total_high_graceful = 0
+  let mut total_high_crash = 0
+  let mut total_relay_rx = 0L
+  let mut total_direct_rx = 0L
+  let mut total_tombstones = 0
+  let mut total_reordered = 0L
+  let mut total_rotations = 0
+  for s in seeds {
+    let st = vopr_run_seed(s)
+    total_low_graceful = total_low_graceful + st.low_graceful_restarts
+    total_low_crash = total_low_crash + st.low_crash_restarts
+    total_high_graceful = total_high_graceful + st.high_graceful_restarts
+    total_high_crash = total_high_crash + st.high_crash_restarts
+    total_relay_rx = total_relay_rx + st.relay_rx
+    total_direct_rx = total_direct_rx + st.direct_rx
+    total_tombstones = total_tombstones + st.tombstones
+    total_reordered = total_reordered + st.packets_reordered
+    total_rotations = total_rotations + st.roster_rotations
+  }
+  if !(total_low_graceful > 0 &&
+    total_low_crash > 0 &&
+    total_high_graceful > 0 &&
+    total_high_crash > 0 &&
+    total_relay_rx > 0L &&
+    total_direct_rx > 0L &&
+    total_tombstones > 0 &&
+    total_reordered > 0L &&
+    total_rotations >= 12) {
+    panic("mini-VOPR matrix coverage incomplete")
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Env-gated soak runner: SEEP_CHAOS_SEEDS=100 (optional SEEP_CHAOS_START_SEED)
+// ---------------------------------------------------------------------------
+
+fn vopr_parse_u64(s : String) -> Option[UInt64] {
+  if s.length() == 0 { return None }
+  let mut acc = 0UL
+  for i in 0..<s.length() {
+    let ch = s.code_unit_at(i).to_int()
+    if ch < 48 || ch > 57 { return None }
+    acc = acc * 10UL + (ch - 48).to_int64().to_uint64()
+  }
+  Some(acc)
+}
+
+test "mini-VOPR: env-gated soak (SEEP_CHAOS_SEEDS)" (w : World) {
+  let count_str = env_get(w, "SEEP_CHAOS_SEEDS").unwrap_or("")
+  if count_str == "" { return }
+  let count = match vopr_parse_u64(count_str) {
+    Some(n) => n.to_int()
+    None => {
+      panic("invalid SEEP_CHAOS_SEEDS: " + count_str)
+      0
+    }
+  }
+  let start_seed = match env_get(w, "SEEP_CHAOS_START_SEED") {
+    Some(s) => vopr_parse_u64(s).unwrap_or(1UL)
+    None => 1UL
+  }
+  let mut max_virtual_ms = 0L
+  let mut slowest_seed = start_seed
+  let mut max_cwnd = 0L
+  let mut total_dropped = 0L
+  let mut total_reordered = 0L
+  let mut total_relay = 0L
+  let mut total_restarts = 0
+  let mut total_rotations = 0
+  for i in 0..<count {
+    let s = start_seed + i.to_int64().to_uint64()
+    let st = vopr_run_seed(s)
+    if st.virtual_ms > max_virtual_ms {
+      max_virtual_ms = st.virtual_ms
+      slowest_seed = s
+    }
+    if st.max_cwnd > max_cwnd { max_cwnd = st.max_cwnd }
+    total_dropped = total_dropped + st.packets_dropped
+    total_reordered = total_reordered + st.packets_reordered
+    total_relay = total_relay + st.relay_packets
+    total_restarts = total_restarts + st.graceful_restarts + st.crash_restarts
+    total_rotations = total_rotations + st.roster_rotations
+  }
+  io_println(w,
+    "mini-VOPR soak ok: seeds=" + count.to_string() +
+    " start=" + start_seed.to_string() +
+    " max_virtual_ms=" + max_virtual_ms.to_string() +
+    " slowest_seed=" + slowest_seed.to_string() +
+    " max_cwnd=" + max_cwnd.to_string() +
+    " dropped=" + total_dropped.to_string() +
+    " reordered=" + total_reordered.to_string() +
+    " relay_pkts=" + total_relay.to_string() +
+    " restarts=" + total_restarts.to_string() +
+    " rotations=" + total_rotations.to_string(),
+  )
+}
