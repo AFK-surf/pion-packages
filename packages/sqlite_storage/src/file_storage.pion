@@ -497,6 +497,7 @@ pub struct FileStorage {
   wal_path : String
   shm_path : String
   mut wal_writer : Option[ReadFile]
+  mut wal_fd_verified : Bool
   mut wal_dir_pending : Bool
   mut wal_claimed : Bool
   journal_path : String
@@ -941,6 +942,7 @@ pub fn FileStorage::unlock_wal_shm(self : FileStorage) -> Result[Unit, StorageEr
   if !self.wal_shm_acquired { return Ok(()) }
   self.main_prefix = None
   self.wal_header = None
+  self.wal_fd_verified = false
   let mut result : Result[Unit, StorageError] = Ok(())
   LOCK_REGISTRY.with_lock(fn(reg) {
     let inode = get_or_create_inode(reg, self.inode_key)
@@ -1174,6 +1176,7 @@ pub fn FileStorage::unlock_main(self : FileStorage) -> Result[Unit, StorageError
   let _ = close_journal_writer(self)
   self.main_prefix = None
   self.wal_header = None
+  self.wal_fd_verified = false
   let mut result : Result[Unit, StorageError] = Ok(())
   LOCK_REGISTRY.with_lock(fn(reg) {
     let inode = get_or_create_inode(reg, self.inode_key)
@@ -1681,7 +1684,7 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
   }
   Ok(FileStorage::{
     world, io_counter: IoCounter::new(), main, main_path: path, inode_key: key, handle_id, wal, wal_path: path + "-wal",
-    shm_path: path + "-shm", wal_writer: None, wal_dir_pending: false, wal_claimed: false,
+    shm_path: path + "-shm", wal_writer: None, wal_fd_verified: false, wal_dir_pending: false, wal_claimed: false,
     journal_path: path + "-journal", writable, shared, unix_excl,
     main_lock_level: LockNone, main_view_level: 0, writing_back: false, main_prefix: None, wal_header: None, has_reservation: false,
     wal_reader_locked: false, wal_exclusive_locked: false, wal_shm_acquired: false,
@@ -1767,6 +1770,7 @@ pub fn FileStorage::remove_wal_sidecars(self : FileStorage) -> Result[Unit, Stor
   self.wal_header = None
   if self.wal_writer is Some(file) {
     self.wal_writer = None
+    self.wal_fd_verified = false
     self.wal_dir_pending = false
     file_io(fs::close(self.world, file.file))?
   }
@@ -1799,6 +1803,7 @@ pub fn FileStorage::close(self : FileStorage) -> Result[Unit, StorageError] {
     None => Ok(())
   }
   self.wal_writer = None
+  self.wal_fd_verified = false
   let wal_ckpt_unlock = self.unlock_wal_checkpoint()
   let wal_readers_unlock = self.unlock_wal_readers()
   let wal_shm_unlock = self.unlock_wal_shm()
@@ -1832,22 +1837,43 @@ fn read_file_at(self : FileStorage, file : ReadFile, offset : Int64, length : In
 fn read_exact_file_at(self : FileStorage, file : fs::File, offset : Int64, length : Int) -> Result[Bytes, StorageError] {
   if !in_range(9223372036854775807L, offset, length) { return Err(Corrupt) }
   let out = Bytes::new(length)
-  let mut read = match self.io_counter.read(fs::read_at(self.world, file, offset, out), out.length()) {
-    Ok(n) => n
-    Err(error) => return Err(Io(error.to_string()))
-  }
-  if read == 0 && length != 0 { return Err(Corrupt) }
-  while read < length {
-    let rest = Bytes::new(length - read)
-    let n = match self.io_counter.read(fs::read_at(self.world, file, offset + read.to_int64(), rest), rest.length()) {
+  read_exact_file_at_into(self, file, offset, out, 0, length)?
+  Ok(out)
+}
+
+fn read_exact_file_at_into(self : FileStorage, file : fs::File, offset : Int64, dst : Bytes, dst_offset : Int, length : Int) -> Result[Unit, StorageError] {
+  if !in_range(9223372036854775807L, offset, length) { return Err(Corrupt) }
+  if length == 0 { return Ok(()) }
+  if dst_offset == 0 && length == dst.length() {
+    let mut read = match self.io_counter.read(fs::read_at(self.world, file, offset, dst), length) {
       Ok(n) => n
       Err(error) => return Err(Io(error.to_string()))
     }
-    if n == 0 { return Err(Corrupt) }
-    rest.blit_to(out, 0, read, n)
-    read = read + n
+    if read == 0 { return Err(Corrupt) }
+    while read < length {
+      let rest = Bytes::new(length - read)
+      let n = match self.io_counter.read(fs::read_at(self.world, file, offset + read.to_int64(), rest), rest.length()) {
+        Ok(n) => n
+        Err(error) => return Err(Io(error.to_string()))
+      }
+      if n == 0 { return Err(Corrupt) }
+      rest.blit_to(dst, 0, read, n)
+      read = read + n
+    }
+    return Ok(())
   }
-  Ok(out)
+  let tmp = read_exact_file_at(self, file, offset, length)?
+  tmp.blit_to(dst, 0, dst_offset, length)
+  Ok(())
+}
+
+fn wal_fast_read_fd(self : FileStorage) -> Option[fs::File] {
+  let pinned = !self.shared || (self.wal_fd_verified && (self.main_view_level > 0 || self.wal_shm_acquired))
+  if !pinned { return None }
+  match self.wal_writer {
+    Some(file) => Some(file.file)
+    None => match self.wal { Some(file) => Some(file.file); None => None }
+  }
 }
 
 fn read_db_header(self : FileStorage) -> Result[Bytes, StorageError] {
@@ -1880,19 +1906,37 @@ impl Storage for FileStorage {
     read_file_at(self, file, offset, length)
   }
   fn read_wal(self : FileStorage, offset : Int64, length : Int) -> Result[Bytes, StorageError] {
-    if length > 0 {
-      if self.wal_writer is Some(file) && !self.shared { return read_exact_file_at(self, file.file, offset, length) }
-    }
-    match current_wal(self)? {
-      Some(file) => {
-        let data = read_file_at(self, file, offset, length)?
-        if offset == 0L && length >= 32 && self.main_view_level > 0 && self.wal_shm_acquired {
-          self.wal_header = Some(data.slice(0, 32))
-        }
-        Ok(data)
+    if length < 0 { return Err(Corrupt) }
+    let out = Bytes::new(length)
+    self.read_wal_into(offset, out, 0, length)?
+    Ok(out)
+  }
+  fn read_wal_into(self : FileStorage, offset : Int64, dst : Bytes, dst_offset : Int, length : Int) -> Result[Unit, StorageError] {
+    if dst_offset < 0 || length < 0 || dst_offset > dst.length() || length > dst.length() - dst_offset { return Err(Corrupt) }
+    if length == 0 {
+      if offset < 0L { return Err(Corrupt) }
+      if wal_fast_read_fd(self) is Some(_) { return Ok(()) }
+      return match current_wal(self)? {
+        Some(file) => if offset <= file.size { Ok(()) } else { Err(Corrupt) }
+        None => if offset == 0L { Ok(()) } else { Err(Corrupt) }
       }
-      None => if offset == 0L && length == 0 { Ok(Bytes::new(0)) } else { Err(Corrupt) }
     }
+    let fd = match wal_fast_read_fd(self) {
+      Some(fast) => fast
+      None =>
+      match current_wal(self)? {
+        Some(file) => {
+          if !in_range(file.size, offset, length) { return Err(Corrupt) }
+          file.file
+        }
+        None => return Err(Corrupt)
+      }
+    }
+    read_exact_file_at_into(self, fd, offset, dst, dst_offset, length)?
+    if offset == 0L && length >= 32 && self.main_view_level > 0 && self.wal_shm_acquired {
+      self.wal_header = Some(dst.slice(dst_offset, dst_offset + 32))
+    }
+    Ok(())
   }
 }
 
@@ -2092,26 +2136,33 @@ fn current_wal_with_times(storage : FileStorage) -> Result[Option[(ReadFile, Int
         let _ = fs::close(storage.world, f.file)
         storage.wal = None
       }
+      storage.wal_fd_verified = false
       return Ok(None)
     }
     Some(meta) => {
+      let locked = storage.main_view_level > 0 || storage.wal_shm_acquired
       if storage.wal_writer is Some(file) {
         if same_inode(file, meta) {
+          if locked { storage.wal_fd_verified = true }
           return Ok(Some((ReadFile::{ file: file.file, size: meta.size, dev: meta.dev, ino: meta.ino }, meta.mtime_ms, meta.mtime_nsec, meta.ctime_ms, meta.ctime_nsec)))
         }
         let _ = fs::close(storage.world, file.file)
         storage.wal_writer = None
+        storage.wal_fd_verified = false
       }
       if storage.wal is Some(prior) {
         if same_inode(prior, meta) {
+          if locked { storage.wal_fd_verified = true }
           return Ok(Some((ReadFile::{ file: prior.file, size: meta.size, dev: meta.dev, ino: meta.ino }, meta.mtime_ms, meta.mtime_nsec, meta.ctime_ms, meta.ctime_nsec)))
         }
         let _ = fs::close(storage.world, prior.file)
         storage.wal = None
+        storage.wal_fd_verified = false
       }
       match open_file(storage.world, storage.wal_path) {
         Ok(file) => {
           storage.wal = Some(file)
+          if locked && same_inode(file, meta) { storage.wal_fd_verified = true }
           Ok(Some((file, meta.mtime_ms, meta.mtime_nsec, meta.ctime_ms, meta.ctime_nsec)))
         }
         Err(error) => if ioerr::is_not_found(error) { Ok(None) } else { Err(Io(error.to_string())) }
@@ -2129,13 +2180,21 @@ fn current_wal(storage : FileStorage) -> Result[Option[ReadFile], StorageError] 
 
 fn writable_wal(storage : FileStorage) -> Result[fs::File, StorageError] {
   if !storage.wal_claimed { return Err(Io("SQLite WAL write requires a claim")) }
+  let locked = storage.main_view_level > 0 || storage.wal_shm_acquired
+  if storage.wal_writer is Some(file) && (!storage.shared || (storage.wal_fd_verified && locked)) {
+    return Ok(file.file)
+  }
   let missing = match fs::lstat(storage.world, storage.wal_path) {
     Ok(meta) => {
       if !(meta.kind is File) { return Err(Corrupt) }
       if storage.wal_writer is Some(file) {
-        if !storage.shared || same_inode(file, meta) { return Ok(file.file) }
+        if !storage.shared || same_inode(file, meta) {
+          if locked { storage.wal_fd_verified = true }
+          return Ok(file.file)
+        }
         let _ = fs::close(storage.world, file.file)
         storage.wal_writer = None
+        storage.wal_fd_verified = false
       }
       false
     }
@@ -2144,6 +2203,7 @@ fn writable_wal(storage : FileStorage) -> Result[fs::File, StorageError] {
       if storage.wal_writer is Some(file) {
         let _ = fs::close(storage.world, file.file)
         storage.wal_writer = None
+        storage.wal_fd_verified = false
       }
       true
     }
@@ -2151,7 +2211,12 @@ fn writable_wal(storage : FileStorage) -> Result[fs::File, StorageError] {
   let options = fs::OpenOptions::{ ..fs::open_options(), write: true, create_new: missing }
   let opened = file_io(fs::open(storage.world, storage.wal_path, options))?
   let wal = file_io(checked_file(storage.world, opened, storage.wal_path))?
+  if storage.wal is Some(old) && (old.dev != wal.dev || old.ino != wal.ino) {
+    let _ = fs::close(storage.world, old.file)
+    storage.wal = None
+  }
   storage.wal_writer = Some(wal)
+  if locked { storage.wal_fd_verified = true }
   // An existing entry may be left by a writer whose directory sync failed.
   storage.wal_dir_pending = true
   Ok(wal.file)
@@ -2167,7 +2232,10 @@ impl WalStorage for FileStorage {
     Ok(())
   }
 
-  fn wal_release(self : FileStorage) -> Unit { self.wal_claimed = false }
+  fn wal_release(self : FileStorage) -> Unit {
+    self.wal_claimed = false
+    self.wal_fd_verified = false
+  }
 
   fn wal_random_word(self : FileStorage) -> Result[UInt, StorageError] {
     Ok(be32(file_io(rand::random_bytes(self.world, 4))?, 0))

@@ -229,6 +229,77 @@ pub fn WalWriter::restore_backfill(self : WalWriter, position : WalBackfill) -> 
   }
 }
 
+fn WalWriter::reset_index_empty(self : WalWriter, discard_tail : Bool) -> Result[Bool, StorageError] {
+  if self.main.file_len()? < 100L { return Ok(false) }
+  let (hdr, geom) = read_main_header(self.reader, self.codec)?
+  if geom.page_size != self.page_size || hdr[18].to_int() != 2 || hdr[19].to_int() != 2 { return Ok(false) }
+  self.index.frames.truncate(0)
+  self.index.latest.clear()
+  self.index.offsets.clear()
+  self.index.offsets_shared = false
+  self.index.backfilled = 0
+  self.has_header = false
+  self.discard_tail = discard_tail
+  self.stamp = WalHeader::{
+    little: true, checkpoint_seq: 0U, salt1: self.storage.wal_random_word()?, salt2: self.storage.wal_random_word()?,
+  }
+  self.clear_page_cache()
+  self.covered_frame_count = -1
+  self.covered_main_len = -1L
+  Ok(true)
+}
+
+/// Incrementally synchronize this WAL writer's in-memory frame index with
+/// on-disk WAL changes made by other connections. Returns `Ok(false)` if the
+/// database left WAL mode or changed page size so the caller should reopen.
+pub fn WalWriter::sync_to_disk(self : WalWriter) -> Result[Bool, StorageError] {
+  require_wal_available(self)?
+  if self.active || self.index.readers.keys().length() != 0 {
+    return Err(Io("SQLite storage is busy"))
+  }
+  let wal_len = self.reader.wal_len()
+  if wal_len < 0L { return Err(Corrupt) }
+  let size = self.page_size
+  if wal_len < wal_header_size.to_int64() { return self.reset_index_empty(wal_len != 0L) }
+  let hdr_bytes = Bytes::new(wal_header_size)
+  self.reader.read_wal_into(0L, hdr_bytes, 0, wal_header_size)?
+  guard decode_wal_header(hdr_bytes, size)? is Some((disk_stamp, hdr_rolling)) else {
+    return self.reset_index_empty(true)
+  }
+  let frame_length = (wal_frame_header_size + size).to_int64()
+  let frame_count = (wal_len - wal_header_size.to_int64()) / frame_length
+  let old_count = self.index.frames.length()
+  let same_epoch = self.has_header && same_wal_header(self.stamp, disk_stamp) && wal_len >= wal_frame_offset(old_count, size)
+  let scan_start = if same_epoch { old_count } else {
+    self.index.frames.truncate(0)
+    self.index.latest.clear()
+    self.index.offsets.clear()
+    self.index.offsets_shared = false
+    self.index.backfilled = 0
+    self.clear_page_cache()
+    0
+  }
+  let start_rolling = if scan_start == 0 { hdr_rolling } else { self.index.frames[scan_start - 1].rolling }
+  scan_wal_frames_from(self.reader, size, frame_count, scan_start, disk_stamp, start_rolling, self.codec, self.index.frames)?
+  let new_count = self.index.frames.length()
+  if new_count > scan_start {
+    for i in scan_start..<new_count {
+      let page = self.index.frames[i].page
+      if valid_page_number(size, page) {
+        self.index.latest.set(page, i)
+        self.index.offsets.set(page, wal_payload_offset(i, size))
+      }
+    }
+    if same_epoch { self.clear_page_cache() }
+  }
+  self.stamp = disk_stamp
+  self.has_header = true
+  self.discard_tail = wal_len > wal_frame_offset(new_count, size)
+  self.covered_frame_count = -1
+  self.covered_main_len = -1L
+  Ok(true)
+}
+
 fn require_wal_available(writer : WalWriter) -> Result[Unit, StorageError] {
   if writer.closed || writer.failed { return Err(Io("SQLite WAL writer must be reopened")) }
   if writer.changing { return Err(Io("SQLite storage is busy")) }
@@ -538,9 +609,10 @@ fn checkpoint_wal(writer : WalWriter, mode : CheckpointMode, sync_mode : WalSync
   let log = index.frames.length()
   let safe = match writer.min_reader_mark() { Some(frame) => frame; None => log }
   let pages = if log == 0 { 0U } else { index.frames[log - 1].db_size }
+  let safe_pages = if safe == 0 { 0U } else if index.frames[safe - 1].db_size != 0U { index.frames[safe - 1].db_size } else { pages }
   let complete = covered_main_pages(writer.main.file_len()?, writer.page_size, pages, index.latest)?
   if safe > index.backfilled || (log != 0 && safe == log && complete != pages.to_int64()) {
-    backfill_wal(writer, safe, log, pages, complete, sync_mode)?
+    backfill_wal(writer, safe, log, safe_pages, complete, sync_mode)?
   }
   if mode is CheckpointPassive { return Ok((false, log, index.backfilled)) }
   if writer.active || index.backfilled < log { return Ok((true, log, index.backfilled)) }
@@ -559,35 +631,99 @@ fn has_wal_readers(writer : WalWriter) -> Bool {
   false
 }
 
-fn backfill_wal(writer : WalWriter, safe : Int, log : Int, pages : UInt, complete : Int64, sync_mode : WalSyncMode) -> Result[Unit, StorageError] {
+fn sift_down_pages(items : Array[(UInt, Int)], start : Int, end : Int) -> Unit {
+  let mut root = start
+  while root * 2 + 1 < end {
+    let mut child = root * 2 + 1
+    if child + 1 < end && items[child].0 < items[child + 1].0 { child = child + 1 }
+    if items[root].0 < items[child].0 {
+      let tmp = items[root]; items[root] = items[child]; items[child] = tmp
+      root = child
+    } else { break }
+  }
+}
+
+fn sort_backfill_pages(items : Array[(UInt, Int)]) -> Unit {
+  let n = items.length()
+  if n <= 1 { return }
+  let mut start = n / 2
+  while start > 0 { start = start - 1; sift_down_pages(items, start, n) }
+  let mut end = n - 1
+  while end > 0 {
+    let tmp = items[end]; items[end] = items[0]; items[0] = tmp
+    sift_down_pages(items, 0, end)
+    end = end - 1
+  }
+}
+
+fn read_backfill_page(writer : WalWriter, page : UInt, frame_idx : Int, page_buf : Bytes) -> Result[Bytes, StorageError] {
+  match writer.page_cache.get(page) {
+    Some(cached) => Ok(cached)
+    None => {
+      writer.reader.read_wal_into(wal_payload_offset(frame_idx, writer.page_size), page_buf, 0, writer.page_size)?
+      Ok(page_buf)
+    }
+  }
+}
+
+fn backfill_wal(writer : WalWriter, safe : Int, log : Int, safe_pages : UInt, complete : Int64, sync_mode : WalSyncMode) -> Result[Unit, StorageError] {
   let index = writer.index
   let size = writer.page_size
   if !(sync_mode is Off) { writer.storage.wal_sync()? }
-  let mut wrote_any = false
-  let mut page1_data : Option[Bytes] = None
+  let todo : Array[(UInt, Int)] = []
+  let mut page1_frame : Int = -1
   for page in index.latest.keys() {
     guard index.latest.get(page) is Some(i) else { return Err(Corrupt) }
-    if (i < index.backfilled && page.to_int64() <= complete) || i >= safe || page > pages { continue }
-    let data = if writer.codec is None && writer.page_cache.get(page) is Some(cached) {
-      cached
-    } else {
-      read_wal_page(writer.reader, writer.codec, wal_payload_offset(i, size), size)?
-    }
-    if page == 1U {
-      page1_data = Some(data)
-    } else {
-      write_main_page(writer.main, writer.codec, page, data)?
-    }
-    wrote_any = true
+    if (i < index.backfilled && page.to_int64() <= complete) || i >= safe || page == 0U || page > safe_pages { continue }
+    if page == 1U { page1_frame = i } else { todo.push((page, i)) }
   }
-  if wrote_any && pages >= 1U {
-    if page1_data is Some(d) {
-      write_main_page(writer.main, writer.codec, 1U, d)?
+  sort_backfill_pages(todo)
+  if writer.codec is Some(_) {
+    for entry in todo {
+      let data = read_wal_page(writer.reader, writer.codec, wal_payload_offset(entry.1, size), size)?
+      write_main_page(writer.main, writer.codec, entry.0, data)?
+    }
+    if page1_frame >= 0 && safe_pages >= 1U {
+      let data = read_wal_page(writer.reader, writer.codec, wal_payload_offset(page1_frame, size), size)?
+      write_main_page(writer.main, writer.codec, 1U, data)?
+    }
+  } else {
+    let page_buf = if todo.length() > 0 || page1_frame >= 0 { Bytes::new(size) } else { Bytes::new(0) }
+    if todo.length() > 0 {
+      let chunk_cap = if todo.length() < 32 { todo.length() } else { 32 }
+      let chunk_buf = if chunk_cap > 1 { Bytes::new(chunk_cap * size) } else { Bytes::new(0) }
+      let mut idx = 0
+      while idx < todo.length() {
+        let (start_page, _) = todo[idx]
+        let mut run_len = 1
+        while run_len < chunk_cap && idx + run_len < todo.length() && todo[idx + run_len].0 == start_page + run_len.to_uint() {
+          run_len = run_len + 1
+        }
+        let main_offset = (start_page.to_int64() - 1L) * size.to_int64()
+        if run_len == 1 {
+          writer.main.write_at(main_offset, read_backfill_page(writer, todo[idx].0, todo[idx].1, page_buf)?)?
+        } else {
+          for j in 0..<run_len {
+            let data = read_backfill_page(writer, todo[idx + j].0, todo[idx + j].1, page_buf)?
+            data.blit_to(chunk_buf, 0, j * size, size)
+          }
+          let run_bytes = run_len * size
+          writer.main.write_at(main_offset, if run_bytes == chunk_buf.length() { chunk_buf } else { chunk_buf.slice(0, run_bytes) })?
+        }
+        idx = idx + run_len
+      }
+    }
+    if page1_frame >= 0 && safe_pages >= 1U {
+      writer.main.write_at(0L, read_backfill_page(writer, 1U, page1_frame, page_buf)?)?
     }
   }
   // A partial checkpoint must preserve pages used by later snapshots.
-  if safe == log { writer.main.truncate(pages.to_int64() * size.to_int64())? }
+  if safe == log { writer.main.truncate(safe_pages.to_int64() * size.to_int64())? }
   if !(sync_mode is Off) { writer.main.sync()? }
+  // Invariant: index.backfilled = safe means every page whose latest frame is
+  // < safe has been written to the main file (not that the main file is a full
+  // snapshot at safe). Never use backfilled to let readers skip -wal or publish
+  // it as -shm nBackfill.
   index.backfilled = safe
   Ok(())
 }
