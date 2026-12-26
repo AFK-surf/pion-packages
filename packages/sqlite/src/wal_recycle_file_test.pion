@@ -558,6 +558,139 @@ test "failed commit does not corrupt or mis-record WAL backfill metadata" (world
   io_test_cleanup(world, dir, path)
 }
 
+fn passive_open_vfs(world : World, path : String, vfs : String, timeout_ms : Int) -> Db {
+  let db = if vfs == "unix" {
+    must_db(Db::open_with_flags(world, path, OPEN_READWRITE | OPEN_CREATE, busy_timeout_ms=timeout_ms))
+  } else {
+    must_db(Db::open_with_flags(world, "file:" + path + "?vfs=" + vfs, OPEN_URI | OPEN_READWRITE | OPEN_CREATE, busy_timeout_ms=timeout_ms))
+  }
+  must_db(db.exec_all("PRAGMA synchronous=OFF; PRAGMA wal_autocheckpoint=0;"))
+  db
+}
+
+test "nonblocking PASSIVE checkpoint advances to min reader watermark under concurrent BEGIN IMMEDIATE without bumping data_version" (world : World) {
+  let vfs_list = if fs::is_windows() { ["unix"] } else { ["unix-excl", "unix"] }
+  for vfs in vfs_list {
+    let dir = io_test_dir(world)
+    let path = dir + "/passive-" + vfs + ".db"
+    let a = passive_open_vfs(world, path, vfs, 5000)
+    must_db(a.exec_all(
+      "PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, pad TEXT);" +
+      "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200) INSERT INTO t SELECT i, i, printf('%.*c', 120, 'a') FROM n;",
+    ))
+    let _ = must_db(a.wal_checkpoint(mode=CKPT_TRUNCATE))
+    let r = passive_open_vfs(world, path, vfs, 5000)
+    let idle = passive_open_vfs(world, path, vfs, 5000)
+    let b = passive_open_vfs(world, path, vfs, 0)
+    // Push WAL to ~100 frames before R opens its cursor.
+    for i in 1..=50 {
+      must_db(a.exec("UPDATE t SET v = v + 1 WHERE id = " + i.to_string()))
+    }
+    let f1 = must_db(b.wal_checkpoint(mode=CKPT_PASSIVE)).log
+    guard f1 >= 50 else { panic(vfs + ": expected f1 >= 50, got " + f1.to_string()) }
+    // Reset WAL cleanly and rebuild exact two halves so backfilled starts at 0.
+    let _ = must_db(b.wal_checkpoint(mode=CKPT_TRUNCATE))
+    for i in 1..=50 {
+      must_db(a.exec("UPDATE t SET v = v + 1 WHERE id = " + i.to_string()))
+    }
+    let expected_sum_f1 = query_int(a, "SELECT sum(v) FROM t")
+    // R opens an unfinished cursor at f1 and reads only row 1.
+    let cur = must_db(r.prepare("SELECT id, v FROM t ORDER BY id"))
+    guard must_db(cur.step()) is Row else { panic(vfs + ": expected row 1") }
+    let first_v = must_db(cur.column_int64(1))
+    // A commits another 50 updates (f2 > f1), then opens BEGIN IMMEDIATE with uncommitted writes.
+    for i in 1..=50 {
+      must_db(a.exec("UPDATE t SET v = v + 10 WHERE id = " + i.to_string()))
+    }
+    let _ = query_int(idle, "SELECT count(*) FROM t")
+    let dv_idle_before = query_int(idle, "PRAGMA data_version")
+    must_db(a.exec("BEGIN IMMEDIATE"))
+    must_db(a.exec("UPDATE t SET v = v + 1000 WHERE id = 1"))
+    // B (busy_timeout=0) runs PASSIVE checkpoint while A holds BEGIN IMMEDIATE and R holds cursor at f1.
+    let ckpt1 = must_db(b.wal_checkpoint(mode=CKPT_PASSIVE))
+    guard ckpt1.busy == 0 && ckpt1.log > f1 && ckpt1.checkpointed == f1 else {
+      panic(vfs + ": expected busy=0 log>" + f1.to_string() + " checkpointed=" + f1.to_string() +
+        ", got busy=" + ckpt1.busy.to_string() + " log=" + ckpt1.log.to_string() + " ckpt=" + ckpt1.checkpointed.to_string())
+    }
+    // Pure passive backfill must NOT bump idle peer's data_version (S3).
+    let dv_idle_after_passive = query_int(idle, "PRAGMA data_version")
+    guard dv_idle_after_passive == dv_idle_before else {
+      panic(vfs + ": passive backfill bumped data_version from " + dv_idle_before.to_string() + " to " + dv_idle_after_passive.to_string())
+    }
+    // A commits without waiting.
+    must_db(a.exec("COMMIT"))
+    // R continues stepping its old cursor and sees exact f1 snapshot values.
+    let mut sum_r = first_v
+    while must_db(cur.step()) is Row {
+      sum_r = sum_r + must_db(cur.column_int64(1))
+    }
+    must_db(cur.finalize())
+    guard sum_r == expected_sum_f1 else {
+      panic(vfs + ": R cursor saw corrupted sum " + sum_r.to_string() + ", expected " + expected_sum_f1.to_string())
+    }
+    // After R releases its cursor, B completes passive checkpoint to full log.
+    let ckpt2 = must_db(b.wal_checkpoint(mode=CKPT_PASSIVE))
+    guard ckpt2.busy == 0 && ckpt2.log > ckpt1.log && ckpt2.checkpointed == ckpt2.log else {
+      panic(vfs + ": expected full passive after R closes, got busy=" + ckpt2.busy.to_string() +
+        " log=" + ckpt2.log.to_string() + " ckpt=" + ckpt2.checkpointed.to_string())
+    }
+    // Real commit by A MUST advance idle peer's data_version.
+    let dv_idle_after_commit = query_int(idle, "PRAGMA data_version")
+    guard dv_idle_after_commit > dv_idle_before else {
+      panic(vfs + ": real commit failed to bump data_version")
+    }
+    guard must_db(b.pragma_text("integrity_check")) == "ok" else { panic(vfs + ": integrity_check failed") }
+    must_db(b.close())
+    must_db(idle.close())
+    must_db(r.close())
+    must_db(a.close())
+    io_test_cleanup(world, dir, path)
+  }
+}
+
+test "same-connection open cursor across own commits prevents passive checkpoint from raising watermark (M2)" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/m2-same-conn.db"
+  let a = passive_open_vfs(world, path, "unix", 5000)
+  let b = passive_open_vfs(world, path, "unix", 0)
+  must_db(a.exec_all(
+    "PRAGMA journal_mode=WAL; PRAGMA cache_size=0; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, pad TEXT);" +
+    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<300) INSERT INTO t SELECT i, i, printf('%.*c', 200, 'x') FROM n;",
+  ))
+  let _ = must_db(a.wal_checkpoint(mode=CKPT_TRUNCATE))
+  for i in 1..=30 {
+    must_db(a.exec("UPDATE t SET v = v + 1 WHERE id = " + i.to_string()))
+  }
+  let expected_sum_f1 = query_int(a, "SELECT sum(v) FROM t")
+  // Measure f1 via a cursor-free probe? No, open cursor on A first, then commit more on A.
+  // First measure frame count at f1 by checking B before A's second wave (wait: don't backfill yet,
+  // just let A pin cursor first, then check ckpt.checkpointed <= f1).
+  let cur = must_db(a.prepare("SELECT id, v FROM t ORDER BY id"))
+  guard must_db(cur.step()) is Row else { panic("expected row 1") }
+  let first_v = must_db(cur.column_int64(1))
+  // A itself commits updates to later rows (spanning later pages not yet read by cur).
+  for i in 150..=250 {
+    must_db(a.exec("UPDATE t SET v = v + 500 WHERE id = " + i.to_string()))
+  }
+  let ckpt = must_db(b.wal_checkpoint(mode=CKPT_PASSIVE))
+  guard ckpt.busy == 0 && ckpt.log > 100 && ckpt.checkpointed < ckpt.log else {
+    panic("M2: expected partial checkpoint bounded by A's old cursor, got busy=" + ckpt.busy.to_string() +
+      " log=" + ckpt.log.to_string() + " ckpt=" + ckpt.checkpointed.to_string())
+  }
+  let mut sum_cur = first_v
+  while must_db(cur.step()) is Row {
+    sum_cur = sum_cur + must_db(cur.column_int64(1))
+  }
+  must_db(cur.finalize())
+  guard sum_cur == expected_sum_f1 else {
+    panic("M2: old cursor saw corrupted sum " + sum_cur.to_string() + ", expected " + expected_sum_f1.to_string())
+  }
+  guard must_db(b.pragma_text("integrity_check")) == "ok" else { panic("M2: integrity_check failed") }
+  must_db(b.close())
+  must_db(a.close())
+  io_test_cleanup(world, dir, path)
+}
+
 test "commit_hook rejects PRAGMA auto_vacuum write without recursion or connection corruption" (world : World) {
   let dir = io_test_dir(world)
   let path = dir + "/hook-autovac.db"
@@ -758,5 +891,90 @@ test "commit_hook rejects Db::close with SQLITE_BUSY and commit-sensitive PRAGMA
   guard query_int(db, "PRAGMA synchronous") == 2L else { panic("synchronous was downgraded inside hook") }
   guard must_db(db.pragma_text("integrity_check")) == "ok" else { panic("integrity") }
   must_db(db.close())
+  io_test_cleanup(world, dir, path)
+}
+
+test "autocheckpoint with pinned peer reader advances prefix backfill without overwriting reader page" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/autockpt-prefix.db"
+  let a = must_db(Db::open(world, path))
+  must_db(a.exec_all(
+    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=6;" +
+    "CREATE TABLE t1(id INTEGER PRIMARY KEY, v INT);" +
+    "CREATE TABLE t2(id INTEGER PRIMARY KEY, v INT);" +
+    "INSERT INTO t1 VALUES(1, 100); INSERT INTO t2 VALUES(1, 200);",
+  ))
+  let init_ckpt = must_db(a.wal_checkpoint(mode=CKPT_TRUNCATE))
+  guard init_ckpt.busy == 0 else { panic("initial truncate checkpoint failed") }
+  let b = must_db(Db::open(world, path))
+  // Commit 3 frames touching only t1 (< wal_autocheckpoint=6), leaving t2 only in main.
+  must_db(a.exec("UPDATE t1 SET v=101 WHERE id=1"))
+  must_db(a.exec("UPDATE t1 SET v=102 WHERE id=1"))
+  must_db(a.exec("UPDATE t1 SET v=103 WHERE id=1"))
+  // Pin b's read snapshot at t1=103 without reading t2 (so t2's page is uncached in b).
+  must_db(b.exec("BEGIN"))
+  guard query_int(b, "SELECT v FROM t1 WHERE id=1") == 103L else { panic("b should see t1=103") }
+  // Push WAL past wal_autocheckpoint=6 with writes to t2; a cannot take exclusive WAL reader lock
+  // and must run passive prefix backfill up to b's watermark without overwriting t2 in main.
+  for i in 1..=6 {
+    must_db(a.exec("UPDATE t2 SET v=" + (200 + i).to_string() + " WHERE id=1"))
+  }
+  // Inspect main DB file alone (without -wal) to verify prefix backfill actually advanced t1 to 103
+  // while leaving t2 at 200.
+  let main_only = dir + "/main-only.db"
+  guard fs::read_file(world, path) is Ok(main_bytes) else { panic("read main db") }
+  guard fs::write_file(world, main_only, main_bytes) is Ok(_) else { panic("write main-only db") }
+  let snap_db = must_db(Db::open(world, main_only))
+  guard query_int(snap_db, "SELECT v FROM t1 WHERE id=1") == 103L else {
+    panic("autocheckpoint did not advance prefix backfill to main DB")
+  }
+  guard query_int(snap_db, "SELECT v FROM t2 WHERE id=1") == 200L else {
+    panic("autocheckpoint backfilled t2 past pinned peer reader watermark")
+  }
+  must_db(snap_db.close())
+  // b's pinned snapshot must still read t2=200 from main DB.
+  guard query_int(b, "SELECT v FROM t2 WHERE id=1") == 200L else {
+    panic("b pinned snapshot saw overwritten t2 page")
+  }
+  must_db(b.exec("COMMIT"))
+  guard query_int(b, "SELECT v FROM t2 WHERE id=1") == 206L else { panic("b should see t2=206 after commit") }
+  guard must_db(a.pragma_text("integrity_check")) == "ok" else { panic("integrity") }
+  must_db(b.close())
+  must_db(a.close())
+  let _ = fs::remove_file(world, main_only)
+  io_test_cleanup(world, dir, path)
+}
+
+test "PASSIVE checkpoint while own read snapshot is open avoids fast path and preserves data_version bump" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/passive-own-snap.db"
+  let a = must_db(Db::open(world, path))
+  must_db(a.exec_all(
+    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;" +
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);" +
+    "INSERT INTO t VALUES(1, 10), (2, 20);",
+  ))
+  let b = must_db(Db::open(world, path))
+  guard query_int(a, "SELECT sum(v) FROM t") == 30L else { panic("initial sum") }
+  let dv0 = query_int(a, "PRAGMA data_version")
+  // Hold an open SELECT cursor on a (has_read_snapshot() == true, not in explicit transaction).
+  let st = must_db(a.prepare("SELECT id, v FROM t ORDER BY id"))
+  guard must_db(st.step()) is Row else { panic("first row") }
+  guard must_db(st.column_int64(1)) == 10L else { panic("row 1 value") }
+  // Peer b commits a change while a holds its own read snapshot.
+  must_db(b.exec("UPDATE t SET v=220 WHERE id=2"))
+  // PASSIVE checkpoint on a must not take passive_wal_checkpoint fast path while own snapshot is open.
+  let ckpt = must_db(a.wal_checkpoint(mode=CKPT_PASSIVE))
+  guard ckpt.busy == 1 else { panic("expected PASSIVE checkpoint with own stale snapshot to report busy=1") }
+  // Own open cursor must still observe the pre-b snapshot.
+  guard must_db(st.step()) is Row else { panic("second row") }
+  guard must_db(st.column_int64(1)) == 20L else { panic("own open snapshot was clobbered by PASSIVE checkpoint") }
+  must_db(st.finalize())
+  // After closing the cursor, a must see b's commit and bump data_version.
+  guard query_int(a, "SELECT v FROM t WHERE id=2") == 220L else { panic("a should see b commit after cursor close") }
+  let dv1 = query_int(a, "PRAGMA data_version")
+  guard dv1 > dv0 else { panic("data_version failed to bump after peer commit: dv0=" + dv0.to_string() + " dv1=" + dv1.to_string()) }
+  must_db(b.close())
+  must_db(a.close())
   io_test_cleanup(world, dir, path)
 }
