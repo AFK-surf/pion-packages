@@ -1,0 +1,210 @@
+///| Regression and parity tests for prepared FROM-less SELECT, residual-subquery
+///| static index seeks, persisted CorrelatedExists cache, outer savepoint reuse,
+///| and per-connection JsonObjCache.
+
+import "sqlite_sql"
+
+test "trigger FROM-less INSERT SELECT WHERE EXISTS, LIMIT 0, OFFSET 1, and plan_epoch invalidation" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec("CREATE TABLE allowed(ns TEXT NOT NULL, room TEXT NOT NULL, PRIMARY KEY(ns, room)) WITHOUT ROWID"))
+  must_db(db.exec("CREATE TABLE events(ns TEXT NOT NULL, room TEXT NOT NULL, seq INTEGER NOT NULL, sz INTEGER NOT NULL, PRIMARY KEY(ns, room, seq)) WITHOUT ROWID"))
+  must_db(db.exec("CREATE TABLE audit_log(ns TEXT NOT NULL, room TEXT NOT NULL, seq INTEGER NOT NULL, sz INTEGER NOT NULL)"))
+  must_db(db.exec("CREATE TABLE never_log(id INTEGER)"))
+  must_db(db.exec(
+    "CREATE TRIGGER tr_ev_ins AFTER INSERT ON events BEGIN " +
+    "INSERT INTO audit_log SELECT new.ns, new.room, new.seq, new.sz WHERE EXISTS (SELECT 1 FROM allowed a WHERE a.ns = new.ns AND a.room = new.room); " +
+    "INSERT INTO never_log SELECT new.seq WHERE EXISTS (SELECT 1 FROM allowed a WHERE a.ns = new.ns) LIMIT 0; " +
+    "INSERT INTO never_log SELECT new.seq WHERE EXISTS (SELECT 1 FROM allowed a WHERE a.ns = new.ns) LIMIT 1 OFFSET 1; " +
+    "END"
+  ))
+  must_db(db.exec("INSERT INTO allowed VALUES ('a', 'r1')"))
+  // False EXISTS: room r2 not allowed
+  must_db(db.exec("INSERT INTO events VALUES ('a', 'r2', 1, 100)"))
+  // True EXISTS: room r1 allowed
+  must_db(db.exec("INSERT INTO events VALUES ('a', 'r1', 1, 250)"))
+  must_db(db.exec("INSERT INTO events VALUES ('a', 'r1', 2, 350)"))
+
+  let rows1 = must_db(proj_query_rows(db, "SELECT ns, room, seq, sz FROM audit_log ORDER BY seq"))
+  debug_assert(rows1.length() == 2, "expected 2 audit rows before DDL")
+  debug_assert(rows1[0][2] is Integer(1L) && rows1[0][3] is Integer(250L), "row 0 mismatch")
+  debug_assert(rows1[1][2] is Integer(2L) && rows1[1][3] is Integer(350L), "row 1 mismatch")
+  let never1 = must_db(proj_query_rows(db, "SELECT count(*) FROM never_log"))
+  debug_assert(never1[0][0] is Integer(0L), "LIMIT 0 / OFFSET 1 must insert 0 rows")
+
+  // DDL bumps plan_epoch mid-session: cached plans & persisted CorrelatedExists must invalidate cleanly
+  must_db(db.exec("CREATE INDEX idx_allowed_room ON allowed(room, ns)"))
+  must_db(db.exec("INSERT INTO allowed VALUES ('a', 'r2')"))
+  must_db(db.exec("INSERT INTO events VALUES ('a', 'r2', 2, 400)"))
+  must_db(db.exec("DROP INDEX idx_allowed_room"))
+  must_db(db.exec("INSERT INTO events VALUES ('a', 'r2', 3, 500)"))
+
+  let rows2 = must_db(proj_query_rows(db, "SELECT count(*), sum(sz) FROM audit_log"))
+  debug_assert(rows2[0][0] is Integer(4L) && rows2[0][1] is Integer(1500L), "post-DDL audit sum mismatch")
+  must_db(db.close())
+}
+
+test "trigger UPDATE with static PK seek + residual EXISTS, ROLLBACK, SAVEPOINT, and error recovery" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec("CREATE TABLE gate(ns TEXT NOT NULL, room TEXT NOT NULL, PRIMARY KEY(ns, room)) WITHOUT ROWID"))
+  must_db(db.exec("CREATE TABLE span(ns TEXT NOT NULL, room TEXT NOT NULL, hi INTEGER NOT NULL, PRIMARY KEY(ns, room)) WITHOUT ROWID"))
+  must_db(db.exec("CREATE TABLE msg(ns TEXT NOT NULL, room TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(ns, room, seq)) WITHOUT ROWID"))
+  must_db(db.exec(
+    "CREATE TRIGGER tr_msg_span AFTER INSERT ON msg BEGIN " +
+    "UPDATE span SET hi = CASE WHEN new.seq > hi THEN new.seq ELSE hi END " +
+    "WHERE ns = new.ns AND room = new.room AND EXISTS (SELECT 1 FROM gate g WHERE g.ns = new.ns AND g.room = new.room); " +
+    "END"
+  ))
+  must_db(db.exec("INSERT INTO gate VALUES ('n1', 'r1')"))
+  must_db(db.exec("INSERT INTO span VALUES ('n1', 'r1', 0), ('n1', 'r2', 0)"))
+
+  // Trigger UPDATE with matching gate vs non-matching gate
+  must_db(db.exec("INSERT INTO msg VALUES ('n1', 'r1', 10), ('n1', 'r2', 99), ('n1', 'r1', 25)"))
+  let r1 = must_db(proj_query_rows(db, "SELECT room, hi FROM span ORDER BY room"))
+  debug_assert(r1[0][1] is Integer(25L) && r1[1][1] is Integer(0L), "span hi mismatch after insert")
+
+  // ROLLBACK TO SAVEPOINT must restore both msg and trigger-updated span
+  must_db(db.exec("BEGIN"))
+  must_db(db.exec("SAVEPOINT s1"))
+  must_db(db.exec("INSERT INTO msg VALUES ('n1', 'r1', 50)"))
+  let mid = must_db(proj_query_rows(db, "SELECT hi FROM span WHERE ns = 'n1' AND room = 'r1'"))
+  debug_assert(mid[0][0] is Integer(50L), "span should see 50 before rollback to s1")
+  must_db(db.exec("ROLLBACK TO s1"))
+  must_db(db.exec("RELEASE s1"))
+  must_db(db.exec("COMMIT"))
+  let after_sp = must_db(proj_query_rows(db, "SELECT hi FROM span WHERE ns = 'n1' AND room = 'r1'"))
+  debug_assert(after_sp[0][0] is Integer(25L), "span must revert to 25 after ROLLBACK TO s1")
+
+  // Prepared SELECT with residual EXISTS that errors once must reset in_use and succeed on retry
+  let q_err = proj_query_rows(db, "SELECT ns FROM span WHERE ns = 'n1' AND room = 'r1' AND EXISTS (SELECT 1 FROM gate g WHERE g.ns = span.ns) LIMIT 'not_a_number'")
+  debug_assert(q_err is Err(_), "invalid LIMIT must error")
+  let q_ok = must_db(proj_query_rows(db, "SELECT ns, hi FROM span WHERE ns = 'n1' AND room = 'r1' AND EXISTS (SELECT 1 FROM gate g WHERE g.ns = span.ns)"))
+  debug_assert(q_ok.length() == 1 && q_ok[0][1] is Integer(25L), "retry after error must succeed")
+  must_db(db.close())
+}
+
+test "trigger savepoint reuse guards: OR ABORT, OR IGNORE, OR FAIL, RAISE(IGNORE/FAIL/ABORT)" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec("CREATE TABLE src(id INTEGER PRIMARY KEY, mode TEXT)"))
+  must_db(db.exec("CREATE TABLE dst(id INTEGER PRIMARY KEY, v INTEGER CHECK(v > 0))"))
+  must_db(db.exec("CREATE TABLE dst_fail(id INTEGER PRIMARY KEY, v INTEGER CHECK(v > 0))"))
+  must_db(db.exec("CREATE TABLE dst_ri(id INTEGER PRIMARY KEY, v INTEGER)"))
+
+  // 1. Leaf trigger with OR ABORT: constraint error must roll back outer row + earlier inner writes
+  must_db(db.exec(
+    "CREATE TRIGGER tr_abort AFTER INSERT ON src WHEN new.mode = 'abort' BEGIN " +
+    "INSERT INTO dst VALUES (new.id * 10 + 1, 1); " +
+    "INSERT INTO dst VALUES (new.id * 10 + 2, -1); " +
+    "END"
+  ))
+  let e_abort = db.exec("INSERT INTO src VALUES (1, 'abort')")
+  debug_assert(e_abort is Err(_), "CHECK failure must abort")
+  let c_src = must_db(proj_query_rows(db, "SELECT count(*) FROM src"))
+  let c_dst = must_db(proj_query_rows(db, "SELECT count(*) FROM dst"))
+  debug_assert(c_src[0][0] is Integer(0L) && c_dst[0][0] is Integer(0L), "OR ABORT must roll back outer and inner rows")
+
+  // 2. Leaf trigger with OR IGNORE: conflicting row skipped, valid row kept
+  must_db(db.exec(
+    "CREATE TRIGGER tr_ignore AFTER INSERT ON src WHEN new.mode = 'ignore' BEGIN " +
+    "INSERT OR IGNORE INTO dst VALUES (100, 1), (101, -1), (102, 2); " +
+    "END"
+  ))
+  must_db(db.exec("INSERT INTO src VALUES (2, 'ignore')"))
+  let r_ign = must_db(proj_query_rows(db, "SELECT id FROM dst ORDER BY id"))
+  debug_assert(r_ign.length() == 2 && r_ign[0][0] is Integer(100L) && r_ign[1][0] is Integer(102L), "OR IGNORE row set mismatch")
+
+  // 3. Inner trigger with OR FAIL: must NOT reuse outer savepoint; commits partial inner row 1 before failing
+  must_db(db.exec(
+    "CREATE TRIGGER tr_fail AFTER INSERT ON src WHEN new.mode = 'fail' BEGIN " +
+    "INSERT OR FAIL INTO dst_fail VALUES (1, 10), (2, -5); " +
+    "END"
+  ))
+  let e_fail = db.exec("INSERT INTO src VALUES (3, 'fail')")
+  debug_assert(e_fail is Err(_), "OR FAIL must error")
+  // SQLite OR FAIL keeps changes made prior to the constraint failure
+  let c_fail = must_db(proj_query_rows(db, "SELECT count(*) FROM dst_fail"))
+  debug_assert(c_fail[0][0] is Integer(1L), "OR FAIL must retain row 1 written before failure")
+
+  // 4. Inner multi-row DML containing RAISE(IGNORE) mid-batch: must NOT reuse outer savepoint,
+  // so row 1 written by the inner statement is rolled back when row 2 triggers RAISE(IGNORE)!
+  must_db(db.exec(
+    "CREATE TRIGGER tr_raise_ignore BEFORE INSERT ON src WHEN new.mode = 'ri' BEGIN " +
+    "INSERT INTO dst_ri VALUES (1, 10), (2, CASE WHEN 1 = 1 THEN RAISE(IGNORE) ELSE 20 END); " +
+    "END"
+  ))
+  must_db(db.exec("INSERT INTO src VALUES (4, 'ri')"))
+  let c_src_ri = must_db(proj_query_rows(db, "SELECT count(*) FROM src WHERE id = 4"))
+  let c_dst_ri = must_db(proj_query_rows(db, "SELECT count(*) FROM dst_ri"))
+  debug_assert(c_src_ri[0][0] is Integer(0L), "BEFORE RAISE(IGNORE) must skip inserting src row 4")
+  debug_assert(c_dst_ri[0][0] is Integer(0L), "RAISE(IGNORE) mid-batch must roll back partial inner INSERT")
+
+  // 5. RAISE(ABORT) inside trigger rolls back outer + inner
+  must_db(db.exec(
+    "CREATE TRIGGER tr_raise_abort AFTER INSERT ON src WHEN new.mode = 'ra' BEGIN " +
+    "INSERT INTO dst_ri VALUES (99, 99); " +
+    "SELECT RAISE(ABORT, 'boom'); " +
+    "END"
+  ))
+  let e_ra = db.exec("INSERT INTO src VALUES (5, 'ra')")
+  debug_assert(e_ra is Err(_), "RAISE(ABORT) must error")
+  let c_dst_ra = must_db(proj_query_rows(db, "SELECT count(*) FROM dst_ri WHERE id = 99"))
+  debug_assert(c_dst_ra[0][0] is Integer(0L), "RAISE(ABORT) must roll back inner insert")
+  must_db(db.close())
+}
+
+test "JsonObjCache hit/miss parity, duplicate keys, bad path on missing key, UTF-8 escapes, and 4-slot eviction" {
+  let db = must_db(Db::open_in_memory())
+
+  // 1. Repeated lookups on the same JSON object (cache hit) + nested path + UTF-8 CJK with escapes
+  let doc = "{\"kind\":\"note\",\"text\":\"你好世界\\\"quoted\\\"\\u4e2d\\u6587\",\"a\":[{\"b\":42},{\"b\":99}],\"dup\":\"first\",\"dup\":\"second\"}"
+  let r1 = must_db(proj_query_rows(db,
+    "SELECT json_extract('" + doc + "', '$.kind'), " +
+    "json_extract('" + doc + "', '$.text'), " +
+    "json_extract('" + doc + "', '$.a[0].b'), " +
+    "json_extract('" + doc + "', '$.a[1].b'), " +
+    "json_extract('" + doc + "', '$.dup'), " +
+    "json_extract('" + doc + "', '$.missing.deep'), " +
+    "json_type('" + doc + "', '$.a'), " +
+    "json_array_length('" + doc + "', '$.a')"
+  ))
+  debug_assert(r1[0][0] is Text("note"), "kind mismatch")
+  debug_assert(r1[0][1] is Text("你好世界\"quoted\"中文"), "UTF-8 escaped text mismatch")
+  debug_assert(r1[0][2] is Integer(42L), "nested a[0].b mismatch")
+  debug_assert(r1[0][3] is Integer(99L), "nested a[1].b mismatch")
+  debug_assert(r1[0][4] is Text("first"), "duplicate key must return first match")
+  debug_assert(r1[0][5] is Null, "missing key with valid path must return NULL")
+  debug_assert(r1[0][6] is Text("array"), "json_type($.a) mismatch")
+  debug_assert(r1[0][7] is Integer(2L), "json_array_length($.a) mismatch")
+
+  // 2. Missing key with invalid path syntax MUST still return bad JSON path error
+  let bad_path = proj_query_rows(db, "SELECT json_extract('" + doc + "', '$.bad[')")
+  debug_assert(bad_path is Err(_), "missing key with '$.bad[' must fail with bad JSON path")
+  let bad_path2 = proj_query_rows(db, "SELECT json_extract('" + doc + "', '$.missing[abc]')")
+  debug_assert(bad_path2 is Err(_), "missing key with '$.missing[abc]' must fail with bad JSON path")
+
+  // 3. Malformed trailing JSON must be rejected and never cached
+  let malformed = proj_query_rows(db, "SELECT json_extract('{\"kind\":\"x\"} trailing', '$.kind')")
+  debug_assert(malformed is Err(_), "trailing garbage JSON must error")
+
+  // 4. JSON5 nonstandard object must NOT pollute strict RFC 8259 json_valid(x, 1)
+  let j5 = "{kind:''json5'',n:1,}"
+  let r_j5 = must_db(proj_query_rows(db, "SELECT json_extract('" + j5 + "', '$.kind'), json_valid('" + j5 + "', 1), json_valid('" + j5 + "', 2)"))
+  debug_assert(r_j5[0][0] is Text("json5"), "JSON5 extract mismatch")
+  debug_assert(r_j5[0][1] is Integer(0L), "JSON5 must be invalid under strict RFC 8259 flag 1")
+  debug_assert(r_j5[0][2] is Integer(1L), "JSON5 must be valid under JSON5 flag 2")
+
+  // 5. >4 distinct JSON objects evicting 4-slot ring cleanly
+  must_db(db.exec("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)"))
+  must_db(db.exec(
+    "INSERT INTO docs VALUES " +
+    "(1, '{\"k\":\"v1\",\"pad\":\"aaaaaaaa\"}'), " +
+    "(2, '{\"k\":\"v2\",\"pad\":\"bbbbbbbb\"}'), " +
+    "(3, '{\"k\":\"v3\",\"pad\":\"cccccccc\"}'), " +
+    "(4, '{\"k\":\"v4\",\"pad\":\"dddddddd\"}'), " +
+    "(5, '{\"k\":\"v5\",\"pad\":\"eeeeeeee\"}'), " +
+    "(6, '{\"k\":\"v6\",\"pad\":\"ffffffff\"}')"
+  ))
+  let r_evict = must_db(proj_query_rows(db, "SELECT id, json_extract(body, '$.k'), json_extract(body, '$.pad') FROM docs ORDER BY id"))
+  debug_assert(r_evict.length() == 6, "expected 6 rows")
+  debug_assert(r_evict[0][1] is Text("v1") && r_evict[5][1] is Text("v6"), "ring eviction parity mismatch")
+  must_db(db.close())
+}

@@ -24,6 +24,7 @@ pub struct PreparedSelectCore {
   bound_order_by : Array[BoundOrderByKey]
   fast_index : Option[PreparedSelectFastIndex]
   fast_scan : Option[PreparedTableScanFilter]
+  fast_nofrom : Option[PreparedSelectNoFrom]
   priv mut table_access_state : Int
   priv mut table_access_epoch : Int64
   priv mut table_access : Option[PreparedTableAccess]
@@ -124,17 +125,26 @@ fn build_static_index_plan[C : ReadCatalog](
 ) -> Option[StaticIndexPlan] {
   if ext_is_vtab(ext, schema.name) { return None }
   let conjuncts : Array[Expr] = []
+  let mut has_excluded_conjuncts = false
   match where_clause {
     Some(w) => {
-      if expr_has_subquery(w) || where_needs_match_prep(w) { return None }
+      if where_needs_match_prep(w) { return None }
       if !schema.without_rowid {
         if w is Binary(Eq, lhs, rhs) && (is_rowid_target_expr(schema, alias, lhs) || is_rowid_target_expr(schema, alias, rhs)) {
           return None
         }
       }
-      collect_and_conjuncts(w, conjuncts)
-      if !predicate_all_pure_infallible(conjuncts, ext) { return None }
-      for conj in conjuncts {
+      let all_conjuncts : Array[Expr] = []
+      collect_and_conjuncts(w, all_conjuncts)
+      for conj in all_conjuncts {
+        if expr_has_subquery(conj) {
+          if conj is Exists(_, _) || conj is Unary(Not, Exists(_, _)) {
+            has_excluded_conjuncts = true
+            continue
+          }
+          return None
+        }
+        if where_needs_match_prep(conj) || !predicate_is_pure_infallible(conj, ext) { return None }
         match conj {
           Binary(Or, _, _) | InList(_, _, _) | InSubquery(_, _, _) | Between(_, _, _, _) => return None
           Binary(op, RowValue(lhs), RowValue(rhs)) => {
@@ -145,14 +155,21 @@ fn build_static_index_plan[C : ReadCatalog](
           Binary(_, RowValue(_), _) | Binary(_, _, RowValue(_)) => return None
           _ => ()
         }
+        conjuncts.push(conj)
       }
+      if conjuncts.length() == 0 && order_by.length() == 0 { return None }
     }
     None => if order_by.length() == 0 { return None }
+  }
+  let index_where = if has_excluded_conjuncts {
+    combine_conjuncts_and(conjuncts, Array::make(conjuncts.length(), false))
+  } else {
+    where_clause
   }
   let plan_ext = CatalogExtHooks::{ ..ext, on_vm_step: None }
   let ctx = EvalCtx::empty().with_ext(plan_ext).with_table_aliases([(alias, schema.name)])
   guard plan_secondary_index_access(
-    catalog, schema, alias, where_clause, cols, QueryParams::empty(), ctx,
+    catalog, schema, alias, index_where, cols, QueryParams::empty(), ctx,
     order_by=order_by, has_limit=has_limit, needed_for_covering=needed_cols, eqp_mode=true,
   ) is Some(plan) else { return None }
   let has_tuple = plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)
@@ -312,7 +329,7 @@ fn build_static_index_plan[C : ReadCatalog](
     is_primary_key: plan.is_primary_key,
     is_range: plan.is_range,
     reverse: plan.reverse,
-    all_where_consumed: if has_tuple { plan.row_value_where_consumed } else { plan.all_where_consumed },
+    all_where_consumed: !has_excluded_conjuncts && (if has_tuple { plan.row_value_where_consumed } else { plan.all_where_consumed }),
     has_tuple,
     eq_exprs,
     lower_expr,
@@ -384,6 +401,29 @@ pub struct PreparedSelectPlan {
   once_slots : Int
   has_read_source : Bool
   compound_merge : Option[PreparedCompoundMerge]
+  priv persisted_cache : Array[Option[CachedUpdateQuery]]
+  priv mut in_use : Bool
+}
+
+fn PreparedSelectPlan::acquire_update_cache(self : PreparedSelectPlan) -> (Array[Option[CachedUpdateQuery]], Bool) {
+  if self.once_slots == 0 { return ([], false) }
+  if self.in_use { return (Array::make(self.once_slots, None), false) }
+  self.in_use = true
+  let cache = self.persisted_cache
+  let mut i = 0
+  while i < cache.length() {
+    match cache[i] {
+      Some(CorrelatedExists(_)) => ()
+      Some(_) => cache[i] = None
+      None => ()
+    }
+    i = i + 1
+  }
+  (cache, true)
+}
+
+fn PreparedSelectPlan::release_update_cache(self : PreparedSelectPlan, borrowed : Bool) -> Unit {
+  if borrowed { self.in_use = false }
 }
 
 fn where_needs_match_prep(expr : Expr) -> Bool {
@@ -514,6 +554,9 @@ fn build_select_core[C : ReadCatalog](
   let fast_scan = if with_fast && fast_index is None && resolved_where is Some(_) && stmt.from is Some(RefTable(_, _, _, _)) {
     build_prepared_table_scan_filter(catalog, stmt, schema_cols, proj_exprs, bound_proj_exprs, resolved_where, is_agg, has_window, ctx.ext)
   } else { None }
+  let fast_nofrom = if with_fast && stmt.from is None {
+    try_build_fast_nofrom_select(stmt, out_names, proj_exprs, resolved_where, is_agg, has_window, where_has_match)
+  } else { None }
   let table_access_state = if fast_index is Some(_) || is_agg || has_window || stmt.distinct ||
   resolved_group_by.length() > 0 || resolved_having is Some(_) ||
   !(stmt.from is Some(RefTable(None, _, _, hint)) && !(hint is NotIndexed)) {
@@ -542,6 +585,7 @@ fn build_select_core[C : ReadCatalog](
     bound_order_by,
     fast_index,
     fast_scan,
+    fast_nofrom,
     table_access_state,
     table_access_epoch: -1L,
     table_access: None,
@@ -576,12 +620,18 @@ fn build_prepared_select_core[C : ReadCatalog](
 fn with_fast_path[C : ReadCatalog](
   catalog : C, stmt : SelectStmt, core : PreparedSelectCore, ext : CatalogExtHooks,
 ) -> PreparedSelectCore {
-  if subquery_excludes_fast_path(stmt) || !(stmt.from is Some(RefTable(_, _, _, _))) { return core }
+  if stmt.from is None {
+    let fast_nofrom = try_build_fast_nofrom_select(
+      stmt, core.out_names, core.proj_exprs, core.resolved_where, core.is_agg, core.has_window, core.where_has_match,
+    )
+    return if fast_nofrom is Some(_) { PreparedSelectCore::{ ..core, fast_nofrom } } else { core }
+  }
+  if !(stmt.from is Some(RefTable(_, _, _, _))) || stmt.values_rows is Some(_) { return core }
   let fast_index = build_prepared_select_fast_index(
     catalog, stmt, core.schema_cols, core.proj_exprs, core.bound_proj_exprs, core.resolved_where, core.bound_where,
     core.is_agg, core.has_window, ext,
   )
-  let fast_scan = if fast_index is None && core.resolved_where is Some(_) {
+  let fast_scan = if fast_index is None && !subquery_excludes_fast_path(stmt) && core.resolved_where is Some(_) {
     build_prepared_table_scan_filter(
       catalog, stmt, core.schema_cols, core.proj_exprs, core.bound_proj_exprs, core.resolved_where,
       core.is_agg, core.has_window, ext,
@@ -682,13 +732,17 @@ fn try_execute_fast_select_rows[C : ReadCatalog](
   fi : PreparedSelectFastIndex,
   pre_eval : Option[StaticIndexEval] = None,
   offset_expr : Option[Expr] = None,
+  plan_opt : Option[PreparedSelectPlan] = None,
+  update_cache : Option[Array[Option[CachedUpdateQuery]]] = None,
 ) -> Result[Option[Array[Array[Value]]], SqlError] {
   if fi.plan.has_tuple {
     if ext.seek_index_tuple_range is None { return Ok(None) }
   } else if fi.plan.reverse && ext.seek_index_range_reverse is None {
     return Ok(None)
   }
-  let eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(core.table_aliases)
+  let mut eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(core.table_aliases)
+  if plan_opt is Some(p) { eval_ctx = eval_ctx.with_prepared_plan(p) }
+  if update_cache is Some(c) { eval_ctx = EvalCtx::{ ..eval_ctx, update_cache: Some(c) } }
   let eval_limit = fn() -> Result[Option[Int], SqlError] {
     let stmt_lim = eval_select_limit_opt(catalog, limit_expr, params, eval_ctx)?
     Ok(match (stmt_lim, cap_opt) {
@@ -825,8 +879,10 @@ fn try_execute_fast_select[C : ReadCatalog](
   ext : CatalogExtHooks,
   core : PreparedSelectCore,
   fi : PreparedSelectFastIndex,
+  plan_opt : Option[PreparedSelectPlan] = None,
+  update_cache : Option[Array[Option[CachedUpdateQuery]]] = None,
 ) -> Result[Option[QueryResult], SqlError] {
-  match try_execute_fast_select_rows(catalog, stmt.limit, None, params, ext, core, fi, offset_expr=stmt.offset)? {
+  match try_execute_fast_select_rows(catalog, stmt.limit, None, params, ext, core, fi, offset_expr=stmt.offset, plan_opt=plan_opt, update_cache=update_cache)? {
     Some(rows) => Ok(Some(QueryResult::{ columns: core.out_names, rows }))
     None => Ok(None)
   }
@@ -858,6 +914,8 @@ pub fn prepare_select_plan[C : ReadCatalog](
       once_slots: 0,
       has_read_source,
       compound_merge: None,
+      persisted_cache: [],
+      in_use: false,
     })
   }
   let plan = build_select_plan(catalog, stmt, ctx, [])?
@@ -889,6 +947,7 @@ fn build_select_plan[C : ReadCatalog](
   let planned = plan_select_node(catalog, stmt, site, b, exists_probe=exists_probe)?
   Ok(PreparedSelectPlan::{
     stmt: planned, cores: b.cores, once_slots: b.slots, has_read_source: false, compound_merge: None,
+    persisted_cache: Array::make(b.slots, None), in_use: false,
   })
 }
 
@@ -912,16 +971,13 @@ fn with_select_plan[C : ReadCatalog](
   Ok((plan.stmt, ctx.with_prepared_plan(plan)))
 }
 
-///| Executes a top-level `SELECT` using a previously validated `PreparedSelectPlan`,
-///| skipping redundant AST validation and static binding when schema is unchanged.
-pub fn execute_select_with_plan[C : ReadCatalog](
+fn execute_select_with_plan_inner[C : ReadCatalog](
   catalog : C,
-  stmt : SelectStmt,
   params : QueryParams,
   ext : CatalogExtHooks,
   plan : PreparedSelectPlan,
+  update_cache : Option[Array[Option[CachedUpdateQuery]]],
 ) -> Result[QueryResult, SqlError] {
-  if ext.read_started is Some(started) && plan.has_read_source { started() }
   if plan.compound_merge is Some(cm) {
     if try_execute_prepared_compound_merge(catalog, params, ext, cm)? is Some(res) {
       return Ok(res)
@@ -929,8 +985,11 @@ pub fn execute_select_with_plan[C : ReadCatalog](
   }
   let stmt = plan.stmt
   if planned_core_for(stmt, plan) is Some(core) {
+    if core.fast_nofrom is Some(nf) {
+      return try_execute_fast_nofrom_select(catalog, params, ext, plan, nf, update_cache)
+    }
     if core.fast_index is Some(fi) {
-      if try_execute_fast_select(catalog, stmt, params, ext, core, fi)? is Some(res) {
+      if try_execute_fast_select(catalog, stmt, params, ext, core, fi, plan_opt=Some(plan), update_cache=update_cache)? is Some(res) {
         return Ok(res)
       }
     } else {
@@ -948,9 +1007,32 @@ pub fn execute_select_with_plan[C : ReadCatalog](
       }
     }
   }
-  let ctx = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan)
+  let mut ctx = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan)
+  if update_cache is Some(c) { ctx = EvalCtx::{ ..ctx, update_cache: Some(c) } }
   let (res, _, _) = execute_select_full(catalog, stmt, params, ctx, [])?
   Ok(res)
+}
+
+///| Executes a top-level `SELECT` using a previously validated `PreparedSelectPlan`,
+///| skipping redundant AST validation and static binding when schema is unchanged.
+pub fn execute_select_with_plan[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+  plan : PreparedSelectPlan,
+) -> Result[QueryResult, SqlError] {
+  let _ = stmt
+  if ext.read_started is Some(started) && plan.has_read_source { started() }
+  let (cache_opt, borrowed) = if plan.once_slots > 0 {
+    let (c, b) = plan.acquire_update_cache()
+    (Some(c), b)
+  } else {
+    (None, false)
+  }
+  let res = execute_select_with_plan_inner(catalog, params, ext, plan, cache_opt)
+  plan.release_update_cache(borrowed)
+  res
 }
 
 fn prepare_select_core_setup[C : ReadCatalog](
@@ -969,7 +1051,9 @@ fn prepare_select_core_setup[C : ReadCatalog](
     EvalCtx::{ ..ctx, update_cache: Some(cache) }
   } else { ctx }
   if ctx.update_cache is Some(cache) {
-    for slot in core.fresh_slots { cache[slot] = None }
+    for slot in core.fresh_slots {
+      if !(cache[slot] is Some(CorrelatedExists(_))) { cache[slot] = None }
+    }
   }
   Ok(SelectCoreSetup::{
     stmt,
