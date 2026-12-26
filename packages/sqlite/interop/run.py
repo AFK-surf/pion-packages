@@ -136,7 +136,8 @@ def check_process_lock_entry(oracle, exe, directory):
 
         try:
             deadline = time.monotonic() + 10
-            while rounds < 40 or (same < 5 and time.monotonic() < deadline):
+            # Only chase same-tick hits past 40 rounds on coarse timestamps (>= 3 ms); fine ticks cannot reliably collide.
+            while rounds < 40 or (tick >= 3_000_000 and same < 5 and time.monotonic() < deadline):
                 rounds += 1
                 value = rounds * 1000
                 shell = subprocess.Popen([oracle, "-batch", "-bail", "-noheader"],
