@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
@@ -48,6 +49,10 @@ GitInfoGetter = Callable[[], tuple[str, str, bool]]
 
 class ReuseError(Exception):
     """Fail-closed error carrying a short diagnostic reason."""
+
+
+class BudgetExceededError(ReuseError):
+    """Raised immediately when the global API time budget is exhausted."""
 
 
 def _is_exact_int(val: Any, expected: int) -> bool:
@@ -155,8 +160,20 @@ def default_git_info() -> tuple[str, str, bool]:
     return tree_sha, parent_sha, wf_diff.returncode == 1
 
 
-def make_github_getter(token: str, timeout_s: float = 10.0) -> ApiGetter:
+def make_github_getter(
+    token: str,
+    timeout_s: float = 10.0,
+    budget_s: float = 25.0,
+    clock: Callable[[], float] = time.monotonic,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+) -> ApiGetter:
+    deadline = clock() + budget_s
+
     def get(path: str) -> Any:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise BudgetExceededError("API time budget exhausted")
+        req_timeout = max(0.5, min(timeout_s, remaining))
         url = f"https://api.github.com/{path.lstrip('/')}"
         req = urllib.request.Request(
             url,
@@ -167,7 +184,7 @@ def make_github_getter(token: str, timeout_s: float = 10.0) -> ApiGetter:
                 "User-Agent": "pion-packages-sqlite-main-reuse",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with opener(req, timeout=req_timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     return get
@@ -251,13 +268,15 @@ def _check_bucket_warm(
             or run.get("path") != SQLITE_WORKFLOW_PATH
         ):
             continue
-        created = _parse_iso_utc(run.get("created_at", ""))
-        if not (bucket_start <= created < bucket_end):
-            continue
         try:
+            created = _parse_iso_utc(run.get("created_at", ""))
+            if not (bucket_start <= created < bucket_end):
+                continue
             _require_all_jobs_succeeded(get_json, repo, rid, rsha, job_names, require_attempt_one=False)
             if _fetch_pion_rev_at_ref(get_json, repo, rsha) != pion_rev:
                 continue
+        except BudgetExceededError:
+            raise
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError, ReuseError):
             continue
         warmer_id = rid

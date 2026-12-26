@@ -286,6 +286,110 @@ class SqliteMainReuseTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(out_file.read_text(encoding="utf-8"), "skip_all=false\n")
 
+    def test_api_time_budget_exhausted_fails_closed_and_exits_zero(self) -> None:
+        now = [100.0]
+        calls: list[float] = []
+
+        def fake_clock() -> float:
+            return now[0]
+
+        def fake_opener(req, timeout: float):
+            _ = req
+            calls.append(timeout)
+            # Advance past the 25s budget after the first request.
+            now[0] += 30.0
+            return io.BytesIO(b"[]")
+
+        getter = sqlite_main_reuse.make_github_getter(
+            "tok", timeout_s=10.0, budget_s=25.0, clock=fake_clock, opener=fake_opener
+        )
+        # First call runs with capped timeout=10.0s; second call hits deadline immediately without opening.
+        self.assertEqual(getter("repos/a/b/commits/x/pulls"), [])
+        with self.assertRaises(sqlite_main_reuse.BudgetExceededError):
+            getter("repos/a/b/actions/caches")
+        self.assertEqual(calls, [10.0])
+
+        # Also verify evaluate_reuse stops immediately (even inside warmer loop) and main() exits 0.
+        seen_paths: list[str] = []
+        base_api = make_api(
+            push_runs=[
+                {
+                    "id": 8002,
+                    "event": "push",
+                    "head_sha": "6" * 40,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_attempt": 1,
+                    "path": ".github/workflows/sqlite-platforms.yml",
+                    "created_at": "2026-12-26T12:20:00Z",
+                },
+                {
+                    "id": PREV_RUN_ID,
+                    "event": "push",
+                    "head_sha": PREV_SHA,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_attempt": 1,
+                    "path": ".github/workflows/sqlite-platforms.yml",
+                    "created_at": "2026-12-26T12:10:00Z",
+                },
+            ]
+        )
+
+        def budget_api(path: str):
+            seen_paths.append(path)
+            if "/actions/runs/8002/jobs" in path:
+                raise sqlite_main_reuse.BudgetExceededError("API time budget exhausted")
+            return base_api(path)
+
+        skip, reason = self._eval(api=budget_api)
+        self.assertFalse(skip)
+        self.assertIn("budget exhausted", reason)
+        self.assertFalse(any(f"/actions/runs/{PREV_RUN_ID}/jobs" in p for p in seen_paths))
+
+        with tempfile.TemporaryDirectory() as td:
+            out_file = pathlib.Path(td) / "out"
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {**base_env(), "GITHUB_TOKEN": "tok", "GITHUB_OUTPUT": str(out_file)},
+                    clear=False,
+                ),
+                mock.patch.object(sqlite_main_reuse, "make_github_getter", return_value=budget_api),
+                mock.patch.object(sqlite_main_reuse, "default_git_info", return_value=(TREE_SHA, PARENT_SHA, False)),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                rc = sqlite_main_reuse.main([])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out_file.read_text(encoding="utf-8"), "skip_all=false\n")
+
+    def test_malformed_created_at_skipped_and_continues_to_valid_warmer(self) -> None:
+        push_runs = [
+            {
+                "id": 8002,
+                "event": "push",
+                "head_sha": "6" * 40,
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": 1,
+                "path": ".github/workflows/sqlite-platforms.yml",
+                "created_at": "not-a-timestamp",
+            },
+            {
+                "id": PREV_RUN_ID,
+                "event": "push",
+                "head_sha": PREV_SHA,
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": 1,
+                "path": ".github/workflows/sqlite-platforms.yml",
+                "created_at": "2026-12-26T12:10:00Z",
+            },
+        ]
+        skip, reason = self._eval(api=make_api(push_runs=push_runs))
+        self.assertTrue(skip)
+        self.assertIn(f"push:main run {PREV_RUN_ID}", reason)
+
 
 if __name__ == "__main__":
     unittest.main()
