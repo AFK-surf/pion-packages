@@ -25,9 +25,7 @@ datagrams to its connections.
 
 - Construct `QuicClient` with a TLS configuration, fresh entropy, local transport
   parameters, and independently generated connection IDs. Use `with_bbr` to enable
-  the BBRv1 controller with batch delivery-rate sampling (defaulting the stream
-  send buffer to 2 MiB; `set_send_buffer_limit` adjusts it for any controller),
-  or pass a fresh `dyn CongestionControl` to `with_congestion_control`.
+  the BBRv1 controller with batch delivery-rate sampling, or pass a fresh `dyn CongestionControl` to `with_congestion_control`.
 - Since 0.3.21, `QuicClient::with_bbr3`, `QuicServer::with_bbr3` and
   `QuicEndpoint::with_bbr3` opt in to BBRv3. Use `Bbr3Config::default()` for a
   2% loss threshold or `Bbr3Config::new(loss_threshold_bps, gate_lower_bounds_on_loss_thresh)`
@@ -341,27 +339,29 @@ Peers can update 1-RTT keys. Failed authentication leaves the active generation
 in place. Reordered packets can use previous keys. Rotation and teardown erase
 the replaced secrets.
 
-For server NAT rebinding that changes only the remote port, QUIC preserves RTT
-and congestion state for the same local address, remote IP and destination CID.
-It validates the new port with PATH_CHALLENGE under the 3× amplification limit.
-Failed validation returns to the last validated path and restarts congestion
-control. A new destination CID restarts congestion control on that path.
-
 See the [package benchmark report](BENCHMARKS.md), the
 [notes on 0.3.15 and earlier](https://github.com/AFK-surf/pion-packages/blob/fda4fa7441b0b7949fc4cb8fd784f6617b744865/packages/quic/README.md#migrating-to-032) and the
 [prior transport notes](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/quic/README.md#changes-in-0312)
 for historical results and profiling details.
 
+## Reordering (0.3.31)
+
+Loss detection starts at 3 packets and 9/8 of the round trip (RFC 9002 section 6.1). When a packet
+declared lost is acknowledged after all, both thresholds rise to what it needs, up to 64 packets
+and 12/8, for each path until it migrates. BBRv3 then takes back what the late packets cost it:
+the end of a bandwidth probe or of Startup, and the short-term bounds. `uses_bbr3` tells which
+controller runs. `congestion_gate_test.pion` gates reordering and sharing one queue with CUBIC.
+
 ## Transfer limits (0.3.16)
 
 One round trip carries at most the smaller of the congestion window, the send
-buffer and the peer's receive windows. Defaults are unchanged; `EndpointConfig`
-sets accepted connections, the methods a dialed one before `start`.
+buffer and the peer's receive windows. `EndpointConfig` sets accepted
+connections, the methods a dialed one before `start`.
 
 | `EndpointConfig` | Method | Default |
 | --- | --- | --- |
 | `initial_cwnd` | `set_initial_cwnd(bytes)` | `0`: RFC 9002, about ten packets |
-| `send_buffer_limit` | `set_send_buffer_limit(bytes)` | `0`: 256 KiB, BBR 2 MiB |
+| `send_buffer_limit` | `set_send_buffer_limit(bytes)` | `0`: 2 MiB (256 KiB before 0.3.31) |
 | `defer_receive_credit` | `defer_receive_credit()` | off |
 
 The starting window (at least two datagrams; also
