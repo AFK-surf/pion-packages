@@ -90,6 +90,13 @@ every public theorem in the four proof modules.
   WAL stays available during backfill, including during an in-flight main
   file write. A crash that retains the durable WAL boundary recovers the same
   committed page contents from each reachable backfill observation.
+  Incremental checkpoints stop at a commit boundary no later than every
+  reader mark and the concurrent writer's mark, or at zero when a reader has
+  no mark. They copy a page only when its newest frame in the whole log lies in
+  `[prev_backfilled, safe)`. Readers at or above the limit see unchanged pages
+  after any subset of those writes. Resuming a backfill after further commits
+  and then truncating the log leaves a main file equal to the full WAL view.
+  Page-count changes and cached page retention are outside the model.
   [SQLite WAL format](https://www.sqlite.org/walformat.html)
 - **T7 — leading index term.** The predicate models SQLite's equality,
   inequalities, and `IS NULL` for a leading column. The RHS input represents
@@ -121,7 +128,7 @@ balancing, WAL state machine, and fast decoders remains a driver change.
 
 ## Public API call-site inventory (`packages/sqlite_verify_core`)
 
-`packages/sqlite_verify_core/src/` defines **24** `pub fn` items (excluding
+`packages/sqlite_verify_core/src/` defines **26** `pub fn` items (excluding
 `*_test.pion`). Below is their exact production wiring status across
 `packages/sqlite*`.
 
@@ -140,7 +147,7 @@ balancing, WAL state machine, and fast decoders remains a driver change.
 | `next_tx_journal` | `journal_sm.pion:57` | `packages/sqlite_storage/src/write_pager.pion:363,378,382,427` |
 | `index_usable` | `index_usable.pion:36` | `packages/sqlite_sql/src/planner.pion:436,500,542,543` |
 
-### Standalone specification models and helpers (14 `pub fn`, not called on production hot paths)
+### Standalone specification models and helpers (16 `pub fn`, not called on production hot paths)
 
 | Function | Source | Status |
 | --- | --- | --- |
@@ -157,7 +164,9 @@ balancing, WAL state machine, and fast decoders remains a driver change.
 | `redistribute_sorted_keys` | `btree_balance.pion:40` | Standalone specification model |
 | `wal_append_frame` | `wal_sm.pion:20` | Standalone specification model |
 | `wal_resolve_page` | `wal_sm.pion:32` | Standalone specification model |
-| `next_wal_checkpoint` | `wal_sm.pion:47` | Standalone specification model |
+| `wal_safe_backfill_frame` | `wal_sm.pion:53` | Standalone specification model |
+| `wal_backfill_page` | `wal_sm.pion:68` | Standalone specification model |
+| `next_wal_checkpoint` | `wal_sm.pion:83` | Standalone specification model |
 
 ## Theorem inventory
 
@@ -176,11 +185,11 @@ Counts verified against the Lean 4 elaborated environment via `proofs/sqlite/run
 | `ProofSupport.lean` | 13 | 13 | 0 |
 | `ValueOrdProofs.lean` | 45 | 7 | 38 |
 | `VarintProofs.lean` | 29 | 1 | 28 |
-| `WalProofs.lean` | 19 | 10 | 9 |
-| **Total** | **224** | **59** | **165** |
+| `WalProofs.lean` | 29 | 13 | 16 |
+| **Total** | **234** | **62** | **172** |
 
-- Explicit public (non-`private`) `theorem`/`lemma` count: **59** (**46** across the 9 proof modules + **13** shared lemmas in `ProofSupport.lean`).
-- Total declarations audited by `AxiomAudit.lean`: **91** (**59** explicit public `theorem`/`lemma` declarations + **32** Lean-generated `Prop`-field projections on `SlottedInput` and `SlottedInsertPost`).
+- Explicit public (non-`private`) `theorem`/`lemma` count: **62** (**49** across the 9 proof modules + **13** shared lemmas in `ProofSupport.lean`).
+- Total declarations audited by `AxiomAudit.lean`: **94** (**62** explicit public `theorem`/`lemma` declarations + **32** Lean-generated `Prop`-field projections on `SlottedInput` and `SlottedInsertPost`).
 
 ## M0 slot move probes
 

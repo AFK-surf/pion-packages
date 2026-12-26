@@ -387,4 +387,269 @@ theorem wal_crash_after_checkpoint {frames kept : Pion.Array WalFrame} {last mar
     ← hview, wal_uncommitted_tail_hidden hk mark (by omega), hcut, List.take_take]
   rw [Nat.min_eq_left (by have := lastCommit_le (frames.val.take cut); simp at this; omega)]
 
+private theorem walPage_split (frames : List WalFrame) (n : Nat) (page : U32) :
+    walPage frames page = (walPage (frames.drop n) page).or (walPage (frames.take n) page) := by
+  conv_lhs => rw [← List.take_append_drop n frames]
+  simp only [walPage, List.reverse_append, List.find?_append, Option.map_or]
+
+private theorem walPage_drop (frames : List WalFrame) {m n : Nat} (hle : m ≤ n) (page : U32) :
+    walPage (frames.drop m) page =
+      (walPage (frames.drop n) page).or (walPage ((frames.drop m).take (n - m)) page) := by
+  rw [walPage_split (frames.drop m) (n - m), List.drop_drop, Nat.add_sub_cancel' hle]
+
+private theorem last_commit_ge (frames : List WalFrame) (i : Nat) (frame : WalFrame)
+    (hi : frames[i]? = some frame) (hc : frame.commits = true) : i + 1 ≤ walLastCommit frames := by
+  induction frames using List.reverseRecOn with
+  | nil => simp at hi
+  | append_singleton rest last ih =>
+    rw [lastCommit_append]
+    by_cases hlt : i < rest.length
+    · rw [List.getElem?_append_left hlt] at hi
+      have := ih hi
+      split <;> omega
+    · obtain ⟨hb, hval⟩ := List.getElem?_eq_some_iff.mp hi
+      have he : i = rest.length := by simp at hb; omega
+      subst he
+      simp at hval
+      simp [hval, hc]
+
+private theorem clamp_mark (safe : I32) (mark : Option I32) (h : 0 ≤ safe.val) :
+    Spec (clamp_wal_mark safe mark) (fun out => 0 ≤ out.val ∧ out.val ≤ safe.val ∧
+      ∀ m, mark = some m → out.val ≤ max 0 m.val) := by
+  cases mark with
+  | none => exact ⟨safe, rfl, h, le_rfl, by simp⟩
+  | some m =>
+    unfold clamp_wal_mark
+    dsimp only
+    split
+    · rename_i hm
+      change safe.val ≤ m.val at hm
+      exact ⟨_, rfl, h, le_rfl, by rintro _ ⟨⟩; omega⟩
+    · rename_i hm
+      change ¬ safe.val ≤ m.val at hm
+      split
+      · exact ⟨_, rfl, by decide, h, by rintro _ ⟨⟩; exact le_max_left _ _⟩
+      · rename_i hz
+        change ¬ m.val < 0 at hz
+        exact ⟨_, rfl, by omega, by omega, by rintro _ ⟨⟩; exact le_max_right _ _⟩
+
+private theorem safe_loop (frames : Pion.Array WalFrame) (start : I32)
+    (hle : start.val ≤ frames.val.length) :
+    Spec (wal_safe_backfill_frame_loop0 frames start) (fun out => match out with
+      | .inl v => 0 < v.val ∧ v.val ≤ start.val ∧
+          ∃ frame, frames.val[v.val.toNat - 1]? = some frame ∧ frame.commits = true
+      | .inr _ => True) := by
+  unfold wal_safe_backfill_frame_loop0
+  refine spec_loop _ (fun i : I32 => i.val ≤ start.val) (fun i => i.val.toNat) _ ?_ _ le_rfl
+  intro i hi
+  unfold wal_safe_backfill_frame_loop0.body
+  by_cases hn : i > 0#i32
+  · rw [ite_eq_left hn]
+    change 0 < i.val at hn
+    have hm := i32_max i
+    have hp : (Pion.I32.sub i 1#i32).val = i.val - 1 :=
+      i32_sub _ _ (by change -2147483648 ≤ i.val - 1; omega) (by change i.val - 1 ≤ _; omega)
+    have hidx : (Pion.I32.sub i 1#i32).val.toNat < frames.val.length := by omega
+    dsimp only
+    rw [array_get frames _ (by omega) hidx, bind_ok]
+    split
+    · rename_i hc
+      refine ⟨_, rfl, hn, hi, _, List.getElem?_eq_some_iff.mpr ⟨by omega, rfl⟩, ?_⟩
+      simpa only [hp, show (i.val - 1).toNat = i.val.toNat - 1 by omega] using hc
+    · exact ⟨_, rfl, by change (Pion.I32.sub i 1#i32).val ≤ _; omega,
+        by change (Pion.I32.sub i 1#i32).val.toNat < _; omega⟩
+  · rw [ite_eq_right hn]
+    exact ⟨_, rfl, trivial⟩
+
+/-- The backfill limit is a commit boundary inside the committed prefix. It
+    stays at or below every reader mark and the concurrent writer's mark
+    (negative marks count as zero). An unmarked reader forces it to zero. -/
+theorem wal_safe_backfill_fenced {frames : Pion.Array WalFrame} {last : I32}
+    (h : WalReachable frames last) (localMark external other : Option I32) (unmarked : Bool) :
+    ∃ safe, wal_safe_backfill_frame frames localMark external unmarked other = ok safe ∧
+      0 ≤ safe.val ∧ safe.val ≤ walLastCommit frames.val ∧
+      (∀ mark, localMark = some mark ∨ external = some mark ∨ other = some mark →
+        safe.val ≤ max 0 mark.val) ∧
+      (unmarked = true → safe.val = 0) ∧
+      (0 < safe.val → ∃ frame, frames.val[safe.val.toNat - 1]? = some frame ∧
+        frame.commits = true) := by
+  obtain ⟨count, hc, hcv⟩ := array_length_fits frames (wal_reachable_commit_boundary h).1
+  obtain ⟨a, ha, ha0, hac, ham⟩ := clamp_mark count localMark (by omega)
+  obtain ⟨b, hb, hb0, hba, hbm⟩ := clamp_mark a external ha0
+  obtain ⟨c, hcl, hc0, hcb, hcm⟩ := clamp_mark b other hb0
+  let start := if unmarked then 0#i32 else c
+  have hstart : 0 ≤ start.val ∧ start.val ≤ c.val ∧ (unmarked = true → start.val = 0) := by
+    unfold start
+    cases unmarked <;> simp [hc0]
+  obtain ⟨out, hout, hp⟩ := safe_loop frames start (by omega)
+  have heq : wal_safe_backfill_frame frames localMark external unmarked other =
+      ok (out.elim id fun _ => 0#i32) := by
+    unfold wal_safe_backfill_frame
+    rw [hc, bind_ok, ha, bind_ok, hb, bind_ok, hcl, bind_ok]
+    change (do
+      let r ← wal_safe_backfill_frame_loop0 frames start
+      match r with | .inl v => ok v | .inr _ => ok 0#i32) = _
+    rw [hout]
+    cases out <;> rw [bind_tc_ok] <;> rfl
+  cases out with
+  | inr _ =>
+    exact ⟨0#i32, heq, le_rfl, Int.natCast_nonneg _, fun _ _ => le_max_left _ _, fun _ => rfl,
+      fun hpos => absurd hpos (by decide)⟩
+  | inl v =>
+    obtain ⟨hv, hvs, frame, hf, hcommit⟩ := hp
+    have hcommitted := last_commit_ge _ _ _ hf hcommit
+    refine ⟨v, heq, hv.le, by omega, ?_, fun hu => ?_, fun _ => ⟨frame, hf, hcommit⟩⟩
+    · rintro mark (hm | hm | hm)
+      · have := ham mark hm; omega
+      · have := hbm mark hm; omega
+      · have := hcm mark hm; omega
+    · have := hstart.2.2 hu; omega
+
+/-- Backfilling writes a page only if its newest frame lies in the window. -/
+private def backfillImage (frames : List WalFrame) (prev safe : Nat) (page : U32)
+    (main : Option U64) : Option U64 :=
+  if walPage (frames.drop safe) page = none then (walPage (frames.drop prev) page).or main else main
+
+private theorem backfill_loop (frames : Pion.Array WalFrame) (prev safe : I32) (page : U32)
+    (main : Option U64) (cursor : I32) (hlen : cursor.val = frames.val.length) :
+    Spec (wal_backfill_page_loop0 frames page prev safe main cursor) (fun out => match out with
+      | .inl v => v = backfillImage frames.val prev.val.toNat safe.val.toNat page main
+      | .inr _ => walPage frames.val page = none) := by
+  unfold wal_backfill_page_loop0
+  refine spec_loop _ (fun i : I32 => 0 ≤ i.val ∧ i.val ≤ frames.val.length ∧
+      walPage (frames.val.drop i.val.toNat) page = none)
+    (fun i => i.val.toNat) _ ?_ _ ⟨by omega, by omega, by simp [hlen, walPage]⟩
+  intro i ⟨h0, hi, hnone⟩
+  unfold wal_backfill_page_loop0.body
+  by_cases hn : i > 0#i32
+  · rw [ite_eq_left hn]
+    change 0 < i.val at hn
+    let at_ := Pion.I32.sub i 1#i32
+    have hm := i32_max i
+    have hp : at_.val = i.val - 1 :=
+      i32_sub _ _ (by change -2147483648 ≤ i.val - 1; omega) (by change i.val - 1 ≤ _; omega)
+    have hidx : at_.val.toNat < frames.val.length := by omega
+    have hhere := walPage_drop frames.val (Nat.le_succ at_.val.toNat) page
+    rw [show at_.val.toNat.succ = i.val.toNat by omega, hnone, Option.none_or,
+      show i.val.toNat - at_.val.toNat = 1 by omega, List.drop_eq_getElem_cons hidx,
+      List.take_succ_cons, List.take_zero] at hhere
+    dsimp only
+    rw [show frames.get (Pion.I32.sub i 1#i32) = _ from array_get frames at_ (by omega) hidx, bind_ok]
+    by_cases hpg : frames.val[at_.val.toNat].pgno = page
+    · rw [ite_eq_left hpg]
+      have hv : walPage (frames.val.drop at_.val.toNat) page =
+          some frames.val[at_.val.toNat].version := by
+        rw [List.drop_eq_getElem_cons hidx, hhere]
+        simp [walPage, hpg]
+      have hlater : ∀ n : I32, at_.val < n.val →
+          walPage (frames.val.drop n.val.toNat) page = none := fun n hlt => by
+        rw [walPage_drop _ (show i.val.toNat ≤ n.val.toNat by omega), Option.or_eq_none_iff] at hnone
+        exact hnone.1
+      have hearlier : ∀ n : I32, n.val ≤ at_.val →
+          walPage (frames.val.drop n.val.toNat) page = some frames.val[at_.val.toNat].version :=
+        fun n hge => by
+          rw [walPage_drop _ (show n.val.toNat ≤ at_.val.toNat by omega), hv, Option.some_or]
+      have hcond : (decide (prev ≤ at_) && decide (at_ < safe)) = true ↔
+          prev.val ≤ at_.val ∧ at_.val < safe.val := by
+        rw [Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq]
+        exact Iff.rfl
+      refine ⟨_, rfl, ?_⟩
+      change (if (decide (prev ≤ at_) && decide (at_ < safe)) = true then
+        some frames.val[at_.val.toNat].version else main) = _
+      unfold backfillImage
+      by_cases hs : at_.val < safe.val
+      · rw [ite_eq_left (hlater safe hs)]
+        by_cases hpv : prev.val ≤ at_.val
+        · rw [ite_eq_left (hcond.mpr ⟨hpv, hs⟩), hearlier prev hpv, Option.some_or]
+        · rw [ite_eq_right (fun hc => hpv (hcond.mp hc).1), hlater prev (by omega), Option.none_or]
+      · rw [ite_eq_right (fun hc => hs (hcond.mp hc).2), hearlier safe (by omega),
+          ite_eq_right (by simp)]
+    · rw [ite_eq_right hpg]
+      refine ⟨.cont at_, rfl, ⟨by omega, by omega, ?_⟩, by omega⟩
+      rw [List.drop_eq_getElem_cons hidx, hhere]
+      simp [walPage, beq_eq_false_iff_ne.mpr hpg]
+  · rw [ite_eq_right hn]
+    change ¬ 0 < i.val at hn
+    exact ⟨_, rfl, by simpa [show i.val.toNat = 0 by omega] using hnone⟩
+
+private theorem backfill_image (frames : Pion.Array WalFrame) (prev safe : I32) (page : U32)
+    (main : Option U64) (hsize : frames.val.length ≤ 2147483647) :
+    wal_backfill_page frames prev safe page main =
+      ok (backfillImage frames.val prev.val.toNat safe.val.toNat page main) := by
+  obtain ⟨count, hc, hcv⟩ := array_length_fits frames hsize
+  obtain ⟨out, hout, hp⟩ := backfill_loop frames prev safe page main count hcv
+  unfold wal_backfill_page
+  rw [hc, bind_ok, hout, bind_ok]
+  cases out with
+  | inl v => exact congrArg ok hp
+  | inr _ =>
+    change walPage frames.val page = none at hp
+    have hdrop : ∀ n, walPage (frames.val.drop n) page = none := fun n => by
+      rw [walPage_split _ n, Option.or_eq_none_iff] at hp
+      exact hp.1
+    simp [backfillImage, hdrop]
+
+/-- At any point of a backfill, with any subset of the pages already written,
+    a reader pinned at or above the limit sees the same page contents. -/
+theorem wal_backfill_page_preserves_readers {frames : Pion.Array WalFrame} {last : I32}
+    (h : WalReachable frames last) (prev safe : I32) (flushed : U32 → Prop)
+    (main midMain : U32 → Option U64)
+    (hflushed : ∀ page, flushed page →
+      wal_backfill_page frames prev safe page (main page) = ok (midMain page))
+    (hpending : ∀ page, ¬ flushed page → midMain page = main page)
+    (mx : I32) (hsafe : safe.val ≤ mx.val) (hvisible : mx.val ≤ last.val) (pgno : U32) :
+    wal_resolve_page frames mx last pgno (midMain pgno) =
+      wal_resolve_page frames mx last pgno (main pgno) := by
+  have hsize := (wal_reachable_commit_boundary h).1
+  by_cases hf : flushed pgno
+  · have himage := hflushed pgno hf
+    rw [backfill_image _ _ _ _ _ hsize] at himage
+    rw [← Result.ok_injective himage, wal_resolve_page_prefix _ _ _ _ _ hsize,
+      wal_resolve_page_prefix _ _ _ _ _ hsize, Nat.min_eq_left (by omega)]
+    unfold backfillImage
+    split
+    · rename_i hnone
+      rw [walPage_drop _ (show safe.val.toNat ≤ mx.val.toNat by omega),
+        Option.or_eq_none_iff] at hnone
+      have hprefix := walPage_split frames.val mx.val.toNat pgno
+      rw [hnone.1, Option.none_or, walPage_split frames.val prev.val.toNat] at hprefix
+      rw [← hprefix]
+      cases walPage (frames.val.drop prev.val.toNat) pgno <;> simp
+    · rfl
+  · rw [hpending pgno hf]
+
+/-- Backfill `[0, k)`, let writers append committed frames, resume at `k`
+    without rewriting earlier pages, then truncate the WAL. The main file alone
+    then gives every page the contents the full WAL gave over the original. -/
+theorem wal_incremental_backfill_truncate_sound {frames₁ frames₂ : Pion.Array WalFrame}
+    {log : I32} (h : WalReachable frames₂ log) (tail : List WalFrame)
+    (happend : frames₂.val = frames₁.val ++ tail) (hlog : log.val = frames₂.val.length)
+    (k : I32) (hk : k.val ≤ frames₁.val.length)
+    (main₀ main₁ main₂ : U32 → Option U64)
+    (hfirst : ∀ page, wal_backfill_page frames₁ 0#i32 k page (main₀ page) = ok (main₁ page))
+    (hresume : ∀ page, wal_backfill_page frames₂ k log page (main₁ page) = ok (main₂ page))
+    (pgno : U32) :
+    wal_resolve_page (Pion.Array.ofList []) 0#i32 0#i32 pgno (main₂ pgno) =
+      wal_resolve_page frames₂ log log pgno (main₀ pgno) := by
+  have hsize := (wal_reachable_commit_boundary h).1
+  have hsize₁ : frames₁.val.length ≤ 2147483647 := by
+    rw [happend, List.length_append] at hsize
+    omega
+  have h₁ := hfirst pgno
+  have h₂ := hresume pgno
+  rw [backfill_image _ _ _ _ _ hsize₁] at h₁
+  rw [backfill_image _ _ _ _ _ hsize] at h₂
+  rw [wal_resolve_page_prefix _ _ _ _ _ (by simp), wal_resolve_page_prefix _ _ _ _ _ hsize,
+    ← Result.ok_injective h₂, ← Result.ok_injective h₁, Nat.min_self, Nat.min_self,
+    show log.val.toNat = frames₂.val.length by omega, List.take_length, happend]
+  have hjoin : ∀ front : List WalFrame, walPage (front ++ tail) pgno =
+      (walPage tail pgno).or (walPage front pgno) := fun front => by
+    simpa using walPage_split (front ++ tail) front.length pgno
+  have hnil : walPage [] pgno = none := rfl
+  simp only [backfillImage, List.drop_length, List.drop_append_of_le_length
+    (show k.val.toNat ≤ frames₁.val.length by omega), hjoin, hnil,
+    show (0#i32).val.toNat = 0 from rfl, List.drop_zero, List.take_zero,
+    walPage_split frames₁.val k.val.toNat pgno]
+  cases walPage tail pgno <;> cases walPage (frames₁.val.drop k.val.toNat) pgno <;> simp
+
 end SqliteProofs
