@@ -1,0 +1,443 @@
+import "sqlite_verify_core"
+
+fn rebalance_writer(page_size : Int) -> (MemoryStorage, WritePager) {
+  let empty = ImmBytes::new()
+  let storage = MemoryStorage::new(empty, empty)
+  (storage, must_write(WritePager::open(storage as dyn WritableStorage, page_size), "open rebalance writer"))
+}
+
+fn plain_terms(count : Int) -> Array[IndexTerm] {
+  let out : Array[IndexTerm] = []
+  for _ in 0..<count { out.push(IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false }) }
+  out
+}
+
+fn rebalance_bytes(size : Int, seed : Int) -> Bytes {
+  let out = Bytes::new(size)
+  for i in 0..<size { out[i] = ((seed * 7 + i * 31) & 0xFF).to_byte() }
+  out
+}
+
+fn page_overflow(tx : WriteTxn, kind : PageKind, cell : Bytes) -> Option[UInt] {
+  if kind is TableInterior { return None }
+  must_write(cell_overflow_page(tx.base.header.usable, cell, kind is TableLeaf), "overflow link")
+}
+
+struct TreeCheck {
+  tx : WriteTxn
+  table : Bool
+  seen : Map[UInt, Bool]
+  mut used : Int
+  mut room : Int
+  mut depth : Int
+  mut cells : Int
+}
+
+fn TreeCheck::claim(self : TreeCheck, page : UInt, kind : Int, parent : UInt) -> Unit {
+  require_write(!self.seen.contains(page), "page " + page.to_string() + " is referenced once")
+  self.seen.set(page, true)
+  if self.tx.has_ptrmap {
+    let got = must_write(ptrmap_get(self.tx, page), "pointer map entry")
+    require_write(got == (kind, parent), "pointer map entry of page " + page.to_string())
+  }
+}
+
+fn TreeCheck::walk(self : TreeCheck, number : UInt, level : Int) -> Unit {
+  let tx = self.tx
+  let (_, node) = must_write(read_write_node(tx, number, self.table, level == 0), "read checked node")
+  self.used = self.used + node_size(node)
+  self.room = self.room + tx.base.header.usable - node_header(node.kind, number)
+  if !(node.kind is TableInterior) { self.cells = self.cells + node.cells.length() }
+  for cell in node.cells {
+    if page_overflow(tx, node.kind, cell) is Some(first) {
+      let mut page = first
+      let mut owner = number
+      let mut kind = ptrmap_overflow1
+      while page != 0U {
+        self.claim(page, kind, owner)
+        owner = page
+        kind = ptrmap_overflow2
+        page = be32(must_write(tx.view().read_page(page), "overflow page"), 0)
+      }
+    }
+  }
+  if node.kind.interior() {
+    require_write(node.children.length() == node.cells.length() + 1, "one more child than separators")
+    for child in node.children {
+      self.claim(child, ptrmap_btree, number)
+      self.walk(child, level + 1)
+    }
+  } else {
+    if self.depth < 0 { self.depth = level }
+    require_write(self.depth == level, "all leaves have the same depth")
+  }
+}
+
+// Walk a tree and check that every page is owned once, that all leaves are at one
+// depth and that the pointer map names the right parents.
+fn check_tree(tx : WriteTxn, root : UInt, table : Bool) -> TreeCheck {
+  let check = TreeCheck::{ tx, table, seen: Map::new(), used: 0, room: 0, depth: -1, cells: 0 }
+  check.claim(root, ptrmap_rootpage, 0U)
+  check.walk(root, 0)
+  check
+}
+
+// Page one, the trees, the freelist and the pointer map account for the whole file.
+fn check_all_pages(tx : WriteTxn, trees : Array[TreeCheck]) -> Unit {
+  let mut pages = 1 + be32(must_write(tx.view().read_page(1U), "page one"), 36).to_int()
+  for tree in trees {
+    pages = pages + tree.seen.length()
+    for other in trees {
+      for page in tree.seen.keys() {
+        require_write(physical_equal(tree.seen, other.seen) || !other.seen.contains(page), "trees share no page")
+      }
+    }
+  }
+  if tx.has_ptrmap {
+    for page in 2..<(tx.page_count.to_int() + 1) {
+      if ptrmap_is_page(tx.base.header.usable, tx.base.header.page_size, page.to_uint()) { pages = pages + 1 }
+    }
+  }
+  require_write(pages == tx.page_count.to_int(), "no page is lost: " + pages.to_string() + " of " + tx.page_count.to_string())
+}
+
+fn raw_cell(tx : WriteTxn, kind : PageKind, id : Int, size : Int) -> Bytes {
+  match kind {
+    TableInterior => {
+      let out = Bytes::new(9)
+      require_write(put_varint(out, 0, ((1L << 57) + id.to_int64()).to_uint64()) == 9, "nine byte rowid")
+      out
+    }
+    TableLeaf => { let (cell, _) = must_write(payload_cell(tx, rebalance_bytes(size, id), Row(id.to_int64())), "table cell"); cell }
+    _ => { let (cell, _) = must_write(payload_cell(tx, rebalance_bytes(size, id), IndexValues([], [], 0)), "index cell"); cell }
+  }
+}
+
+// Cells of a pair in key order. A table leaf keeps every cell itself.
+fn pair_cells(kind : PageKind, nodes : Array[WriteNode], dividers : Array[Bytes]) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  for i, node in nodes {
+    for cell in node.cells { out.push(cell) }
+    if i < dividers.length() {
+      if kind is TableLeaf {
+        let last = must_write(rowid_varint(node.cells[node.cells.length() - 1]), "last rowid")
+        require_write(equal_image(last, dividers[i]), "table separator is the last rowid on its left")
+      } else {
+        out.push(dividers[i])
+      }
+    }
+  }
+  out
+}
+
+fn check_links(tx : WriteTxn, number : UInt, node : WriteNode) -> Unit {
+  if !tx.has_ptrmap { return }
+  for child in node.children {
+    require_write(must_write(ptrmap_get(tx, child), "child entry") == (ptrmap_btree, number), "moved child names its new parent")
+  }
+  for cell in node.cells {
+    if page_overflow(tx, node.kind, cell) is Some(first) {
+      require_write(must_write(ptrmap_get(tx, first), "overflow entry") == (ptrmap_overflow1, number), "moved overflow chain names its new page")
+    }
+  }
+}
+
+fn rebalance_pair_case(kind : PageKind, full : Bool, child_on_left : Bool, auto_vacuum : Bool) -> Unit {
+  let (_, writer) = rebalance_writer(1024)
+  let tx = must_write(writer.begin(), "begin pair")
+  if auto_vacuum { must_write(tx.set_auto_vacuum_mode(1), "auto vacuum") }
+  let parent_number = must_write(allocate_page(tx), "parent page")
+  let left_number = must_write(allocate_page(tx), "left page")
+  let right_number = must_write(allocate_page(tx), "right page")
+  let capacity = 1024 - node_header(kind, left_number)
+  let mut id = 0
+  let fill = fn(limit : Int, over : Bool) -> WriteNode {
+    let cells : Array[Bytes] = []
+    let children : Array[UInt] = []
+    let mut size = 0
+    let mut small = false
+    while true {
+      // Every fourth payload spills and the sizes are uneven. Small cells close the last gap.
+      let cell = raw_cell(tx, kind, id + 1, if small { 12 } else if id % 4 == 2 { 1200 } else { 60 + id % 5 * 30 })
+      let next = size + 2 + cell_size(kind, cell)
+      if next > limit {
+        if small { break }
+        small = true
+        continue
+      }
+      id = id + 1
+      cells.push(cell)
+      size = next
+    }
+    if over {
+      id = id + 1
+      cells.push(raw_cell(tx, kind, id, 1200))
+    }
+    if kind.interior() {
+      for _ in 0..<(cells.length() + 1) { children.push(must_write(allocate_page(tx), "child page")) }
+    }
+    WriteNode::{ ..empty_write_node(kind), cells, children }
+  }
+  let sibling_limit = if full { capacity } else { capacity / 4 }
+  let left = fill(if child_on_left { capacity } else { sibling_limit }, child_on_left)
+  let divider = if kind is TableLeaf {
+    must_write(rowid_varint(left.cells[left.cells.length() - 1]), "divider")
+  } else {
+    id = id + 1
+    raw_cell(tx, kind, id, 1200)
+  }
+  let right = fill(if child_on_left { sibling_limit } else { capacity }, !child_on_left)
+  let before = pair_cells(kind, [left, right], [divider])
+  let children_before = splice(left.children, left.children.length(), 0, right.children)
+  must_write(if child_on_left { store_node(tx, right_number, right) } else { store_node(tx, left_number, left) }, "store sibling")
+  let parent = WriteNode::{
+    ..empty_write_node(if kind.table() { TableInterior } else { IndexInterior }),
+    cells: [divider], children: [left_number, right_number],
+  }
+  must_write(store_node(tx, parent_number, parent), "store parent")
+  let pages = tx.page_count
+  let (slot, child) = if child_on_left { (0, left) } else { (1, right) }
+  guard must_write(replace_child(tx, parent_number, WriteNode::{ ..parent, origin: parent_number }, slot, child, false, false), "rebalance") is Some(changed) else {
+    panic("the parent changes")
+  }
+  must_write(store_node(tx, parent_number, changed), "store changed parent")
+  let count = if full { 3 } else { 2 }
+  require_write(changed.children.length() == count && changed.cells.length() == count - 1, "pages after the rebalance")
+  require_write(changed.children[0] == left_number && changed.children[count - 1] == right_number, "both pages are reused in order")
+  if !full { require_write(tx.page_count == pages, "two pages to two allocates nothing") }
+  let nodes : Array[WriteNode] = []
+  let children_after : Array[UInt] = []
+  for number in changed.children {
+    let (_, node) = must_write(read_write_node(tx, number, kind.table(), false), "read shared node")
+    require_write(node.cells.length() > 0 && fits_node(tx, number, node), "each page has cells and fits")
+    if kind.interior() { require_write(node.children.length() == node.cells.length() + 1, "children match separators") }
+    if full { require_write(node_size(node) * 5 > capacity * 2, "three pages share the cells") }
+    check_links(tx, number, node)
+    for page in node.children { children_after.push(page) }
+    nodes.push(node)
+  }
+  check_links(tx, parent_number, changed)
+  let after = pair_cells(kind, nodes, changed.cells)
+  require_write(after.length() == before.length(), "no cell is lost or repeated")
+  for i, cell in after { require_write(equal_image(cell, before[i]), "cells keep their order and bytes") }
+  require_write(children_after == children_before, "children keep their order")
+  must_write(tx.rollback(), "rollback pair")
+}
+
+test "an overflowing page shares cells with a sibling, two pages to two and to three" {
+  let kinds : Array[PageKind] = [TableLeaf, IndexLeaf, TableInterior, IndexInterior]
+  for kind in kinds {
+    for full in [false, true] {
+      for child_on_left in [false, true] {
+        for auto_vacuum in [false, true] { rebalance_pair_case(kind, full, child_on_left, auto_vacuum) }
+      }
+    }
+  }
+}
+
+test "cells that need four pages fall back to splitting the child alone" {
+  let (_, writer) = rebalance_writer(512)
+  let tx = must_write(writer.begin(), "begin fallback")
+  let table = must_write(tx.allocate_table_btree(), "table")
+  // Each row fills a leaf. The new row pushes one leaf to three, next to a full sibling.
+  for id in [10L, 20L, 40L, 50L] {
+    must_write(tx.insert_row(table, id, [Blob(rebalance_bytes(230, id.to_int()).to_imm())], false), "small row")
+  }
+  must_write(tx.insert_row(table, 30L, [Blob(rebalance_bytes(460, 30).to_imm())], false), "large row")
+  must_write(tx.insert_row(table, 25L, [Blob(rebalance_bytes(460, 25).to_imm())], false), "second large row")
+  must_write(tx.insert_row(table, 15L, [Blob(rebalance_bytes(460, 15).to_imm())], false), "third large row")
+  let check = check_tree(tx, table, true)
+  require_write(check.cells == 7, "all rows are stored")
+  check_all_pages(tx, [check])
+  let cursor = must_write(TableCursor::open(tx.view(), table), "cursor")
+  let mut row = must_write(cursor.first(), "first")
+  for id in [10L, 15L, 20L, 25L, 30L, 40L, 50L] {
+    let _ = table_row(row, id)
+    row = must_write(cursor.next(), "next")
+  }
+  // Four pages: a full sibling and a leaf whose middle cell fits with neither neighbor.
+  let left = WriteNode::{ ..empty_write_node(TableLeaf), cells: [raw_cell(tx, TableLeaf, 1, 460)] }
+  let child = WriteNode::{ ..empty_write_node(TableLeaf), cells: [raw_cell(tx, TableLeaf, 2, 240), raw_cell(tx, TableLeaf, 3, 460), raw_cell(tx, TableLeaf, 4, 240)] }
+  let left_number = must_write(allocate_page(tx), "left")
+  let child_number = must_write(allocate_page(tx), "child")
+  must_write(store_node(tx, left_number, left), "store left")
+  let divider = must_write(rowid_varint(left.cells[0]), "divider")
+  let parent = WriteNode::{ ..empty_write_node(TableInterior), cells: [divider], children: [left_number, child_number] }
+  guard must_write(replace_child(tx, 99U, parent, 1, child, false, false), "fallback") is Some(changed) else { panic("changed parent") }
+  require_write(changed.children.length() == 4 && changed.children[0] == left_number, "the sibling is left alone")
+  for i, number in changed.children {
+    let (_, node) = must_write(read_write_node(tx, number, true, false), "leaf")
+    require_write(node.cells.length() == 1, "one row on page " + i.to_string())
+  }
+  must_write(tx.rollback(), "rollback fallback")
+}
+
+test "a sibling that is not in memory is neither read nor written" {
+  let (storage, writer) = rebalance_writer(512)
+  let setup = must_write(writer.begin(), "begin setup")
+  let index = must_write(setup.allocate_index_btree(), "index")
+  for id in 0..<400 { must_write(setup.insert_entry(index, [Int((id * 10).to_int64()), Blob(rebalance_bytes(60, id).to_imm())], plain_terms(2)), "setup entry") }
+  must_write(setup.commit(Delete), "commit setup")
+  for warm in [false, true] {
+    let tx = must_write(writer.begin(), "begin insert")
+    tx.enable_btree_cache()
+    // Walk the first children down to the lowest interior page, then use its middle leaf.
+    let mut path = index
+    let mut parent = index
+    while true {
+      let (_, node) = must_write(read_write_node(tx, path, false, path == index), "path node")
+      if !node.kind.interior() { break }
+      parent = path
+      path = node.children[1]
+    }
+    let (_, above) = must_write(read_write_node(tx, parent, false, parent == index), "lowest interior page")
+    let (_, leaf) = must_write(read_write_node(tx, path, false, false), "leaf")
+    let left = above.children[0]
+    let right = above.children[2]
+    let entry = leaf.cells[1]
+    let decoded = must_write(decode_record(entry.slice(1, entry.length()), Some(sqlite_verify_core::TextEnc::Utf8)), "middle entry")
+    guard decoded[0] is Int(key) else { panic("integer key") }
+    tx.clear_clean_page_cache()
+    if warm { let _ = must_write(tx.view().read_page(left), "load the left sibling") }
+    // An append split leaves room for one more entry.
+    for more in 1..<3 {
+      must_write(tx.insert_entry(index, [Int(key + more.to_int64()), Blob(rebalance_bytes(60, 1).to_imm())], plain_terms(2)), "overflow the leaf")
+    }
+    require_write(!tx.base.has_cached_page(right) && !tx.dirty.contains(right), "the right sibling is never loaded")
+    require_write(tx.base.has_cached_page(left) == warm && tx.dirty.contains(left) == warm, "the left sibling is used only when loaded")
+    let check = check_tree(tx, index, false)
+    require_write(check.cells == 402, "every entry is stored")
+    check_all_pages(tx, [check])
+    must_write(tx.rollback(), "rollback insert")
+  }
+  ignore(storage)
+}
+
+fn partition_key(part : Int) -> SqlValue { utf8_value("part/" + (1000 + part * 37 % 60).to_string()) }
+
+test "round-robin inserts into many partitions keep clustered pages well filled" {
+  let (_, writer) = rebalance_writer(4096)
+  let failures : Array[String] = []
+  // 6,600 rows of about 320 bytes. Halving each full page takes 1,018 and 1,037 pages.
+  for case in [(6, 780), (60, 780)] {
+    let (parts, most) = case
+    let tx = must_write(writer.begin(), "begin partitions")
+    let index = must_write(tx.allocate_index_btree(), "clustered tree")
+    for id in 0..<6600 {
+      let values = [partition_key(id % parts), Int((id / parts).to_int64()), Blob(rebalance_bytes(300, id).to_imm())]
+      must_write(tx.replace_entry(index, values, plain_terms(3), key_len = 2), "insert row")
+    }
+    let check = check_tree(tx, index, false)
+    require_write(check.cells == 6600, "every row is stored once")
+    check_all_pages(tx, [check])
+    let pages = check.seen.length()
+    if pages > most || check.used * 100 < check.room * 64 {
+      failures.push("partitions " + parts.to_string() + ": pages " + pages.to_string() + ", used " + (check.used * 100 / check.room).to_string() + "%")
+    }
+    let cursor = must_write(IndexCursor::open(tx.view(), index), "open clustered tree")
+    let mut entry = must_write(cursor.first(), "first row")
+    for name in 0..<60 {
+      for part in 0..<parts {
+        if part * 37 % 60 != name { continue }
+        for n in 0..<(6600 / parts) {
+          guard entry is Some(values) && values[1] is Int(got) && values[2] is Blob(body) else { panic("clustered row") }
+          require_write(got == n.to_int64() && body == rebalance_bytes(300, n * parts + part).to_imm(), "row content and order")
+          entry = must_write(cursor.next(), "next row")
+        }
+      }
+    }
+    require_write(entry is None, "no extra row")
+    must_write(tx.rollback(), "rollback partitions")
+  }
+  require_write(failures.length() == 0, failures.join("; "))
+}
+
+test "random edits, savepoints and vacuum keep trees and pointer maps consistent" {
+  for auto_vacuum in [false, true] {
+    let (_, writer) = rebalance_writer(512)
+    let tx = must_write(writer.begin(), "begin random")
+    if auto_vacuum { must_write(tx.set_auto_vacuum_mode(1), "auto vacuum") }
+    let table = must_write(tx.allocate_table_btree(), "table")
+    let index = must_write(tx.allocate_index_btree(), "index")
+    let live : Array[Bool] = []
+    for _ in 0..<1500 { live.push(false) }
+    let row_body = fn(id : Int) -> SqlValue { Blob(rebalance_bytes(if id % 17 == 0 { 1300 } else { id * 13 % 200 }, id).to_imm()) }
+    let toggle = fn(id : Int, on : Bool) -> Unit {
+      let key = [utf8_value((id * 7919 % 1500).to_string()), Int(id.to_int64()), row_body(id)]
+      if on {
+        must_write(tx.insert_row(table, id.to_int64(), [row_body(id)], false), "insert row")
+        must_write(tx.insert_entry(index, key, plain_terms(3)), "insert entry")
+      } else {
+        require_write(must_write(tx.delete_row(table, id.to_int64()), "delete row"), "row existed")
+        require_write(must_write(tx.delete_entry(index, key, plain_terms(3)), "delete entry"), "entry existed")
+      }
+    }
+    let verify = fn() -> Unit {
+      let mut count = 0
+      let rows = check_tree(tx, table, true)
+      let entries = check_tree(tx, index, false)
+      check_all_pages(tx, [rows, entries])
+      let cursor = must_write(TableCursor::open(tx.view(), table), "open rows")
+      let mut row = must_write(cursor.first(), "first row")
+      for id in 0..<1500 {
+        if live[id] {
+          count = count + 1
+          guard table_row(row, id.to_int64()).values[0] is Blob(body) && row_body(id) is Blob(want) && body == want else { panic("row body") }
+          row = must_write(cursor.next(), "next row")
+        }
+      }
+      require_write(row is None && rows.cells == count && entries.cells == count, "live rows and entries")
+    }
+    let mut seed = 12345L
+    let next = fn() -> Int {
+      seed = (seed * 1103515245L + 12345L) % 2147483648L
+      (seed / 64L % 1500L).to_int()
+    }
+    for round in 0..<8 {
+      for _ in 0..<500 {
+        let id = next()
+        // Grow in the first rounds, shrink in the later ones.
+        if live[id] && next() % 8 > (if round < 4 { 1 } else { 5 }) { continue }
+        if !live[id] && round >= 4 && next() % 4 != 0 { continue }
+        toggle(id, !live[id])
+        live[id] = !live[id]
+      }
+      verify()
+      let mark = tx.savepoint()
+      for id in 0..<1500 { if !live[id] && id % 3 == round % 3 { toggle(id, true) } }
+      let _ = check_tree(tx, table, true)
+      let _ = check_tree(tx, index, false)
+      must_write(tx.rollback_to(mark), "undo the savepoint")
+      must_write(tx.release(mark), "release the savepoint")
+      verify()
+      if auto_vacuum {
+        let _ = must_write(tx.incremental_vacuum(0L), "vacuum")
+        require_write(be32(must_write(tx.view().read_page(1U), "page one"), 36) == 0U, "vacuum empties the freelist")
+        verify()
+      }
+    }
+    must_write(tx.rollback(), "rollback random")
+  }
+}
+
+test "a page with overlapping cells is rejected before it is rebuilt" {
+  let (_, writer) = rebalance_writer(512)
+  let tx = must_write(writer.begin(), "begin overlap")
+  let index = must_write(tx.allocate_index_btree(), "index")
+  let ones = Bytes::new(60)
+  for i in 0..<60 { ones[i] = 1.to_byte() }
+  // Not in key order, so the cells need the full check.
+  for id in [3L, 1L, 2L] { must_write(tx.insert_entry(index, [Int(id), Blob(ones.to_imm())], plain_terms(2)), "entry") }
+  let good = must_write(tx.read_page(index), "good page")
+  tx.stage(index, good)
+  require_write(read_write_node(tx, index, false, true) is Ok(_), "separate cells are accepted")
+  let first = be16(good, 8)
+  // The same start twice, and a one byte record inside another cell's blob.
+  for start in [first, first + 20] {
+    let bad = good.slice(0, good.length())
+    put16(bad, 10, start)
+    tx.stage(index, bad)
+    require_write(read_write_node(tx, index, false, true) is Err(Corrupt), "overlapping cells are rejected")
+  }
+  must_write(tx.rollback(), "rollback overlap")
+}
