@@ -458,6 +458,7 @@ pub struct StorageCatalog {
   priv mut txn : Option[sqlite_storage::WriteTxn]
   priv mut txn_header_only : Bool
   priv mut schema_cookie : Option[UInt]
+  priv mut schema_error : Option[sqlite_sql::SqlError]
   priv mut next_objects_version : Int64
   priv mut objects : CatalogObjects
   // Objects appended in this transaction, oldest first.
@@ -650,22 +651,27 @@ fn StorageCatalog::open(raw_storage : dyn sqlite_storage::WalStorage, codec : Op
     (Writer::Rollback(storage_result(sqlite_storage::WritePager::open_with_codec(writable, page_size, codec))?), if in_memory { "memory" } else { "delete" })
   }
   let disk_vtabs : Array[DiskVirtualTable] = []
-  let objects = match load_objects(initial, disk_vtabs) {
-    Ok(objects) => objects
+  let (objects, schema_error) = match load_objects(initial, disk_vtabs) {
+    Ok(objects) => (objects, None)
     Err(error) => {
-      if writer is Wal(wal) { let _ = wal.close() }
-      return Err(error)
+      if codec is Some(_) { if writer is Wal(wal) { let _ = wal.close() }; return Err(error) }
+      disk_vtabs.clear()
+      ([], Some(error))
     }
   }
   let extensions = sqlite_ext::ExtensionRegistry::new()
   extensions.register_builtins()
   let catalog = StorageCatalog::{
     storage, cache_counter, commit_hook: None, active_step_hook: None, vacuum_output: None, random_source: None, codec, page_size, default_encoding: sqlite_verify_core::TextEnc::Utf8, max_page_count: 4294967294L, in_memory, cache_clean_pages, cache_size: -2000L, journal_size_limit: -1L, writer, committed: initial, snapshot: None,
-    txn: None, txn_header_only: false, schema_cookie: None, next_objects_version: 2L, objects: CatalogObjects::new(objects, version=1L), schema_undo: [], schema_current: true, schema_doubt: false, schema_checked: false, schema_visits: 0L, plan_builds: 0L, plan_checks: 0L, column_builds: 0L, stat_scans: 0L, constraint_cache: sqlite_sql::ConstraintCache::new(), plan_epoch: 1L, saved_objects: None, savepoints: [], explicit_tx: false,
+    txn: None, txn_header_only: false, schema_cookie: None, schema_error, next_objects_version: 2L, objects: CatalogObjects::new(objects, version=1L), schema_undo: [], schema_current: true, schema_doubt: false, schema_checked: false, schema_visits: 0L, plan_builds: 0L, plan_checks: 0L, column_builds: 0L, stat_scans: 0L, constraint_cache: sqlite_sql::ConstraintCache::new(), plan_epoch: 1L, saved_objects: None, savepoints: [], explicit_tx: false,
     next_statement: 0, journal_mode: mode, synchronous: 2L, wal_autocheckpoint: 1000, wal_hook: None, wal_hook_frames: 0, foreign_keys: false,
     recursive_triggers: false, legacy_alter_table: false, last_rowid: 0L, changed: 0L, changed_total: 0L,
     stmt_fk: 0L, deferred_fk: 0L, error: None, failed: false, wal_checkpoint_allowed: !read_view, pending_auto_vacuum: None, suppress_commit_hook: false, in_commit_hook: false, clear_pending_av_on_commit: false, extensions, cached_ext_hooks: None, vtab_registry_version: 0L, temp_schema_version: 0L, settings_version: 0L, stat_version: 0L, stats: None, stats_stale: true, plan_deps: None, virtual_tables: Map::new(), disk_virtual_tables: [], virtual_undo: [], drop_virtual_fault: 0, fts_aux_cache: None,
     temp_db: sqlite_sql::MemoryCatalog::new(), builtin_json_each: true, scratch_rec: None,
+  }
+  if schema_error is Some(_) {
+    catalog.schema_cookie = pager_schema_cookie(catalog.committed)?
+    return Ok(catalog)
   }
   match catalog.reload_virtual_tables(disk_vtabs) {
     Ok(_) => {
@@ -761,21 +767,30 @@ fn StorageCatalog::bump_temp_schema_version(self : StorageCatalog) -> Unit {
   self.invalidate_constraint_cache()
 }
 
+fn StorageCatalog::check_schema_ready(self : StorageCatalog) -> Result[Unit, sqlite_sql::SqlError] {
+  if self.schema_error is Some(_) { self.reload_catalog_objects() } else { Ok(()) }
+}
+
 fn StorageCatalog::reload_catalog_objects(self : StorageCatalog) -> Result[Unit, sqlite_sql::SqlError] {
   self.stats_stale = true
   let new_cookie = pager_schema_cookie(self.committed)?
   let disk_vtabs : Array[DiskVirtualTable] = []
-  let objects = load_objects(self.committed, disk_vtabs)?
+  let objects = match load_objects(self.committed, disk_vtabs) {
+    Ok(objects) => objects
+    Err(error) => { self.schema_error = Some(error); return Err(error) }
+  }
   let previous = self.objects
   self.objects = self.new_objects(objects)
   // It tells schemas apart by identity, and equal text read again may give the same object.
   self.constraint_cache.clear()
   if self.reload_virtual_tables(disk_vtabs) is Err(error) {
     self.objects = previous
+    self.schema_error = Some(error)
     return Err(error)
   }
   // Another connection may have created the file, and chosen its encoding.
   self.cached_ext_hooks = None
+  self.schema_error = None
   self.schema_cookie = new_cookie
   self.schema_current = true
   self.schema_doubt = false
@@ -1412,42 +1427,213 @@ enum SchemaSyntax {
   ParsedIndex(sqlite_sql::IndexSchema)
   ParsedView(sqlite_sql::CreateViewStmt)
   ParsedTrigger(sqlite_sql::CreateTriggerStmt)
+  ParsedVirtualTable
 }
+
+let max_cached_schema_sql_bytes : Int = 65536
+let max_cached_schema_older_entries : Int = 2048
+let max_cached_schema_tier_bytes : Int = 2097152
 
 // Schema text parsed on this thread. Databases of one kind have the same schema, and each open reads all of it.
 #thread_local
 let schema_syntax_cache : Map[String, SchemaSyntax] = Map::new()
 
+#thread_local
+let schema_syntax_older : Map[String, SchemaSyntax] = Map::new()
+
+// [0] = recent tier SQL bytes, [1] = older tier SQL bytes (total <= 4 MB per thread).
+#thread_local
+let schema_syntax_bytes : Array[Int] = [0, 0]
+
+fn sync_schema_syntax_clear() -> Unit {
+  if schema_syntax_cache.length() == 0 {
+    if schema_syntax_older.length() > 0 { schema_syntax_older.clear() }
+    schema_syntax_bytes[0] = 0; schema_syntax_bytes[1] = 0
+  }
+}
+
+fn lookup_schema_syntax(sql : String) -> Option[SchemaSyntax] {
+  if schema_syntax_cache.length() == 0 { sync_schema_syntax_clear(); return None }
+  match schema_syntax_cache.get(sql) {
+    Some(hit) => Some(hit)
+    None => schema_syntax_older.get(sql)
+  }
+}
+
 fn keep_schema_syntax(sql : String, syntax : SchemaSyntax) -> Unit {
-  if sql.length() > max_cached_sql_bytes { return }
-  if schema_syntax_cache.length() >= max_cached_sql_entries { schema_syntax_cache.clear() }
+  let len = sql.length()
+  if len > max_cached_schema_sql_bytes { return }
+  sync_schema_syntax_clear()
+  if schema_syntax_cache.length() >= max_cached_sql_entries || schema_syntax_bytes[0] + len > max_cached_schema_tier_bytes {
+    if schema_syntax_older.length() + schema_syntax_cache.length() > max_cached_schema_older_entries ||
+    schema_syntax_bytes[1] + schema_syntax_bytes[0] > max_cached_schema_tier_bytes {
+      schema_syntax_older.clear()
+      schema_syntax_bytes[1] = 0
+    }
+    for k in schema_syntax_cache.keys() {
+      if schema_syntax_cache.get(k) is Some(v) {
+        if schema_syntax_older.get(k) is None { schema_syntax_bytes[1] = schema_syntax_bytes[1] + k.length() }
+        schema_syntax_older.set(k, v)
+      }
+    }
+    schema_syntax_cache.clear()
+    schema_syntax_bytes[0] = 0
+  }
+  if schema_syntax_cache.get(sql) is None { schema_syntax_bytes[0] = schema_syntax_bytes[0] + len }
   schema_syntax_cache.set(sql, syntax)
 }
 
+fn schema_corrupt[T](res : Result[T, sqlite_sql::SqlError]) -> Result[T, sqlite_sql::SqlError] { match res { Ok(v) => Ok(v); Err(_) => corrupt() } }
+
+fn is_tok_kw(tok : sqlite_sql::Token, kw : String) -> Bool { tok.kind is TokIdent(s) && sqlite_sql::ascii_eq_ignore_case(s, kw) }
+
+fn is_tok_ident(tok : sqlite_sql::Token) -> Bool { tok.kind is TokIdent(_) || tok.kind is TokQuotedIdent(_) || tok.kind is TokString(_) }
+
+fn is_ws_byte(b : Int) -> Bool { b == 32 || b == 9 || b == 10 || b == 12 || b == 13 }
+
+fn is_ident_byte(c : Int) -> Bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c >= 128 }
+
+fn eq_kw_at(sql : String, start : Int, kw : String) -> Bool {
+  for k in 0..<kw.length() {
+    let b = sql.code_unit_at(start + k)
+    if (if b >= 65 && b <= 90 { b + 32 } else { b }) != kw.code_unit_at(k) { return false }
+  }
+  true
+}
+
+fn is_dml_target_kw(sql : String, start : Int, len : Int) -> Bool {
+  (len == 4 && (eq_kw_at(sql, start, "into") || eq_kw_at(sql, start, "from") || eq_kw_at(sql, start, "fail"))) ||
+  (len == 5 && eq_kw_at(sql, start, "abort")) ||
+  (len == 6 && (eq_kw_at(sql, start, "update") || eq_kw_at(sql, start, "ignore"))) ||
+  (len == 7 && eq_kw_at(sql, start, "replace")) || (len == 8 && eq_kw_at(sql, start, "rollback"))
+}
+
+fn sql_may_have_qualified_dml(sql : String) -> Bool {
+  let n = sql.length()
+  let mut i = 0
+  let mut saw_line_comment = false
+  while i < n {
+    let b = sql.code_unit_at(i)
+    if b > 47 || (b < 45 && b != 1) { i = i + 1; continue }
+    if b == 1 { return true }
+    if b == 45 && i + 1 < n && sql.code_unit_at(i + 1) == 45 {
+      saw_line_comment = true; i = i + 2
+      while i < n && sql.code_unit_at(i) != 10 { i = i + 1 }
+      continue
+    }
+    if b == 47 && i + 1 < n && sql.code_unit_at(i + 1) == 42 {
+      i = i + 2
+      while i + 1 < n && !(sql.code_unit_at(i) == 42 && sql.code_unit_at(i + 1) == 47) { i = i + 1 }
+      i = i + 2; continue
+    }
+    if b == 46 {
+      let mut j = i - 1
+      while j >= 0 && is_ws_byte(sql.code_unit_at(j)) { j = j - 1 }
+      if j >= 0 {
+        let q = sql.code_unit_at(j)
+        if q == 34 || q == 39 || q == 96 || q == 93 {
+          let open = if q == 93 { 91 } else { q }
+          j = j - 1
+          while j >= 0 {
+            if sql.code_unit_at(j) == open {
+              if open != 91 && j > 0 && sql.code_unit_at(j - 1) == open { j = j - 2; continue }
+              break
+            }
+            j = j - 1
+          }
+          j = j - 1
+        } else { while j >= 0 && is_ident_byte(sql.code_unit_at(j)) { j = j - 1 } }
+        let mut crossed_nl = false
+        while j >= 0 && is_ws_byte(sql.code_unit_at(j)) { if sql.code_unit_at(j) == 10 { crossed_nl = true }; j = j - 1 }
+        if j >= 0 {
+          let p = sql.code_unit_at(j)
+          if (crossed_nl && saw_line_comment) || p == 47 { return true }
+          let pl = p | 32
+          if pl == 111 || pl == 101 || pl == 109 || pl == 116 || pl == 108 || pl == 107 {
+            let end = j + 1
+            while j >= 0 && is_ident_byte(sql.code_unit_at(j)) { j = j - 1 }
+            if is_dml_target_kw(sql, j + 1, end - (j + 1)) { return true }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn validate_trigger_body_unqualified_dml_sql(sql : String) -> Result[Unit, sqlite_sql::SqlError] {
+  if !sql_may_have_qualified_dml(sql) { return Ok(()) }
+  let tokens = sqlite_sql::tokenize(sql)?
+  let n = tokens.length()
+  let mut i = 0
+  let mut depth = 0
+  let mut in_body = false
+  while i < n {
+    let k = tokens[i].kind
+    if k is TokLParen { depth = depth + 1 }
+    else if k is TokRParen && depth > 0 { depth = depth - 1 }
+    else if depth == 0 && !in_body {
+      if is_tok_kw(tokens[i], "BEGIN") { in_body = true }
+    } else if depth == 0 {
+      if k is TokEof { break }
+      let mut target = -1
+      if is_tok_kw(tokens[i], "INSERT") {
+        let j = if i + 2 < n && is_tok_kw(tokens[i + 1], "OR") { i + 3 } else { i + 1 }
+        if j < n && is_tok_kw(tokens[j], "INTO") { target = j + 1 }
+      } else if is_tok_kw(tokens[i], "REPLACE") {
+        if i + 1 < n && is_tok_kw(tokens[i + 1], "INTO") { target = i + 2 }
+      } else if is_tok_kw(tokens[i], "UPDATE") {
+        target = if i + 2 < n && is_tok_kw(tokens[i + 1], "OR") { i + 3 } else { i + 1 }
+      } else if is_tok_kw(tokens[i], "DELETE") {
+        if i + 1 < n && is_tok_kw(tokens[i + 1], "FROM") { target = i + 2 }
+      }
+      if target >= 0 && target < n &&
+      ((target + 1 < n && is_tok_ident(tokens[target]) && tokens[target + 1].kind is TokDot) ||
+        (tokens[target].kind is TokQuotedIdent(s) && (s.starts_with(main_name_prefix) || s.starts_with(temp_name_prefix)))) {
+        return Err(sqlite_sql::SqlError::Bind("qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers"))
+      }
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn validate_trigger_no_variables(sql : String) -> Result[Unit, sqlite_sql::SqlError] {
+  if !sql_has_byte(sql, 63) && !sql_has_byte(sql, 58) && !sql_has_byte(sql, 64) && !sql_has_byte(sql, 36) { return Ok(()) }
+  for tok in sqlite_sql::tokenize(sql)? {
+    if tok.kind is TokParamAnon || tok.kind is TokParamIndexed(_) || tok.kind is TokParamNamed(_) {
+      return Err(sqlite_sql::SqlError::Bind("trigger cannot use variables"))
+    }
+  }
+  Ok(())
+}
+
 fn table_syntax(sql : String) -> Result[(sqlite_sql::TableSchema, Array[sqlite_sql::IndexMeta]), sqlite_sql::SqlError] {
-  if schema_syntax_cache.get(sql) is Some(ParsedTable(table, indexes)) { return Ok((table, indexes)) }
+  if lookup_schema_syntax(sql) is Some(ParsedTable(table, indexes)) { return Ok((table, indexes)) }
   let (table, indexes) = table_index_metadata(sqlite_sql::parse_table_schema(sql)?)?
   keep_schema_syntax(sql, ParsedTable(table, indexes))
   Ok((table, indexes))
 }
 
 fn index_syntax(sql : String) -> Result[sqlite_sql::IndexSchema, sqlite_sql::SqlError] {
-  if schema_syntax_cache.get(sql) is Some(ParsedIndex(index)) { return Ok(index) }
+  if lookup_schema_syntax(sql) is Some(ParsedIndex(index)) { return Ok(index) }
   let index = sqlite_sql::parse_index_schema(sql)?
   keep_schema_syntax(sql, ParsedIndex(index))
   Ok(index)
 }
 
 fn view_syntax(sql : String) -> Result[sqlite_sql::CreateViewStmt, sqlite_sql::SqlError] {
-  if schema_syntax_cache.get(sql) is Some(ParsedView(view)) { return Ok(view) }
+  if lookup_schema_syntax(sql) is Some(ParsedView(view)) { return Ok(view) }
   guard sqlite_sql::parse_stmt(sql)? is CreateView(view) else { return corrupt() }
   keep_schema_syntax(sql, ParsedView(view))
   Ok(view)
 }
 
 fn trigger_syntax(sql : String) -> Result[sqlite_sql::CreateTriggerStmt, sqlite_sql::SqlError] {
-  if schema_syntax_cache.get(sql) is Some(ParsedTrigger(trigger)) { return Ok(trigger) }
+  if lookup_schema_syntax(sql) is Some(ParsedTrigger(trigger)) { return Ok(trigger) }
   guard sqlite_sql::parse_stmt(sql)? is CreateTrigger(trigger) else { return corrupt() }
+  validate_trigger_body_unqualified_dml_sql(trigger.raw_sql)?
   keep_schema_syntax(sql, ParsedTrigger(trigger))
   Ok(trigger)
 }
@@ -1456,34 +1642,43 @@ fn load_objects(pager : sqlite_storage::Pager, virtual_tables : Array[DiskVirtua
   let out : Array[StoredObject] = []
   if pager.page_count() == 0U { return Ok(out) }
   let rows = storage_result(sqlite_storage::load_schema(pager))?
+  let decoded : Array[(sqlite_storage::SchemaEntry, String, String, Option[String])] = []
   let tables : Map[String, (sqlite_sql::TableSchema, Array[sqlite_sql::IndexMeta])] = Map::new()
-  for row in rows {
-    if row.kind is Table && row.sql is Some(sql) {
-      let ddl = load_text(sql)
-      if row.rootpage == 0U && sqlite_sql::parse_stmt(ddl)? is CreateVirtualTable(_, _, _, _, _) {
-        virtual_tables.push(DiskVirtualTable::{
-          id: row.rowid,
-          schema: sqlite_sql::SchemaObject::{
-            obj_type: "table", name: load_text(row.name), tbl_name: load_text(row.tbl_name), rootpage: 0L, sql: Some(ddl),
-          },
-        })
-        continue
-      }
-      let (table, indexes) = table_syntax(ddl)?
-      tables.set(sqlite_sql::ascii_lower_string(table.name), (table, indexes))
-    }
-  }
+  let views : Map[String, Bool] = Map::new()
   for row in rows {
     let name = load_text(row.name)
     let owner = load_text(row.tbl_name)
-    let object : CatalogObject = match (row.kind, row.sql) {
+    let sql = match row.sql { Some(s) => Some(load_text(s)); None => None }
+    decoded.push((row, name, owner, sql))
+    if row.kind is View {
+      views.set(sqlite_sql::ascii_lower_string(name), true)
+    } else if row.kind is Table && sql is Some(ddl) {
+      if row.rootpage == 0U {
+        let mut is_vtab = false
+        match lookup_schema_syntax(ddl) {
+          Some(ParsedVirtualTable) => is_vtab = true
+          Some(ParsedTable(table, indexes)) => { tables.set(sqlite_sql::ascii_lower_string(table.name), (table, indexes)); continue }
+          _ => if schema_corrupt(sqlite_sql::parse_stmt(ddl))? is CreateVirtualTable(_, _, _, _, _) { keep_schema_syntax(ddl, ParsedVirtualTable); is_vtab = true }
+        }
+        if is_vtab {
+          virtual_tables.push(DiskVirtualTable::{ id: row.rowid, schema: sqlite_sql::SchemaObject::{ obj_type: "table", name, tbl_name: owner, rootpage: 0L, sql: Some(ddl) } })
+          continue
+        }
+      }
+      let (table, indexes) = schema_corrupt(table_syntax(ddl))?
+      tables.set(sqlite_sql::ascii_lower_string(table.name), (table, indexes))
+    }
+  }
+  for item in decoded {
+    let (row, name, owner, sql) = item
+    let object : CatalogObject = match (row.kind, sql) {
       (Table, _) => {
         if has_disk_virtual(virtual_tables, name) { continue }
         guard tables.get(sqlite_sql::ascii_lower_string(name)) is Some((table, indexes)) else { return corrupt() }
         Table(table, indexes)
       }
-      (Index, Some(sql)) => {
-        let index = index_syntax(load_text(sql))?
+      (Index, Some(ddl)) => {
+        let index = schema_corrupt(index_syntax(ddl))?
         Index(sqlite_sql::IndexMeta::{
           name, table_name: owner, unique: index.unique, columns: index.columns,
           where_clause: index.where_clause, sql: index.sql, origin: "c",
@@ -1496,12 +1691,25 @@ fn load_objects(pager : sqlite_storage::Pager, virtual_tables : Array[DiskVirtua
         guard found is Some(index) else { return corrupt() }
         Index(index)
       }
-      (View, Some(sql)) => {
-        let view = view_syntax(load_text(sql))?
+      (View, Some(ddl)) => {
+        let view = schema_corrupt(view_syntax(ddl))?
         View(sqlite_sql::ViewSchema::{ name, columns: view.columns, select_stmt: view.select_stmt, sql: view.raw_sql })
       }
-      (Trigger, Some(sql)) => {
-        let trig = trigger_syntax(load_text(sql))?
+      (Trigger, Some(ddl)) => {
+        let trig = schema_corrupt(trigger_syntax(ddl))?
+        if !sqlite_sql::ascii_eq_ignore_case(name, trig.name) ||
+        !sqlite_sql::ascii_eq_ignore_case(owner, trig.table_name) ||
+        has_reserved_sqlite_name(owner) {
+          return corrupt()
+        }
+        let owner_lower = sqlite_sql::ascii_lower_string(owner)
+        if tables.contains(owner_lower) || has_disk_virtual(virtual_tables, owner) {
+          if trig.timing is InsteadOf { return corrupt() }
+        } else if views.contains(owner_lower) {
+          if !(trig.timing is InsteadOf) { return corrupt() }
+        } else {
+          return corrupt()
+        }
         Trigger(sqlite_sql::TriggerSchema::{
           name, table_name: owner, timing: trig.timing, event: trig.event,
           when_clause: trig.when_clause, body: trig.body, sql: trig.raw_sql,
