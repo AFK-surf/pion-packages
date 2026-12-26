@@ -2799,12 +2799,20 @@ fn execute_select_core_full[C : ReadCatalog](
   let index_residual = [resolved_where]
   let (source, where_already_applied) =
   if resolved_where is Some(predicate) && is_false_literal(predicate) && !from_has_indexed_by(stmt.from) {
+    if setup.core.table_access_state == 0 { setup.core.table_access_state = 1 }
     (BoundSource::{ cols: schema_cols, table_rowid_flags: schema_flags, rows: [], row_subtypes: [] }, true)
   } else {
     match stmt.from {
       None => (BoundSource::{ cols: [], table_rowid_flags: [], rows: [EvalRow::empty()], row_subtypes: [[]] }, false)
       Some(tref) => {
-        if plan_has_limit && limit_cap is Some(cap) && plan_order_by.length() > 0 &&
+        if (setup.core.table_access_state < 2 || setup.core.table_access is Some(_)) &&
+        try_execute_prepared_table_source(
+          catalog, stmt, tref, setup.core, schema_cols, schema_flags, resolved_where,
+          is_agg, has_window, resolved_group_by, resolved_having, plan_has_limit, plan_order_by,
+          early_stop_limit, limit_cap, order_by_satisfied_box, params, ctx,
+        )? is Some(prepared) {
+          prepared
+        } else if plan_has_limit && limit_cap is Some(cap) && plan_order_by.length() > 0 &&
         stream_ordered_join(
           catalog, stmt, tref, resolved_where, plan_order_by, cap, params, ctx, visited_views, proj_exprs, aliases,
           BoundSource::{ cols: schema_cols, table_rowid_flags: schema_flags, rows: [], row_subtypes: [] },
@@ -3701,6 +3709,80 @@ fn seek_scalar_index_plan[C : ReadCatalog](
   }
 }
 
+fn scan_index_plan_rows[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  has_rid : Bool,
+  cols : Array[BoundCol],
+  plan : IndexPlan,
+  index_needed_mask : Option[Array[Bool]],
+  alias_counts : Option[Map[String, Int]],
+  eff_limit : Option[Int64],
+  scan_where : Option[Expr],
+  residual_slot : Option[ProgSlot],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Array[EvalRow], SqlError] {
+  let eval_rows : Array[EvalRow] = []
+  if seek_index_with_deferred(catalog, schema, alias, cols, plan, index_needed_mask, alias_counts, eff_limit, scan_where, params, ctx, eval_rows)? {
+    return Ok(eval_rows)
+  }
+  let scan_filter = WhereFilter::from_opt(scan_where, cols, slot=residual_slot)
+  let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+    if eff_limit is Some(max_n) && eval_rows.length().to_int64() >= max_n { return Ok(false) }
+    tick_vm_step(ctx.ext)?
+    let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+    let keep = match scan_filter {
+      Some(filter) => filter.test(catalog, er, params, ctx)?
+      None => true
+    }
+    if keep { eval_rows.push(er) }
+    match eff_limit {
+      Some(max_n) => Ok(eval_rows.length().to_int64() < max_n)
+      None => Ok(true)
+    }
+  }
+  if (plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)) && ctx.ext.seek_index_tuple_range is Some(tf) {
+    let eff_lo = match plan.lower_tuple {
+      Some(t) => Some(t)
+      None => match plan.lower { Some((v, incl)) => Some(([v], incl)); None => None }
+    }
+    let eff_hi = match plan.upper_tuple {
+      Some(t) => Some(t)
+      None => match plan.upper { Some((v, incl)) => Some(([v], incl)); None => None }
+    }
+    tf(plan.index_name, plan.eq_prefix, eff_lo, eff_hi, plan.reverse, index_needed_mask, visitor)?
+  } else if plan.reverse {
+    match ctx.ext.seek_index_range_reverse {
+      Some(rf) => rf(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, index_needed_mask, visitor)?
+      None => {
+        let buf : Array[Row] = []
+        match (ctx.ext.seek_index_covering, index_needed_mask) {
+          (Some(cf), Some(mask)) => cf(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, mask, fn(r) { buf.push(r); Ok(true) })?
+          _ =>
+          if plan.is_range {
+            match ctx.ext.seek_index_range {
+              Some(f) => f(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, fn(r) { buf.push(r); Ok(true) })?
+              None => default_seek_index_range(catalog, plan.index_name, plan.eq_prefix, plan.lower, plan.upper, fn(r) { buf.push(r); Ok(true) }, ctx)?
+            }
+          } else {
+            catalog.seek_index(plan.index_name, plan.eq_prefix, fn(r) { buf.push(r); Ok(true) })?
+          }
+        }
+        let mut bi = buf.length() - 1
+        while bi >= 0 {
+          if !visitor(buf[bi])? { break }
+          bi = bi - 1
+        }
+      }
+    }
+  } else {
+    seek_scalar_index_plan(catalog, plan, index_needed_mask, ctx, visitor)?
+  }
+  Ok(eval_rows)
+}
+
 fn eval_from_ctx[C : ReadCatalog](
   catalog : C,
   tref : TableRef,
@@ -3775,17 +3857,7 @@ fn eval_from_ctx[C : ReadCatalog](
       match catalog.get_table(table_name) {
         Some(schema) => {
           let alias = match alias_opt { Some(a) => a; None => schema.name }
-          let cols : Array[BoundCol] = []
-          for c in schema.columns {
-            cols.push(BoundCol::{
-              table_alias: alias,
-              col_name: c.name,
-              affinity: c.affinity,
-              collation: c.collation,
-              hidden_unqualified: false,
-              hidden_star: false,
-            })
-          }
+          let cols = table_bound_cols(schema, alias)
           let where_clause = if order_by.length() > 0 && ordered_join_scope is Some((join_cols, original)) {
             if alias_counts is Some(counts) && counts.get(ascii_lower_string(alias)) is Some(1) {
               ordered_join_scan_predicate(original, where_clause, alias, join_cols, ctx)
@@ -3883,90 +3955,15 @@ fn eval_from_ctx[C : ReadCatalog](
                 }
                 if scan_covering_expressions(catalog, schema, alias, cols, plan, expression_covering,
                   where_clause, eff_limit, params, ctx)? is Some(covered) { return Ok((covered, true)) }
-                let mut hit_err : Option[SqlError] = None
                 let (local_where, index_needed_mask) = project_partial_driver(
                   driver_coverage, catalog, schema, alias, cols, plan.index_name, where_clause, index_needed_mask,
                 )
                 let scan_where = select_scan_where(plan, local_where, bound_where, driver_coverage is Some(_), cols, ctx.ext)
-                if seek_index_with_deferred(catalog, schema, alias, cols, plan, index_needed_mask, alias_counts, eff_limit, scan_where, params, ctx, eval_rows)? {
-                  return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
-                }
-                let scan_filter = WhereFilter::from_opt(scan_where, cols)
-                let visitor = fn(r : Row) -> Result[Bool, SqlError] {
-                  match eff_limit {
-                    Some(max_n) => if eval_rows.length().to_int64() >= max_n { return Ok(false) }
-                    None => ()
-                  }
-                  tick_vm_step(ctx.ext)?
-                  let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
-                  let keep =
-                  match scan_filter {
-                    Some(filter) => filter.test(catalog, er, params, ctx)?
-                    None => true
-                  }
-                  if keep {
-                    eval_rows.push(er)
-                  }
-                  match eff_limit {
-                    Some(max_n) => Ok(eval_rows.length().to_int64() < max_n)
-                    None => Ok(true)
-                  }
-                }
-                let seek_res = if (plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)) && ctx.ext.seek_index_tuple_range is Some(tf) {
-                  let eff_lo = match plan.lower_tuple {
-                    Some(t) => Some(t)
-                    None => match plan.lower { Some((v, incl)) => Some(([v], incl)); None => None }
-                  }
-                  let eff_hi = match plan.upper_tuple {
-                    Some(t) => Some(t)
-                    None => match plan.upper { Some((v, incl)) => Some(([v], incl)); None => None }
-                  }
-                  tf(plan.index_name, plan.eq_prefix, eff_lo, eff_hi, plan.reverse, index_needed_mask, visitor)
-                } else if plan.reverse {
-                  match ctx.ext.seek_index_range_reverse {
-                    Some(rf) => rf(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, index_needed_mask, visitor)
-                    None => {
-                      let buf : Array[Row] = []
-                      let col_res = match (ctx.ext.seek_index_covering, index_needed_mask) {
-                        (Some(cf), Some(mask)) => cf(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, mask, fn(r) { buf.push(r); Ok(true) })
-                        _ =>
-                        if plan.is_range {
-                          match ctx.ext.seek_index_range {
-                            Some(f) => f(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, fn(r) { buf.push(r); Ok(true) })
-                            None => default_seek_index_range(catalog, plan.index_name, plan.eq_prefix, plan.lower, plan.upper, fn(r) { buf.push(r); Ok(true) }, ctx)
-                          }
-                        } else {
-                          catalog.seek_index(plan.index_name, plan.eq_prefix, fn(r) { buf.push(r); Ok(true) })
-                        }
-                      }
-                      match col_res {
-                        Ok(()) => {
-                          let mut bi = buf.length() - 1
-                          let mut res : Result[Unit, SqlError] = Ok(())
-                          while bi >= 0 {
-                            match visitor(buf[bi]) {
-                              Ok(true) => bi = bi - 1
-                              Ok(false) => break
-                              Err(e) => { res = Err(e); break }
-                            }
-                          }
-                          res
-                        }
-                        Err(e) => Err(e)
-                      }
-                    }
-                  }
-                } else {
-                  seek_scalar_index_plan(catalog, plan, index_needed_mask, ctx, visitor)
-                }
-                match seek_res {
-                  Ok(()) => ()
-                  Err(e) => hit_err = Some(e)
-                }
-                match hit_err {
-                  Some(e) => return Err(e)
-                  None => return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
-                }
+                let rows = scan_index_plan_rows(
+                  catalog, schema, alias, has_rid, cols, plan, index_needed_mask, alias_counts, eff_limit,
+                  scan_where, None, params, ctx,
+                )?
+                return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
               }
               None =>
               return scan_forced_index_fallback(
@@ -4090,90 +4087,15 @@ fn eval_from_ctx[C : ReadCatalog](
                 }
                 if scan_covering_expressions(catalog, schema, alias, cols, plan, expression_covering,
                   where_clause, eff_limit, params, ctx)? is Some(covered) { return Ok((covered, true)) }
-                let mut hit_err : Option[SqlError] = None
                 let (local_where, index_needed_mask) = project_partial_driver(
                   driver_coverage, catalog, schema, alias, cols, plan.index_name, where_clause, index_needed_mask,
                 )
                 let scan_where = select_scan_where(plan, local_where, bound_where, driver_coverage is Some(_), cols, ctx.ext)
-                if seek_index_with_deferred(catalog, schema, alias, cols, plan, index_needed_mask, alias_counts, eff_limit, scan_where, params, ctx, eval_rows)? {
-                  return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
-                }
-                let scan_filter = WhereFilter::from_opt(scan_where, cols)
-                let visitor = fn(r : Row) -> Result[Bool, SqlError] {
-                  match eff_limit {
-                    Some(max_n) => if eval_rows.length().to_int64() >= max_n { return Ok(false) }
-                    None => ()
-                  }
-                  tick_vm_step(ctx.ext)?
-                  let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
-                  let keep =
-                  match scan_filter {
-                    Some(filter) => filter.test(catalog, er, params, ctx)?
-                    None => true
-                  }
-                  if keep {
-                    eval_rows.push(er)
-                  }
-                  match eff_limit {
-                    Some(max_n) => Ok(eval_rows.length().to_int64() < max_n)
-                    None => Ok(true)
-                  }
-                }
-                let seek_res = if (plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)) && ctx.ext.seek_index_tuple_range is Some(tf) {
-                  let eff_lo = match plan.lower_tuple {
-                    Some(t) => Some(t)
-                    None => match plan.lower { Some((v, incl)) => Some(([v], incl)); None => None }
-                  }
-                  let eff_hi = match plan.upper_tuple {
-                    Some(t) => Some(t)
-                    None => match plan.upper { Some((v, incl)) => Some(([v], incl)); None => None }
-                  }
-                  tf(plan.index_name, plan.eq_prefix, eff_lo, eff_hi, plan.reverse, index_needed_mask, visitor)
-                } else if plan.reverse {
-                  match ctx.ext.seek_index_range_reverse {
-                    Some(rf) => rf(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, index_needed_mask, visitor)
-                    None => {
-                      let buf : Array[Row] = []
-                      let col_res = match (ctx.ext.seek_index_covering, index_needed_mask) {
-                        (Some(cf), Some(mask)) => cf(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, mask, fn(r) { buf.push(r); Ok(true) })
-                        _ =>
-                        if plan.is_range {
-                          match ctx.ext.seek_index_range {
-                            Some(f) => f(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, fn(r) { buf.push(r); Ok(true) })
-                            None => default_seek_index_range(catalog, plan.index_name, plan.eq_prefix, plan.lower, plan.upper, fn(r) { buf.push(r); Ok(true) }, ctx)
-                          }
-                        } else {
-                          catalog.seek_index(plan.index_name, plan.eq_prefix, fn(r) { buf.push(r); Ok(true) })
-                        }
-                      }
-                      match col_res {
-                        Ok(()) => {
-                          let mut bi = buf.length() - 1
-                          let mut res : Result[Unit, SqlError] = Ok(())
-                          while bi >= 0 {
-                            match visitor(buf[bi]) {
-                              Ok(true) => bi = bi - 1
-                              Ok(false) => break
-                              Err(e) => { res = Err(e); break }
-                            }
-                          }
-                          res
-                        }
-                        Err(e) => Err(e)
-                      }
-                    }
-                  }
-                } else {
-                  seek_scalar_index_plan(catalog, plan, index_needed_mask, ctx, visitor)
-                }
-                match seek_res {
-                  Ok(()) => ()
-                  Err(e) => hit_err = Some(e)
-                }
-                match hit_err {
-                  Some(e) => return Err(e)
-                  None => return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
-                }
+                let rows = scan_index_plan_rows(
+                  catalog, schema, alias, has_rid, cols, plan, index_needed_mask, alias_counts, eff_limit,
+                  scan_where, None, params, ctx,
+                )?
+                return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
               }
               None => ()
             }
