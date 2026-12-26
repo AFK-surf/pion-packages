@@ -63,6 +63,7 @@ struct StaticIndexPlan {
   upper_expr : Option[(Expr, Affinity, Bool)]
   lower_tuple_exprs : Option[(Array[(Expr, Affinity)], Bool)]
   upper_tuple_exprs : Option[(Array[(Expr, Affinity)], Bool)]
+  guard_exprs : Array[Expr]
 }
 
 enum StaticIndexEval {
@@ -99,6 +100,10 @@ fn eval_static_const_or_param(expr : Expr, params : QueryParams) -> Option[Value
     Unary(Minus, RealLit(d)) => Some(Value::from_double(-d))
     Param(Anonymous(idx)) | Param(Indexed(idx)) => Some(params.get_positional(idx))
     Param(Named(name)) => Some(params.get_named(name))
+    Cast(inner, type_name) => match eval_static_const_or_param(inner, params) {
+      Some(v) => Some(cast_value(v, derive_affinity(type_name)))
+      None => None
+    }
     _ => None
   }
 }
@@ -108,7 +113,42 @@ fn is_static_const_or_param(expr : Expr) -> Bool {
     NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
     Unary(Minus, IntLit(i)) => i != -9223372036854775807L - 1L
     Unary(Minus, RealLit(_)) => true
-    _ => false
+    Cast(inner, _) | Collate(inner, _) => is_static_const_or_param(inner)
+    Unary(_, _) | Column(_, _) | BoundColumn(_) | ColumnSlot(_, _, _) | Binary(_, _, _) |
+    IsNull(_, _) | IsBool(_, _, _) | Between(_, _, _, _) | InList(_, _, _) | InSubquery(_, _, _) |
+    Like(_, _, _, _) | Glob(_, _, _) | Match(_, _, _) | MatchRowids(_, _, _) | Case(_, _, _) |
+    Call(_, _, _, _) | WindowCall(_, _, _, _, _, _, _) | Subquery(_) | Exists(_, _) |
+    RowValue(_) | RaiseExpr(_, _) => false
+  }
+}
+
+fn exprs_contain_match(xs : Array[Expr]) -> Bool {
+  for x in xs { if expr_contains_match(x) { return true } }
+  false
+}
+
+fn expr_contains_match(expr : Expr) -> Bool {
+  match expr {
+    Match(_, _, _) => true
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) |
+    Param(_) | Column(_, _) | BoundColumn(_) | ColumnSlot(_, _, _) | MatchRowids(_, _, _) |
+    RaiseExpr(_, _) | Subquery(_) | Exists(_, _) | InSubquery(_, _, _) => false
+    Unary(_, a) | IsNull(a, _) | IsBool(a, _, _) | Cast(a, _) | Collate(a, _) => expr_contains_match(a)
+    Binary(_, a, b) | Glob(a, b, _) => expr_contains_match(a) || expr_contains_match(b)
+    Like(a, b, esc, _) => expr_contains_match(a) || expr_contains_match(b) || (esc is Some(c) && expr_contains_match(c))
+    Between(a, b, c, _) => expr_contains_match(a) || expr_contains_match(b) || expr_contains_match(c)
+    InList(a, xs, _) => expr_contains_match(a) || exprs_contain_match(xs)
+    RowValue(xs) | Call(_, _, xs, _) => exprs_contain_match(xs)
+    Case(base, whens, els) => {
+      if base is Some(b) && expr_contains_match(b) { return true }
+      for p in whens { if expr_contains_match(p.0) || expr_contains_match(p.1) { return true } }
+      els is Some(e) && expr_contains_match(e)
+    }
+    WindowCall(_, _, args, _, obs, f, _) => {
+      if exprs_contain_match(args) { return true }
+      for ob in obs { if expr_contains_match(ob.expr) { return true } }
+      f is Some(fe) && expr_contains_match(fe)
+    }
   }
 }
 
@@ -122,13 +162,15 @@ fn build_static_index_plan[C : ReadCatalog](
   order_by : Array[OrderByItem] = [],
   has_limit : Bool = false,
   needed_cols : Option[Array[Bool]] = None,
+  allow_static_guards : Bool = false,
 ) -> Option[StaticIndexPlan] {
   if ext_is_vtab(ext, schema.name) { return None }
   let conjuncts : Array[Expr] = []
+  let guard_exprs : Array[Expr] = []
   let mut has_excluded_conjuncts = false
   match where_clause {
     Some(w) => {
-      if where_needs_match_prep(w) { return None }
+      if (if allow_static_guards { expr_contains_match(w) } else { where_needs_match_prep(w) }) { return None }
       if !schema.without_rowid {
         if w is Binary(Eq, lhs, rhs) && (is_rowid_target_expr(schema, alias, lhs) || is_rowid_target_expr(schema, alias, rhs)) {
           return None
@@ -144,7 +186,9 @@ fn build_static_index_plan[C : ReadCatalog](
           }
           return None
         }
-        if where_needs_match_prep(conj) || !predicate_is_pure_infallible(conj, ext) { return None }
+        if (if allow_static_guards { expr_contains_match(conj) } else { where_needs_match_prep(conj) }) ||
+        !predicate_is_pure_infallible(conj, ext) { return None }
+        if allow_static_guards && static_match_expr(conj) { guard_exprs.push(conj) }
         match conj {
           Binary(Or, _, _) | InList(_, _, _) | InSubquery(_, _, _) | Between(_, _, _, _) => return None
           Binary(op, RowValue(lhs), RowValue(rhs)) => {
@@ -336,10 +380,17 @@ fn build_static_index_plan[C : ReadCatalog](
     upper_expr,
     lower_tuple_exprs,
     upper_tuple_exprs,
+    guard_exprs,
   })
 }
 
-fn materialize_static_index_plan(plan : StaticIndexPlan, params : QueryParams) -> StaticIndexEval {
+fn materialize_static_index_plan[C : ReadCatalog](catalog : C, plan : StaticIndexPlan, params : QueryParams, ctx : EvalCtx) -> StaticIndexEval {
+  for g in plan.guard_exprs {
+    match eval_expr_ctx(catalog, g, [], EvalRow::empty(), None, params, ctx) {
+      Ok(v) => if !value_is_truthy(v) { return StaticEmpty }
+      Err(_) => return StaticFallback
+    }
+  }
   let eq_prefix : Array[Value] = Array::with_capacity(plan.eq_exprs.length())
   for pair in plan.eq_exprs {
     guard eval_static_const_or_param(pair.0, params) is Some(v) else { return StaticFallback }
@@ -789,7 +840,7 @@ fn try_execute_fast_select_rows[C : ReadCatalog](
   }
   let eval_res = match pre_eval {
     Some(ev) => ev
-    None => materialize_static_index_plan(fi.plan, params)
+    None => materialize_static_index_plan(catalog, fi.plan, params, eval_ctx)
   }
   let (eq_prefix, lower, upper, lower_tuple, upper_tuple) = match eval_res {
     StaticFallback => return Ok(None)
