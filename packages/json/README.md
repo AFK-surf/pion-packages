@@ -10,7 +10,7 @@
 > ```toml
 > [dependencies]
 > json = { std = true }
-> strict_json = { package = "json", git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.3", subdir = "packages/json" }
+> strict_json = { package = "json", git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.4", subdir = "packages/json" }
 > ```
 >
 > `import "strict_json"` then reaches this package. Both copies are named `json`, so

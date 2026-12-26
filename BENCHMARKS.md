@@ -6,6 +6,7 @@
 
 ## 包级基准
 
+- JSON 读写共用幂表后，基准程序的 Wasm 经 Brotli 11 压缩从 38,616 降至 28,562 字节（-26.0%）。[用时、内存与复现方法](packages/json/bench/README.md)
 - 邮件解析和协议路径的历史结果覆盖签验、MIME 树、握手、数据报和吞吐。各包页给出比较口径、历史数据和当前样本缺口。
   [`email`](packages/email/BENCHMARKS.md) · [`iroh_endpoint`](packages/iroh_endpoint/BENCHMARKS.md) · [`mime`](packages/mime/BENCHMARKS.md) · [`quic`](packages/quic/BENCHMARKS.md) · [`tls13`](packages/tls13/BENCHMARKS.md) · [`wireguard`](packages/wireguard/BENCHMARKS.md)
 - Folio 的页面渲染、稳态内核、Wasm 体积与内存由报告索引汇总。渲染按页呈现领先、落后和区间跨过持平线的结果，附像素校验与原始样本。
