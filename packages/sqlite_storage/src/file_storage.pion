@@ -68,6 +68,9 @@ struct InodeLock {
   // In-process WAL reader / checkpoint coordination.
   mut n_wal_readers : Int
   mut wal_exclusive_owner : Int64
+  mut wal_ckpt_owner : Int64
+  wal_reader_marks : Map[Int64, Int]
+  mut reserved_wal_frame : Int
   // Cross-process WAL guard refcount: both writable and OPEN_READONLY WAL
   // transactions hold OS EXCLUSIVE on the main database file (and probe -shm
   // DMS byte 128 transiently). When OPEN_READONLY initiates the guard,
@@ -96,6 +99,7 @@ fn InodeLock::new() -> InodeLock {
     os_level: 0, os_has_pending: false, os_has_reserved: false, os_shared_mode: 0,
     os_lock_fd: None, process_lock_fd: None, process_generation: 0L, process_wal_path: None, has_wal_aliases: false, process_version: None,
     backfill: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
+    wal_ckpt_owner: 0L, wal_reader_marks: Map::new(), reserved_wal_frame: 0,
     wal_shm_users: 0, wal_shm_exclusive: false, wal_shm_stale_present: false, wal_guard_fd: None,
     os_open_lock: false, os_open_fd: None, last_shm_hdr: None, last_shm_gen: 0L, local_write_gen: 0L, shm_node: None, shm_mode: 0,
   }
@@ -117,8 +121,12 @@ fn LockRegistry::invalidate_process_version(self : LockRegistry, inode : InodeLo
   self.next_version = self.next_version + 1L
 }
 
-// The caller's main-file write view excludes version sampling until the write
-// finishes. Invalidate before I/O so short writes and failed truncates are covered.
+// Normally the caller's main-file write view excludes version sampling until
+// the write finishes; during a non-shm passive WAL checkpoint under write_back,
+// the sole holder of WalShm (OS EXCLUSIVE) + wal_ckpt_owner writes back pages
+// whose latest frame is < safe after releasing in-process MainShared while
+// peers sample versions, read, and append commits with preserve_frames = true.
+// Invalidate before I/O so short writes and failed truncates are covered.
 fn FileStorage::invalidate_process_version(self : FileStorage) -> Unit {
   LOCK_REGISTRY.with_lock(fn(reg) {
     if reg.inodes.get(self.inode_key) is Some(inode) {
@@ -514,6 +522,7 @@ pub struct FileStorage {
   mut has_reservation : Bool
   mut wal_reader_locked : Bool
   mut wal_exclusive_locked : Bool
+  mut wal_ckpt_locked : Bool
   mut wal_shm_acquired : Bool
   mut closed : Bool
   mut journal_writer : Option[fs::File]
@@ -683,6 +692,7 @@ pub fn FileStorage::try_reserve(self : FileStorage) -> Result[Bool, StorageError
           inode.n_shared = inode.n_shared + 1
         }
         inode.reserved_owner = id
+        inode.reserved_wal_frame = 0
         self.has_reservation = true
         if lock_rank(self.main_lock_level) < 2 {
           self.main_lock_level = LockReserved
@@ -702,7 +712,10 @@ pub fn FileStorage::release_reservation(self : FileStorage) -> Result[Unit, Stor
     let inode = get_or_create_inode(reg, self.inode_key)
     let id = self.handle_id
     self.has_reservation = false
-    if inode.reserved_owner == id { inode.reserved_owner = 0L }
+    if inode.reserved_owner == id {
+      inode.reserved_owner = 0L
+      inode.reserved_wal_frame = 0
+    }
     if self.main_view_level < 2 && inode.pending_owner == id {
       inode.pending_owner = 0L
     }
@@ -979,8 +992,85 @@ pub fn FileStorage::open_wal_readers(self : FileStorage) -> Result[Bool, Storage
   Ok(true)
 }
 
-pub fn FileStorage::try_lock_wal_readers(self : FileStorage, exclusive : Bool) -> Result[Bool, StorageError] {
+pub fn FileStorage::set_reserved_wal_frame(self : FileStorage, frame : Int) -> Unit {
+  let clamped = if frame < 0 { 0 } else { frame }
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(self.inode_key) is Some(inode) && inode.reserved_owner == self.handle_id {
+      inode.reserved_wal_frame = clamped
+    }
+  })
+}
+
+pub fn FileStorage::try_lock_wal_ckpt(self : FileStorage) -> Result[Bool, StorageError] {
   let mut acquired = false
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    let inode = get_or_create_inode(reg, self.inode_key)
+    let id = self.handle_id
+    if self.wal_ckpt_locked {
+      acquired = true
+      return
+    }
+    if (inode.wal_ckpt_owner != 0L && inode.wal_ckpt_owner != id) ||
+    (inode.wal_exclusive_owner != 0L && inode.wal_exclusive_owner != id) {
+      acquired = false
+      return
+    }
+    inode.wal_ckpt_owner = id
+    self.wal_ckpt_locked = true
+    acquired = true
+  })
+  Ok(acquired)
+}
+
+pub fn FileStorage::unlock_wal_ckpt(self : FileStorage) -> Result[Unit, StorageError] {
+  if !self.wal_ckpt_locked { return Ok(()) }
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    let inode = get_or_create_inode(reg, self.inode_key)
+    if self.wal_ckpt_locked {
+      if inode.wal_ckpt_owner == self.handle_id { inode.wal_ckpt_owner = 0L }
+      self.wal_ckpt_locked = false
+    }
+  })
+  Ok(())
+}
+
+pub fn FileStorage::passive_wal_safe_frame(self : FileStorage) -> (Option[Int], Bool) {
+  let mut min_frame : Option[Int] = None
+  let mut has_other_writer = false
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(self.inode_key) is Some(inode) {
+      let id = self.handle_id
+      let other_readers = inode.n_wal_readers - (if self.wal_reader_locked { 1 } else { 0 })
+      let mut other_marks = 0
+      for hid in inode.wal_reader_marks.keys() {
+        if hid == id { continue }
+        if inode.wal_reader_marks.get(hid) is Some(frame) {
+          other_marks = other_marks + 1
+          min_frame = match min_frame {
+            Some(prev) => Some(if frame < prev { frame } else { prev })
+            None => Some(frame)
+          }
+        }
+      }
+      if other_readers > other_marks {
+        min_frame = Some(0)
+      }
+      if inode.reserved_owner != 0L && inode.reserved_owner != id {
+        has_other_writer = true
+        let rf = inode.reserved_wal_frame
+        min_frame = match min_frame {
+          Some(prev) => Some(if rf < prev { rf } else { prev })
+          None => Some(rf)
+        }
+      }
+    }
+  })
+  (min_frame, has_other_writer)
+}
+
+pub fn FileStorage::try_lock_wal_readers(self : FileStorage, exclusive : Bool, frame : Int = 0) -> Result[Bool, StorageError] {
+  let mut acquired = false
+  let clamped = if frame < 0 { 0 } else { frame }
   LOCK_REGISTRY.with_lock(fn(reg) {
     let inode = get_or_create_inode(reg, self.inode_key)
     let id = self.handle_id
@@ -989,7 +1079,8 @@ pub fn FileStorage::try_lock_wal_readers(self : FileStorage, exclusive : Bool) -
         acquired = true
         return
       }
-      if inode.wal_exclusive_owner != 0L && inode.wal_exclusive_owner != id {
+      if (inode.wal_exclusive_owner != 0L && inode.wal_exclusive_owner != id) ||
+      (inode.wal_ckpt_owner != 0L && inode.wal_ckpt_owner != id) {
         acquired = false
         return
       }
@@ -1003,6 +1094,10 @@ pub fn FileStorage::try_lock_wal_readers(self : FileStorage, exclusive : Bool) -
       acquired = true
     } else {
       if self.wal_reader_locked {
+        match inode.wal_reader_marks.get(id) {
+          Some(prev) => if clamped < prev { inode.wal_reader_marks.set(id, clamped) }
+          None => inode.wal_reader_marks.set(id, clamped)
+        }
         acquired = true
         return
       }
@@ -1012,6 +1107,7 @@ pub fn FileStorage::try_lock_wal_readers(self : FileStorage, exclusive : Bool) -
       }
       inode.n_wal_readers = inode.n_wal_readers + 1
       self.wal_reader_locked = true
+      inode.wal_reader_marks.set(id, clamped)
       acquired = true
     }
   })
@@ -1024,6 +1120,7 @@ pub fn FileStorage::unlock_wal_readers(self : FileStorage) -> Result[Unit, Stora
     let inode = get_or_create_inode(reg, self.inode_key)
     if self.wal_reader_locked {
       if inode.n_wal_readers > 0 { inode.n_wal_readers = inode.n_wal_readers - 1 }
+      let _ = inode.wal_reader_marks.remove(self.handle_id)
       self.wal_reader_locked = false
     }
   })
@@ -1219,6 +1316,7 @@ pub fn FileStorage::downgrade_main_to_shared(self : FileStorage) -> Result[Unit,
   if result is Err(_) {
     self.main_prefix = None
     self.wal_header = None
+    self.wal_fd_verified = false
   }
   result
 }
@@ -1416,7 +1514,7 @@ pub fn FileStorage::version_against(self : FileStorage, prior : Option[FileVersi
     if reg.inodes.get(self.inode_key) is Some(inode) {
       local_write_gen = inode.local_write_gen
       if inode.process_lock_fd is Some(_) {
-        process_version = Some(self.version_under_process_lock(inode))
+        process_version = Some(self.version_under_process_lock(inode, prior))
       }
     }
   })
@@ -1492,10 +1590,13 @@ pub fn FileStorage::probe_schema_unchanged(self : FileStorage, prior : FileVersi
 
 // Called with LOCK_REGISTRY held. Hard-link aliases can share a main inode
 // while resolving different WAL paths.
-fn FileStorage::version_under_process_lock(self : FileStorage, inode : InodeLock) -> Result[FileVersion, StorageError] {
+fn FileStorage::version_under_process_lock(self : FileStorage, inode : InodeLock, prior : Option[FileVersion]) -> Result[FileVersion, StorageError] {
   if inode.process_wal_path is Some(path) && path != self.wal_path { inode.has_wal_aliases = true }
   inode.process_wal_path = Some(self.wal_path)
   if inode.process_version is Some((wal_path, version)) && wal_path == self.wal_path { return Ok(version) }
+  if !inode.has_wal_aliases && prior is Some(prev) && prev.process_generation is Some(g) && g == inode.process_generation {
+    return Ok(prev)
+  }
   let sampled = self.sample_version_against(None, true, inode.shm_node is Some(_))?
   let version = FileVersion::{ ..record_version_shm(inode, sampled), process_generation: Some(inode.process_generation) }
   inode.process_version = Some((self.wal_path, version))
@@ -1687,7 +1788,7 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
     shm_path: path + "-shm", wal_writer: None, wal_fd_verified: false, wal_dir_pending: false, wal_claimed: false,
     journal_path: path + "-journal", writable, shared, unix_excl,
     main_lock_level: LockNone, main_view_level: 0, writing_back: false, main_prefix: None, wal_header: None, has_reservation: false,
-    wal_reader_locked: false, wal_exclusive_locked: false, wal_shm_acquired: false,
+    wal_reader_locked: false, wal_exclusive_locked: false, wal_ckpt_locked: false, wal_shm_acquired: false,
     closed: false, journal_writer: None, journal_dir_pending: false, journal_size: 0L,
   })
 }
@@ -1805,6 +1906,7 @@ pub fn FileStorage::close(self : FileStorage) -> Result[Unit, StorageError] {
   self.wal_writer = None
   self.wal_fd_verified = false
   let wal_ckpt_unlock = self.unlock_wal_checkpoint()
+  let wal_passive_ckpt_unlock = self.unlock_wal_ckpt()
   let wal_readers_unlock = self.unlock_wal_readers()
   let wal_shm_unlock = self.unlock_wal_shm()
   // RESERVED never outlives EXCLUSIVE: a failed commit may leave its journal hot.
@@ -1819,6 +1921,7 @@ pub fn FileStorage::close(self : FileStorage) -> Result[Unit, StorageError] {
   journal?
   written_wal?
   wal_ckpt_unlock?
+  wal_passive_ckpt_unlock?
   wal_readers_unlock?
   wal_shm_unlock?
   main_unlock?
