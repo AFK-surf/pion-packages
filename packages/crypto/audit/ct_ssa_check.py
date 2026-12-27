@@ -27,7 +27,7 @@ CT_FUNCS = [
     "fe51_mul", "fe51_sq", "fe51_sq_blocks5", "fe51_invert", "fe51_pow22523",
     "fe51_frombytes", "fe51_reduce", "fe51_is_zero", "fe51_tobytes", "fe51_is_negative", "ge51_dbl", "ge51_tobytes",
     "ge51_x", "ge51_y", "ge51_z", "ge51_t", "ge51_set", "ge51_new", "ge51_finish",
-    "ge51_select_base", "ge51_mixed_in_place", "ge51_scalarmult_base",
+    "ge51_select_base", "ge51_mixed_in_place", "ge51_accumulate_base", "ge51_scalarmult_base",
     "big_mod_ct", "mont_ctx_ct", "mont_mul_mod_ct", "mod_add_ct", "mod_sub_ct", "mont_pow_ct",
     "limbs_mul_add_ct", "mont_mul_limbs", "mont_n0_inv", "ct_eq_nibble",
     # P-256: `fe52_add` and `p256_acc_x/y/z` are inlined into the functions below.

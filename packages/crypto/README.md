@@ -35,9 +35,11 @@ Zero-dependency, pure-Pion cryptographic primitives package (`World`-free, porta
 3. **Canonical point encoding (`A` and `R`)**: rejects `y >= p` (`p = 2^255 - 19`), off-curve points (`InvalidPoint`), and non-canonical negative zero (`x == 0` with sign bit `1`, `NonCanonicalPoint`).
 4. **Small-order torsion rejection (`A` and `R`)**: checks `[8]P != O` for both public key `A` and signature point `R`, rejecting all 8 small-order torsion points (`SmallOrderPoint`).
 5. **Strict un-cofactored equation**: verifies `[S]B == R + [k]A` directly in projective coordinates.
-6. **Side channels**. Key generation and signing recode a scalar below 2²⁵⁵ into 64 signed radix-16 digits. Each lookup scans all eight affine Niels entries in a public row and selects with masks. The odd and even passes use 64 mixed additions and four doublings. Verification alone uses variable-time signed windows on public inputs, with width 8 for 64 odd multiples of B and width 5 for eight cached public-key multiples.
+6. **Side channels**. Key generation and signing split scalars below 2²⁵⁵ into 64 signed radix-16 digits. Each digit uses a masked scan of all eight Niels entries and one mixed addition. The digits are then erased. Only verification uses variable-time windows on public inputs (width 5 for the public key).
 
-In 0.8.6 the Ed25519 path uses five unsigned radix-2⁵¹ limbs. The two new read-only tables occupy 30,720 bytes for signing and 7,680 bytes for verification. The generator and the signed-limb reference tests independently check the tables. The existing Lean extraction still covers the original signed field kernels. The new private Fe51 implementation is checked by differential tests and the Native/Wasm32 SSA audit. Neither check proves constant time at the machine-code level.
+Native keeps 32 signing rows (30,720 bytes), four doublings between odd and even passes and a width-8 verification table (7,680 bytes). Wasm32 keeps rows 0, 8, 16 and 24 (3,840 bytes) and uses 60 doublings across 16 columns. Width-4 verification reuses 1B, 3B, 5B and 7B from row 0. X25519 public keys use the same fixed-base multiplication.
+
+Signed-limb tests check every generated entry independently. Lean covers the original signed field kernels. Differential tests and Native/Wasm32 SSA checks cover Fe51 (five radix-2⁵¹ limbs), without proving machine-code constant time.
 
 See the [paired measurements](../email/BENCHMARKS.md) for isolated signing and verification and the end-to-end DKIM result.
 
