@@ -444,8 +444,10 @@ fn exec_drop_table_inner[C : ReadCatalog + WriteCatalog](
   // for all rows of the dropped table, updating incremental FK violation counters.
   if catalog.get_foreign_keys() {
     let rows = catalog.scan_table(schema.name)?
-    for r in rows {
-      let _ = delete_single_row(catalog, schema, r, params, ctx, false)?
+    let may_mutate = has_incoming_parent_fks(catalog, schema, ctx.constraint_cache)
+    let del_indexes = if schema.without_rowid && may_mutate { Some(catalog.list_indexes(schema.name)) } else { None }
+    for idx, r in rows {
+      let _ = delete_single_row(catalog, schema, r, params, ctx, false, check_live_before=idx > 0 && may_mutate, prelisted_indexes=del_indexes)?
     }
   }
   catalog.drop_table(schema.name)?
@@ -1943,8 +1945,12 @@ fn apply_parent_fk_delete[C : ReadCatalog + WriteCatalog](
       NoAction => fk_counter_add(catalog, fk, matching.length().to_int64())
       Cascade => {
         fk_counter_add(catalog, fk, matching.length().to_int64())
-        for cr in matching {
-          let _ = delete_single_row(catalog, q_child, cr, params, fk_ctx, true)?
+        let ch_trigs = catalog.list_triggers(q_child.name)
+        let (ch_before, ch_after) = classify_table_triggers(ch_trigs, 1, [])
+        let ch_may_mutate = ch_before || ch_after || has_incoming_parent_fks(catalog, q_child, ctx.constraint_cache)
+        let ch_indexes = if q_child.without_rowid && ch_may_mutate { Some(catalog.list_indexes(q_child.name)) } else { None }
+        for idx, cr in matching {
+          let _ = delete_single_row(catalog, q_child, cr, params, fk_ctx, true, prelisted_triggers=Some(ch_trigs), has_before=ch_before, has_after=ch_after, check_live_before=idx > 0 && ch_may_mutate, prelisted_indexes=ch_indexes)?
         }
       }
       SetNull => {
@@ -4568,9 +4574,19 @@ fn exec_insert_rows_body[C : ReadCatalog + WriteCatalog](
           } else {
             let eff_ctx = ensure_exec_ctx(lazy_ctx, ext, constraint_cache)
             lazy_ctx = Some(eff_ctx)
-            if delete_unique_conflicts(catalog, schema, conflicts, params, eff_ctx, prelisted_triggers=Some(p.table_triggers)) is Err(e) {
-              row_err = Some(e)
-              break
+            match delete_unique_conflicts(catalog, schema, conflicts, params, eff_ctx, prelisted_triggers=Some(p.table_triggers), prelisted_indexes=Some(p.unique_probe.indexes)) {
+              Ok(true) =>
+              match find_unique_conflicts(
+                catalog, schema, Row::{ rowid: final_rowid, values: vals }, None, Some(Abort), params,
+                ext, ins_eval_ctx_opt, constraint_cache,
+                probe_plan=Some(p.unique_probe), stop_on_non_replace=true,
+              ) {
+                Ok((_, Some(still))) => { row_err = Some(ConstraintAction(RaiseAbort, Constraint(still[0].message))); break }
+                Ok(_) => ()
+                Err(e) => { row_err = Some(e); break }
+              }
+              Ok(false) => ()
+              Err(e) => { row_err = Some(e); break }
             }
           }
         }
@@ -4705,7 +4721,26 @@ fn update_single_row[C : ReadCatalog + WriteCatalog](
     let c0 = first_ordinary_conflict(conflicts)
     match c0.action {
       Ignore => return Ok(None)
-      Replace => delete_unique_conflicts(catalog, schema, conflicts, params, ctx, prelisted_triggers=prelisted_triggers)?
+      Replace => {
+        let probe_idxs = match probe_plan { Some(plan) => Some(plan.indexes); None => None }
+        if delete_unique_conflicts(catalog, schema, conflicts, params, ctx, prelisted_triggers=prelisted_triggers, prelisted_indexes=probe_idxs)? {
+          let idxs = if schema.without_rowid {
+            match probe_idxs { Some(ix) => ix; None => catalog.list_indexes(schema.name) }
+          } else { [] }
+          guard reload_live_row_after_before_trigger(catalog, schema, eff_old, eff_vals, updated_cols, idxs, ctx.ext)? is Some((live_old, merged_vals)) else {
+            return Ok(None)
+          }
+          eff_old = live_old
+          eff_vals = merged_vals
+          let (_, still_opt) = find_unique_conflicts(
+            catalog, schema, Row::{ rowid: new_rowid, values: eff_vals }, Some(eff_old), Some(Abort), params,
+            ctx.ext, reusable_eval_ctx, ctx.constraint_cache, probe_plan=probe_plan, stop_on_non_replace=true,
+          )?
+          if still_opt is Some(still) {
+            return Err(ConstraintAction(RaiseAbort, Constraint(still[0].message)))
+          }
+        }
+      }
       other => return Err(ConstraintAction(conflict_to_raise(other), Constraint(c0.message)))
     }
   }
@@ -4729,35 +4764,6 @@ fn update_single_row[C : ReadCatalog + WriteCatalog](
     let _ = fire_triggers(catalog, schema, 1, 2, updated_cols, Some(eff_old), Some(updated), stmt_or, params, ctx, prelisted=prelisted_triggers)?
   }
   Ok(Some(updated))
-}
-
-fn delete_single_row[C : ReadCatalog + WriteCatalog](
-  catalog : C,
-  schema : TableSchema,
-  old_row : Row,
-  params : QueryParams,
-  ctx : ExecCtx,
-  fire_del_triggers : Bool,
-  prelisted_triggers : Option[Array[TriggerSchema]] = None,
-  has_before : Bool = true,
-  has_after : Bool = true,
-) -> Result[Bool, SqlError] {
-  if fire_del_triggers && has_before {
-    let keep = fire_triggers(catalog, schema, 0, 1, [], Some(old_row), None, None, params, ctx, prelisted=prelisted_triggers)?
-    if !keep {
-      return Ok(false)
-    }
-  }
-  fk_on_child_delete(catalog, schema, old_row, None, ctx.ext)?
-  let deleted = catalog.delete_row_exact(schema.name, old_row.rowid, old_row.values)?
-  if !deleted {
-    return Ok(false)
-  }
-  apply_parent_fk_delete(catalog, schema, old_row, params, ctx)?
-  if fire_del_triggers && has_after {
-    let _ = fire_triggers(catalog, schema, 1, 1, [], Some(old_row), None, None, params, ctx, prelisted=prelisted_triggers)?
-  }
-  Ok(true)
 }
 
 // ============================================================================
@@ -5929,12 +5935,14 @@ fn exec_delete_rows[C : ReadCatalog + WriteCatalog](
       (bret, trigs, hbd, had)
     }
   }
-  for pair in final_targets {
+  let may_mutate_peers = has_before_del || has_after_del || has_incoming_parent_fks(catalog, schema, ctx.constraint_cache)
+  let del_indexes = if schema.without_rowid && may_mutate_peers { Some(catalog.list_indexes(schema.name)) } else { None }
+  for idx, pair in final_targets {
     let (old_row, _) = pair
-    if delete_single_row(catalog, schema, old_row, params, ctx, true, prelisted_triggers=Some(table_triggers), has_before=has_before_del, has_after=has_after_del)? {
+    if delete_single_row(catalog, schema, old_row, params, ctx, true, prelisted_triggers=Some(table_triggers), has_before=has_before_del, has_after=has_after_del, check_live_before=idx > 0 && may_mutate_peers, prelisted_indexes=del_indexes)? is Some(deleted_row) {
       stmt_changes_box[0] = stmt_changes_box[0] + 1L
       if bound_ret is Some(br) {
-        ret_rows.push(eval_bound_returning_row(catalog, br, old_row, params, EvalCtx::{ ..del_eval_ctx, update_cache: None })?)
+        ret_rows.push(eval_bound_returning_row(catalog, br, deleted_row, params, EvalCtx::{ ..del_eval_ctx, update_cache: None })?)
       }
     }
   }
