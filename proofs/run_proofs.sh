@@ -99,7 +99,7 @@ required = {
         "sequence_step", "sequence_stops", "sequence_unique", "nonce_injective",
         "labeled_input_exact", "labeled_input_bounded",
     },
-    "DnsProofs": {"svc_params_bounds", "min_ttl_bounds", "recognized_keys"},
+    "DnsProofs": {"svc_params_bounds", "min_ttl_bounds", "recognized_keys", "doq_length_bounds", "doq_id_zero_spec"},
     "MlkemProofs": {"layout_768", "layout_1024", "layout_bounds", "select_candidate", "select_rejection"},
     "WireguardNoiseProofs": set("""
         no_double_accept fresh_accept unmarked_accept replay_cap replay_age tai64n_transitive
