@@ -89,6 +89,8 @@ required = {
         "verify_policy_conjunction", "signer_follows_server_authentication",
         "signer_rejects_stale_generation", "signer_requires_pending_request",
         "signer_requires_binding",
+        "hello_snapshot_requires_opt_in", "hello_snapshot_cleared_after_retire",
+        "hello_snapshot_requires_active_handshake", "hello_snapshot_iff",
         "ech_config_list_bounds", "ech_layout_bounds", "ech_rejection_is_final",
         "ech_acceptance_is_confirmed", "ech_retry_needs_second_confirmation",
         "ech_retry_configs_authenticated", "ech_rejected_never_connects",
