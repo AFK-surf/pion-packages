@@ -13,11 +13,11 @@ fn scan_ordered_rowid_rows[C : ReadCatalog](
 ) -> Result[Array[EvalRow], SqlError] {
   let rows : Array[EvalRow] = []
   if limit is Some(cap) && cap <= 0L { return Ok(rows) }
-  let scan_ctx = ctx.with_row_subtypes([])
   let bound_where = match where_clause {
     Some(expr) => Some(WhereFilter::new(prebind_expr_slots(expr, cols), cols))
     None => None
   }
+  let scan_ctx = if bound_where is Some(_) { ctx.with_row_subtypes([]) } else { ctx }
   let visit = fn(row : Row) -> Result[Bool, SqlError] {
     tick_vm_step(ctx.ext)?
     let candidate = EvalRow::{ values: row.values, table_rowids: [(alias, true, row.rowid)] }
@@ -208,6 +208,158 @@ fn distinct_adjacent_equal(
 fn collect_tuple_list_filters(expr : Expr, lists : Array[SelectStmt]) -> Unit {
   if expr is InSubquery(RowValue(_), sub, _) { lists.push(sub) }
   visit_expr_parts(expr, fn(child) { collect_tuple_list_filters(child, lists) }, fn(_) { () }, fn(_) { () })
+}
+
+fn is_rowid_minmax_arg(schema : TableSchema, alias : String, expr : Expr) -> Bool {
+  match expr {
+    Column(_, _) => is_rowid_target_expr(schema, alias, expr)
+    BoundColumn(idx) | ColumnSlot(idx, _, _) =>
+    match schema.rowid_alias_col { Some(rc) => rc == idx && idx >= 0 && idx < schema.columns.length(); None => false }
+    Collate(inner, cname) => ascii_eq_ignore_case(cname, "BINARY") && is_rowid_minmax_arg(schema, alias, inner)
+    Unary(Plus, inner) => is_rowid_minmax_arg(schema, alias, inner)
+    Unary(_, _) | NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) |
+    Param(_) | MatchRowids(_, _, _) | Subquery(_) | Exists(_, _) | InSubquery(_, _, _) |
+    RaiseExpr(_, _) | WindowCall(_, _, _, _, _, _, _) | IsNull(_, _) | IsBool(_, _, _) |
+    Cast(_, _) | Binary(_, _, _) | Glob(_, _, _) | Match(_, _, _) | Like(_, _, _, _) |
+    Between(_, _, _, _) | InList(_, _, _) | RowValue(_) | Case(_, _, _) | Call(_, _, _, _) => false
+  }
+}
+
+fn detect_rowid_minmax_walk(
+  e : Expr, schema : TableSchema, alias : String,
+  has_agg_ext : Option[(String, Int) -> Bool], has_scalar_ext : Option[(String, Int) -> Bool], dir : Int,
+) -> Int {
+  match e {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) |
+    Param(_) | Column(_, _) | BoundColumn(_) | ColumnSlot(_, _, _) | MatchRowids(_, _, _) => dir
+    Subquery(_) | Exists(_, _) | InSubquery(_, _, _) | RaiseExpr(_, _) | WindowCall(_, _, _, _, _, _, _) => -1
+    Unary(_, a) | IsNull(a, _) | IsBool(a, _, _) | Cast(a, _) | Collate(a, _) =>
+    detect_rowid_minmax_walk(a, schema, alias, has_agg_ext, has_scalar_ext, dir)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) => {
+      let d1 = detect_rowid_minmax_walk(a, schema, alias, has_agg_ext, has_scalar_ext, dir)
+      if d1 < 0 { -1 } else { detect_rowid_minmax_walk(b, schema, alias, has_agg_ext, has_scalar_ext, d1) }
+    }
+    Like(a, b, esc, _) => {
+      let d1 = detect_rowid_minmax_walk(a, schema, alias, has_agg_ext, has_scalar_ext, dir)
+      let d2 = if d1 < 0 { -1 } else { detect_rowid_minmax_walk(b, schema, alias, has_agg_ext, has_scalar_ext, d1) }
+      if d2 < 0 { -1 } else { match esc { Some(c) => detect_rowid_minmax_walk(c, schema, alias, has_agg_ext, has_scalar_ext, d2); None => d2 } }
+    }
+    Between(a, b, c, _) => {
+      let d1 = detect_rowid_minmax_walk(a, schema, alias, has_agg_ext, has_scalar_ext, dir)
+      let d2 = if d1 < 0 { -1 } else { detect_rowid_minmax_walk(b, schema, alias, has_agg_ext, has_scalar_ext, d1) }
+      if d2 < 0 { -1 } else { detect_rowid_minmax_walk(c, schema, alias, has_agg_ext, has_scalar_ext, d2) }
+    }
+    InList(a, items, _) => {
+      let mut d = detect_rowid_minmax_walk(a, schema, alias, has_agg_ext, has_scalar_ext, dir)
+      for it in items { if d < 0 { return -1 }; d = detect_rowid_minmax_walk(it, schema, alias, has_agg_ext, has_scalar_ext, d) }
+      d
+    }
+    RowValue(items) => {
+      let mut d = dir
+      for it in items { if d < 0 { return -1 }; d = detect_rowid_minmax_walk(it, schema, alias, has_agg_ext, has_scalar_ext, d) }
+      d
+    }
+    Case(base, whens, els) => {
+      let mut d = match base { Some(b) => detect_rowid_minmax_walk(b, schema, alias, has_agg_ext, has_scalar_ext, dir); None => dir }
+      for wt in whens {
+        if d < 0 { return -1 }
+        d = detect_rowid_minmax_walk(wt.0, schema, alias, has_agg_ext, has_scalar_ext, d)
+        if d < 0 { return -1 }
+        d = detect_rowid_minmax_walk(wt.1, schema, alias, has_agg_ext, has_scalar_ext, d)
+      }
+      if d < 0 { -1 } else { match els { Some(el) => detect_rowid_minmax_walk(el, schema, alias, has_agg_ext, has_scalar_ext, d); None => d } }
+    }
+    Call(name, distinct, args, star) => {
+      if args.length() == 1 && !star && name.length() == 3 {
+        let nd = if ascii_eq_ignore_case(name, "min") { 1 } else if ascii_eq_ignore_case(name, "max") { 2 } else { 0 }
+        if nd != 0 {
+          if distinct || (dir != 0 && dir != nd) || !is_rowid_minmax_arg(schema, alias, args[0]) ||
+          (has_agg_ext is Some(f) && f(name, 1)) || (has_scalar_ext is Some(f) && f(name, 1)) { return -1 }
+          return nd
+        }
+      }
+      if distinct || star || is_aggregate_call(name, args.length(), star) { return -1 }
+      let mut d = dir
+      for arg in args { if d < 0 { return -1 }; d = detect_rowid_minmax_walk(arg, schema, alias, has_agg_ext, has_scalar_ext, d) }
+      if d < 0 || (has_agg_ext is Some(f) && f(name, args.length())) { return -1 }
+      d
+    }
+  }
+}
+
+fn make_rowid_minmax_ob(schema : TableSchema, alias : String, dir : Int) -> OrderByItem {
+  let rid_col = match schema.rowid_alias_col {
+    Some(rc) if rc < schema.columns.length() => Column(Some(alias), schema.columns[rc].name)
+    _ => Column(Some(alias), "rowid")
+  }
+  OrderByItem::{ expr: rid_col, desc: dir == 2, nulls: None }
+}
+
+fn detect_rowid_minmax_order(
+  schema : TableSchema, alias : String, proj_exprs : Array[Expr], resolved_having : Option[Expr], ext : CatalogExtHooks,
+) -> Option[OrderByItem] {
+  if schema.without_rowid { return None }
+  let mut dir = 0
+  for pe in proj_exprs { dir = detect_rowid_minmax_walk(pe, schema, alias, ext.has_aggregate_ext, ext.has_scalar_ext, dir); if dir < 0 { return None } }
+  if resolved_having is Some(h) { dir = detect_rowid_minmax_walk(h, schema, alias, ext.has_aggregate_ext, ext.has_scalar_ext, dir); if dir < 0 { return None } }
+  if (dir != 1 && dir != 2) || ext_is_vtab(ext, schema.name) { None } else { Some(make_rowid_minmax_ob(schema, alias, dir)) }
+}
+
+fn detect_rowid_minmax_order_select(schema : TableSchema, alias : String, sel_cols : Array[SelectItem], having : Option[Expr], ext : CatalogExtHooks) -> Option[OrderByItem] {
+  if schema.without_rowid { return None }
+  if sel_cols.length() == 1 && having is None && sel_cols[0] is Expr(Call(_, false, args, false), _, _) && args.length() == 1 &&
+  (args[0] is Column(_, _) || args[0] is BoundColumn(_) || args[0] is ColumnSlot(_, _, _)) &&
+  !is_rowid_minmax_arg(schema, alias, args[0]) { return None }
+  let mut dir = 0
+  for item in sel_cols { if item is Expr(pe, _, _) { dir = detect_rowid_minmax_walk(pe, schema, alias, ext.has_aggregate_ext, ext.has_scalar_ext, dir); if dir < 0 { return None } } }
+  if having is Some(h) { dir = detect_rowid_minmax_walk(h, schema, alias, ext.has_aggregate_ext, ext.has_scalar_ext, dir); if dir < 0 { return None } }
+  if (dir != 1 && dir != 2) || ext_is_vtab(ext, schema.name) { None } else { Some(make_rowid_minmax_ob(schema, alias, dir)) }
+}
+
+fn detect_streaming_rowid_minmax_dir(schema : TableSchema, alias : String, slots : Array[StreamAggSlot]) -> Int {
+  if schema.without_rowid || slots.length() == 0 { return -1 }
+  let mut dir = 0
+  for slot in slots {
+    if slot.filter is Some(_) { return -1 }
+    let (d, arg) = match slot.kind { AggMin(a, Binary) => (1, a); AggMax(a, Binary) => (2, a); _ => return -1 }
+    if (dir != 0 && dir != d) || !is_rowid_minmax_arg(schema, alias, arg) { return -1 }
+    dir = d
+  }
+  dir
+}
+
+fn where_is_pure_rowid_range(schema : TableSchema, alias : String, w : Expr, ext : CatalogExtHooks) -> Bool {
+  match w {
+    Binary(And, l, r) =>
+    where_is_pure_rowid_range(schema, alias, l, ext) && where_is_pure_rowid_range(schema, alias, r, ext)
+    Binary(op, lhs, rhs) =>
+    (op is Gt || op is Ge || op is Lt || op is Le) && predicate_is_pure_infallible(w, ext) && (
+      (is_rowid_target_expr(schema, alias, lhs) && expr_is_simple_const_or_param(rhs)) ||
+      (is_rowid_target_expr(schema, alias, rhs) && expr_is_simple_const_or_param(lhs))
+    )
+    Between(val_e, low_e, high_e, negated) =>
+    !negated && predicate_is_pure_infallible(w, ext) &&
+    is_rowid_target_expr(schema, alias, val_e) &&
+    expr_is_simple_const_or_param(low_e) &&
+    expr_is_simple_const_or_param(high_e)
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) |
+    Param(_) | Column(_, _) | BoundColumn(_) | ColumnSlot(_, _, _) | MatchRowids(_, _, _) |
+    Unary(_, _) | IsNull(_, _) | IsBool(_, _, _) | Cast(_, _) | Collate(_, _) |
+    Glob(_, _, _) | Match(_, _, _) | Like(_, _, _, _) | InList(_, _, _) |
+    RowValue(_) | Case(_, _, _) | Call(_, _, _, _) |
+    Subquery(_) | Exists(_, _) | InSubquery(_, _, _) | RaiseExpr(_, _) |
+    WindowCall(_, _, _, _, _, _, _) => false
+  }
+}
+
+fn try_plan_streaming_rowid_minmax_range[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, schema_cols : Array[BoundCol],
+  proj_exprs : Array[Expr], resolved_where : Option[Expr], params : QueryParams, ctx : EvalCtx,
+) -> Option[RowidRangePlan] {
+  guard resolved_where is Some(_) &&
+  ctx.ext.scan_table_rowid_range is Some(_) &&
+  detect_rowid_minmax_order(schema, alias, proj_exprs, None, ctx.ext) is Some(_) else { return None }
+  plan_rowid_range_access(catalog, schema, alias, resolved_where, schema_cols, params, ctx)
 }
 
 fn index_scan_residual(plan : IndexPlan, predicate : Option[Expr], ext : CatalogExtHooks) -> Option[Expr] {
