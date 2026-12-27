@@ -74,13 +74,13 @@ enum CompiledProbeGuard { GuardDriverExpr(Expr, Expr); GuardIn(Array[Expr], Affi
 enum CompiledDriverSrc { DriverCol(JoinKey); DriverExpr(Expr, Expr) }
 struct CompiledProbeLink { target_key : JoinKey; source : CompiledDriverSrc; source_aff : Affinity; target_aff : Affinity; coll : sqlite_verify_core::Collation; null_matches : Bool }
 enum CompiledProbeCol { CProbeDriver(CompiledDriverSrc, Affinity, Affinity, sqlite_verify_core::Collation, Bool); CProbeConst(Expr, Affinity, sqlite_verify_core::Collation, Bool); CProbeIn(Array[Expr], Affinity, sqlite_verify_core::Collation) }
-enum ProbeExecResult { ProbeFallback; ProbeSkip; ProbeHit(BoundSource, Bool) }
+enum ProbeExecResult { ProbeFallback; ProbeSkip; ProbeHit(BoundSource, Bool); ProbeJoined(BoundSource) }
 
 enum PreparedRightProbe {
   RightStaticAccess(PreparedTableAccess)
   RightStaticRowid(String, String, Expr, Option[Expr], ProgSlot, Option[Array[Bool]])
   RightDriverRowid(String, String, Option[Int64], Option[Array[Bool]], Array[CompiledProbeGuard], Array[CompiledProbeLink])
-  RightDriverIndex(String, String, IndexMeta, Option[Int64], Bool, Option[Array[Bool]], Bool, Option[(String, IndexMeta)], Array[CompiledProbeGuard], Array[CompiledProbeCol], Option[Expr], Array[Expr], Bool)
+  RightDriverIndex(String, String, IndexMeta, Option[Int64], Bool, Option[Array[Bool]], Bool, Option[(String, IndexMeta)], Array[CompiledProbeGuard], Array[CompiledProbeCol], Option[Expr], Array[Expr], Bool, Option[UniqueJoinProbePlan])
   RightBySize(RightBySizePlan)
 }
 
@@ -444,7 +444,8 @@ fn collect_prepared_from_steps[C : ReadCatalog](
       if static_predicates {
         collect_prepared_from_steps(catalog, stmt, left_ref, core, left_where, left_hints, if left_ob_matches { step_order_by } else { [] }, base_proj_map, alias_counts, needs_driver_coverage, has_order_by, outer_meta, plan_ctx, visited_views, subquery_steps, join_steps)
       }
-      if !(join_type is Left || join_type is Cross) || is_rtvf || join_cond_has_rowid_in_subquery(catalog, right_ref, cond, plan_ctx) || join_cond_has_row_value_eq_subquery(cond) { return }
+      let inner_ok = join_type is Inner && flatten_inner_join_chain(catalog, tref, plan_ctx) is None
+      if !(join_type is Left || join_type is Cross || inner_ok) || is_rtvf || join_cond_has_rowid_in_subquery(catalog, right_ref, cond, plan_ctx) || join_cond_has_row_value_eq_subquery(cond) { return }
       guard bind_from_schema_ctx(catalog, Some(left_ref), outer_meta, plan_ctx.ctes, visited_views, plan_ctx.ext) is Ok((left_cols, left_flags)) &&
       bind_from_schema_ctx(catalog, Some(right_ref), outer_meta, plan_ctx.ctes, visited_views, plan_ctx.ext) is Ok((right_cols, right_flags)) else { return }
       let combined_cols : Array[BoundCol] = []; for c in left_cols { combined_cols.push(c) }
@@ -575,7 +576,8 @@ fn build_prepared_right_probe[C : ReadCatalog](
   let hint_conjuncts : Array[Expr] = []; if right_hints is Some(hp) { collect_and_conjuncts(hp, hint_conjuncts) }
   guard pick_best_probe_index(catalog, rschema, ralias, right_cols, match forced_ix { Some(ix) => [ix]; None => catalog.list_indexes(rschema.name) }, hint_conjuncts, eq_links, const_eqs, const_ins, rneeded, fn(cand) { needed(ralias, cand) }, compiled_needs_sort, stat1_rows, plan_ctx) is Some((ix, best_cols, best_needed)) else { return (None, None) }
   let sel_partial : Option[(String, IndexMeta)] = if ix.where_clause is Some(_) { Some((ralias, ix)) } else { None }
-  (Some(RightDriverIndex(rschema.name, ralias, ix, stat1_rows, forced_ix is Some(_), best_needed, compiled_needs_sort, sel_partial, guards, best_cols, combined_pred, conjuncts, best_cols.length() < ix.columns.length())), sel_partial)
+  let uplan = build_unique_join_probe_plan(catalog, join_type, right_ref, cond, sel_partial, rschema, ralias, ix, best_cols, best_needed, left_cols, left_flags, right_cols, right_flags, combined_cols, plan_ctx)
+  (Some(RightDriverIndex(rschema.name, ralias, ix, stat1_rows, forced_ix is Some(_), best_needed, compiled_needs_sort, sel_partial, guards, best_cols, combined_pred, conjuncts, best_cols.length() < ix.columns.length(), uplan)), sel_partial)
 }
 
 fn eval_probe_guards[C : ReadCatalog](catalog : C, guards : Array[CompiledProbeGuard], driver : BoundSource, params : QueryParams, ctx : EvalCtx, left_keys : Array[JoinKeyResult]) -> Result[Bool, SqlError] {
@@ -635,11 +637,19 @@ fn execute_prepared_right_probe[C : ReadCatalog](
       let empty = BoundSource::{ cols: step.right_cols, table_rowid_flags: step.right_flags, rows: [], row_subtypes: [] }
       match probe_join_rowid_input(catalog, schema, tname, ralias, empty, driver, eq_links, needed, ctx)? { Some(p) => Ok(ProbeHit(p, false)); None => Ok(ProbeSkip) }
     }
-    RightDriverIndex(tname, ralias, ix, stat1_rows, is_forced, needed, compiled_needs_sort, sel_partial, guards, ccols, combined_pred, conjuncts, check_scalar) => {
+    RightDriverIndex(tname, ralias, ix, stat1_rows, is_forced, needed, compiled_needs_sort, sel_partial, guards, ccols, combined_pred, conjuncts, check_scalar, uplan_opt) => {
       if !is_forced && join_needs_sort != compiled_needs_sort { return Ok(ProbeFallback) }
       let driver_rows = driver.rows.length().to_int64()
       if !is_forced && ((stat1_rows is Some(sc) && driver_rows >= sc) || (stat1_rows is None && driver_rows >= (if ix.unique || ccols.length() >= 2 { 100000L } else { 1000L }))) { return Ok(ProbeSkip) }
       if !eval_probe_guards(catalog, guards, driver, params, ctx, left_keys)? { return Ok(ProbeFallback) }
+      if uplan_opt is Some(uplan) {
+        match execute_unique_join_probe(catalog, step, uplan, tname, ralias, ix, join_type, driver, params, ctx, left_keys, probe_projection, alias_counts)? {
+          ProbeJoined(j) => return Ok(ProbeJoined(j))
+          ProbeSkip => return Ok(ProbeSkip)
+          ProbeHit(s, e) => return Ok(ProbeHit(s, e))
+          ProbeFallback => ()
+        }
+      }
       guard catalog.get_table(tname) is Some(schema) else { return Ok(ProbeFallback) }
       guard materialize_probe_cols(catalog, ccols, driver, params, ctx, left_keys)? is Some(best_cols) else { return Ok(ProbeFallback) }
       if sel_partial is Some(_) { probed_index[0] = sel_partial }

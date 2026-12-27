@@ -1,0 +1,253 @@
+///| Unique-key 1-to-0/1 direct pipelined join probe.
+///| When a right-table join probe targets a UNIQUE index (or WITHOUT ROWID PK) with all index columns
+///| equality-constrained (no `IS`, no `IN`), each driver row matches at most one right row.
+
+import "sqlite_verify_core"
+
+struct UniqueProbeConstCol { expr : Expr; col_aff : Affinity; rhs_aff : Affinity; qcoll : sqlite_verify_core::Collation }
+enum UniqueProbeCol { UDriver(CompiledDriverSrc, Affinity, Affinity, sqlite_verify_core::Collation); UConst(UniqueProbeConstCol) }
+
+struct UniqueJoinProbePlan {
+  has_rid : Bool; cols : Array[UniqueProbeCol]; full_needed : Option[Array[Bool]]
+  res_right_expr : Option[Expr]; res_right_prog : ProgSlot; res_right_needed : Option[Array[Bool]]
+  res_combined_expr : Option[Expr]; res_combined_prog : ProgSlot
+  key_buf : Array[Value]; key_busy : FixedArray[Bool]
+  mut full_probe : Option[IndexProbeHandle]; mut res_probe : Option[IndexProbeHandle]
+}
+
+fn unique_expr_is_simple_col(e : Expr) -> Bool {
+  e is Column(_, _)
+}
+
+fn unique_join_key_eq(a : JoinKey, b : JoinKey) -> Bool {
+  if a is JoinColumn(sa) && b is JoinColumn(sb) { sa == sb }
+  else if a is JoinRowid(aa) && b is JoinRowid(ab) { ascii_eq_ignore_case(aa, ab) }
+  else { false }
+}
+
+fn unique_driver_src_matches_expr(src : CompiledDriverSrc, expr : Expr, left : BoundSource, right : BoundSource, combined_cols : Array[BoundCol]) -> Bool {
+  match src {
+    DriverCol(jk) => match resolve_join_key(expr, left, right, combined_cols) { Ok(Some((true, ek, _))) => unique_join_key_eq(jk, ek); Ok(_) => false; Err(_e) => false }
+    DriverExpr(oe, _) => exprs_structurally_eq(oe, expr)
+  }
+}
+
+fn unique_conjunct_covered_by_col(
+  conj : Expr, ic_expr : Expr, col : UniqueProbeCol, ralias : String,
+  left : BoundSource, right : BoundSource, combined_cols : Array[BoundCol], plan_ctx : EvalCtx,
+) -> Bool {
+  guard index_equality_operands(conj) is Some((op, lhs, rhs)) && op is Eq else { return false }
+  guard pick_comparison_collation_ctx(lhs, rhs, combined_cols, plan_ctx) is Ok(qcoll) else { return false }
+  let other_opt : Option[Expr] = if resolve_join_key(lhs, left, right, combined_cols) is Ok(Some((false, JoinColumn(slot), _))) &&
+  slot >= 0 && slot < right.cols.length() && expr_matches_index_col(Column(Some(ralias), right.cols[slot].col_name), ic_expr, ralias) { Some(rhs) }
+  else if resolve_join_key(rhs, left, right, combined_cols) is Ok(Some((false, JoinColumn(slot), _))) &&
+  slot >= 0 && slot < right.cols.length() && expr_matches_index_col(Column(Some(ralias), right.cols[slot].col_name), ic_expr, ralias) { Some(lhs) }
+  else { None }
+  guard other_opt is Some(other) else { return false }
+  match col {
+    UDriver(src, _, _, coll) => collations_equal(coll, qcoll) && unique_driver_src_matches_expr(src, other, left, right, combined_cols)
+    UConst(c) => collations_equal(c.qcoll, qcoll) && exprs_structurally_eq(c.expr, other)
+  }
+}
+
+fn unique_mask_is_strict_subset(sub : Array[Bool], sup : Option[Array[Bool]]) -> Bool {
+  match sup {
+    None => { for b in sub { if !b { return true } }; false }
+    Some(full) => {
+      let mut strict = false
+      for i in 0..<full.length() {
+        if i < sub.length() {
+          if sub[i] && !full[i] { return false }
+          if full[i] && !sub[i] { strict = true }
+        } else if full[i] { strict = true }
+      }
+      strict
+    }
+  }
+}
+
+fn build_unique_join_probe_plan[C : ReadCatalog](
+  catalog : C, join_type : JoinType, right_ref : TableRef, cond : JoinCondition, sel_partial : Option[(String, IndexMeta)],
+  rschema : TableSchema, ralias : String, ix : IndexMeta, best_cols : Array[CompiledProbeCol], best_needed : Option[Array[Bool]],
+  left_cols : Array[BoundCol], left_flags : Array[(String, Bool)], right_cols : Array[BoundCol], right_flags : Array[(String, Bool)],
+  combined_cols : Array[BoundCol], plan_ctx : EvalCtx,
+) -> Option[UniqueJoinProbePlan] {
+  match join_type { Inner | Cross | Left => () }
+  if !ix.unique || best_cols.length() != ix.columns.length() || ix.columns.length() == 0 { return None }
+  let ucols : Array[UniqueProbeCol] = []
+  for ci in 0..<best_cols.length() {
+    if !unique_expr_is_simple_col(ix.columns[ci].expr) { return None }
+    match best_cols[ci] {
+      CProbeDriver(src, saff, taff, coll, false) => ucols.push(UDriver(src, saff, taff, coll))
+      CProbeConst(rhs_e, col_aff, qcoll, false) => ucols.push(UConst(UniqueProbeConstCol::{ expr: rhs_e, col_aff, rhs_aff: expr_affinity_ctx(catalog, rhs_e, right_cols, plan_ctx), qcoll }))
+      CProbeDriver(_, _, _, _, true) | CProbeConst(_, _, _, true) | CProbeIn(_, _, _) => return None
+    }
+  }
+  let dummy_left = BoundSource::{ cols: left_cols, table_rowid_flags: left_flags, rows: [], row_subtypes: [] }
+  let dummy_right = BoundSource::{ cols: right_cols, table_rowid_flags: right_flags, rows: [], row_subtypes: [] }
+  let on_conjuncts : Array[Expr] = []
+  match partial_index_join_condition(catalog, right_ref, cond, selected=sel_partial) {
+    JoinOn(on_e) => collect_and_conjuncts(on_e, on_conjuncts)
+    JoinUsing(_) => return None
+    NoJoinCond => ()
+  }
+  let mut res_right_raw : Option[Expr] = None; let mut res_combined_raw : Option[Expr] = None; let mut right_only_open = true
+  let join_scope : Option[(Array[BoundCol], Int)] = Some((combined_cols, left_cols.length()))
+  for conj in on_conjuncts {
+    let mut covered = false
+    for ci in 0..<ucols.length() {
+      if unique_conjunct_covered_by_col(conj, ix.columns[ci].expr, ucols[ci], ralias, dummy_left, dummy_right, combined_cols, plan_ctx) { covered = true; break }
+    }
+    if covered { continue }
+    if right_only_open && predicate_is_pure_infallible(conj, plan_ctx.ext) && !expr_has_subquery(conj) && expr_in_table_scope(conj, ralias, right_cols, join_scope) {
+      res_right_raw = combine_opt_and(res_right_raw, Some(conj))
+    } else { right_only_open = false; res_combined_raw = combine_opt_and(res_combined_raw, Some(conj)) }
+  }
+  let full_needed = match (best_needed, res_right_raw) { (Some(mask), Some(_)) => needed_mask_with_expr(right_cols, mask, res_right_raw); _ => best_needed }
+  let res_right_needed : Option[Array[Bool]] = if !rschema.without_rowid && res_right_raw is Some(_) {
+    match needed_mask_with_expr(right_cols, Array::make(right_cols.length(), false), res_right_raw, allow_all_true=true) {
+      Some(rmask) if unique_mask_is_strict_subset(rmask, full_needed) => Some(rmask)
+      _ => None
+    }
+  } else { None }
+  Some(UniqueJoinProbePlan::{
+    has_rid: !rschema.without_rowid, cols: ucols, full_needed,
+    res_right_expr: bind_opt_expr(res_right_raw, right_cols), res_right_prog: ProgSlot::new(), res_right_needed,
+    res_combined_expr: bind_opt_expr(res_combined_raw, combined_cols), res_combined_prog: ProgSlot::new(),
+    key_buf: Array::make(ucols.length(), Value::Null), key_busy: FixedArray::make(1, false), full_probe: None, res_probe: None,
+  })
+}
+
+fn unique_get_or_open_probe(slot_full : Bool, uplan : UniqueJoinProbePlan, ix_name : String, needed : Option[Array[Bool]], ext : CatalogExtHooks) -> Option[IndexProbeHandle] {
+  match (if slot_full { uplan.full_probe } else { uplan.res_probe }) {
+    Some(h) => Some(h)
+    None => match ext.prepare_index_probe {
+      Some(prep) => match prep(ext, ix_name, needed, false, false, false) {
+        Some(run) => { let h = IndexProbeHandle::{ run }; if slot_full { uplan.full_probe = Some(h) } else { uplan.res_probe = Some(h) }; Some(h) }
+        None => None
+      }
+      None => None
+    }
+  }
+}
+
+fn unique_make_merged_subtypes(li : Int, driver : BoundSource, step : PreparedJoinStep) -> Array[Int] {
+  let lsub = if li < driver.row_subtypes.length() { driver.row_subtypes[li] } else { [] }
+  let ms : Array[Int] = []
+  for si in 0..<driver.cols.length() { ms.push(if si < lsub.length() { lsub[si] } else { 0 }) }
+  for z in step.right_zero_subs { ms.push(z) }
+  ms
+}
+
+fn execute_unique_join_probe[C : ReadCatalog](
+  catalog : C, step : PreparedJoinStep, uplan : UniqueJoinProbePlan, tname : String, ralias : String, ix : IndexMeta,
+  join_type : JoinType, driver : BoundSource, params : QueryParams, ctx : EvalCtx, left_keys : Array[JoinKeyResult],
+  probe_projection : Option[JoinProbeProjection], alias_counts : Option[Map[String, Int]],
+) -> Result[ProbeExecResult, SqlError] {
+  if driver.rows.length() == 0 {
+    return Ok(ProbeJoined(BoundSource::{ cols: step.combined_cols, table_rowid_flags: step.combined_flags, rows: [], row_subtypes: [] }))
+  }
+  let ncols = uplan.cols.length()
+  let driver_keys : Array[Option[(JoinKey, Affinity, Affinity)]] = []
+  let const_vals : Array[Option[Value]] = []
+  let mut const_null = false
+  for ci in 0..<ncols {
+    match uplan.cols[ci] {
+      UDriver(src, saff, taff, _) => {
+        let jk = match src {
+          DriverCol(k) => { if k is JoinColumn(slot) { deferred_materialize_slot(ctx.deferred_rows, driver.cols, driver.rows, slot)? }; k }
+          DriverExpr(oe, be) => match join_driver_values_bound(catalog, oe, be, driver, params, ctx, left_keys)? { Some(vs) => JoinValues(vs); None => return Ok(ProbeFallback) }
+        }
+        driver_keys.push(Some((jk, saff, taff))); const_vals.push(None)
+      }
+      UConst(c) => {
+        let raw_v = match eval_expr_ctx(catalog, c.expr, [], EvalRow::empty(), None, params, ctx) { Ok(v) => v; Err(_e) => return Ok(ProbeFallback) }
+        if raw_v.is_null() { const_null = true; driver_keys.push(None); const_vals.push(Some(Null)) }
+        else {
+          guard safe_index_seek_value(raw_v, c.col_aff) is Some(sv) else { return Ok(ProbeFallback) }
+          if !values_equal(sv, apply_comparison_affinities(Null, c.col_aff, raw_v, c.rhs_aff).1, c.qcoll) { return Ok(ProbeFallback) }
+          driver_keys.push(None); const_vals.push(Some(sv))
+        }
+      }
+    }
+  }
+  let is_left = join_type is Left; let has_subs = driver.row_subtypes.length() > 0
+  let null_right = EvalRow::{ values: step.right_nulls, table_rowids: step.right_null_rids }
+  if const_null {
+    let out_rows : Array[EvalRow] = []; let out_subs : Array[Array[Int]] = []
+    if is_left {
+      for li in 0..<driver.rows.length() {
+        tick_vm_step(ctx.ext)?
+        out_rows.push(merge_eval_rows(driver.rows[li], null_right))
+        if has_subs { out_subs.push(unique_make_merged_subtypes(li, driver, step)) }
+      }
+    }
+    return Ok(ProbeJoined(BoundSource::{ cols: step.combined_cols, table_rowid_flags: step.combined_flags, rows: out_rows, row_subtypes: out_subs }))
+  }
+  let use_two_stage = uplan.res_right_needed is Some(_) && driver.rows.length() >= 4
+  let probe_needed = if use_two_stage { uplan.res_right_needed } else { uplan.full_needed }
+  let probe_handle = unique_get_or_open_probe(!use_two_stage, uplan, ix.name, probe_needed, ctx.ext)
+  let res_right_filter = match uplan.res_right_expr { Some(re) => Some(WhereFilter::new(re, step.right_cols, slot=Some(uplan.res_right_prog))); None => None }
+  let res_combined_filter = match uplan.res_combined_expr { Some(ce) => Some(WhereFilter::new(ce, step.combined_cols, slot=Some(uplan.res_combined_prog))); None => None }
+  let res_right_ctx = EvalCtx::{ ..ctx, deferred_rows: None }
+  let use_buf = !uplan.key_busy[0]
+  let key_buf = if use_buf { uplan.key_busy[0] = true; uplan.key_buf } else { Array::make(ncols, Value::Null) }
+  for ci in 0..<ncols { if const_vals[ci] is Some(cv) { key_buf[ci] = cv } }
+  let out_rows : Array[EvalRow] = []; let out_subs : Array[Array[Int]] = []
+  let release_buf = fn() -> Unit { if use_buf { for ci in 0..<ncols { key_buf[ci] = Value::Null }; uplan.key_busy[0] = false } }
+  let run_loop = fn() -> Result[Unit, SqlError] {
+    for li in 0..<driver.rows.length() {
+      let lr = driver.rows[li]; let mut any_null = false
+      for ci in 0..<ncols {
+        if driver_keys[ci] is Some((jk, saff, taff)) {
+          let raw_v = join_key_value_deferred(jk, driver.cols, lr, li, ctx)?
+          if raw_v.is_null() { any_null = true; break }
+          let cv = apply_comparison_affinities(Null, taff, raw_v, saff).1
+          if cv.is_null() { any_null = true; break }
+          key_buf[ci] = cv
+        }
+      }
+      if any_null {
+        tick_vm_step(ctx.ext)?
+        if is_left { out_rows.push(merge_eval_rows(lr, null_right)); if has_subs { out_subs.push(unique_make_merged_subtypes(li, driver, step)) } }
+        continue
+      }
+      let mut hit_row : Option[Row] = None
+      let visitor = fn(row : Row) -> Result[Bool, SqlError] { hit_row = Some(row); Ok(false) }
+      match (probe_handle, ctx.ext.seek_index_covering, probe_needed) {
+        (Some(h), _, _) => (h.run)(key_buf, None, None, visitor)?
+        (None, Some(cf), Some(mask)) => cf(ix.name, key_buf, None, None, mask, visitor)?
+        _ => catalog.seek_index(ix.name, key_buf, visitor)?
+      }
+      tick_vm_step(ctx.ext)?
+      let mut matched = false
+      if hit_row is Some(raw_row) {
+        let right_ok = match res_right_filter {
+          Some(rf) => rf.test(catalog, EvalRow::{ values: raw_row.values, table_rowids: [(ralias, uplan.has_rid, raw_row.rowid)] }, params, res_right_ctx)?
+          None => true
+        }
+        if right_ok {
+          let full_row = if use_two_stage {
+            match raw_row.rowid { Some(rid) => match fetch_row_by_rowid(catalog, tname, rid, uplan.full_needed, ctx.ext)? { Some(fr) => fr; None => return Err(SqlError::Runtime("database disk image is malformed")) }; None => return Err(SqlError::Runtime("database disk image is malformed")) }
+          } else { raw_row }
+          let merged = merge_eval_rows(lr, EvalRow::{ values: full_row.values, table_rowids: [(ralias, uplan.has_rid, full_row.rowid)] })
+          let msub : Array[Int] = if has_subs { unique_make_merged_subtypes(li, driver, step) } else { [] }
+          let comb_ok = match res_combined_filter {
+            Some(cf) => cf.test(catalog, merged, params, if has_subs { ctx.with_row_subtypes(msub) } else { ctx })?
+            None => true
+          }
+          if comb_ok { matched = true; out_rows.push(merged); if has_subs { out_subs.push(msub) } }
+        }
+      }
+      if !matched && is_left {
+        out_rows.push(merge_eval_rows(lr, null_right))
+        if has_subs { out_subs.push(unique_make_merged_subtypes(li, driver, step)) }
+      }
+    }
+    Ok(())
+  }
+  match run_loop() { Ok(_) => release_buf(); Err(e) => { release_buf(); return Err(e) } }
+  let joined = BoundSource::{ cols: step.combined_cols, table_rowid_flags: step.combined_flags, rows: out_rows, row_subtypes: out_subs }
+  if out_rows.length() > 0 { strip_right_partial(probe_projection, join_type, alias_counts, ralias, step.right_cols, ix, joined) }
+  Ok(ProbeJoined(joined))
+}
