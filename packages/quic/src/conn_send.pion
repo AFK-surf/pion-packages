@@ -243,14 +243,27 @@ fn QuicConnection::max_datagram_size_or_neg(self : QuicConnection) -> Int {
 let pacing_burst : Int64 = 10L
 
 ///| Datagrams that may wait in the 1-RTT send queue before `send_datagram` returns `WouldBlock`.
-let datagram_queue_limit : Int = 64
+let default_datagram_queue_limit : Int = 64
+let min_datagram_queue_limit : Int = 16
+let max_datagram_queue_limit : Int = 1024
+
+///| Configure how many unreliable DATAGRAM frames may wait in the 1-RTT send queue
+///| (`16..=1024`, default `64`). Must be called on a client connection before `start`.
+pub fn QuicConnection::set_datagram_queue_limit(self : QuicConnection, limit : Int) -> Result[Unit, QuicClientError] {
+  if limit < min_datagram_queue_limit || limit > max_datagram_queue_limit {
+    return Err(QuicClientError::InvalidConfig)
+  }
+  if self.started || self.closed { return Err(QuicClientError::InvalidState) }
+  self.streams.datagram_queue_limit = limit
+  Ok(())
+}
 
 ///| How many more `send_datagram` calls the queue would accept now: zero before handshake
 ///| completion, after close, or without peer DATAGRAM support. Lets a tunnel apply
 ///| backpressure before it takes packets from its source.
 pub fn QuicConnection::datagram_room(self : QuicConnection) -> Int {
   if self.max_datagram_size_or_neg() < 0 { return 0 }
-  let room = datagram_queue_limit - self.streams.datagrams_queued
+  let room = self.streams.datagram_queue_limit - self.streams.datagrams_queued
   if room > 0 { room } else { 0 }
 }
 
@@ -258,7 +271,7 @@ pub fn QuicConnection::datagram_room(self : QuicConnection) -> Int {
 pub fn QuicConnection::send_datagram(self : QuicConnection, data : Bytes) -> Result[Unit, QuicClientError] {
   if !self.connected || self.closed { return Err(QuicClientError::InvalidState) }
   if data.length() > self.max_datagram_size_or_neg() { return Err(QuicClientError::DatagramTooLarge) }
-  if self.streams.datagrams_queued >= datagram_queue_limit { return Err(QuicClientError::WouldBlock) }
+  if self.streams.datagrams_queued >= self.streams.datagram_queue_limit { return Err(QuicClientError::WouldBlock) }
   self.streams.datagrams_queued = self.streams.datagrams_queued + 1
   self.spaces[2].enqueue_datagram(data, self.streams.spare_datagrams)
   Ok(())
@@ -337,6 +350,20 @@ fn QuicConnection::tx_fail(self : QuicConnection, e : QuicError) -> Bytes {
   self.empty
 }
 
+///| Clear pacing state and mark BBR app-limited when a 1-RTT send pass finds nothing left to send.
+fn QuicConnection::finish_empty_send(self : QuicConnection, index : Int, mtu : Int) -> Bytes {
+  if index == 2 {
+    self.pace_deferred = false
+    self.pace_armed = false
+    if self.bbr is Some(bbr) && bbr.in_flight > 0L && self.streams.buffered < self.streams.send_buffer_limit &&
+    self.cc.can_send(mtu.to_int64()) {
+      let until = self.delivered + bbr.in_flight
+      if until > self.app_limited_until { self.app_limited_until = until }
+    }
+  }
+  self.empty
+}
+
 ///| The next packet of level `index`, or an empty `Bytes` when there is nothing to send. A failure
 ///| is left in `tx_error` (no `Result` per packet); the path MTU, destination CID, header size and
 ///| packet-number length are looked up once per packet.
@@ -357,16 +384,7 @@ fn QuicConnection::make_packet_raw(self : QuicConnection, index : Int, mtu : Int
   let history = space.history
   let ack_due = history.deadline != no_instant && self.now >= history.deadline
   if !from_own && peeked is None && !probing && !ack_due {
-    if index == 2 {
-      self.pace_deferred = false
-      self.pace_armed = false
-      if self.bbr is Some(bbr) && bbr.in_flight > 0L && self.streams.buffered < self.streams.send_buffer_limit &&
-      self.cc.can_send(mtu.to_int64()) {
-        let until = self.delivered + bbr.in_flight
-        if until > self.app_limited_until { self.app_limited_until = until }
-      }
-    }
-    return self.empty
+    return self.finish_empty_send(index, mtu)
   }
   let dst = self.tx_dst()
   let prefix = self.prefix_size_for(index, dst.length())
@@ -374,15 +392,33 @@ fn QuicConnection::make_packet_raw(self : QuicConnection, index : Int, mtu : Int
   let cc = self.cc
   // The encoded frame length of the queue head, once computed (-1 before).
   let mut head_len = -1
-  while !from_own && peeked is Some(item) && (item.lazy || item.frame is Frame::Stream(_)) {
-    head_len = item_frame_len_fast(item)
-    if head_len < 0 { head_len = match frame_len_fast(item.frame) { Ok(n) => n; Err(e) => return self.tx_fail(e) } }
-    if pn_len == 0 { return self.tx_fail(QuicError::InvalidPacketNumber) }
-    if wire_size_for(index, prefix, pn_len, false, head_len) <= mtu { break }
-    // The path MTU shrank (black hole detection): split the chunk to fit.
-    head_len = -1
-    if !space.split_head(mtu - prefix - pn_len - aead_tag_length) { break }
-    peeked = space.peek()
+  while !from_own && peeked is Some(item) {
+    if item.lazy || item.frame is Frame::Stream(_) {
+      head_len = item_frame_len_fast(item)
+      if head_len < 0 { head_len = match frame_len_fast(item.frame) { Ok(n) => n; Err(e) => return self.tx_fail(e) } }
+      if pn_len == 0 { return self.tx_fail(QuicError::InvalidPacketNumber) }
+      if wire_size_for(index, prefix, pn_len, false, head_len) <= mtu { break }
+      // The path MTU shrank (black hole detection): split the chunk to fit.
+      head_len = -1
+      if !space.split_head(mtu - prefix - pn_len - aead_tag_length) { break }
+      peeked = space.peek()
+    } else if item.frame is Frame::Datagram(_, _) {
+      head_len = item_frame_len_fast(item)
+      if head_len < 0 { head_len = match frame_len_fast(item.frame) { Ok(n) => n; Err(e) => return self.tx_fail(e) } }
+      if pn_len == 0 { return self.tx_fail(QuicError::InvalidPacketNumber) }
+      if wire_size_for(index, prefix, pn_len, false, head_len) <= mtu { break }
+      // The path MTU shrank below a queued DATAGRAM: drop it before it blocks the queue head
+      // (it is unreliable anyway). Loop iteratively to avoid recursion on large queues.
+      space.take()
+      self.streams.datagrams_queued = self.streams.datagrams_queued - 1
+      head_len = -1
+      peeked = space.peek()
+    } else {
+      break
+    }
+  }
+  if !from_own && peeked is None && !probing && !ack_due {
+    return self.finish_empty_send(index, mtu)
   }
   if index == 2 && self.pace_armed && (self.now >= self.pace_at || self.unpaced()) {
     self.note_pacer_wakeup()
@@ -403,19 +439,12 @@ fn QuicConnection::make_packet_raw(self : QuicConnection, index : Int, mtu : Int
     Some(item) => {
       item_datagram = item.frame is Frame::Datagram(_, _)
       item_ext = item.ext.length() > 0
-      if (!from_own && item_datagram) || (!probing && !pacing_blocked) {
+      if !probing && !pacing_blocked {
         if head_len < 0 {
           head_len = item_frame_len_fast(item)
           if head_len < 0 { head_len = match frame_len_fast(item.frame) { Ok(n) => n; Err(e) => return self.tx_fail(e) } }
         }
         if pn_len == 0 { return self.tx_fail(QuicError::InvalidPacketNumber) }
-      }
-      if !from_own && item_datagram && wire_size_for(index, prefix, pn_len, false, head_len) > mtu {
-        // The path MTU shrank below a queued DATAGRAM: drop it before it blocks the queue head
-        // (it is unreliable anyway).
-        space.take()
-        self.streams.datagrams_queued = self.streams.datagrams_queued - 1
-        return self.make_packet_raw(index, mtu)
       }
       padded_response = item.frame is Frame::PathResponse(_)
       has_item = probing || (!pacing_blocked && cc.can_send(wire_size_for(index, prefix, pn_len, padded_response, head_len).to_int64()))
@@ -495,7 +524,7 @@ fn QuicConnection::make_packet_raw(self : QuicConnection, index : Int, mtu : Int
     } else {
       if item_datagram {
         // The packet owns its encoded bytes. Only cache snapshots that left the shared queue.
-        if queued is Some(t) && self.streams.spare_datagrams.length() < datagram_queue_limit {
+        if queued is Some(t) && self.streams.spare_datagrams.length() < self.streams.datagram_queue_limit {
           self.streams.spare_datagrams.push(t)
         }
         self.streams.datagrams_queued = self.streams.datagrams_queued - 1

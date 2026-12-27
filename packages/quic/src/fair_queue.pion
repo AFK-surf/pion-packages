@@ -1,0 +1,874 @@
+///| 1-RTT fair transmit scheduler:
+///| - Tier 1: loss/PTO repairs (control repairs + per-stream offset-ordered STREAM repairs)
+///| - Tier 2: control frames (O(1) in-place MAX_* deduplication) alternating with new-stream
+///|   initial frames (offset == 0), bounded by `fair_high_prio_burst_limit` consecutive packets
+///|   before yielding to Tier 3
+///| - Tier 3: per-stream round-robin bulk STREAMs alternating fairly with FIFO DATAGRAMs.
+
+let fair_high_prio_burst_limit : Int = 4
+let fair_control_burst_limit : Int = 2
+
+struct TxQueue {
+  ///| Consumed slots are immediately set to `None` so payloads are never retained.
+  mut items : Array[Option[Transmission]]
+  mut head : Int
+  ///| Monotonic 64-bit logical index of `items[0]` so O(1) slot handles survive compaction.
+  mut base : Int64
+}
+
+fn TxQueue::new() -> TxQueue {
+  TxQueue::{ items: [], head: 0, base: 0L }
+}
+
+fn TxQueue::push(self : TxQueue, item : Transmission) -> Int64 {
+  let slot_id = self.base + self.items.length().to_int64()
+  self.items.push(Some(item))
+  slot_id
+}
+
+fn TxQueue::get_live(self : TxQueue, slot_id : Int64) -> Option[Transmission] {
+  if slot_id < self.base + self.head.to_int64() { return None }
+  let idx_i64 = slot_id - self.base
+  if idx_i64 >= self.items.length().to_int64() { return None }
+  match self.items[idx_i64.to_int()] {
+    Some(t) if !t.delivered => Some(t)
+    _ => None
+  }
+}
+
+fn TxQueue::replace_slot(self : TxQueue, slot_id : Int64, item : Transmission) -> Bool {
+  if slot_id < self.base + self.head.to_int64() { return false }
+  let idx_i64 = slot_id - self.base
+  if idx_i64 >= self.items.length().to_int64() { return false }
+  let idx = idx_i64.to_int()
+  if self.items[idx] is Some(old) && !old.delivered {
+    old.delivered = true
+    old.queued = false
+    self.items[idx] = Some(item)
+    return true
+  }
+  false
+}
+
+fn TxQueue::advance_one(self : TxQueue) -> Unit {
+  if self.head < self.items.length() {
+    self.items[self.head] = None
+    self.head = self.head + 1
+  }
+  let n = self.items.length()
+  if self.head == n {
+    if n > 0 {
+      self.base = self.base + n.to_int64()
+      self.items.clear()
+      self.head = 0
+    }
+  } else if self.head >= 128 && 2 * self.head >= n {
+    let rest : Array[Option[Transmission]] = Array::with_capacity(n - self.head)
+    for i in self.head..<n { rest.push(self.items[i]) }
+    self.base = self.base + self.head.to_int64()
+    self.items = rest
+    self.head = 0
+  }
+}
+
+fn TxQueue::peek(self : TxQueue) -> Option[Transmission] {
+  while self.head < self.items.length() {
+    match self.items[self.head] {
+      Some(t) if !t.delivered => return Some(t)
+      _ => self.advance_one()
+    }
+  }
+  None
+}
+
+fn TxQueue::peek_indexed(self : TxQueue, idx : MaxControlIndex) -> Option[Transmission] {
+  while self.head < self.items.length() {
+    match self.items[self.head] {
+      Some(t) if !t.delivered => return Some(t)
+      Some(t) => {
+        if t.ext.length() == 0 { idx.remove_if(t.frame, self.base + self.head.to_int64()) }
+        self.advance_one()
+      }
+      None => self.advance_one()
+    }
+  }
+  None
+}
+
+fn TxQueue::take(self : TxQueue) -> Option[(Int64, Transmission)] {
+  match self.peek() {
+    Some(t) => {
+      let slot_id = self.base + self.head.to_int64()
+      t.queued = false
+      self.advance_one()
+      Some((slot_id, t))
+    }
+    None => None
+  }
+}
+
+fn TxQueue::take_indexed(self : TxQueue, idx : MaxControlIndex) -> Option[Transmission] {
+  match self.peek_indexed(idx) {
+    Some(t) => {
+      let slot_id = self.base + self.head.to_int64()
+      if t.ext.length() == 0 { idx.remove_if(t.frame, slot_id) }
+      t.queued = false
+      self.advance_one()
+      Some(t)
+    }
+    None => None
+  }
+}
+
+fn TxQueue::clear(self : TxQueue) -> Unit {
+  self.base = self.base + self.items.length().to_int64()
+  self.items.clear()
+  self.head = 0
+}
+
+struct IdQueue {
+  mut items : Array[UInt64]
+  mut head : Int
+}
+
+fn IdQueue::new() -> IdQueue {
+  IdQueue::{ items: [], head: 0 }
+}
+
+fn IdQueue::push(self : IdQueue, id : UInt64) -> Unit {
+  self.items.push(id)
+}
+
+fn IdQueue::peek(self : IdQueue) -> Option[UInt64] {
+  if self.head < self.items.length() { return Some(self.items[self.head]) }
+  if self.items.length() > 0 {
+    self.items.clear()
+    self.head = 0
+  }
+  None
+}
+
+fn IdQueue::pop(self : IdQueue) -> Option[UInt64] {
+  if self.head >= self.items.length() {
+    if self.items.length() > 0 {
+      self.items.clear()
+      self.head = 0
+    }
+    return None
+  }
+  let id = self.items[self.head]
+  self.head = self.head + 1
+  let n = self.items.length()
+  if self.head == n {
+    self.items.clear()
+    self.head = 0
+  } else if self.head >= 64 && 2 * self.head >= n {
+    let rest : Array[UInt64] = Array::with_capacity(n - self.head)
+    for i in self.head..<n { rest.push(self.items[i]) }
+    self.items = rest
+    self.head = 0
+  }
+  Some(id)
+}
+
+fn IdQueue::clear(self : IdQueue) -> Unit {
+  self.items.clear()
+  self.head = 0
+}
+
+fn Transmission::stream_offset_or_zero(self : Transmission) -> UInt64 {
+  if self.lazy { return self.stream_offset }
+  match self.frame {
+    Frame::Stream(sf) => sf.offset
+    _ => 0UL
+  }
+}
+
+fn Transmission::is_initial_stream_frame(self : Transmission) -> Bool {
+  if self.lazy { return self.stream_offset == 0UL }
+  self.frame is Frame::Stream(sf) && sf.offset == 0UL
+}
+
+struct StreamSendQueue {
+  ///| Offset-ordered ascending queue for loss/PTO repairs (O(1) append for ascending batches).
+  mut repairs : Array[Option[Transmission]]
+  mut repair_head : Int
+  ///| LIFO front stack for the active split head and its suffix (typically 0-2 items; O(1) split).
+  front : Array[Transmission]
+  ///| FIFO tail for newly enqueued chunks; consumed slots clear immediately to `None`.
+  mut tail : Array[Option[Transmission]]
+  mut tail_head : Int
+  mut in_repair : Bool
+  mut in_initial : Bool
+  mut in_bulk : Bool
+}
+
+fn StreamSendQueue::new() -> StreamSendQueue {
+  StreamSendQueue::{
+    repairs: [], repair_head: 0,
+    front: [], tail: [], tail_head: 0,
+    in_repair: false, in_initial: false, in_bulk: false,
+  }
+}
+
+fn StreamSendQueue::advance_repair(self : StreamSendQueue) -> Unit {
+  if self.repair_head < self.repairs.length() {
+    self.repairs[self.repair_head] = None
+    self.repair_head = self.repair_head + 1
+  }
+  let n = self.repairs.length()
+  if self.repair_head == n {
+    if n > 0 {
+      self.repairs.clear()
+      self.repair_head = 0
+    }
+  } else if self.repair_head >= 64 && 2 * self.repair_head >= n {
+    let rest : Array[Option[Transmission]] = Array::with_capacity(n - self.repair_head)
+    for i in self.repair_head..<n { rest.push(self.repairs[i]) }
+    self.repairs = rest
+    self.repair_head = 0
+  }
+}
+
+fn StreamSendQueue::advance_tail(self : StreamSendQueue) -> Unit {
+  if self.tail_head < self.tail.length() {
+    self.tail[self.tail_head] = None
+    self.tail_head = self.tail_head + 1
+  }
+  let n = self.tail.length()
+  if self.tail_head == n {
+    if n > 0 {
+      self.tail.clear()
+      self.tail_head = 0
+    }
+  } else if self.tail_head >= 64 && 2 * self.tail_head >= n {
+    let rest : Array[Option[Transmission]] = Array::with_capacity(n - self.tail_head)
+    for i in self.tail_head..<n { rest.push(self.tail[i]) }
+    self.tail = rest
+    self.tail_head = 0
+  }
+}
+
+fn StreamSendQueue::peek_repair(self : StreamSendQueue) -> Option[Transmission] {
+  while self.repair_head < self.repairs.length() {
+    match self.repairs[self.repair_head] {
+      Some(t) if !t.delivered => return Some(t)
+      _ => self.advance_repair()
+    }
+  }
+  None
+}
+
+fn StreamSendQueue::peek(self : StreamSendQueue) -> Option[Transmission] {
+  if self.peek_repair() is Some(t) { return Some(t) }
+  while self.front.length() > 0 {
+    let top = self.front[self.front.length() - 1]
+    if !top.delivered { return Some(top) }
+    let _ = self.front.pop()
+  }
+  while self.tail_head < self.tail.length() {
+    match self.tail[self.tail_head] {
+      Some(item) if !item.delivered => return Some(item)
+      _ => self.advance_tail()
+    }
+  }
+  None
+}
+
+fn StreamSendQueue::push_back(self : StreamSendQueue, item : Transmission) -> Unit {
+  self.tail.push(Some(item))
+}
+
+///| Insert a STREAM repair in ascending offset order. Ascending batches append in O(1).
+fn StreamSendQueue::insert_repair(self : StreamSendQueue, item : Transmission, offset : UInt64) -> Unit {
+  let _ = self.peek_repair()
+  let n = self.repairs.length()
+  if self.repair_head >= n {
+    self.repairs.push(Some(item))
+    return
+  }
+  // Fast path: ascending batch repair (offset >= last live repair).
+  let mut last = n - 1
+  while last >= self.repair_head {
+    if self.repairs[last] is Some(cur) && !cur.delivered {
+      if offset >= cur.stream_offset_or_zero() {
+        self.repairs.push(Some(item))
+        return
+      }
+      break
+    }
+    if last == self.repair_head { break }
+    last -= 1
+  }
+  // Out-of-order repair: insert at first position with strictly larger offset.
+  for i in self.repair_head..<n {
+    if self.repairs[i] is Some(cur) && !cur.delivered && cur.stream_offset_or_zero() > offset {
+      self.repairs.insert(i, Some(item))
+      return
+    }
+  }
+  self.repairs.push(Some(item))
+}
+
+fn StreamSendQueue::split_head(self : StreamSendQueue, old : Transmission, first : Transmission, second : Transmission) -> Unit {
+  old.delivered = true
+  old.queued = false
+  if self.repair_head < self.repairs.length() && self.repairs[self.repair_head] is Some(r) && physical_equal(r, old) {
+    // Replace head repair with (first, second) preserving ascending order in O(1) when repair_head > 0.
+    self.repairs[self.repair_head] = Some(second)
+    if self.repair_head > 0 {
+      self.repair_head = self.repair_head - 1
+      self.repairs[self.repair_head] = Some(first)
+    } else {
+      self.repairs.insert(0, Some(first))
+    }
+    return
+  }
+  if self.front.length() > 0 {
+    let _ = self.front.pop()
+  } else if self.tail_head < self.tail.length() {
+    self.advance_tail()
+  }
+  self.front.push(second)
+  self.front.push(first)
+}
+
+fn StreamSendQueue::take(self : StreamSendQueue) -> Option[Transmission] {
+  if self.peek() is None { return None }
+  if self.repair_head < self.repairs.length() {
+    if self.repairs[self.repair_head] is Some(item) {
+      item.queued = false
+      self.advance_repair()
+      return Some(item)
+    }
+  }
+  if self.front.length() > 0 {
+    if self.front.pop() is Some(item) {
+      item.queued = false
+      return Some(item)
+    }
+  }
+  if self.tail_head < self.tail.length() {
+    if self.tail[self.tail_head] is Some(item) {
+      item.queued = false
+      self.advance_tail()
+      return Some(item)
+    }
+  }
+  None
+}
+
+fn StreamSendQueue::cancel_all(self : StreamSendQueue) -> Int {
+  let mut cancelled = 0
+  for i in self.repair_head..<self.repairs.length() {
+    if self.repairs[i] is Some(item) && !item.delivered {
+      item.delivered = true
+      item.queued = false
+      cancelled = cancelled + item.stream_bytes
+    }
+  }
+  self.repairs.clear()
+  self.repair_head = 0
+  for item in self.front {
+    if !item.delivered {
+      item.delivered = true
+      item.queued = false
+      cancelled = cancelled + item.stream_bytes
+    }
+  }
+  self.front.clear()
+  for i in self.tail_head..<self.tail.length() {
+    if self.tail[i] is Some(item) && !item.delivered {
+      item.delivered = true
+      item.queued = false
+      cancelled = cancelled + item.stream_bytes
+    }
+  }
+  self.tail.clear()
+  self.tail_head = 0
+  cancelled
+}
+
+struct MaxControlIndex {
+  mut max_data : Int64
+  mut max_streams_bidi : Int64
+  mut max_streams_uni : Int64
+  max_stream_data : Map[UInt64, Int64]
+}
+
+fn MaxControlIndex::new() -> MaxControlIndex {
+  MaxControlIndex::{
+    max_data: -1L,
+    max_streams_bidi: -1L,
+    max_streams_uni: -1L,
+    max_stream_data: Map::new(),
+  }
+}
+
+fn MaxControlIndex::clear(self : MaxControlIndex) -> Unit {
+  self.max_data = -1L
+  self.max_streams_bidi = -1L
+  self.max_streams_uni = -1L
+  self.max_stream_data.clear()
+}
+
+fn MaxControlIndex::get(self : MaxControlIndex, frame : Frame) -> Int64 {
+  match frame {
+    Frame::MaxData(_) => self.max_data
+    Frame::MaxStreams(true, _) => self.max_streams_bidi
+    Frame::MaxStreams(false, _) => self.max_streams_uni
+    Frame::MaxStreamData(id, _) => self.max_stream_data.get(id).unwrap_or(-1L)
+    _ => -1L
+  }
+}
+
+fn MaxControlIndex::set(self : MaxControlIndex, frame : Frame, slot_id : Int64) -> Unit {
+  match frame {
+    Frame::MaxData(_) => self.max_data = slot_id
+    Frame::MaxStreams(true, _) => self.max_streams_bidi = slot_id
+    Frame::MaxStreams(false, _) => self.max_streams_uni = slot_id
+    Frame::MaxStreamData(id, _) => self.max_stream_data.set(id, slot_id)
+    _ => ()
+  }
+}
+
+fn MaxControlIndex::remove_if(self : MaxControlIndex, frame : Frame, slot_id : Int64) -> Unit {
+  match frame {
+    Frame::MaxData(_) => if self.max_data == slot_id { self.max_data = -1L }
+    Frame::MaxStreams(true, _) => if self.max_streams_bidi == slot_id { self.max_streams_bidi = -1L }
+    Frame::MaxStreams(false, _) => if self.max_streams_uni == slot_id { self.max_streams_uni = -1L }
+    Frame::MaxStreamData(id, _) => if self.max_stream_data.get(id) == Some(slot_id) { self.max_stream_data.remove(id) }
+    _ => ()
+  }
+}
+
+fn max_frame_limit(frame : Frame) -> Option[UInt64] {
+  match frame {
+    Frame::MaxData(v) => Some(v)
+    Frame::MaxStreamData(_, v) => Some(v)
+    Frame::MaxStreams(_, v) => Some(v)
+    _ => None
+  }
+}
+
+struct FairQueue {
+  repair_control : TxQueue
+  control_pending : TxQueue
+  datagram_pending : TxQueue
+  repair_max_idx : MaxControlIndex
+  control_max_idx : MaxControlIndex
+  repair_streams : IdQueue
+  initial_streams : IdQueue
+  bulk_streams : IdQueue
+  stream_queues : Map[UInt64, StreamSendQueue]
+  mut high_prio_streak : Int
+  mut control_streak : Int
+  mut prefer_datagram : Bool
+  // 0=none, 1=repair_control, 2=repair_stream, 3=control, 4=initial_stream, 5=bulk_stream, 6=datagram
+  mut selected_kind : Int
+  mut selected_stream : UInt64
+}
+
+fn FairQueue::new() -> FairQueue {
+  FairQueue::{
+    repair_control: TxQueue::new(),
+    control_pending: TxQueue::new(),
+    datagram_pending: TxQueue::new(),
+    repair_max_idx: MaxControlIndex::new(),
+    control_max_idx: MaxControlIndex::new(),
+    repair_streams: IdQueue::new(),
+    initial_streams: IdQueue::new(),
+    bulk_streams: IdQueue::new(),
+    stream_queues: Map::new(),
+    high_prio_streak: 0,
+    control_streak: 0,
+    prefer_datagram: false,
+    selected_kind: 0,
+    selected_stream: 0UL,
+  }
+}
+
+fn FairQueue::clear(self : FairQueue) -> Unit {
+  self.repair_control.clear()
+  self.control_pending.clear()
+  self.datagram_pending.clear()
+  self.repair_max_idx.clear()
+  self.control_max_idx.clear()
+  self.repair_streams.clear()
+  self.initial_streams.clear()
+  self.bulk_streams.clear()
+  self.stream_queues.clear()
+  self.high_prio_streak = 0
+  self.control_streak = 0
+  self.prefer_datagram = false
+  self.selected_kind = 0
+  self.selected_stream = 0UL
+}
+
+///| O(1) in-place deduplication for MAX_* frames across `primary` and `other` control queues.
+fn enqueue_control_into(
+  primary : TxQueue,
+  primary_idx : MaxControlIndex,
+  other : TxQueue,
+  other_idx : MaxControlIndex,
+  item : Transmission,
+) -> Unit {
+  if item.ext.length() == 0 && max_frame_limit(item.frame) is Some(limit) {
+    // Check the opposite queue first in O(1).
+    let other_slot = other_idx.get(item.frame)
+    if other_slot >= 0L {
+      match other.get_live(other_slot) {
+        Some(old) => match max_frame_limit(old.frame) {
+          Some(old_limit) => if limit >= old_limit {
+            old.delivered = true
+            old.queued = false
+            other_idx.remove_if(old.frame, other_slot)
+          } else {
+            item.delivered = true
+            item.queued = false
+            return
+          }
+          None => other_idx.remove_if(item.frame, other_slot)
+        }
+        None => other_idx.remove_if(item.frame, other_slot)
+      }
+    }
+    // Check and replace in-place in the target queue in O(1).
+    let slot = primary_idx.get(item.frame)
+    if slot >= 0L {
+      match primary.get_live(slot) {
+        Some(old) => match max_frame_limit(old.frame) {
+          Some(old_limit) => if limit >= old_limit {
+            if primary.replace_slot(slot, item) { return }
+          } else {
+            item.delivered = true
+            item.queued = false
+            return
+          }
+          None => primary_idx.remove_if(item.frame, slot)
+        }
+        None => primary_idx.remove_if(item.frame, slot)
+      }
+    }
+    let new_slot = primary.push(item)
+    primary_idx.set(item.frame, new_slot)
+    return
+  }
+  let _ = primary.push(item)
+}
+
+fn FairQueue::enqueue_control(self : FairQueue, item : Transmission) -> Unit {
+  enqueue_control_into(self.control_pending, self.control_max_idx, self.repair_control, self.repair_max_idx, item)
+}
+
+fn FairQueue::enqueue_datagram(self : FairQueue, item : Transmission) -> Unit {
+  let _ = self.datagram_pending.push(item)
+}
+
+fn FairQueue::classify_stream(self : FairQueue, id : UInt64, q : StreamSendQueue) -> Unit {
+  match q.peek() {
+    Some(head) => {
+      if head.is_repair {
+        if !q.in_repair {
+          q.in_repair = true
+          self.repair_streams.push(id)
+        }
+      } else if head.is_initial_stream_frame() {
+        if !q.in_initial {
+          q.in_initial = true
+          self.initial_streams.push(id)
+        }
+      } else if !q.in_bulk {
+        q.in_bulk = true
+        self.bulk_streams.push(id)
+      }
+    }
+    None => if !q.in_repair && !q.in_initial && !q.in_bulk { self.stream_queues.remove(id) }
+  }
+}
+
+fn FairQueue::get_or_create_stream(self : FairQueue, id : UInt64) -> StreamSendQueue {
+  match self.stream_queues.get(id) {
+    Some(q) => q
+    None => {
+      let q = StreamSendQueue::new()
+      self.stream_queues.set(id, q)
+      q
+    }
+  }
+}
+
+fn FairQueue::enqueue_stream(self : FairQueue, id : UInt64, item : Transmission) -> Unit {
+  let q = self.get_or_create_stream(id)
+  q.push_back(item)
+  self.classify_stream(id, q)
+}
+
+fn FairQueue::enqueue_transmission(self : FairQueue, item : Transmission) -> Unit {
+  if item.lazy {
+    self.enqueue_stream(item.stream_id, item)
+    return
+  }
+  if item.ext.length() > 0 {
+    let _ = self.control_pending.push(item)
+    return
+  }
+  match item.frame {
+    Frame::Stream(sf) => self.enqueue_stream(sf.stream_id, item)
+    Frame::Datagram(_, _) => self.enqueue_datagram(item)
+    _ => self.enqueue_control(item)
+  }
+}
+
+fn FairQueue::requeue_transmission(self : FairQueue, item : Transmission) -> Unit {
+  item.is_repair = true
+  if item.stream_position() is Some((id, offset)) {
+    let q = self.get_or_create_stream(id)
+    q.insert_repair(item, offset)
+    self.classify_stream(id, q)
+    return
+  }
+  enqueue_control_into(self.repair_control, self.repair_max_idx, self.control_pending, self.control_max_idx, item)
+}
+
+fn FairQueue::peek_ring(self : FairQueue, ring : IdQueue, kind : Int) -> Option[(UInt64, Transmission)] {
+  while ring.peek() is Some(sid) {
+    match self.stream_queues.get(sid) {
+      Some(q) => match q.peek() {
+        Some(head) => {
+          let matches = if kind == 2 { head.is_repair }
+          else if kind == 4 { !head.is_repair && head.is_initial_stream_frame() }
+          else { !head.is_repair && !head.is_initial_stream_frame() }
+          if matches { return Some((sid, head)) }
+          let _ = ring.pop()
+          if kind == 2 { q.in_repair = false }
+          else if kind == 4 { q.in_initial = false }
+          else { q.in_bulk = false }
+          self.classify_stream(sid, q)
+        }
+        None => {
+          let _ = ring.pop()
+          if kind == 2 { q.in_repair = false }
+          else if kind == 4 { q.in_initial = false }
+          else { q.in_bulk = false }
+          if !q.in_repair && !q.in_initial && !q.in_bulk { self.stream_queues.remove(sid) }
+        }
+      }
+      None => { let _ = ring.pop() }
+    }
+  }
+  None
+}
+
+fn FairQueue::peek_tier2(self : FairQueue) -> Option[Transmission] {
+  let ctrl = self.control_pending.peek_indexed(self.control_max_idx)
+  let init = self.peek_ring(self.initial_streams, 4)
+  if self.control_streak >= fair_control_burst_limit {
+    if init is Some((sid, t)) {
+      self.selected_kind = 4
+      self.selected_stream = sid
+      return Some(t)
+    }
+    if ctrl is Some(t) {
+      self.selected_kind = 3
+      return Some(t)
+    }
+    return None
+  }
+  if ctrl is Some(t) {
+    self.selected_kind = 3
+    return Some(t)
+  }
+  if init is Some((sid, t)) {
+    self.selected_kind = 4
+    self.selected_stream = sid
+    return Some(t)
+  }
+  None
+}
+
+fn FairQueue::peek(self : FairQueue) -> Option[Transmission] {
+  // Tier 1: loss/PTO repairs.
+  if self.repair_control.peek_indexed(self.repair_max_idx) is Some(t) {
+    self.selected_kind = 1
+    return Some(t)
+  }
+  if self.peek_ring(self.repair_streams, 2) is Some((sid, t)) {
+    self.selected_kind = 2
+    self.selected_stream = sid
+    return Some(t)
+  }
+  let bulk = self.peek_ring(self.bulk_streams, 5)
+  let dgram = self.datagram_pending.peek()
+  let has_data = bulk is Some(_) || dgram is Some(_)
+  // Tier 2: control alternating with new-stream initial frames, bounded against starving Tier 3.
+  if self.high_prio_streak < fair_high_prio_burst_limit || !has_data {
+    if self.peek_tier2() is Some(t) { return Some(t) }
+  }
+  // Tier 3: bulk STREAM per-stream RR alternating fairly with FIFO DATAGRAMs.
+  if self.prefer_datagram {
+    if dgram is Some(t) {
+      self.selected_kind = 6
+      return Some(t)
+    }
+    if bulk is Some((sid, t)) {
+      self.selected_kind = 5
+      self.selected_stream = sid
+      return Some(t)
+    }
+  } else {
+    if bulk is Some((sid, t)) {
+      self.selected_kind = 5
+      self.selected_stream = sid
+      return Some(t)
+    }
+    if dgram is Some(t) {
+      self.selected_kind = 6
+      return Some(t)
+    }
+  }
+  // Fallback when Tier 3 is empty after a high-priority streak.
+  if self.peek_tier2() is Some(t) { return Some(t) }
+  self.selected_kind = 0
+  None
+}
+
+fn FairQueue::split_head(self : FairQueue, frame_budget : Int, empty : Bytes) -> Bool {
+  if self.selected_kind == 0 && self.peek() is None { return false }
+  if self.selected_kind != 2 && self.selected_kind != 4 && self.selected_kind != 5 { return false }
+  let q = match self.stream_queues.get(self.selected_stream) {
+    Some(v) => v
+    None => return false
+  }
+  let item = match q.peek() {
+    Some(v) => v
+    None => return false
+  }
+  if item.lazy {
+    if item.stream_bytes < 2 { return false }
+    let room = frame_budget - (lazy_stream_frame_len(item.stream_id, item.stream_offset, 64) - 64)
+    let half = if frame_budget <= 0 { item.stream_bytes / 2 } else {
+      min_i64(room.to_int64(), (item.stream_bytes - 1).to_int64()).to_int()
+    }
+    if half <= 0 { return false }
+    let first = Transmission::{ ..item, stream_bytes: half, stream_fin: false }
+    let second = Transmission::{
+      ..item, stream_bytes: item.stream_bytes - half, src_start: item.src_start + half,
+      stream_offset: item.stream_offset + half.to_int64().to_uint64(),
+    }
+    q.split_head(item, first, second)
+    return true
+  }
+  let sf = match item.frame {
+    Frame::Stream(f) => f
+    _ => return false
+  }
+  let data = item.stream_data()
+  let len = data.length()
+  if len < 2 { return false }
+  let half = len / 2
+  let first = Transmission::{
+    frame: Frame::Stream(StreamFrame::{ ..sf, fin: false, data: data.slice(0, half) }),
+    reliable: true, stream_bytes: if item.stream_bytes > 0 { half } else { 0 }, delivered: false, queued: true,
+    is_repair: item.is_repair, lazy: false, stream_id: 0UL, stream_offset: 0UL, stream_fin: false,
+    src: empty, src_start: 0, ext: empty,
+  }
+  let second = Transmission::{
+    frame: Frame::Stream(StreamFrame::{ ..sf, offset: sf.offset + half.to_int64().to_uint64(), data: data.slice(half, len) }),
+    reliable: true, stream_bytes: if item.stream_bytes > 0 { item.stream_bytes - half } else { 0 }, delivered: false, queued: true,
+    is_repair: item.is_repair, lazy: false, stream_id: 0UL, stream_offset: 0UL, stream_fin: false,
+    src: empty, src_start: 0, ext: empty,
+  }
+  q.split_head(item, first, second)
+  true
+}
+
+fn FairQueue::take(self : FairQueue) -> Unit {
+  if self.selected_kind == 0 && self.peek() is None { return }
+  let kind = self.selected_kind
+  let sid = self.selected_stream
+  self.selected_kind = 0
+  if kind == 1 {
+    let _ = self.repair_control.take_indexed(self.repair_max_idx)
+  } else if kind == 2 {
+    let _ = self.repair_streams.pop()
+    if self.stream_queues.get(sid) is Some(q) {
+      let _ = q.take()
+      q.in_repair = false
+      self.classify_stream(sid, q)
+    }
+  } else if kind == 3 {
+    let _ = self.control_pending.take_indexed(self.control_max_idx)
+    self.high_prio_streak = self.high_prio_streak + 1
+    self.control_streak = self.control_streak + 1
+  } else if kind == 4 {
+    let _ = self.initial_streams.pop()
+    if self.stream_queues.get(sid) is Some(q) {
+      let _ = q.take()
+      q.in_initial = false
+      self.classify_stream(sid, q)
+    }
+    self.high_prio_streak = self.high_prio_streak + 1
+    self.control_streak = 0
+  } else if kind == 5 {
+    let _ = self.bulk_streams.pop()
+    if self.stream_queues.get(sid) is Some(q) {
+      let _ = q.take()
+      q.in_bulk = false
+      self.classify_stream(sid, q)
+    }
+    self.high_prio_streak = 0
+    self.control_streak = 0
+    self.prefer_datagram = true
+  } else if kind == 6 {
+    let _ = self.datagram_pending.take()
+    self.high_prio_streak = 0
+    self.control_streak = 0
+    self.prefer_datagram = false
+  }
+}
+
+fn FairQueue::cancel_stream(self : FairQueue, id : UInt64) -> Int {
+  match self.stream_queues.get(id) {
+    Some(q) => {
+      let cancelled = q.cancel_all()
+      if !q.in_repair && !q.in_initial && !q.in_bulk { self.stream_queues.remove(id) }
+      if self.selected_stream == id && (self.selected_kind == 2 || self.selected_kind == 4 || self.selected_kind == 5) {
+        self.selected_kind = 0
+      }
+      cancelled
+    }
+    None => 0
+  }
+}
+
+///| Collect all currently undelivered queued transmissions (for tests and diagnostics).
+fn FairQueue::snapshot_pending(self : FairQueue) -> Array[Transmission] {
+  let out : Array[Transmission] = []
+  for i in self.repair_control.head..<self.repair_control.items.length() {
+    if self.repair_control.items[i] is Some(t) && !t.delivered { out.push(t) }
+  }
+  for i in self.control_pending.head..<self.control_pending.items.length() {
+    if self.control_pending.items[i] is Some(t) && !t.delivered { out.push(t) }
+  }
+  for sid in self.stream_queues.keys() {
+    if self.stream_queues.get(sid) is Some(q) {
+      for i in q.repair_head..<q.repairs.length() {
+        if q.repairs[i] is Some(t) && !t.delivered { out.push(t) }
+      }
+      let mut j = q.front.length()
+      while j > 0 {
+        j -= 1
+        let t = q.front[j]
+        if !t.delivered { out.push(t) }
+      }
+      for i in q.tail_head..<q.tail.length() {
+        if q.tail[i] is Some(t) && !t.delivered { out.push(t) }
+      }
+    }
+  }
+  for i in self.datagram_pending.head..<self.datagram_pending.items.length() {
+    if self.datagram_pending.items[i] is Some(t) && !t.delivered { out.push(t) }
+  }
+  out
+}
