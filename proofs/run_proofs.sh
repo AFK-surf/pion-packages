@@ -14,9 +14,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # Extract dependents before dependencies so that full libraries replace partial extracts.
-packages=(wireguard noise disco huffman masque http3 quic tls13 hpke dns netstack mlkem_core)
-proof_libs=(WireguardNoiseProofs DiscoProofs QuicProofs NetstackProofs Http3Proofs MasqueProofs MlkemProofs HpkeProofs DnsProofs TlsProofs)
-extracted=(Wireguard Noise Disco Netaddr Quic Netstack Huffman Http3 Masque MlkemCore Hpke Dns Tls13)
+packages=(wireguard noise disco huffman masque http3 quic tls13 hpke dns netstack mlkem_core mldsa65)
+proof_libs=(WireguardNoiseProofs DiscoProofs QuicProofs NetstackProofs Http3Proofs MasqueProofs MlkemProofs Mldsa65Proofs HpkeProofs DnsProofs TlsProofs)
+extracted=(Wireguard Noise Disco Netaddr Quic Netstack Huffman Http3 Masque MlkemCore Mldsa65 Hpke Dns Tls13)
 
 mkdir -p "$work/.deps" "$work/.lake"
 ln -s "$aeneas_source/backends/lean" "$work/.deps/aeneas"
@@ -103,6 +103,11 @@ required = {
     },
     "DnsProofs": {"svc_params_bounds", "min_ttl_bounds", "recognized_keys", "doq_length_bounds", "doq_id_zero_spec"},
     "MlkemProofs": {"layout_768", "layout_1024", "layout_bounds", "select_candidate", "select_rejection"},
+    "Mldsa65Proofs": {
+        "reduce_once_spec", "canonical_spec", "centered_spec",
+        "barrett_i64_exact", "fq_mul_spec", "dot5_reduce_spec",
+        "layout_65_bounds", "hint_step_canonical", "nonce_step_bound",
+    },
     "WireguardNoiseProofs": set("""
         no_double_accept fresh_accept unmarked_accept replay_cap replay_age tai64n_transitive
         nonce_strict nonce_stops counter_strict counter_stops handshake_split_iff
