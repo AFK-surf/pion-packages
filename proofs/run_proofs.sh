@@ -135,6 +135,7 @@ required = {
         varint_len_minimal varint_len_overflow varint_roundtrip encode_varint_injective
         decode_packet_number_window encode_packet_number_spec packet_number_roundtrip
         handshake_level_types one_rtt_types handshake_level_frames decode_frames_for_level_sound
+        grease_quic_bit_nonempty_rejected ungreased_fixed_bit_enforced
         reserved_bits_long reserved_bits_short remove_hp_mask_safe
         flow_credit_exact flow_credit_within flow_credit_antitone packet_lost_sound packet_threshold_lost
         rtt_initial_bounded rtt_sample_bounded loss_delay_bounded pto_bounded
