@@ -2168,6 +2168,9 @@ struct CompiledTrigger {
   when_clause : Option[Expr]
   body : Array[Stmt]
   catalog_dependent : Bool
+  mut scratch_in_use : Bool
+  scratch_positional : Array[Value]
+  scratch_active : Array[String]
 }
 
 struct TriggerShadow {
@@ -2850,6 +2853,9 @@ fn compile_trigger_pass[C : ReadCatalog](
       when_clause,
       body: nbody,
       catalog_dependent: state.catalog_dependent,
+      scratch_in_use: false,
+      scratch_positional: if !use_named { Array::make(state.slots.length(), Null) } else { [] },
+      scratch_active: [tr.name],
     },
     state.has_existing_param,
   )
@@ -2920,23 +2926,8 @@ fn build_trigger_params(
   let n = slots.length()
   if !use_named {
     if n == 0 { return QueryParams::{ positional: [], named: empty_named } }
-    let vals : Array[Value] = []
-    let mut i = 0
-    while i < n {
-      let s = slots[i]
-      let row_opt = if s.is_new { new_row } else { old_row }
-      let v = match row_opt {
-        Some(r) =>
-        if s.col_idx >= 0 {
-          r.values[s.col_idx]
-        } else {
-          match r.rowid { Some(id) => Integer(id); None => Integer(-1L) }
-        }
-        None => Null
-      }
-      vals.push(v)
-      i = i + 1
-    }
+    let vals : Array[Value] = Array::make(n, Null)
+    fill_trigger_positional(vals, slots, old_row, new_row)
     return QueryParams::{ positional: vals, named: empty_named }
   }
   let named : Array[(String, Value)] = []
@@ -3044,10 +3035,10 @@ fn fire_triggers[C : ReadCatalog + WriteCatalog](
   let has_old = old_row is Some(_)
   let has_new = new_row is Some(_)
   let base_params = match ctx.root_params { Some(rp) => rp; None => params }
-  let empty_bcols : Array[BoundCol] = []
-  let empty_erow = EvalRow::empty()
   let empty_named : Array[(String, Value)] = []
-  let when_eval_ctx = EvalCtx::empty().with_ext(ctx.ext)
+  let mut empty_bcols_opt : Option[Array[BoundCol]] = None
+  let mut empty_erow_opt : Option[EvalRow] = None
+  let mut when_eval_ctx_opt : Option[EvalCtx] = None
   let mut i = mi
   while i >= 0 {
     let tr = triggers[i]
@@ -3064,60 +3055,67 @@ fn fire_triggers[C : ReadCatalog + WriteCatalog](
         continue
       }
       let compiled = get_or_compile_trigger(catalog, ctx.ext, tr, schema, has_old, has_new, ctx.constraint_cache)
-      let trig_params = build_trigger_params(compiled.slots, old_row, new_row, base_params, compiled.use_named, empty_named)
+      let borrow_scratch = !compiled.use_named && ctx.trigger_depth == 0 && !compiled.scratch_in_use
+      let trig_params = if borrow_scratch {
+        compiled.scratch_in_use = true
+        fill_trigger_positional(compiled.scratch_positional, compiled.slots, old_row, new_row)
+        QueryParams::{ positional: compiled.scratch_positional, named: empty_named }
+      } else {
+        build_trigger_params(compiled.slots, old_row, new_row, base_params, compiled.use_named, empty_named)
+      }
       let mut should_fire = true
+      let mut fire_err : Option[SqlError] = None
       match compiled.when_clause {
         Some(w) => {
-          let (w_expr, w_ctx, w_lease) = if compiled.template_id > 0 && ctx.constraint_cache is Some(cc) {
-            let epoch = catalog.plan_epoch()
-            let cached_when = match cc.trigger_when_plans.get(compiled.template_id) {
-              Some(cw) if cw.plan_epoch == epoch && cw.ext_sig.same(ctx.ext) => cw
-              _ => {
-                validate_expr_ctx(catalog, w, empty_bcols, [], [], [], [], [], ctx.ext)?
-                let b = new_dml_plan_build()
-                let planned_w = plan_dml_expr(catalog, w, OuterMeta::{ cols: [], rowid_flags: [] }, [], ctx.ext, b, true)?
-                let sp = finish_dml_subquery_plan(b)
-                let cw = CachedTriggerWhen::{ expr: planned_w, subq_plan: sp, plan_epoch: epoch, ext_sig: ExtSignature::from_ext(ctx.ext) }
-                if cc.trigger_when_plans.length() >= 256 { cc.trigger_when_plans.clear() }
-                cc.trigger_when_plans.set(compiled.template_id, cw)
-                cw
-              }
-            }
-            match cached_when.subq_plan {
-              Some(sp) => {
-                let (c, borrowed) = sp.acquire_update_cache(catalog)
-                (cached_when.expr, EvalCtx::{ ..when_eval_ctx, prepared_plan: Some(sp), update_cache: Some(c) }, Some((sp, borrowed)))
-              }
-              None => (cached_when.expr, when_eval_ctx, None)
-            }
-          } else { (w, when_eval_ctx, None) }
-          let pred_res = eval_predicate(catalog, w_expr, empty_bcols, empty_erow, None, trig_params, w_ctx)
-          release_dml_eval_cache(w_lease)
-          if !pred_res? {
-            should_fire = false
+          let empty_bcols = match empty_bcols_opt { Some(v) => v; None => { let v : Array[BoundCol] = []; empty_bcols_opt = Some(v); v } }
+          let empty_erow = match empty_erow_opt { Some(v) => v; None => { let v = EvalRow::empty(); empty_erow_opt = Some(v); v } }
+          let when_eval_ctx = match when_eval_ctx_opt { Some(v) => v; None => { let v = EvalCtx::empty().with_ext(ctx.ext); when_eval_ctx_opt = Some(v); v } }
+          match eval_trigger_when(catalog, compiled, w, trig_params, ctx, empty_bcols, empty_erow, when_eval_ctx) {
+            Ok(b) => if !b { should_fire = false }
+            Err(e) => { fire_err = Some(e); should_fire = false }
           }
         }
         None => ()
       }
-      if should_fire {
-        let next_ctx = ctx.with_trigger(tr.name, stmt_or, TriggerRows::{ schema, old_row, new_row }, base_params)
+      let mut raised_ignore = false
+      if should_fire && fire_err is None {
+        let next_ctx = if borrow_scratch {
+          let next_or = match ctx.inherited_or { Some(a) => Some(a); None => stmt_or }
+          ExecCtx::{
+            trigger_depth: 1,
+            active_triggers: compiled.scratch_active,
+            inherited_or: next_or,
+            trigger_rows: Some(TriggerRows::{ schema, old_row, new_row }),
+            root_params: Some(base_params),
+            ext: ctx.ext,
+            constraint_cache: ctx.constraint_cache,
+          }
+        } else {
+          ctx.with_trigger(tr.name, stmt_or, TriggerRows::{ schema, old_row, new_row }, base_params)
+        }
         let mut bsi = 0
         while bsi < compiled.body.length() {
           match execute_trigger_body_stmt(catalog, compiled, bsi, compiled.body[bsi], trig_params, next_ctx) {
             Ok(_) => ()
-            Err(TriggerRaise(RaiseIgnore, _)) => {
-              catalog.set_last_insert_rowid(saved_last_rowid)
-              catalog.set_changes(saved_changes)
-              return Ok(false)
-            }
-            Err(e) => {
-              catalog.set_last_insert_rowid(saved_last_rowid)
-              catalog.set_changes(saved_changes)
-              return Err(e)
-            }
+            Err(TriggerRaise(RaiseIgnore, _)) => { raised_ignore = true; break }
+            Err(e) => { fire_err = Some(e); break }
           }
           bsi = bsi + 1
         }
+      }
+      if borrow_scratch {
+        clear_trigger_positional(compiled.scratch_positional)
+        compiled.scratch_in_use = false
+      }
+      if raised_ignore {
+        catalog.set_last_insert_rowid(saved_last_rowid)
+        catalog.set_changes(saved_changes)
+        return Ok(false)
+      }
+      if fire_err is Some(e) {
+        catalog.set_last_insert_rowid(saved_last_rowid)
+        catalog.set_changes(saved_changes)
+        return Err(e)
       }
     }
     i = i - 1

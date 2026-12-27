@@ -719,6 +719,10 @@ pub struct PreparedDeletePlan {
   has_after_del : Bool
   with_clause : Option[(WithClause, Array[Int])]
   subquery_plan : Option[PreparedSelectPlan]
+  fast_pk_miss : Bool
+  empty_ret_rows : Array[Array[Value]]
+  eq_buf : Array[Value]
+  priv mut eq_buf_in_use : Bool
   priv mut reuse_sp_state : Int
 }
 
@@ -1283,6 +1287,17 @@ fn prepare_delete_plan[C : ReadCatalog + WriteCatalog](
   let table_triggers = catalog.list_triggers(schema.name)
   let (has_before_del, has_after_del) = classify_table_triggers(table_triggers, 1, [])
   let subquery_plan = finish_dml_subquery_plan(b)
+  let fast_pk_miss = del.returning.length() == 0 && del.index_hint is NoIndexHint && with_clause is None &&
+  subquery_plan is None && planned_order_by.length() == 0 && planned_limit is None && planned_offset is None && !ext_is_vtab(ext, schema.name) &&
+  (match static_rowid {
+    Some(srp) => srp.bound_residual is None
+    None => match static_index {
+      Some(sip) => !sip.is_range && !sip.has_tuple && sip.guard_exprs.length() == 0 &&
+      (sip.all_where_consumed || static_index_eq_consumes_where(catalog, schema, alias, planned_where, bcols, sip))
+      None => false
+    }
+  })
+  let eq_buf = match static_index { Some(sip) if fast_pk_miss => Array::make(sip.eq_exprs.length(), Null); _ => [] }
   note_plan_build(ext)
   Ok(Some(DmlDelete(PreparedDeletePlan::{
     schema, alias, bcols, table_aliases, planned_where, bound_where,
@@ -1290,7 +1305,7 @@ fn prepare_delete_plan[C : ReadCatalog + WriteCatalog](
     static_rowid, static_index,
     where_has_static_guard: match planned_where { Some(w) => where_needs_match_prep(w); None => false },
     table_triggers, has_before_del, has_after_del,
-    with_clause, subquery_plan, reuse_sp_state: 0,
+    with_clause, subquery_plan, fast_pk_miss, empty_ret_rows: [], eq_buf, eq_buf_in_use: false, reuse_sp_state: 0,
   })))
 }
 
@@ -1569,6 +1584,109 @@ pub fn execute_dml_with_plan[C : ReadCatalog + WriteCatalog](
   execute_dml_with_plan_ctx(catalog, stmt, params, ctx, plan)
 }
 
+fn static_index_eq_consumes_where[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, where_clause : Option[Expr], cols : Array[BoundCol], sip : StaticIndexPlan,
+) -> Bool {
+  let k = sip.eq_exprs.length()
+  guard where_clause is Some(w) && k > 0 && k <= 64 else { return false }
+  let mut matched_ix : Option[IndexMeta] = None
+  for ix in catalog.list_indexes(schema.name) { if ascii_eq_ignore_case(ix.name, sip.index_name) { matched_ix = Some(ix); break } }
+  guard matched_ix is Some(ix) && ix.where_clause is None && ix.columns.length() >= k else { return false }
+  if k == 1 {
+    guard w is Binary(Eq, l, r) else { return false }
+    return (expr_matches_index_key(l, ix.columns[0].expr, alias, cols) && is_static_const_or_param(r)) || (expr_matches_index_key(r, ix.columns[0].expr, alias, cols) && is_static_const_or_param(l))
+  }
+  for ci in 0..<k { for cj in (ci + 1)..<k { if expr_matches_index_key(ix.columns[ci].expr, ix.columns[cj].expr, alias, cols) { return false } } }
+  let conjuncts : Array[Expr] = []; collect_and_conjuncts(w, conjuncts)
+  if conjuncts.length() != k { return false }
+  let mut used_mask = 0UL
+  for conj in conjuncts {
+    guard conj is Binary(Eq, lhs, rhs) else { return false }
+    let mut hit = false
+    for ci in 0..<k {
+      let bit = 1UL << ci
+      if (used_mask & bit) == 0UL && ((expr_matches_index_key(lhs, ix.columns[ci].expr, alias, cols) && is_static_const_or_param(rhs)) || (expr_matches_index_key(rhs, ix.columns[ci].expr, alias, cols) && is_static_const_or_param(lhs))) {
+        used_mask = used_mask | bit; hit = true; break
+      }
+    }
+    if !hit { return false }
+  }
+  true
+}
+
+fn fast_delete_zero_result[C : ReadCatalog + WriteCatalog](catalog : C, p : PreparedDeletePlan, ctx : ExecCtx) -> ExecResult {
+  if ctx.trigger_depth == 0 { catalog.set_stmt_fk_count(0L); catalog.set_changes(0L) }
+  ExecResult::{ columns: p.ret_cols, rows: p.empty_ret_rows, changes: 0L, last_insert_rowid: catalog.get_last_insert_rowid() }
+}
+
+fn finish_fast_delete_hits[C : ReadCatalog + WriteCatalog](
+  catalog : C, del : DeleteStmt, p : PreparedDeletePlan, hit_rows : Array[Row], params : QueryParams, ctx : ExecCtx,
+) -> Result[ExecResult, SqlError] {
+  if ctx.trigger_depth == 0 { catalog.set_stmt_fk_count(0L) }
+  if ctx.trigger_depth > 0 && p.reuse_sp_state == 0 {
+    p.reuse_sp_state = check_reuse_outer_sp(catalog, p.schema, p.table_triggers, ctx.ext, false, fn() { delete_contains_raise_ignore(del) })
+  }
+  let sp_opt : Option[Int] = if ctx.trigger_depth > 0 && p.reuse_sp_state == 1 { None } else { Some(catalog.begin_stmt_savepoint()?) }
+  let mut stmt_changes = 0L; let mut err_opt : Option[SqlError] = None
+  let may_mutate_peers = hit_rows.length() > 1 && (p.has_before_del || p.has_after_del || has_incoming_parent_fks(catalog, p.schema, ctx.constraint_cache))
+  let del_indexes = if p.schema.without_rowid && may_mutate_peers { Some(catalog.list_indexes(p.schema.name)) } else { None }
+  for idx, old_row in hit_rows {
+    match delete_single_row(catalog, p.schema, old_row, params, ctx, true, prelisted_triggers=Some(p.table_triggers), has_before=p.has_before_del, has_after=p.has_after_del, check_live_before=idx > 0 && may_mutate_peers, prelisted_indexes=del_indexes) {
+      Ok(Some(_)) => stmt_changes = stmt_changes + 1L
+      Ok(None) => ()
+      Err(e) => { err_opt = Some(e); break }
+    }
+  }
+  let run_res = match err_opt { Some(e) => Err(e); None => Ok(catalog.get_last_insert_rowid()) }
+  finish_prepared_dml(catalog, sp_opt, run_res, p.ret_cols, p.empty_ret_rows, stmt_changes, ctx)
+}
+
+fn try_exec_fast_pk_delete[C : ReadCatalog + WriteCatalog](
+  catalog : C, del : DeleteStmt, p : PreparedDeletePlan, params : QueryParams, ctx : ExecCtx,
+) -> Result[Option[ExecResult], SqlError] {
+  if !p.fast_pk_miss { return Ok(None) }
+  if p.static_rowid is Some(srp) {
+    guard eval_static_const_or_param(srp.key_expr, params) is Some(key_val) else { return Ok(None) }
+    return match rowid_eq_key_value(key_val) {
+      None => Ok(Some(fast_delete_zero_result(catalog, p, ctx)))
+      Some(rid) => match catalog.get_row_by_rowid(p.schema.name, rid)? {
+        None => Ok(Some(fast_delete_zero_result(catalog, p, ctx)))
+        Some(row) => Ok(Some(finish_fast_delete_hits(catalog, del, p, [row], params, ctx)?))
+      }
+    }
+  }
+  guard p.static_index is Some(sip) else { return Ok(None) }
+  let n = sip.eq_exprs.length()
+  let borrow = !p.eq_buf_in_use && p.eq_buf.length() == n
+  let eq_prefix = if borrow { p.eq_buf_in_use = true; p.eq_buf } else { Array::make(n, Null) }
+  let mut status = 0
+  for i, pair in sip.eq_exprs {
+    match eval_static_const_or_param(pair.0, params) {
+      None => { status = 2; break }
+      Some(v) if v.is_null() => { status = 1; break }
+      Some(v) => match safe_index_seek_value(v, pair.1) { Some(sv) => eq_prefix[i] = sv; None => { status = 2; break } }
+    }
+  }
+  if status != 0 {
+    if borrow { for k in 0..<n { p.eq_buf[k] = Null }; p.eq_buf_in_use = false }
+    return if status == 1 { Ok(Some(fast_delete_zero_result(catalog, p, ctx))) } else { Ok(None) }
+  }
+  let mut first_row : Option[Row] = None; let mut multi_rows : Option[Array[Row]] = None
+  let seek_res = catalog.seek_index(sip.index_name, eq_prefix, fn(row : Row) -> Result[Bool, SqlError] {
+    match first_row { None => first_row = Some(row); Some(f) => match multi_rows { Some(a) => a.push(row); None => multi_rows = Some([f, row]) } }
+    Ok(true)
+  })
+  if borrow { for k in 0..<n { p.eq_buf[k] = Null }; p.eq_buf_in_use = false }
+  seek_res?
+  match first_row {
+    None => Ok(Some(fast_delete_zero_result(catalog, p, ctx)))
+    Some(r) => {
+      let hits = match multi_rows { Some(a) => if !sip.is_primary_key { rows_in_table_order(p.schema, a, ctx.ext.text_encoding) } else { a }; None => [r] }
+      Ok(Some(finish_fast_delete_hits(catalog, del, p, hits, params, ctx)?))
+    }
+  }
+}
+
 fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
   catalog : C,
   stmt : Stmt,
@@ -1589,12 +1707,17 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
       res
     }
     (Delete(del), DmlDelete(p)) => {
-      let prelisted = if del.table_name == p.schema.name {
-        Some((p.has_before_del, p.has_after_del))
-      } else {
-        None
+      if del.where_clause is None {
+        let prelisted = if del.table_name == p.schema.name {
+          Some((p.has_before_del, p.has_after_del))
+        } else {
+          None
+        }
+        if try_exec_delete_truncate(catalog, p.schema, del, ctx, prelisted_triggers=prelisted)? is Some(res) {
+          return Ok(res)
+        }
       }
-      if try_exec_delete_truncate(catalog, p.schema, del, ctx, prelisted_triggers=prelisted)? is Some(res) {
+      if try_exec_fast_pk_delete(catalog, del, p, params, ctx)? is Some(res) {
         return Ok(res)
       }
       let (del_eval_ctx, lease) = make_dml_eval_ctx(catalog, p.with_clause, p.subquery_plan, params, ext, p.table_aliases)?
@@ -1614,19 +1737,11 @@ struct ExtSignature {
 }
 
 fn ExtSignature::from_ext(ext : CatalogExtHooks) -> ExtSignature {
-  ExtSignature::{
-    has_scalar_ext: ext.has_scalar_ext,
-    has_aggregate_ext: ext.has_aggregate_ext,
-    scalar_ext_deterministic: ext.scalar_ext_deterministic,
-    is_virtual_table: ext.is_virtual_table,
-  }
+  ExtSignature::{ has_scalar_ext: ext.has_scalar_ext, has_aggregate_ext: ext.has_aggregate_ext, scalar_ext_deterministic: ext.scalar_ext_deterministic, is_virtual_table: ext.is_virtual_table }
 }
 
 fn ExtSignature::same(self : ExtSignature, ext : CatalogExtHooks) -> Bool {
-  physical_equal(self.has_scalar_ext, ext.has_scalar_ext) &&
-  physical_equal(self.has_aggregate_ext, ext.has_aggregate_ext) &&
-  physical_equal(self.scalar_ext_deterministic, ext.scalar_ext_deterministic) &&
-  physical_equal(self.is_virtual_table, ext.is_virtual_table)
+  physical_equal(self.has_scalar_ext, ext.has_scalar_ext) && physical_equal(self.has_aggregate_ext, ext.has_aggregate_ext) && physical_equal(self.scalar_ext_deterministic, ext.scalar_ext_deterministic) && physical_equal(self.is_virtual_table, ext.is_virtual_table)
 }
 
 struct CachedTriggerWhen {
@@ -1646,6 +1761,47 @@ struct CachedTriggerBodyPlan {
   plan_epoch : Int64
   ext_sig : ExtSignature
   plan : CachedBodyPlan
+}
+
+fn fill_trigger_positional(dst : Array[Value], slots : Array[TriggerSlot], old_row : Option[Row], new_row : Option[Row]) -> Unit {
+  for i, s in slots {
+    dst[i] = match (if s.is_new { new_row } else { old_row }) {
+      Some(r) => if s.col_idx >= 0 { r.values[s.col_idx] } else { match r.rowid { Some(id) => Integer(id); None => Integer(-1L) } }
+      None => Null
+    }
+  }
+}
+
+fn clear_trigger_positional(dst : Array[Value]) -> Unit {
+  for i in 0..<dst.length() { dst[i] = Null }
+}
+
+fn eval_trigger_when[C : ReadCatalog + WriteCatalog](
+  catalog : C, compiled : CompiledTrigger, w : Expr, trig_params : QueryParams, ctx : ExecCtx,
+  empty_bcols : Array[BoundCol], empty_erow : EvalRow, when_eval_ctx : EvalCtx,
+) -> Result[Bool, SqlError] {
+  let (w_expr, w_ctx, w_lease) = if compiled.template_id > 0 && ctx.constraint_cache is Some(cc) {
+    let epoch = catalog.plan_epoch()
+    let cw = match cc.trigger_when_plans.get(compiled.template_id) {
+      Some(c) if c.plan_epoch == epoch && c.ext_sig.same(ctx.ext) => c
+      _ => {
+        validate_expr_ctx(catalog, w, empty_bcols, [], [], [], [], [], ctx.ext)?
+        let b = new_dml_plan_build()
+        let planned_w = plan_dml_expr(catalog, w, OuterMeta::{ cols: [], rowid_flags: [] }, [], ctx.ext, b, true)?
+        let c = CachedTriggerWhen::{ expr: planned_w, subq_plan: finish_dml_subquery_plan(b), plan_epoch: epoch, ext_sig: ExtSignature::from_ext(ctx.ext) }
+        if cc.trigger_when_plans.length() >= 256 { cc.trigger_when_plans.clear() }
+        cc.trigger_when_plans.set(compiled.template_id, c)
+        c
+      }
+    }
+    match cw.subq_plan {
+      Some(sp) => { let (c, borrowed) = sp.acquire_update_cache(catalog); (cw.expr, EvalCtx::{ ..when_eval_ctx, prepared_plan: Some(sp), update_cache: Some(c) }, Some((sp, borrowed))) }
+      None => (cw.expr, when_eval_ctx, None)
+    }
+  } else { (w, when_eval_ctx, None) }
+  let pred_res = eval_predicate(catalog, w_expr, empty_bcols, empty_erow, None, trig_params, w_ctx)
+  release_dml_eval_cache(w_lease)
+  pred_res
 }
 
 fn run_cached_trigger_body[C : ReadCatalog + WriteCatalog](
