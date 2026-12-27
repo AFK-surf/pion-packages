@@ -1,0 +1,316 @@
+///| R-3 tests: single-pass prepare (`from_plan` / `table_access` + `out_names`),
+///| wide-table column resolution, and fail-closed cross-connection
+///| `PlanDeps`-stamped `thread_select_plan_cache` isolation.
+
+import "sqlite_ext"
+import "sqlite_sql"
+
+struct R3OverrideScalar {
+  name : String
+  arity : Int
+  ret : Int64
+}
+
+impl sqlite_ext::ScalarFunction for R3OverrideScalar {
+  fn name(self : R3OverrideScalar) -> String { self.name }
+  fn arity(self : R3OverrideScalar) -> Int { self.arity }
+  fn deterministic(self : R3OverrideScalar) -> Bool { let _ = self; true }
+  fn call(self : R3OverrideScalar, _args : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    Ok(sqlite_sql::Value::Integer(self.ret))
+  }
+  fn call_subtype(self : R3OverrideScalar, args : Array[sqlite_ext::JsonArgument]) -> Result[sqlite_ext::JsonResult, sqlite_sql::SqlError] {
+    let values : Array[sqlite_sql::Value] = []
+    for arg in args { values.push(arg.value) }
+    Ok(sqlite_ext::JsonResult::{ value: self.call(values)?, json_subtype: false })
+  }
+}
+
+fn r3_prime_shared(db : Db, sql : String) -> Unit {
+  let st = must_db(db.prepare(sql))
+  must_db(st.finalize())
+}
+
+fn r3_run_param(stmt : Stmt, p1 : Int64) -> String {
+  must_db(stmt.reset())
+  must_db(stmt.bind_int64(1, p1))
+  let out = StringBuilder::new()
+  while must_db(stmt.step()) is Row {
+    for i in 0..<must_db(stmt.column_count()) {
+      out.write_string(if i == 0 { "" } else { "|" })
+      out.write_string(must_db(stmt.column_text(i)))
+    }
+    out.write_string(";")
+  }
+  out.to_string()
+}
+
+test "R-3: cross-connection shared plan cache hits on identical schema and isolates runtime state" {
+  let schema = "CREATE TABLE a(id INT PRIMARY KEY, k INT, v TEXT);" +
+  "CREATE TABLE b(id INT PRIMARY KEY, k INT, tag TEXT);" +
+  "CREATE INDEX a_k ON a(k); CREATE INDEX b_k ON b(k);" +
+  "INSERT INTO a VALUES (1, 10, 'alpha'), (2, 20, 'beta');" +
+  "INSERT INTO b VALUES (1, 10, 't1'), (2, 20, 't2');"
+  let db1 = must_db(Db::open_in_memory())
+  let db2 = must_db(Db::open_in_memory())
+  let db3 = must_db(Db::open_in_memory())
+  must_db(db1.exec_all(schema))
+  must_db(db2.exec_all(schema))
+  must_db(db3.exec_all(schema))
+  // Update db2 and db3 rows so different data proves zero persisted_cache / cursor cross-talk.
+  must_db(db2.exec_all("UPDATE a SET v = 'gamma' WHERE id = 1; UPDATE b SET tag = 't9', k = 77 WHERE id = 1;"))
+  must_db(db3.exec_all("UPDATE a SET v = 'delta' WHERE id = 1; UPDATE b SET tag = 't8', k = 999 WHERE id = 2;"))
+  let sql = "SELECT a.id, a.v, b.tag, (SELECT max(k) FROM b WHERE b.k <= a.k) AS mk, (SELECT max(k) FROM b) AS gmax " +
+  "FROM (SELECT 1) AS seed LEFT JOIN a ON a.k = ?1 LEFT JOIN b ON b.id = a.id"
+  r3_prime_shared(db1, sql)
+  let s1 = must_db(db1.prepare(sql))
+  let hits_before = db2.catalog.plan_cache_hits
+  let s2 = must_db(db2.prepare(sql))
+  if db2.catalog.plan_cache_hits != hits_before + 1L {
+    panic("expected cross-connection shared plan cache hit, got delta=" + (db2.catalog.plan_cache_hits - hits_before).to_string())
+  }
+  // Alternate executions with different parameters across db1, db2, and db3.
+  pinv_expect("db1 p=10", r3_run_param(s1, 10L), "1|alpha|t1|10|20;")
+  pinv_expect("db2 p=10", r3_run_param(s2, 10L), "1|gamma|t9||77;")
+  let s3 = must_db(db3.prepare(sql))
+  pinv_expect_count("db3 shared hit", db3.catalog.plan_cache_hits, 1L)
+  pinv_expect("db3 p=10", r3_run_param(s3, 10L), "1|delta|t1|10|999;")
+  pinv_expect("db1 p=20", r3_run_param(s1, 20L), "2|beta|t2|20|20;")
+  pinv_expect("db2 p=20", r3_run_param(s2, 20L), "2|beta|t2|20|77;")
+  pinv_expect("db1 p=10 again", r3_run_param(s1, 10L), "1|alpha|t1|10|20;")
+  pinv_expect("db2 names", pinv_names(s2), "id;v;tag;mk;gmax;")
+  must_db(s1.finalize())
+  must_db(s2.finalize())
+  must_db(s3.finalize())
+  must_db(db1.close())
+  must_db(db2.close())
+  must_db(db3.close())
+}
+
+test "R-3: cross-connection shared plan cache rejects different schemas, DDL, TEMP, UDF, PRAGMA, and ANALYZE" {
+  let sql = "SELECT * FROM items WHERE k = ?1"
+  let db1 = must_db(Db::open_in_memory())
+  must_db(db1.exec_all("CREATE TABLE items(k INT, a TEXT); CREATE INDEX ik ON items(k); INSERT INTO items VALUES (1, 'x');"))
+  let s1 = must_db(db1.prepare(sql))
+  pinv_expect("db1", r3_run_param(s1, 1L) + pinv_names(s1), "1|x;k;a;")
+  must_db(s1.finalize())
+
+  // 1. Same table schema + different index DDL must MISS shared cache (checked right after db1).
+  let db3 = must_db(Db::open_in_memory())
+  must_db(db3.exec_all("CREATE TABLE items(k INT, a TEXT); INSERT INTO items VALUES (1, 'z');"))
+  let s3 = must_db(db3.prepare(sql))
+  pinv_expect_count("diff index miss", db3.catalog.plan_cache_hits, 0L)
+  pinv_expect("db3", r3_run_param(s3, 1L), "1|z;")
+  must_db(s3.finalize())
+
+  // 2. Different schema with same table name must MISS shared cache.
+  let db2 = must_db(Db::open_in_memory())
+  must_db(db2.exec_all("CREATE TABLE items(k INT, b INT, c TEXT); INSERT INTO items VALUES (1, 99, 'y');"))
+  let s2 = must_db(db2.prepare(sql))
+  pinv_expect_count("diff schema miss", db2.catalog.plan_cache_hits, 0L)
+  pinv_expect("db2", r3_run_param(s2, 1L) + pinv_names(s2), "1|99|y;k;b;c;")
+  must_db(s2.finalize())
+
+  // 3. TEMP table shadowing main.items must bypass shared cache.
+  let db4 = must_db(Db::open_in_memory())
+  must_db(db4.exec_all("CREATE TABLE items(k INT, a TEXT); CREATE INDEX ik ON items(k); INSERT INTO items VALUES (1, 'main');"))
+  must_db(db4.exec_all("CREATE TEMP TABLE items(k INT, a TEXT); INSERT INTO temp.items VALUES (1, 'temp');"))
+  let s4 = must_db(db4.prepare(sql))
+  pinv_expect_count("temp shadow miss", db4.catalog.plan_cache_hits, 0L)
+  pinv_expect("db4 temp", r3_run_param(s4, 1L), "1|temp;")
+  must_db(s4.finalize())
+
+  // 4. Custom UDF registered on db5 must bypass shared cache.
+  let db5 = must_db(Db::open_in_memory())
+  must_db(db5.exec_all("CREATE TABLE items(k INT, a TEXT); CREATE INDEX ik ON items(k); INSERT INTO items VALUES (1, 'u');"))
+  let udf_sql = "SELECT abs(k), a FROM items WHERE k = ?1"
+  let su1 = must_db(db1.prepare(udf_sql))
+  pinv_expect("db1 abs", r3_run_param(su1, 1L), "1|u;".replace("u", "x"))
+  must_db(su1.finalize())
+  must_db(db5.register_scalar(R3OverrideScalar::{ name: "abs", arity: 1, ret: 42L } as dyn sqlite_ext::ScalarFunction))
+  let su5 = must_db(db5.prepare(udf_sql))
+  pinv_expect_count("udf bypass", db5.catalog.plan_cache_hits, 0L)
+  pinv_expect("db5 custom abs", r3_run_param(su5, 1L), "42|u;")
+  must_db(su5.finalize())
+
+  // 5. PRAGMA setting difference must MISS shared cache (prime with identical schema & default pragmas first).
+  let pragma_sql = "SELECT k, a FROM items WHERE k = ?1"
+  r3_prime_shared(db1, pragma_sql)
+  let sp1 = must_db(db1.prepare(pragma_sql))
+  pinv_expect("db1 pragma prime", r3_run_param(sp1, 1L), "1|x;")
+  must_db(sp1.finalize())
+  let db6_same = must_db(Db::open_in_memory())
+  must_db(db6_same.exec_all("CREATE TABLE items(k INT, a TEXT); CREATE INDEX ik ON items(k); INSERT INTO items VALUES (1, 'same');"))
+  let s6_same = must_db(db6_same.prepare(pragma_sql))
+  pinv_expect_count("pragma same hit", db6_same.catalog.plan_cache_hits, 1L)
+  must_db(s6_same.finalize())
+  let db6 = must_db(Db::open_in_memory())
+  must_db(db6.exec_all("PRAGMA foreign_keys = ON; CREATE TABLE items(k INT, a TEXT); CREATE INDEX ik ON items(k); INSERT INTO items VALUES (1, 'fk');"))
+  let s6 = must_db(db6.prepare(pragma_sql))
+  pinv_expect_count("pragma diff miss", db6.catalog.plan_cache_hits, 0L)
+  pinv_expect("db6 fk", r3_run_param(s6, 1L), "1|fk;")
+  must_db(s6.finalize())
+
+  // 6. ANALYZE / sqlite_stat1 difference must MISS shared cache.
+  let db7 = must_db(Db::open_in_memory())
+  let db8 = must_db(Db::open_in_memory())
+  must_db(db7.exec_all(pinv_schema))
+  must_db(db8.exec_all(pinv_schema))
+  pinv_favor_ia(db7)
+  pinv_favor_ia(db8)
+  must_db(db8.exec(pinv_favor_ib))
+  let st7 = must_db(db7.prepare(pinv_query))
+  let r7 = pinv_run(st7)
+  let st8 = must_db(db8.prepare(pinv_query))
+  pinv_expect_count("stat1 diff miss", db8.catalog.plan_cache_hits, 0L)
+  let r8 = pinv_run(st8)
+  if r7 == r8 { panic("expected different stat1 to choose different index order") }
+  must_db(st7.finalize())
+  must_db(st8.finalize())
+  for d in [db1, db2, db3, db4, db5, db6_same, db6, db7, db8] { must_db(d.close()) }
+}
+
+test "R-3: wide table 32+ columns resolution, partial/expr indexes, and named-param column labels" {
+  let db = must_db(Db::open_in_memory())
+  let ddl = StringBuilder::new()
+  ddl.write_string("CREATE TABLE wide(id INT PRIMARY KEY")
+  for i in 1..<35 { ddl.write_string(", c" + i.to_string() + " INT") }
+  ddl.write_string(", payload TEXT);")
+  for i in 1..<23 {
+    ddl.write_string("CREATE INDEX w_ix_" + i.to_string() + " ON wide(c" + i.to_string() + ") WHERE c" + i.to_string() + " > 0;")
+  }
+  ddl.write_string("CREATE INDEX w_expr ON wide(coalesce(c1, 0), id);")
+  must_db(db.exec_all(ddl.to_string()))
+  let ins = StringBuilder::new()
+  ins.write_string("INSERT INTO wide VALUES (1")
+  for i in 1..<35 { ins.write_string("," + i.to_string()) }
+  ins.write_string(",'ok');")
+  must_db(db.exec(ins.to_string()))
+  // Case-insensitive qualified/unqualified wide-table resolution + named param label preservation.
+  let s1 = must_db(db.prepare("SELECT W.C1, c34, :off + C2, payload AS p FROM wide AS w WHERE C1 = :off AND C22 > 0"))
+  pinv_expect("named param labels", pinv_names(s1), "C1;c34;:off + C2;p;")
+  must_db(s1.bind_int64(1, 1L))
+  pinv_expect("wide row", pinv_run(s1), "1|34|3|ok;")
+  must_db(s1.finalize())
+  must_db(db.close())
+}
+
+test "R-3: CTE duplicate column names (:1/:2) and B2/B6/O1 regressions" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE a(k INTEGER PRIMARY KEY, x TEXT, y INT, a1 INT);" +
+    "CREATE TABLE b(k INTEGER PRIMARY KEY, x TEXT, y INT, b1 TEXT);" +
+    "INSERT INTO a VALUES (1, 'A', 10, 100), (2, 'B', 20, 200);" +
+    "INSERT INTO b VALUES (1, 'a', 1, 'v1'), (2, 'b', 2, 'v2');"
+  ))
+  let cte_cases : Array[(String, String)] = [
+    ("WITH w AS (SELECT a.*, b.* FROM a, b) SELECT * FROM w ORDER BY 1, 5 LIMIT 1", "k;x;y;a1;k:1;x:1;y:1;b1;"),
+    ("WITH w AS (SELECT a.k, b.k FROM a, b) SELECT w.* FROM w ORDER BY 1, 2 LIMIT 1", "k;k:1;"),
+    ("WITH w AS (SELECT k AS z, x AS z, y AS Z FROM a) SELECT * FROM w ORDER BY 1 LIMIT 1", "z;z:1;Z:2;"),
+    ("WITH w AS (SELECT k, k FROM a UNION ALL SELECT k, k FROM b) SELECT * FROM w ORDER BY 1 LIMIT 1", "k;k:1;"),
+    ("WITH w AS (SELECT a.k, b.k FROM a, b), v AS (SELECT * FROM w) SELECT * FROM v ORDER BY 1, 2 LIMIT 1", "k;k:1;"),
+    ("SELECT * FROM (WITH w AS (SELECT a.k, b.k FROM a, b) SELECT * FROM w) ORDER BY 1, 2 LIMIT 1", "k;k:1;"),
+  ]
+  for pair in cte_cases {
+    let st = must_db(db.prepare(pair.0))
+    pinv_expect("cte prep " + pair.1, pinv_names(st), pair.1)
+    let _ = must_db(st.step())
+    pinv_expect("cte step " + pair.1, pinv_names(st), pair.1)
+    must_db(st.reset())
+    let _ = must_db(st.step())
+    pinv_expect("cte reset " + pair.1, pinv_names(st), pair.1)
+    must_db(st.finalize())
+  }
+  // B2: qualified duplicate column ambiguity on >=16 columns.
+  must_db(db.exec_all(
+    "CREATE TABLE w16(c1 INT,c2 INT,c3 INT,c4 INT,c5 INT,c6 INT,c7 INT,c8 INT,c9 INT,c10 INT,c11 INT,c12 INT,c13 INT,c14 INT,c15 INT,k INT);" +
+    "CREATE TABLE u16(u1 INT,u2 INT,k INT); INSERT INTO w16 VALUES (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,100); INSERT INTO u16 VALUES (8,9,200);"
+  ))
+  let b2 = db.prepare("SELECT t.c1,t.c2,t.c3,t.c4,t.c5,t.c6,t.c7,t.k FROM w16 AS t, u16 AS t")
+  if b2 is Ok(st) { let _ = st.finalize(); panic("expected B2 qualified duplicate column ambiguity error") }
+  // B6: hidden USING column must not shadow plain column on >=16 columns.
+  let b6 = must_db(db.prepare("SELECT c1,c2,c3,c4,c5,c6,c7,u1,u2,k FROM w16 LEFT JOIN u16 USING (k)"))
+  pinv_expect("B6 plain over hidden", pinv_run(b6), "1|2|3|4|5|6|7|||100;")
+  must_db(b6.finalize())
+  // O1: correlated subquery referencing outer column ONLY in ORDER BY.
+  must_db(db.exec_all("CREATE TABLE o_out(id INT, sgn INT); INSERT INTO o_out VALUES (1, 1), (2, -1);" +
+    "CREATE TABLE o_in(id INT, v INT); INSERT INTO o_in VALUES (1, 10), (2, 20);"))
+  let o1 = must_db(db.prepare("SELECT o_out.id, (SELECT o_in.v FROM o_in WHERE o_in.id > 0 ORDER BY o_in.v * o_out.sgn LIMIT 1) FROM o_out ORDER BY o_out.id"))
+  pinv_expect("O1 order by outer only", pinv_run(o1), "1|10;2|20;")
+  must_db(o1.finalize())
+  must_db(db.close())
+}
+
+test "R-3: cross-connection shared plan isolates EXISTS index probe handles (#817)" {
+  let schema = "CREATE TABLE ex_a(id INTEGER PRIMARY KEY, k INT);" +
+  "CREATE TABLE ex_b(id INTEGER PRIMARY KEY, k INT, v TEXT); CREATE INDEX ex_b_k ON ex_b(k);"
+  let sql_prefix = "SELECT id, (SELECT count(*) FROM ex_a) FROM ex_a WHERE EXISTS (SELECT 1 FROM ex_b WHERE ex_b.k = ex_a.k) ORDER BY id"
+  let sql_range = "SELECT id, (SELECT count(*) FROM ex_a) FROM ex_a WHERE EXISTS (SELECT 1 FROM ex_b WHERE ex_b.k = ex_a.k AND ex_b.v > 'a') ORDER BY id"
+  let db1 = must_db(Db::open_in_memory())
+  must_db(db1.exec_all(schema + "INSERT INTO ex_a VALUES (1,10),(2,20),(3,30),(4,40); INSERT INTO ex_b VALUES (1,10,'z');"))
+  r3_prime_shared(db1, sql_prefix); r3_prime_shared(db1, sql_range)
+  let s1 = must_db(db1.prepare(sql_prefix)); let s1r = must_db(db1.prepare(sql_range))
+  pinv_expect("ex1 prefix", pinv_run(s1), "1|4;"); pinv_expect("ex1 range", pinv_run(s1r), "1|4;")
+  must_db(s1.finalize()); must_db(s1r.finalize())
+  // db2 & db3 both hit shared template; interleave s3 -> s2 (binds db2 handle, drops ex_b) -> s3 (must stay isolated).
+  let db2 = must_db(Db::open_in_memory())
+  must_db(db2.exec_all(schema + "INSERT INTO ex_a VALUES (1,10),(2,20),(3,30),(4,40); INSERT INTO ex_b VALUES (2,20,'z');"))
+  let db3 = must_db(Db::open_in_memory())
+  must_db(db3.exec_all(schema + "INSERT INTO ex_a VALUES (1,10),(2,20),(3,30),(4,40); INSERT INTO ex_b VALUES (3,30,'z');"))
+  let h0 = db2.catalog.plan_cache_hits
+  let s2 = must_db(db2.prepare(sql_prefix))
+  pinv_expect_count("ex2 prefix shared hit", db2.catalog.plan_cache_hits - h0, 1L)
+  let h1 = db2.catalog.plan_cache_hits
+  let s2r = must_db(db2.prepare(sql_range))
+  pinv_expect_count("ex2 range shared hit", db2.catalog.plan_cache_hits - h1, 1L)
+  let h2 = db3.catalog.plan_cache_hits
+  let s3 = must_db(db3.prepare(sql_prefix))
+  pinv_expect_count("ex3 prefix shared hit", db3.catalog.plan_cache_hits - h2, 1L)
+  let h3 = db3.catalog.plan_cache_hits
+  let s3r = must_db(db3.prepare(sql_range))
+  pinv_expect_count("ex3 range shared hit", db3.catalog.plan_cache_hits - h3, 1L)
+  // Run s3 first so s3's persisted_cache_epoch matches db3; then run s2 (overwriting shared persisted_cache if leaked).
+  pinv_expect("ex3 prefix first", pinv_run(s3), "3|4;")
+  pinv_expect("ex3 range first", pinv_run(s3r), "3|4;")
+  pinv_expect("ex2 prefix", pinv_run(s2), "2|4;")
+  pinv_expect("ex2 range", pinv_run(s2r), "2|4;")
+  must_db(s2.finalize()); must_db(s2r.finalize())
+  must_db(db2.exec_all("DROP TABLE ex_b;"))
+  // Re-run s3 after db2 executed and dropped ex_b: any leaked persisted_cache/IndexProbeHandle fails here.
+  pinv_expect("ex3 prefix isolated", pinv_run(s3), "3|4;")
+  pinv_expect("ex3 range isolated", pinv_run(s3r), "3|4;")
+  must_db(s3.finalize()); must_db(s3r.finalize())
+  must_db(db1.close()); must_db(db2.close()); must_db(db3.close())
+}
+
+test "R-3: cross-connection shared plan isolates UNIQUE JOIN direct probe handles (#826)" {
+  let schema = "CREATE TABLE uj_o(id INTEGER PRIMARY KEY, k INT);" +
+  "CREATE TABLE uj_t(u INT UNIQUE, v TEXT, s INT);"
+  let sql = "SELECT uj_o.id, uj_t.v FROM uj_o JOIN uj_t ON uj_t.u = uj_o.k AND uj_t.s > 0 ORDER BY uj_o.id"
+  let db1 = must_db(Db::open_in_memory())
+  must_db(db1.exec_all(schema + "INSERT INTO uj_o VALUES (1,10),(2,20),(3,30),(4,40),(5,50);" +
+    "INSERT INTO uj_t VALUES (10,'db1_a',1),(20,'db1_b',2),(30,'db1_c',1),(40,'db1_d',1),(50,'db1_e',1);"))
+  r3_prime_shared(db1, sql)
+  let s1 = must_db(db1.prepare(sql))
+  pinv_expect("uj1", pinv_run(s1), "1|db1_a;2|db1_b;3|db1_c;4|db1_d;5|db1_e;")
+  must_db(s1.finalize())
+  // db2 hits shared template, populates full_probe/res_probe if leaked, then drops uj_t.
+  let db2 = must_db(Db::open_in_memory())
+  must_db(db2.exec_all(schema + "INSERT INTO uj_o VALUES (1,10),(2,20),(3,30),(4,40),(5,50);" +
+    "INSERT INTO uj_t VALUES (10,'db2_x',1),(20,'db2_y',0),(30,'db2_z',1);"))
+  let h0 = db2.catalog.plan_cache_hits
+  let s2 = must_db(db2.prepare(sql))
+  pinv_expect_count("uj2 shared hit", db2.catalog.plan_cache_hits - h0, 1L)
+  pinv_expect("uj2 isolated", pinv_run(s2), "1|db2_x;3|db2_z;")
+  must_db(s2.finalize())
+  must_db(db2.exec_all("DROP TABLE uj_t;"))
+  // db3 hits shared template after db2 dropped uj_t: any leaked uplan handle fails with no such index.
+  let db3 = must_db(Db::open_in_memory())
+  must_db(db3.exec_all(schema + "INSERT INTO uj_o VALUES (1,10),(2,20),(3,30),(4,40),(5,50);" +
+    "INSERT INTO uj_t VALUES (20,'db3_m',1),(40,'db3_n',1);"))
+  let h1 = db3.catalog.plan_cache_hits
+  let s3 = must_db(db3.prepare(sql))
+  pinv_expect_count("uj3 shared hit", db3.catalog.plan_cache_hits - h1, 1L)
+  pinv_expect("uj3 isolated", pinv_run(s3), "2|db3_m;4|db3_n;")
+  must_db(s3.finalize())
+  must_db(db1.close()); must_db(db2.close()); must_db(db3.close())
+}
