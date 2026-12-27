@@ -2541,6 +2541,7 @@ pub struct RowidRangePlan {
   order_by_satisfied : Bool
   reverse : Bool
   empty : Bool
+  computed : Bool
 }
 
 fn rowid_satisfies_order_by(
@@ -2586,6 +2587,134 @@ fn tighten_upper_bound(cur : Option[(Value, Bool)], cand : (Value, Bool), enc : 
   }
 }
 
+val struct RowidBounds {
+  lower : Option[(Value, Bool)]
+  upper : Option[(Value, Bool)]
+  has_lower : Bool
+  has_upper : Bool
+  has_eq : Bool
+  empty : Bool
+  stopped : Bool
+  needs_terms : Bool
+}
+
+fn RowidBounds::new() -> RowidBounds {
+  RowidBounds::{ lower: None, upper: None, has_lower: false, has_upper: false, has_eq: false, empty: false, stopped: false, needs_terms: false }
+}
+
+fn RowidBounds::add(self : RowidBounds, op : SargOp, value : Value, enc : sqlite_verify_core::TextEnc) -> RowidBounds {
+  let is_lower = op is SargGt || op is SargGe
+  let is_eq = op is SargEq
+  let marked = RowidBounds::{ ..self,
+    has_eq: self.has_eq || is_eq,
+    has_lower: self.has_lower || is_lower || is_eq,
+    has_upper: self.has_upper || !is_lower,
+  }
+  let value = apply_affinity(value, AffInteger)
+  if value is Null || (is_eq && !(value is Integer(_))) {
+    return RowidBounds::{ ..marked, empty: true }
+  }
+  if value is Text(_) || value is Blob(_) {
+    return RowidBounds::{ ..marked, empty: marked.empty || is_lower }
+  }
+  let inclusive = is_eq || op is SargGe || op is SargLe
+  let bound = if value is Real(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+    let trunc = f.to_int64()
+    // Affinity already converted the exactly representable integers.
+    if is_lower {
+      (Integer(trunc + (if f > 0.0 { 1L } else { 0L })), true)
+    } else {
+      (Integer(trunc - (if f < 0.0 { 1L } else { 0L })), true)
+    }
+  } else { (value, inclusive) }
+  RowidBounds::{ ..marked,
+    lower: if is_lower || is_eq { Some(tighten_lower_bound(marked.lower, bound, enc)) } else { marked.lower },
+    upper: if !is_lower { Some(tighten_upper_bound(marked.upper, bound, enc)) } else { marked.upper },
+  }
+}
+
+fn simple_rowid_value(expr : Expr, params : QueryParams, eqp_mode : Bool) -> Option[Value] {
+  let scalar = strip_outer_collate(expr)
+  if eqp_mode {
+    return if expr_is_simple_const_or_param(scalar) { Some(Integer(0L)) } else { None }
+  }
+  match scalar {
+    Unary(Plus, inner) => simple_rowid_value(inner, params, false)
+    Unary(Minus, inner) => {
+      if simple_rowid_value(inner, params, false) is Some(value) && eval_unary_minus(value) is Ok(negated) {
+        Some(negated)
+      } else { None }
+    }
+    Cast(_, _) => None
+    _ => eval_static_const_or_param(scalar, params)
+  }
+}
+
+fn RowidBounds::defer(self : RowidBounds, expr : Expr, ext : CatalogExtHooks, eqp_mode : Bool) -> RowidBounds {
+  // Use the scalar subquery planner's volatility rules, while admitting
+  // directly evaluated expressions that are eligible for speculative seeks.
+  if !eqp_mode && expr_has_volatile_call(expr, CatalogExtHooks::{ ..ext, scalar_ext_deterministic: None }) &&
+  !expr_facts(expr, Some(ext), fn(_) { Local(0) }).allows(Speculative, 0) {
+    return RowidBounds::{ ..self, stopped: true }
+  }
+  RowidBounds::{ ..self, needs_terms: true }
+}
+
+///| Passes the first unsafe or computed conjunct to the general planner only
+///| when it can supply a Rowid key. Pure, unrelated prefix terms can be skipped.
+fn add_simple_rowid_bounds(
+  bounds : RowidBounds, schema : TableSchema, alias : String, expr : Expr, params : QueryParams,
+  ext : CatalogExtHooks, eqp_mode : Bool, include_equality : Bool, has_suffix : Bool = false,
+) -> RowidBounds {
+  match expr {
+    Binary(And, lhs, rhs) => {
+      let bounds = add_simple_rowid_bounds(bounds, schema, alias, lhs, params, ext, eqp_mode, include_equality, has_suffix=true)
+      if bounds.stopped || bounds.needs_terms || bounds.empty { return bounds }
+      return add_simple_rowid_bounds(bounds, schema, alias, rhs, params, ext, eqp_mode, include_equality, has_suffix=has_suffix)
+    }
+    Binary(op, lhs, rhs) if (include_equality && op is Eq) || op is Gt || op is Ge || op is Lt || op is Le => {
+      let (key_op, key) =
+      if is_rowid_target_expr(schema, alias, strip_outer_collate(lhs)) {
+        (sarg_comparison(op, true), rhs)
+      } else if is_rowid_target_expr(schema, alias, strip_outer_collate(rhs)) && flip_cmp_op(op) is Some(flipped) {
+        (sarg_comparison(flipped, true), lhs)
+      } else { (None, rhs) }
+      if key_op is Some(seek_op) {
+        guard simple_rowid_value(key, params, eqp_mode) is Some(v) else { return bounds.defer(key, ext, eqp_mode) }
+        return bounds.add(seek_op, v, ext.text_encoding)
+      }
+    }
+    Between(key, lo, hi, false) if is_rowid_target_expr(schema, alias, strip_outer_collate(key)) => {
+      guard simple_rowid_value(lo, params, eqp_mode) is Some(lv) && simple_rowid_value(hi, params, eqp_mode) is Some(hv) else { return bounds.defer(expr, ext, eqp_mode) }
+      return bounds.add(SargGe, lv, ext.text_encoding).add(SargLe, hv, ext.text_encoding)
+    }
+    _ => ()
+  }
+  if has_suffix && !predicate_is_pure_infallible(expr, ext) { return RowidBounds::{ ..bounds, stopped: true } }
+  bounds
+}
+
+fn RowidBounds::plan(
+  self : RowidBounds, schema : TableSchema, alias : String, cols : Array[BoundCol],
+  order_by : Array[OrderByItem], enc : sqlite_verify_core::TextEnc, eqp_mode : Bool, computed : Bool,
+) -> Option[RowidRangePlan] {
+  if !self.has_lower && !self.has_upper { return None }
+  let mut empty = self.empty
+  if !eqp_mode && self.lower is Some((lo, lo_inclusive)) && self.upper is Some((hi, hi_inclusive)) {
+    let ord = compare_values(lo, hi, sqlite_verify_core::Collation::Binary, enc)
+    if ord > 0 || (ord == 0 && !(lo_inclusive && hi_inclusive)) { empty = true }
+  }
+  let pred_desc = if self.has_eq { "rowid=?" }
+  else if self.has_lower && self.has_upper { "rowid>? AND rowid<?" }
+  else if self.has_lower { "rowid>?" }
+  else { "rowid<?" }
+  let (order_by_satisfied, reverse) = match rowid_satisfies_order_by(schema, alias, cols, order_by) {
+    Some(rev) => (true, rev)
+    None => (false, false)
+  }
+  Some(RowidRangePlan::{ lower: self.lower, upper: self.upper, pred_desc, order_by_satisfied, reverse, empty, computed })
+}
+
 fn plan_rowid_range_access[C : ReadCatalog](
   catalog : C,
   schema : TableSchema,
@@ -2599,129 +2728,96 @@ fn plan_rowid_range_access[C : ReadCatalog](
   eqp_mode : Bool = false,
   include_equality : Bool = false,
 ) -> Option[RowidRangePlan] {
-  if schema.without_rowid || ext_is_vtab(ctx.ext, schema.name) {
-    return None
+  // This compatibility entry point only evaluates literals and parameters.
+  if try_plan_rowid_range_access(catalog, schema, alias, where_clause, cols, params, ctx,
+    order_by=order_by, outer_aliases=outer_aliases, eqp_mode=eqp_mode, include_equality=include_equality, simple_only=true) is Ok(plan) {
+    return plan
   }
-  guard where_clause is Some(w) else { return None }
-  let conjuncts = predicate_safe_where_prefix(where_clause, ctx.ext)
-  let mut lower : Option[(Value, Bool)] = None
-  let mut upper : Option[(Value, Bool)] = None
-  let mut has_lower_desc = false
-  let mut has_upper_desc = false
-  let mut empty = false
-  let _ = outer_aliases
-  for conj in conjuncts {
-    match conj {
-      Binary(op, lhs, rhs) => {
-        let (matched_op, rhs_e) =
-        if is_rowid_target_expr(schema, alias, lhs) && expr_is_simple_const_or_param(rhs) {
-          (Some(op), rhs)
-        } else if is_rowid_target_expr(schema, alias, rhs) && expr_is_simple_const_or_param(lhs) {
-          (flip_cmp_op(op), lhs)
-        } else {
-          (None, rhs)
-        }
-        match matched_op {
-          Some(Eq) if include_equality && !eqp_mode => {
-            if eval_expr_ctx(catalog, rhs_e, [], EvalRow::empty(), None, params, ctx) is Ok(v) {
-              has_lower_desc = true
-              has_upper_desc = true
-              match apply_affinity(v, AffInteger) {
-                Integer(id) => {
-                  lower = Some(tighten_lower_bound(lower, (Integer(id), true), ctx.ext.text_encoding))
-                  upper = Some(tighten_upper_bound(upper, (Integer(id), true), ctx.ext.text_encoding))
-                }
-                _ => empty = true
-              }
-            }
-          }
-          Some(mop) if mop is Gt || mop is Ge || mop is Lt || mop is Le => {
-            if eqp_mode && expr_contains_param_or_column(rhs_e) {
-              match mop {
-                Gt => { lower = Some((Integer(0L), false)); has_lower_desc = true }
-                Ge => { lower = Some((Integer(0L), true)); has_lower_desc = true }
-                Lt => { upper = Some((Integer(0L), false)); has_upper_desc = true }
-                Le => { upper = Some((Integer(0L), true)); has_upper_desc = true }
-                _ => ()
-              }
-            } else {
-              match eval_expr_ctx(catalog, rhs_e, [], EvalRow::empty(), None, params, ctx) {
-                Ok(v) =>
-                if v.is_null() {
-                  empty = true
-                  match mop {
-                    Gt | Ge => has_lower_desc = true
-                    Lt | Le => has_upper_desc = true
-                    _ => ()
-                  }
-                } else {
-                  let av = apply_affinity(v, AffInteger)
-                  match mop {
-                    Gt => { lower = Some(tighten_lower_bound(lower, (av, false), ctx.ext.text_encoding)); has_lower_desc = true }
-                    Ge => { lower = Some(tighten_lower_bound(lower, (av, true), ctx.ext.text_encoding)); has_lower_desc = true }
-                    Lt => { upper = Some(tighten_upper_bound(upper, (av, false), ctx.ext.text_encoding)); has_upper_desc = true }
-                    Le => { upper = Some(tighten_upper_bound(upper, (av, true), ctx.ext.text_encoding)); has_upper_desc = true }
-                    _ => ()
-                  }
-                }
-                Err(_) => ()
-              }
-            }
-          }
-          _ => ()
-        }
-      }
-      Between(val_e, low_e, high_e, false) => {
-        if is_rowid_target_expr(schema, alias, val_e) &&
-        expr_is_simple_const_or_param(low_e) &&
-        expr_is_simple_const_or_param(high_e) {
-          if eqp_mode && (expr_contains_param_or_column(low_e) || expr_contains_param_or_column(high_e)) {
-            lower = Some((Integer(0L), true))
-            upper = Some((Integer(0L), true))
-            has_lower_desc = true
-            has_upper_desc = true
-          } else {
-            match (
-              eval_expr_ctx(catalog, low_e, [], EvalRow::empty(), None, params, ctx),
-              eval_expr_ctx(catalog, high_e, [], EvalRow::empty(), None, params, ctx),
-            ) {
-              (Ok(lv), Ok(hv)) => {
-                if lv.is_null() || hv.is_null() {
-                  empty = true
-                } else {
-                  lower = Some(tighten_lower_bound(lower, (apply_affinity(lv, AffInteger), true), ctx.ext.text_encoding))
-                  upper = Some(tighten_upper_bound(upper, (apply_affinity(hv, AffInteger), true), ctx.ext.text_encoding))
-                }
-                has_lower_desc = true
-                has_upper_desc = true
-              }
-              _ => ()
-            }
-          }
-        }
-      }
-      _ => ()
+  None
+}
+
+fn try_plan_rowid_range_access[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+  order_by : Array[OrderByItem] = [],
+  outer_aliases : Array[String] = [],
+  eqp_mode : Bool = false,
+  include_equality : Bool = false,
+  simple_only : Bool = false,
+) -> Result[Option[RowidRangePlan], SqlError] {
+  guard where_clause is Some(w) && !schema.without_rowid &&
+  !ext_is_vtab(ctx.ext, schema.name) else { return Ok(None) }
+  let direct = add_simple_rowid_bounds(RowidBounds::new(), schema, alias, w, params, ctx.ext, eqp_mode, include_equality)
+  if !direct.needs_terms {
+    return Ok(direct.plan(schema, alias, cols, order_by, ctx.ext.text_encoding, eqp_mode, false))
+  }
+  let mut bounds = RowidBounds::new()
+  let (prefix, _, deferred_idx) = predicate_safe_index_prefix(catalog, where_clause, cols, params, ctx, eqp_mode=eqp_mode, defer_rowid_keys=true)
+  let outer = if ctx.outer_scopes.length() > 0 { execution_outer_meta(ctx) } else { [] }
+  let terms = sarg_terms(catalog, prefix, cols, outer, ctx.ctes, ctx.ext,
+    outer_aliases=outer_aliases, eqp_mode=eqp_mode, include_ranges=true)
+  let deferred_needed = if deferred_idx < 0 { 0 }
+  else if prefix[deferred_idx] is Between(_, _, _, false) { 2 }
+  else { 1 }
+  let mut deferred_bound = 0
+  let mut computed = false
+  let mut conjunct = -1
+  let mut skipped = -1
+  let mut prior_bounds = bounds
+  let mut prior_computed = false
+  for term in terms {
+    if deferred_idx >= 0 && term.conj > deferred_idx && deferred_bound < deferred_needed { break }
+    guard term.conj != skipped && is_rowid_target_expr(schema, alias, strip_outer_collate(term.key)) &&
+    !(term.op is SargIs) && (include_equality || !(term.op is SargEq)) &&
+    (!simple_only || term.source is KeySimple) else { continue }
+    if bounds.empty && !(prefix[term.conj] is Between(_, _, _, false)) { break }
+    if conjunct != term.conj {
+      // BETWEEN contributes two keys. If either key is unsafe, discard both
+      // and leave the complete conjunct for the residual predicate.
+      conjunct = term.conj
+      prior_bounds = bounds
+      prior_computed = computed
     }
+    // A scalar slot guarantees independence. A registered function can still
+    // have observable effects when evaluated before the first table row.
+    let value = if eqp_mode { Some(Integer(0L)) }
+    else if !simple_only && (term.source is KeyScalar(_) || term.facts.local_mask == 2L) &&
+    expr_has_volatile_call_with_catalog(catalog, prefix[term.conj], CatalogExtHooks::{ ..ctx.ext, scalar_ext_deterministic: None }, []) {
+      None
+    } else {
+      match eval_expr_ctx(catalog, term.value, [], EvalRow::empty(), None, params, ctx) {
+        Ok(v) => Some(v)
+        Err(Runtime(msg)) if msg == "interrupted" => return Err(Runtime(msg))
+        Err(error) => {
+          // A speculative error belongs to residual evaluation.
+          let _ = error
+          None
+        }
+      }
+    }
+    guard value is Some(v) else {
+      bounds = prior_bounds
+      computed = prior_computed
+      if term.conj == deferred_idx { break }
+      skipped = term.conj
+      continue
+    }
+    bounds = bounds.add(term.op, v, ctx.ext.text_encoding)
+    if term.conj == deferred_idx { deferred_bound = deferred_bound + 1 }
+    computed = computed || !(term.source is KeySimple)
   }
-  if !has_lower_desc && !has_upper_desc {
-    return None
-  }
-  if include_equality && lower is Some((lo, lo_inclusive)) && upper is Some((hi, hi_inclusive)) {
-    let ord = compare_values(lo, hi, sqlite_verify_core::Collation::Binary, ctx.ext.text_encoding)
-    if ord > 0 || (ord == 0 && !(lo_inclusive && hi_inclusive)) { empty = true }
-  }
-  let pred_desc = if has_lower_desc && has_upper_desc {
-    "rowid>? AND rowid<?"
-  } else if has_lower_desc {
-    "rowid>?"
-  } else {
-    "rowid<?"
-  }
-  let (order_by_satisfied, reverse) = match rowid_satisfies_order_by(schema, alias, cols, order_by) {
-    Some(rev) => (true, rev)
-    None => (false, false)
-  }
-  Some(RowidRangePlan::{ lower, upper, pred_desc, order_by_satisfied, reverse, empty })
+  Ok(bounds.plan(schema, alias, cols, order_by, ctx.ext.text_encoding, eqp_mode, computed))
+}
+
+fn secondary_beats_rowid_range(index : Option[IndexPlan], rowid : RowidRangePlan, has_limit : Bool) -> Bool {
+  guard index is Some(plan) && rowid.pred_desc != "rowid=?" else { return false }
+  if plan.eq_prefix.length() > 0 { return rowid.computed || !rowid.order_by_satisfied }
+  rowid.computed && (plan.is_range || (has_limit && plan.order_by_satisfied))
 }
 
 // Count fixed equality keys guaranteed by the partial predicate and not
@@ -2879,7 +2975,7 @@ fn plan_secondary_index_access_runtime[C : ReadCatalog](
     Some(w) => collect_and_conjuncts(w, raw_conjuncts)
     None => ()
   }
-  let (conjuncts, all_where_safe) = predicate_safe_index_prefix(
+  let (conjuncts, all_where_safe, _) = predicate_safe_index_prefix(
     catalog,
     where_clause,
     cols,
@@ -4267,7 +4363,12 @@ fn explain_table_ref_plan[C : ReadCatalog](
           let hint_where = match hint_predicates { Some(_) => hint_predicates; None => collapse_parse_false_opt(where_clause) }
           let forced = validate_index_hint(catalog, schema, alias, hint, hint_where, cols)?
           let forced_name = match forced { Some(ix) => Some(ix.name); None => None }
+          let rowid_range_plan = if forced is None {
+            try_plan_rowid_range_access(catalog, schema, alias, where_clause, cols, params, ctx,
+              order_by=order_by, outer_aliases=outer_aliases, eqp_mode=true, include_equality=true)?
+          } else { None }
           if forced is None && (try_extract_rowid_lookup(schema, alias, where_clause, params) is Some(_) ||
+            rowid_range_plan is Some(rp) && rp.pred_desc == "rowid=?" ||
             has_eqp_rowid_lookup(schema, alias, where_clause, cols, outer_aliases)) {
             if order_by_all_in_table(schema, alias, cols, order_by) { order_by_prefix[0] = order_by.length() }
             if group_by.length() > 0 { group_by_satisfied[0] = true }
@@ -4289,18 +4390,6 @@ fn explain_table_ref_plan[C : ReadCatalog](
             explain_select_plan(catalog, sub, sid, nested_eqp, params, sub_ctx, rows)?
             return Ok(())
           }
-          let rowid_range_plan = if forced is None && where_clause is Some(_) { plan_rowid_range_access(
-            catalog,
-            schema,
-            alias,
-            where_clause,
-            cols,
-            params,
-            ctx,
-            order_by=order_by,
-            outer_aliases=outer_aliases,
-            eqp_mode=true,
-          ) } else { None }
           let sec_plan = if hint is NotIndexed { None } else { plan_secondary_index_access(
             catalog,
             schema,
@@ -4319,11 +4408,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
             eqp_join_input=join_input,
           ) }
           if rowid_range_plan is Some(rp) {
-            let sec_beats_rowid = match sec_plan {
-              Some(sp) => sp.eq_prefix.length() > 0 && !rp.order_by_satisfied
-              None => false
-            }
-            if !sec_beats_rowid {
+            if !secondary_beats_rowid_range(sec_plan, rp, has_limit) {
               if rp.order_by_satisfied { order_by_prefix[0] = order_by.length() }
               let bound = if rp.reverse { rp.upper } else { rp.lower }
               let start = match bound { Some((_, inclusive)) => Some(inclusive); None => None }

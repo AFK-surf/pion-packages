@@ -1,0 +1,134 @@
+test "p03_m1: ad hoc select plan owns its once slots" {
+  let catalog = MemoryCatalog::new()
+  guard parse_stmt("SELECT (SELECT 42)") is Ok(Select(stmt)) else { panic("parse") }
+  let ctx = EvalCtx::empty().with_ext(catalog.ext_hooks())
+  for _ in 0..<2 {
+    guard with_select_plan(catalog, stmt, ctx, []) is Ok((_, planned)) &&
+    planned.update_cache is Some(cache) && cache.length() == 1 && cache[0] is None else {
+      panic("expected a fresh scalar slot in the ad hoc select context")
+    }
+    guard ctx.update_cache is None else { panic("cache escaped its execution context") }
+  }
+}
+
+fn p03_m1_plan(catalog : MemoryCatalog, predicate : String, ext : CatalogExtHooks) -> Result[Option[RowidRangePlan], SqlError] {
+  guard parse_stmt("SELECT id FROM t WHERE " + predicate) is Ok(Select(stmt)) &&
+  catalog.get_table("t") is Some(schema) else { panic(predicate) }
+  let ctx = EvalCtx::empty().with_ext(ext)
+  let (stmt, ctx) = with_select_plan(catalog, stmt, ctx, [])?
+  let cols = table_bound_cols(schema, "t")
+  try_plan_rowid_range_access(catalog, schema, "t", stmt.where_clause, cols, QueryParams::empty(), ctx, include_equality=true)
+}
+
+test "p03_m1: range plans use exact affinity and integer bounds" {
+  let catalog = MemoryCatalog::new()
+  let _ = must_exec(catalog, "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+  let ext = catalog.ext_hooks()
+  guard p03_m1_plan(catalog, "id = (SELECT '42.5')", ext) is Ok(Some(eq)) && eq.empty else {
+    panic("nonintegral text equality must produce an empty seek")
+  }
+  guard p03_m1_plan(catalog, "id < (SELECT 'abc')", ext) is Ok(Some(lt)) && !lt.empty && lt.upper is None else {
+    panic("text is above every rowid")
+  }
+  guard p03_m1_plan(catalog, "id > (SELECT 42.5)", ext) is Ok(Some(gt)) &&
+  gt.lower is Some((Integer(43L), true)) else { panic("fractional lower bound must seek to 43") }
+  guard p03_m1_plan(catalog, "id < (SELECT -42.5)", ext) is Ok(Some(lt)) &&
+  lt.upper is Some((Integer(-43L), true)) else { panic("negative fractional upper bound must end at -43") }
+}
+
+test "p03_m1: a scalar seek propagates interruption" {
+  let catalog = MemoryCatalog::new()
+  let _ = must_exec(catalog, "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+  let _ = must_exec(catalog, "INSERT INTO t VALUES (42)")
+  let ext = CatalogExtHooks::{ ..catalog.ext_hooks(), on_vm_step: Some(fn() { Err(Runtime("interrupted")) }) }
+  guard p03_m1_plan(catalog, "id > (SELECT id FROM t)", ext) is Err(Runtime(msg)) && msg == "interrupted" else {
+    panic("scalar seek swallowed interruption")
+  }
+}
+
+test "p03_r2: simple rowid ranges do not allocate seek terms" {
+  let catalog = MemoryCatalog::new()
+  let _ = must_exec(catalog, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")
+  let probe = PlanProbe::new()
+  let ext = CatalogExtHooks::{ ..catalog.ext_hooks(), plan_probe: Some(probe) }
+  for predicate in ["id > 1", "id > +?1", "id BETWEEN -?1 AND 5", "id >= 3 AND 5 >= id", "v = 3 AND id > 1"] {
+    guard p03_m1_plan(catalog, predicate, ext) is Ok(Some(plan)) && !plan.computed else { panic(predicate) }
+  }
+  guard probe.sarg_terms_calls == 0 else { panic("simple rowid range allocated seek terms") }
+}
+
+test "p03_r3: deterministic custom rowid bounds keep the direct path" {
+  let catalog = MemoryCatalog::new()
+  let _ = must_exec(catalog, "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+  let probe = PlanProbe::new()
+  let ext = CatalogExtHooks::{
+    ..catalog.ext_hooks(),
+    plan_probe: Some(probe),
+    has_scalar_ext: Some(fn(name, arity) { name == "cf" && arity == 1 }),
+    scalar_ext_deterministic: Some(fn(name, arity) { name == "cf" && arity == 1 }),
+  }
+  guard p03_m1_plan(catalog, "id > 2990 AND id < (SELECT cf(1))", ext) is Ok(Some(plan)) &&
+  plan.lower is Some((Integer(2990L), false)) && plan.upper is None else { panic("custom scalar lost the literal bound") }
+  guard p03_m1_plan(catalog, "id < cf(1)", ext) is Ok(None) else { panic("unapproved custom call became a seek key") }
+  guard probe.sarg_terms_calls == 0 else { panic("custom rowid bound built discarded seek terms") }
+}
+
+test "p03_r3: approved deterministic JSON range keys remain eligible" {
+  let catalog = MemoryCatalog::new()
+  let _ = must_exec(catalog, "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+  let ext = CatalogExtHooks::{
+    ..catalog.ext_hooks(),
+    has_scalar_ext: Some(fn(name, arity) { name == "json_extract" && arity == 2 }),
+    scalar_ext_deterministic: Some(fn(name, arity) { name == "json_extract" && arity == 2 }),
+    call_scalar_ext: Some(fn(name, args) {
+      if name == "json_extract" && args.length() == 2 { Some(Ok((Integer(42L), 0))) } else { None }
+    }),
+  }
+  guard p03_m1_plan(catalog, "id < json_extract('[42]', '$[0]')", ext) is Ok(Some(plan)) &&
+  plan.upper is Some((Integer(42L), false)) else { panic("approved JSON range key was discarded") }
+}
+
+test "p03_r4: computed rowid bounds retain a safe literal suffix" {
+  let catalog = MemoryCatalog::new()
+  let _ = must_exec(catalog, "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+  let _ = must_exec(catalog, "WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM s WHERE n<3000) INSERT INTO t SELECT n FROM s")
+  let steps = [0]
+  let ext = CatalogExtHooks::{
+    ..catalog.ext_hooks(),
+    has_scalar_ext: Some(fn(name, arity) { name == "json_extract" && arity == 2 }),
+    scalar_ext_deterministic: Some(fn(name, arity) { name == "json_extract" && arity == 2 }),
+    call_scalar_ext: Some(fn(name, args) {
+      if name == "json_extract" && args.length() == 2 { Some(Ok((Integer(5000L), 0))) } else { None }
+    }),
+    on_vm_step: Some(fn() { steps[0] = steps[0] + 1; Ok(()) }),
+  }
+  let wide : Array[String] = []
+  for upper in ["(SELECT 5000)", "json_extract('[5000]','$[0]')"] {
+    let sql = "SELECT id FROM t WHERE id < " + upper + " AND id > 2990"
+    steps[0] = 0
+    guard query_with_ext(catalog, sql, QueryParams::empty(), ext) is Ok(result) &&
+    result.rows.length() == 10 else { panic(sql + ": expected ten rows") }
+    for i in 0..<10 {
+      guard result.rows[i][0] is Integer(id) && id == 2991L + i.to_int64() else { panic(sql + ": unexpected rowid") }
+    }
+    if steps[0] >= 200 { wide.push(upper + ": " + steps[0].to_string() + " VM steps") }
+  }
+  guard wide.length() == 0 else { panic("did not seek to the literal lower bound: " + wide.join(", ")) }
+}
+
+test "p03_r4: an unresolved conjunct blocks a later rowid bound" {
+  let catalog = MemoryCatalog::new()
+  let _ = must_exec(catalog, "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER)")
+  let _ = must_exec(catalog, "INSERT INTO t VALUES (1,-9223372036854775808), (2,0)")
+  for predicate in [
+    "id < (SELECT abs(-9223372036854775808))",
+    "a < (SELECT abs(-9223372036854775808))",
+    "id BETWEEN (SELECT 1) AND abs(a)",
+    "id < (SELECT 5000) AND abs(a) > 0",
+  ] {
+    let sql = "SELECT id FROM t WHERE " + predicate + " AND id > 2990"
+    guard query(catalog, sql) is Err(Runtime(msg)) && msg == "integer overflow" else { panic(sql + ": expected integer overflow") }
+  }
+  guard query(catalog, "SELECT id FROM t WHERE id BETWEEN (SELECT 1) AND (a / 0) AND id > 2990") is Ok(result) &&
+  result.rows.length() == 0 else { panic("division by zero should yield NULL") }
+}
