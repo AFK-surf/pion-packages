@@ -215,6 +215,7 @@ struct Transmission {
   stream_bytes : Int
   mut delivered : Bool
   mut queued : Bool
+  mut is_repair : Bool
   ///| A STREAM chunk whose bytes are `src[src_start, src_start + stream_bytes)` and whose
   ///| header is stored inline. For lazy chunks `frame` is a placeholder PING.
   lazy : Bool
@@ -318,6 +319,7 @@ struct PacketSpace {
   mut ack_only : Array[AckOnlyPacket]
   mut pending : Array[Transmission]
   mut pending_head : Int
+  fair : Option[FairQueue]
   crypto_rx : Reassembly
   mut crypto_offset : UInt64
   mut loss_time : Option[Int64]
@@ -338,7 +340,16 @@ struct PacketSpace {
 fn PacketSpace::new() -> PacketSpace {
   PacketSpace::{
     next_pn: 0UL, largest_acked: None, history: AckHistory::new(), sent: SentRing::new(), ack_only: [],
-    pending: [], pending_head: 0, crypto_rx: Reassembly::new(), crypto_offset: 0UL,
+    pending: [], pending_head: 0, fair: None, crypto_rx: Reassembly::new(), crypto_offset: 0UL,
+    loss_time: None, last_eliciting: no_instant, retired: false, empty: Bytes::new(0),
+    acked_scratch: [], bbr3_loss_scratch: None, kept_scratch: [],
+  }
+}
+
+fn PacketSpace::new_app() -> PacketSpace {
+  PacketSpace::{
+    next_pn: 0UL, largest_acked: None, history: AckHistory::new(), sent: SentRing::new(), ack_only: [],
+    pending: [], pending_head: 0, fair: Some(FairQueue::new()), crypto_rx: Reassembly::new(), crypto_offset: 0UL,
     loss_time: None, last_eliciting: no_instant, retired: false, empty: Bytes::new(0),
     acked_scratch: [], bbr3_loss_scratch: None, kept_scratch: [],
   }
@@ -348,10 +359,29 @@ fn PacketSpace::new() -> PacketSpace {
 let no_instant : Int64 = -4611686018427387904L
 
 fn PacketSpace::enqueue(self : PacketSpace, frame : Frame, reliable : Bool, stream_bytes : Int) -> Unit {
-  self.pending.push(Transmission::{
-    frame: frame, reliable: reliable, stream_bytes: stream_bytes, delivered: false, queued: true,
+  let item = Transmission::{
+    frame: frame, reliable: reliable, stream_bytes: stream_bytes, delivered: false, queued: true, is_repair: false,
     lazy: false, stream_id: 0UL, stream_offset: 0UL, stream_fin: false, src: self.empty, src_start: 0, ext: self.empty,
-  })
+  }
+  self.enqueue_transmission(item)
+}
+
+fn PacketSpace::enqueue_transmission(self : PacketSpace, item : Transmission) -> Unit {
+  match self.fair {
+    Some(fq) => fq.enqueue_transmission(item)
+    None => self.pending.push(item)
+  }
+}
+
+fn PacketSpace::requeue_transmission(self : PacketSpace, item : Transmission, bbr3_order : Bool) -> Unit {
+  match self.fair {
+    Some(fq) => fq.requeue_transmission(item)
+    None => if bbr3_order && item.stream_position() is Some((id, offset)) {
+      self.requeue_stream_by_offset(item, id, offset)
+    } else {
+      self.pending.push(item)
+    }
+  }
 }
 
 ///| Reuse a same-size snapshot only after it left the FIFO. A burst still queues distinct
@@ -360,8 +390,13 @@ fn PacketSpace::enqueue_datagram(self : PacketSpace, data : Bytes, spare : Array
   let n = data.length()
   if spare.pop() is Some(t) && t.frame is Frame::Datagram(false, buf) && buf.length() == n {
     data.blit_to(buf, 0, 0, n)
+    t.delivered = false
     t.queued = true
-    self.pending.push(t)
+    t.is_repair = false
+    match self.fair {
+      Some(fq) => fq.enqueue_datagram(t)
+      None => self.pending.push(t)
+    }
     return
   }
   self.enqueue(Frame::Datagram(false, data.slice(0, n)), false, 0)
@@ -369,13 +404,18 @@ fn PacketSpace::enqueue_datagram(self : PacketSpace, data : Bytes, spare : Array
 
 ///| Queue a STREAM chunk of `src[start, start + length)` without copying it.
 fn PacketSpace::enqueue_chunk(self : PacketSpace, id : UInt64, offset : UInt64, fin : Bool, src : Bytes, start : Int, length : Int) -> Unit {
-  self.pending.push(Transmission::{
-    frame: Frame::Ping, reliable: true, stream_bytes: length, delivered: false, queued: true,
+  let item = Transmission::{
+    frame: Frame::Ping, reliable: true, stream_bytes: length, delivered: false, queued: true, is_repair: false,
     lazy: true, stream_id: id, stream_offset: offset, stream_fin: fin, src: src, src_start: start, ext: self.empty,
-  })
+  }
+  match self.fair {
+    Some(fq) => fq.enqueue_stream(id, item)
+    None => self.pending.push(item)
+  }
 }
 
 fn PacketSpace::peek(self : PacketSpace) -> Option[Transmission] {
+  if self.fair is Some(fq) { return fq.peek() }
   while self.pending_head < self.pending.length() {
     let queued = self.pending[self.pending_head]
     if !queued.delivered { return Some(queued) }
@@ -388,6 +428,7 @@ fn PacketSpace::peek(self : PacketSpace) -> Option[Transmission] {
 
 ///| Whether `peek` would return a transmission, without returning it.
 fn PacketSpace::has_pending(self : PacketSpace) -> Bool {
+  if self.fair is Some(fq) { return fq.peek() is Some(_) }
   while self.pending_head < self.pending.length() {
     if !self.pending[self.pending_head].delivered { return true }
     self.pending_head = self.pending_head + 1
@@ -400,6 +441,7 @@ fn PacketSpace::has_pending(self : PacketSpace) -> Bool {
 ///| Split the queued STREAM chunk at the head into two halves with their own delivery state.
 ///| The original stays referenced by in-flight packets but no longer accounts for its bytes.
 fn PacketSpace::split_head(self : PacketSpace, frame_budget : Int = 0) -> Bool {
+  if self.fair is Some(fq) { return fq.split_head(frame_budget, self.empty) }
   let item = self.pending[self.pending_head]
   if item.lazy {
     if item.stream_bytes < 2 { return false }
@@ -426,12 +468,12 @@ fn PacketSpace::split_head(self : PacketSpace, frame_budget : Int = 0) -> Bool {
   let half = len / 2
   let first = Transmission::{
     frame: Frame::Stream(StreamFrame::{ ..sf, fin: false, data: data.slice(0, half) }),
-    reliable: true, stream_bytes: if item.stream_bytes > 0 { half } else { 0 }, delivered: false, queued: true,
+    reliable: true, stream_bytes: if item.stream_bytes > 0 { half } else { 0 }, delivered: false, queued: true, is_repair: item.is_repair,
     lazy: false, stream_id: 0UL, stream_offset: 0UL, stream_fin: false, src: self.empty, src_start: 0, ext: self.empty,
   }
   let second = Transmission::{
     frame: Frame::Stream(StreamFrame::{ ..sf, offset: sf.offset + half.to_int64().to_uint64(), data: data.slice(half, len) }),
-    reliable: true, stream_bytes: if item.stream_bytes > 0 { item.stream_bytes - half } else { 0 }, delivered: false, queued: true,
+    reliable: true, stream_bytes: if item.stream_bytes > 0 { item.stream_bytes - half } else { 0 }, delivered: false, queued: true, is_repair: item.is_repair,
     lazy: false, stream_id: 0UL, stream_offset: 0UL, stream_fin: false, src: self.empty, src_start: 0, ext: self.empty,
   }
   self.replace_head(item, first, second)
@@ -463,6 +505,10 @@ fn PacketSpace::replace_head(self : PacketSpace, item : Transmission, first : Tr
 }
 
 fn PacketSpace::take(self : PacketSpace) -> Unit {
+  if self.fair is Some(fq) {
+    fq.take()
+    return
+  }
   self.pending[self.pending_head].queued = false
   self.pending_head = self.pending_head + 1
   // Release retained references when the consumed prefix outweighs the queue (amortized O(1)):
@@ -527,6 +573,43 @@ fn PacketSpace::clear_sent(self : PacketSpace) -> Unit {
   self.sent.len = 0
 }
 
+fn PacketSpace::cancel_stream(self : PacketSpace, id : UInt64) -> Int {
+  match self.fair {
+    Some(fq) => fq.cancel_stream(id)
+    None => {
+      let mut cancelled = 0
+      for item in self.pending {
+        if !item.delivered && ((item.lazy && item.stream_id == id) || (item.frame is Frame::Stream(f) && f.stream_id == id)) {
+          item.delivered = true
+          item.queued = false
+          cancelled = cancelled + item.stream_bytes
+        }
+      }
+      cancelled
+    }
+  }
+}
+
+fn PacketSpace::clear_pending(self : PacketSpace) -> Unit {
+  self.pending.clear()
+  self.pending_head = 0
+  if self.fair is Some(fq) { fq.clear() }
+}
+
+fn PacketSpace::pending_snapshot(self : PacketSpace) -> Array[Transmission] {
+  match self.fair {
+    Some(fq) => fq.snapshot_pending()
+    None => {
+      let out : Array[Transmission] = []
+      for i in self.pending_head..<self.pending.length() {
+        let t = self.pending[i]
+        if !t.delivered { out.push(t) }
+      }
+      out
+    }
+  }
+}
+
 fn PacketSpace::discard(self : PacketSpace, cc : dyn CongestionControl, generation : Int) -> Unit {
   for i in 0..<self.sent.len {
     let packet = self.sent.get(i)
@@ -534,8 +617,7 @@ fn PacketSpace::discard(self : PacketSpace, cc : dyn CongestionControl, generati
   }
   self.clear_sent()
   self.ack_only.clear()
-  self.pending.clear()
-  self.pending_head = 0
+  self.clear_pending()
   self.last_eliciting = no_instant
   self.loss_time = None
 }

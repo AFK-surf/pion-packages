@@ -1,0 +1,477 @@
+///| Tests for 1-RTT PacketSpace fair scheduling, initial-write admission headroom,
+///| control frame deduplication, bounded high-priority burst anti-starvation, and ledger conservation.
+import "tls13"
+
+fn fair_app_client(
+  max_data : UInt64,
+  max_stream_data : UInt64,
+  send_buf : Int,
+) -> QuicClient {
+  let tp = TransportParams::{
+    ..TransportParams::default(),
+    initial_max_data: max_data,
+    initial_max_streams_bidi: 128UL,
+    initial_max_stream_data_bidi_local: max_stream_data,
+    initial_max_stream_data_bidi_remote: max_stream_data,
+    max_datagram_frame_size: Some(1500UL),
+  }
+  let c = fixture_app(tp, tp)
+  require_ok(c.set_send_buffer_limit(send_buf))
+  // Wide cwnd so scheduling order is exercised without cwnd stalls.
+  c.conn.cc = Bbr::with_initial_window(1200L, 4194304L)
+  c
+}
+
+fn decode_sent_frames(c : QuicClient, pkt : Bytes) -> Array[Frame] {
+  let tx = require_some(c.conn.keys[2].tx.current)
+  let opened = require_ok(unprotect_packet(tx, pkt, 8, None))
+  let frames : Array[Frame] = []
+  let mut pos = 0
+  while pos < opened.payload.length() {
+    let (frame, next) = require_ok(decode_frame(opened.payload, pos, opened.payload.length()))
+    if !(frame is Frame::Padding(_)) { frames.push(frame) }
+    pos = next
+  }
+  frames
+}
+
+test "initial-write headroom admits short new stream under full bulk send buffer while respecting peer MAX_DATA" {
+  // Case 1: peer MAX_DATA has ample room; bulk fills exact send_buffer_limit, new short stream uses bounded +headroom.
+  let c = fair_app_client(1048576UL, 1048576UL, 65536)
+  let bulk = require_ok(c.open_stream(true))
+  let chunk = Bytes::new(4096)
+  let mut total_bulk = 0
+  for _ in 0..<32 {
+    let n = require_ok(c.write_stream(bulk, chunk, false))
+    total_bulk += n
+    if n == 0 { break }
+  }
+  // Bulk must fill exact send_buffer_limit (65536) without breaking the public contract.
+  if !(total_bulk == 65536 && c.conn.streams.buffered == 65536) {
+    panic("bulk stream must fill exact send_buffer_limit")
+  }
+  // A continuation write on bulk returns 0.
+  if !(require_ok(c.write_stream(bulk, Bytes::new(64), false)) == 0) {
+    panic("bulk continuation blocked at send_buffer_limit")
+  }
+  // A new short stream (offset == 0, len <= 2048) IS admitted into the bounded +headroom (65536 / 8 = 8192).
+  let short_s = require_ok(c.open_stream(true))
+  let req = Bytes::new(300)
+  let wrote_short = require_ok(c.write_stream(short_s, req, true))
+  if !(wrote_short == 300 && c.conn.streams.buffered == 65836) {
+    panic("short initial stream write must succeed under full bulk buffer")
+  }
+
+  // Partial write continuation on a second short stream: first write (offset 0) admitted, second (offset > 0) blocked.
+  let short2 = require_ok(c.open_stream(true))
+  if !(require_ok(c.write_stream(short2, Bytes::new(100), false)) == 100) {
+    panic("initial write on short2 admitted")
+  }
+  if !(require_ok(c.write_stream(short2, Bytes::new(100), false)) == 0) {
+    panic("continuation write on short2 blocked when bulk buffer is full")
+  }
+
+  // Exhaust remaining +headroom (8192 - 400 = 7792 B) with short initial writes; beyond send_buffer_limit + 8192 must reject.
+  let max_total = 65536 + 8192
+  for _ in 0..<10 {
+    let s = require_ok(c.open_stream(true))
+    let wrote = require_ok(c.write_stream(s, Bytes::new(1024), true))
+    if wrote == 0 { break }
+  }
+  if !(c.conn.streams.buffered == max_total) {
+    panic("short initial writes must cap at exact send_buffer_limit + initial_write_headroom")
+  }
+  let over = require_ok(c.open_stream(true))
+  if !(require_ok(c.write_stream(over, Bytes::new(64), true)) == 0) {
+    panic("short initial write beyond send_buffer_limit + headroom must be strictly rejected")
+  }
+  c.abort()
+
+  // Case 2: peer MAX_DATA truly exhausted -> new short stream MUST return 0 and emit DATA_BLOCKED.
+  let c2 = fair_app_client(65536UL, 1048576UL, 65536)
+  let b2 = require_ok(c2.open_stream(true))
+  for _ in 0..<20 {
+    if require_ok(c2.write_stream(b2, chunk, false)) == 0 { break }
+  }
+  let s_blocked = require_ok(c2.open_stream(true))
+  if !(require_ok(c2.write_stream(s_blocked, Bytes::new(128), true)) == 0) {
+    panic("zero peer MAX_DATA credit must still block new short stream")
+  }
+  if !(c2.conn.streams.data_blocked_at == Some(65536UL)) {
+    panic("DATA_BLOCKED recorded when peer MAX_DATA is exhausted")
+  }
+  c2.abort()
+}
+
+test "1-RTT scheduler prioritizes initial stream frames, round-robins bulk streams by MTU, and keeps peek idempotent" {
+  let c = fair_app_client(1048576UL, 1048576UL, 262144)
+  let s0 = require_ok(c.open_stream(true))
+  let s1 = require_ok(c.open_stream(true))
+  // Write 1 byte at offset 0 and send it so both s0 and s1 are in bulk (offset > 0).
+  require_ok(c.write_stream(s0, Bytes::new(1), false))
+  require_ok(c.write_stream(s1, Bytes::new(1), false))
+  let _ = c.conn.make_packet_raw(2, 1200)
+  c.conn.now = c.conn.pace_at
+  let _ = c.conn.make_packet_raw(2, 1200)
+
+  // Queue multi-MTU bulk writes on s0 and s1, then open short stream s2 at offset 0.
+  let bulk_data = Bytes::new(3500)
+  if !(require_ok(c.write_stream(s0, bulk_data, true)) == 3500) { panic("write s0") }
+  if !(require_ok(c.write_stream(s1, bulk_data, true)) == 3500) { panic("write s1") }
+  let s2 = require_ok(c.open_stream(true))
+  if !(require_ok(c.write_stream(s2, Bytes::new(120), true)) == 120) { panic("write s2") }
+
+  // peek() MUST be idempotent and MUST NOT rotate.
+  let p1 = require_some(c.conn.spaces[2].peek())
+  let p2 = require_some(c.conn.spaces[2].peek())
+  let p3 = require_some(c.conn.spaces[2].peek())
+  if !(p1.stream_id == s2 && p2.stream_id == s2 && p3.stream_id == s2) {
+    panic("peek must select initial frame s2 without rotating")
+  }
+
+  // Send all packets and record stream order + FIN positions.
+  let sent_streams : Array[UInt64] = []
+  let mut s0_fin_seen = 0
+  let mut s1_fin_seen = 0
+  let mut s2_fin_seen = 0
+  let mut s0_bytes = 0
+  let mut s1_bytes = 0
+  for _ in 0..<20 {
+    c.conn.now = c.conn.pace_at
+    let pkt = c.conn.make_packet_raw(2, 1200)
+    if pkt.length() == 0 { break }
+    for f in decode_sent_frames(c, pkt) {
+      if f is Frame::Stream(sf) {
+        sent_streams.push(sf.stream_id)
+        if sf.stream_id == s0 {
+          if s0_fin_seen > 0 { panic("s0 sent data after FIN") }
+          s0_bytes += sf.data.length()
+          if sf.fin { s0_fin_seen += 1 }
+        } else if sf.stream_id == s1 {
+          if s1_fin_seen > 0 { panic("s1 sent data after FIN") }
+          s1_bytes += sf.data.length()
+          if sf.fin { s1_fin_seen += 1 }
+        } else if sf.stream_id == s2 {
+          if sf.fin { s2_fin_seen += 1 }
+        }
+      }
+    }
+  }
+  // s2 (offset 0) must be sent first, followed by alternating s0, s1, s0, s1, ...
+  if !(sent_streams.length() >= 5 && sent_streams[0] == s2) {
+    panic("initial short stream s2 must preempt bulk streams")
+  }
+  if !(sent_streams[1] == s0 && sent_streams[2] == s1 && sent_streams[3] == s0 && sent_streams[4] == s1) {
+    panic("bulk streams must alternate per MTU chunk in round-robin")
+  }
+  if !(s0_bytes == 3500 && s1_bytes == 3500 && s0_fin_seen == 1 && s1_fin_seen == 1 && s2_fin_seen == 1) {
+    panic("all bytes and exact single trailing FIN delivered per stream")
+  }
+  c.abort()
+}
+
+test "1-RTT control deduplicates MAX_* frames and bounded burst quota prevents starving bulk and DATAGRAM" {
+  let c = fair_app_client(1048576UL, 1048576UL, 262144)
+  let space = c.conn.spaces[2]
+  // Enqueue stale MAX_DATA / MAX_STREAM_DATA / MAX_STREAMS updates.
+  space.enqueue(Frame::MaxData(100UL), true, 0)
+  space.enqueue(Frame::MaxData(200UL), true, 0)
+  space.enqueue(Frame::MaxData(300UL), true, 0)
+  space.enqueue(Frame::MaxStreamData(0UL, 50UL), true, 0)
+  space.enqueue(Frame::MaxStreamData(0UL, 150UL), true, 0)
+  space.enqueue(Frame::MaxStreams(true, 10UL), true, 0)
+  space.enqueue(Frame::MaxStreams(true, 20UL), true, 0)
+
+  let mut max_data_seen = 0
+  let mut max_data_val = 0UL
+  let mut max_sdata_seen = 0
+  let mut max_sdata_val = 0UL
+  let mut max_streams_seen = 0
+  let mut max_streams_val = 0UL
+  for _ in 0..<10 {
+    c.conn.now = c.conn.pace_at
+    let pkt = c.conn.make_packet_raw(2, 1200)
+    if pkt.length() == 0 { break }
+    for f in decode_sent_frames(c, pkt) {
+      match f {
+        Frame::MaxData(v) => { max_data_seen += 1; max_data_val = v }
+        Frame::MaxStreamData(_, v) => { max_sdata_seen += 1; max_sdata_val = v }
+        Frame::MaxStreams(_, v) => { max_streams_seen += 1; max_streams_val = v }
+        _ => ()
+      }
+    }
+  }
+  if !(max_data_seen == 1 && max_data_val == 300UL) { panic("MAX_DATA deduplicated to latest") }
+  if !(max_sdata_seen == 1 && max_sdata_val == 150UL) { panic("MAX_STREAM_DATA deduplicated to latest") }
+  if !(max_streams_seen == 1 && max_streams_val == 20UL) { panic("MAX_STREAMS deduplicated to latest") }
+
+  // Anti-starvation: 8 PINGs + bulk stream + DATAGRAM -> at most 4 consecutive high-prio before bulk/DATAGRAM.
+  let bulk = require_ok(c.open_stream(true))
+  require_ok(c.write_stream(bulk, Bytes::new(1), false))
+  c.conn.now = c.conn.pace_at
+  let _ = c.conn.make_packet_raw(2, 1200)
+  require_ok(c.write_stream(bulk, Bytes::new(2400), false))
+  require_ok(c.send_datagram(Bytes::new(32)))
+  for _ in 0..<8 { require_ok(c.ping()) }
+
+  let mut streak = 0
+  let mut max_streak = 0
+  let mut saw_data_early = false
+  for step in 0..<12 {
+    c.conn.now = c.conn.pace_at
+    let pkt = c.conn.make_packet_raw(2, 1200)
+    if pkt.length() == 0 { break }
+    for f in decode_sent_frames(c, pkt) {
+      if f is Frame::Ping {
+        streak += 1
+        if streak > max_streak { max_streak = streak }
+      } else if f is Frame::Stream(_) || f is Frame::Datagram(_, _) {
+        streak = 0
+        if step <= 4 { saw_data_early = true }
+      }
+    }
+  }
+  if !(max_streak <= 4 && saw_data_early) {
+    panic("bounded high-priority burst quota must yield to bulk/DATAGRAM after <= 4 packets")
+  }
+  c.abort()
+}
+
+test "1-RTT DATAGRAMs share fairly with bulk streams and reset/PTO preserve buffered ledger" {
+  let c = fair_app_client(1048576UL, 1048576UL, 262144)
+  let s0 = require_ok(c.open_stream(true))
+  let s1 = require_ok(c.open_stream(true))
+  require_ok(c.write_stream(s0, Bytes::new(1), false))
+  require_ok(c.write_stream(s1, Bytes::new(1), false))
+  for _ in 0..<2 {
+    c.conn.now = c.conn.pace_at
+    let _ = c.conn.make_packet_raw(2, 1200)
+  }
+  require_ok(c.write_stream(s0, Bytes::new(4000), false))
+  require_ok(c.write_stream(s1, Bytes::new(4000), false))
+  for _ in 0..<4 { require_ok(c.send_datagram(Bytes::new(40))) }
+
+  let mut dgrams_in_first_6 = 0
+  let mut streams_in_first_6 = 0
+  for _ in 0..<6 {
+    c.conn.now = c.conn.pace_at
+    let pkt = c.conn.make_packet_raw(2, 1200)
+    for f in decode_sent_frames(c, pkt) {
+      if f is Frame::Datagram(_, _) { dgrams_in_first_6 += 1 }
+      if f is Frame::Stream(_) { streams_in_first_6 += 1 }
+    }
+  }
+  if !(dgrams_in_first_6 >= 2 && streams_in_first_6 >= 2) {
+    panic("DATAGRAMs and bulk STREAMs must interleave fairly")
+  }
+
+  // Reset s0 while chunks are both in flight and queued; ledger must subtract s0 exactly once.
+  require_ok(c.reset_stream(s0, 1UL))
+  let s1_state = require_some(c.conn.streams.entries.get(s1))
+  if !(c.conn.streams.buffered == s1_state.unacked_bytes) {
+    panic("reset_stream must clear all queued and in-flight bytes of s0 without touching s1")
+  }
+  // Reset s1 as well -> total buffered must hit exact 0.
+  require_ok(c.reset_stream(s1, 2UL))
+  if !(c.conn.streams.buffered == 0) {
+    panic("resetting all streams must bring buffered to exact 0")
+  }
+  c.abort()
+}
+
+test "StreamSendQueue tail stays bounded and releases consumed src references under continuous non-emptying streaming" {
+  let c = fair_app_client(16777216UL, 16777216UL, 262144)
+  let s = require_ok(c.open_stream(true))
+  let chunk = Bytes::new(4096)
+  // Seed 3 chunks in tail so tail never empties during continuous streaming.
+  for _ in 0..<3 {
+    if !(require_ok(c.write_stream(s, chunk, false)) == 4096) { panic("seed chunk") }
+  }
+  let fq = require_some(c.conn.spaces[2].fair)
+  let mut ack_pn = 0UL
+  // Stream 300 chunks (~1.2 MB), splitting every chunk across ~4 MTU packets and refilling before tail empties.
+  for _ in 0..<300 {
+    for _ in 0..<4 {
+      c.conn.now = c.conn.pace_at
+      let pkt = c.conn.make_packet_raw(2, 1200)
+      if pkt.length() == 0 { panic("expected packet") }
+    }
+    let last_pn = c.conn.spaces[2].next_pn - 1UL
+    let ack = AckFrame::{ largest_acked: last_pn, first_ack_range: last_pn - ack_pn, ack_delay: 0UL, ranges: [], ecn: None }
+    require_ok(c.conn.acknowledge(2, ack, []))
+    ack_pn = last_pn + 1UL
+    if !(require_ok(c.write_stream(s, chunk, false)) == 4096) { panic("refill chunk") }
+  }
+  let q = require_some(fq.stream_queues.get(s))
+  if !(q.tail.length() <= 128) {
+    panic("tail backing array must stay bounded under continuous streaming, got " + q.tail.length().to_string())
+  }
+  for i in 0..<q.tail_head {
+    if !(q.tail[i] is None) { panic("consumed tail prefix slot must release Transmission/src immediately") }
+  }
+  c.abort()
+}
+
+test "Tier 2 O(1) in-place MAX_* dedup preserves order and control flood never starves initial stream frame" {
+  let c = fair_app_client(1048576UL, 1048576UL, 262144)
+  let space = c.conn.spaces[2]
+  // Enqueue MAX_DATA(100), then PING, then MAX_DATA(300): in-place replacement keeps MAX_DATA(300) ahead of PING!
+  space.enqueue(Frame::MaxData(100UL), true, 0)
+  space.enqueue(Frame::Ping, false, 0)
+  space.enqueue(Frame::MaxData(300UL), true, 0)
+  let p0 = c.conn.make_packet_raw(2, 1200)
+  c.conn.now = c.conn.pace_at
+  let p1 = c.conn.make_packet_raw(2, 1200)
+  let f0 = decode_sent_frames(c, p0)
+  let f1 = decode_sent_frames(c, p1)
+  if !(f0.length() == 1 && f0[0] is Frame::MaxData(v) && v == 300UL) {
+    panic("in-place MAX_DATA replacement must keep its original slot ahead of later PING")
+  }
+  if !(f1.length() == 1 && f1[0] is Frame::Ping) { panic("PING follows replaced MAX_DATA") }
+
+  // Continuous control flood from a fresh fixture (control_streak = 0):
+  // must emit exactly 2 controls then rotate 1 admitted initial stream frame.
+  let c2 = fair_app_client(1048576UL, 1048576UL, 262144)
+  let fq2 = require_some(c2.conn.spaces[2].fair)
+  if !(fq2.control_streak == 0) { panic("fresh fixture starts at control_streak 0") }
+  let short_s = require_ok(c2.open_stream(true))
+  if !(require_ok(c2.write_stream(short_s, Bytes::new(64), true)) == 64) { panic("admit short stream") }
+  for _ in 0..<4 { require_ok(c2.ping()) }
+  let kinds : Array[Int] = []
+  for _ in 0..<3 {
+    require_ok(c2.ping())
+    c2.conn.now = c2.conn.pace_at
+    let pkt = c2.conn.make_packet_raw(2, 1200)
+    for f in decode_sent_frames(c2, pkt) {
+      if f is Frame::Ping { kinds.push(1) }
+      else if f is Frame::Stream(sf) && sf.stream_id == short_s { kinds.push(2) }
+    }
+  }
+  if !(kinds.length() == 3 && kinds[0] == 1 && kinds[1] == 1 && kinds[2] == 2) {
+    panic("from streak=0, 2 control frames must be followed by 1 admitted initial stream frame")
+  }
+  c2.abort()
+  c.abort()
+}
+
+test "real PTO retransmit + late original ACK + PTO ACK/cancel preserves exact buffered ledger" {
+  let c = fair_app_client(1048576UL, 1048576UL, 262144)
+  let s = require_ok(c.open_stream(true))
+  if !(require_ok(c.write_stream(s, Bytes::new(128), true)) == 128) { panic("write stream") }
+  let orig_pn = c.conn.spaces[2].next_pn
+  let orig_pkt = c.conn.make_packet_raw(2, 1200)
+  if !(orig_pkt.length() > 0 && c.conn.streams.buffered == 128) { panic("original sent") }
+
+  // Advance clock to real PTO alarm and fire tick_path to arm probes and requeue the chunk.
+  let (due, probe_idx) = require_some(c.conn.probe_alarm())
+  if !(probe_idx == 2) { panic("1-RTT PTO armed") }
+  c.conn.now = due
+  c.conn.tick_path([])
+  if !(c.conn.probes == 2 && c.conn.spaces[2].has_pending()) { panic("PTO requeued chunk") }
+  let pto_pn = c.conn.spaces[2].next_pn
+  let pto_pkt = c.conn.make_packet_raw(2, 1200)
+  if !(pto_pkt.length() > 0 && c.conn.streams.buffered == 128) { panic("PTO sent without double-debiting") }
+
+  // Late ACK for original packet arrives first -> debits 128 once and completes FIN.
+  require_ok(c.conn.acknowledge(2, AckFrame::{ largest_acked: orig_pn, first_ack_range: 0UL, ack_delay: 0UL, ranges: [], ecn: None }, []))
+  if !(c.conn.streams.buffered == 0) { panic("late original ACK releases 128 bytes") }
+  // Subsequent ACK for the PTO duplicate must NOT double-debit.
+  require_ok(c.conn.acknowledge(2, AckFrame::{ largest_acked: pto_pn, first_ack_range: 0UL, ack_delay: 0UL, ranges: [], ecn: None }, []))
+  if !(c.conn.streams.buffered == 0) { panic("PTO duplicate ACK must not double-debit") }
+
+  // Also verify reset_stream after PTO requeue debits exactly once.
+  let s2 = require_ok(c.open_stream(true))
+  if !(require_ok(c.write_stream(s2, Bytes::new(200), false)) == 200) { panic("write s2") }
+  c.conn.now = c.conn.pace_at
+  let _ = c.conn.make_packet_raw(2, 1200)
+  let (due2, _) = require_some(c.conn.probe_alarm())
+  c.conn.now = due2
+  c.conn.tick_path([])
+  require_ok(c.reset_stream(s2, 1UL))
+  if !(c.conn.streams.buffered == 0) { panic("reset after PTO requeue debits exactly once") }
+  c.abort()
+}
+
+test "late ACK skipping delivered MAX_STREAM_DATA in repair_control clears repair_max_idx and preserves dedup" {
+  let c = fair_app_client(1048576UL, 1048576UL, 262144)
+  let space = c.conn.spaces[2]
+  let fq = require_some(space.fair)
+  // Run 8 rounds across 16 distinct open streams: each round sends 2 MAX_STREAM_DATA frames
+  // matching each stream's current recv_limit, fires real PTO to requeue them into repair_control,
+  // then delivers a late ACK for the originals so both become delivered before peek().
+  for _ in 0..<8 {
+    let first_pn = space.next_pn
+    for _ in 0..<2 {
+      let sid = require_ok(c.open_stream(true))
+      let s = require_some(c.conn.streams.entries.get(sid))
+      space.enqueue(Frame::MaxStreamData(sid, s.recv_limit), true, 0)
+      c.conn.now = c.conn.pace_at
+      let pkt = c.conn.make_packet_raw(2, 1200)
+      if !(pkt.length() > 0) { panic("send initial MAX_STREAM_DATA") }
+    }
+    let last_pn = space.next_pn - 1UL
+    let (due, probe_idx) = require_some(c.conn.probe_alarm())
+    if !(probe_idx == 2) { panic("1-RTT PTO armed") }
+    c.conn.now = due
+    c.conn.tick_path([])
+    if !(fq.repair_max_idx.max_stream_data.length() == 2) {
+      panic("both requeued MAX_STREAM_DATA frames must be indexed in repair_max_idx")
+    }
+    let ack = AckFrame::{
+      largest_acked: last_pn, first_ack_range: last_pn - first_pn, ack_delay: 0UL, ranges: [], ecn: None,
+    }
+    require_ok(c.conn.acknowledge(2, ack, []))
+    // Peeking skips every delivered frame and must remove all stale sid keys from repair_max_idx.
+    if !(space.peek() is None) { panic("all delivered repair_control frames skipped") }
+    if !(fq.repair_max_idx.max_stream_data.length() == 0) {
+      panic("repair_max_idx.max_stream_data must be empty after skipping delivered frames, got " +
+        fq.repair_max_idx.max_stream_data.length().to_string())
+    }
+  }
+  // Subsequent new MAX_STREAM_DATA on an old sid still deduplicates in-place and cleans up on send.
+  space.enqueue(Frame::MaxStreamData(0UL, 200UL), true, 0)
+  space.enqueue(Frame::Ping, false, 0)
+  space.enqueue(Frame::MaxStreamData(0UL, 400UL), true, 0)
+  if !(fq.control_max_idx.max_stream_data.length() == 1) { panic("new MAX_STREAM_DATA indexed") }
+  c.conn.now = c.conn.pace_at
+  let p0 = c.conn.make_packet_raw(2, 1200)
+  let f0 = decode_sent_frames(c, p0)
+  if !(f0.length() == 1 && f0[0] is Frame::MaxStreamData(id, v) && id == 0UL && v == 400UL) {
+    panic("subsequent MAX_STREAM_DATA deduplicates in-place to 400")
+  }
+  if !(fq.control_max_idx.max_stream_data.length() == 0 && fq.repair_max_idx.max_stream_data.length() == 0) {
+    panic("all max_stream_data maps return to empty after draining")
+  }
+  c.abort()
+}
+
+test "TxQueue Int64 logical base survives compaction past Int.MAX without negative slot wrap" {
+  let q = TxQueue::new()
+  let idx = MaxControlIndex::new()
+  let empty = Bytes::new(0)
+  q.base = 2147483600L
+  let mk = fn(frame : Frame) -> Transmission {
+    Transmission::{
+      frame: frame, reliable: true, stream_bytes: 0, delivered: false, queued: true,
+      is_repair: false, lazy: false, stream_id: 0UL, stream_offset: 0UL, stream_fin: false,
+      src: empty, src_start: 0, ext: empty,
+    }
+  }
+  // Push 200 PINGs so logical slots cross 2147483647L (Int.MAX), then push MAX_DATA(100) above Int.MAX.
+  for _ in 0..<200 { let _ = q.push(mk(Frame::Ping)) }
+  let md_slot = q.push(mk(Frame::MaxData(100UL)))
+  if !(md_slot == 2147483800L && md_slot > 2147483647L) { panic("logical slot crosses Int.MAX as positive Int64") }
+  idx.set(Frame::MaxData(100UL), md_slot)
+  // Drain 150 items to trigger compaction (head >= 128 && 2 * head >= n), advancing q.base past Int.MAX.
+  for _ in 0..<150 {
+    if !(q.take_indexed(idx) is Some(_)) { panic("take prefix item") }
+  }
+  if !(q.base > 2147483647L) { panic("compacted base exceeds Int.MAX cleanly") }
+  if !(q.get_live(md_slot) is Some(_)) { panic("get_live resolves Int64 slot after compaction") }
+  if !q.replace_slot(md_slot, mk(Frame::MaxData(250UL))) { panic("replace_slot works past Int.MAX") }
+  for _ in 0..<50 { let _ = q.take_indexed(idx) }
+  let got = require_some(q.take_indexed(idx))
+  if !(got.frame is Frame::MaxData(v) && v == 250UL && idx.max_data == -1L) {
+    panic("replaced MAX_DATA dequeued and removed from Int64 index")
+  }
+}
