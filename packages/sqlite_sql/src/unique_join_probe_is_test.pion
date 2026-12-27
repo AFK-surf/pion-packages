@@ -1,0 +1,472 @@
+///| Unit tests for slice 2B `S-UNIQUE-PROBE-NOTNULL-IS`:
+///| Aligns C SQLite `WO_IS -> WO_EQ` normalization for non-null join probe targets
+///| (`NOT NULL`, `WITHOUT ROWID` PK, `INTEGER PRIMARY KEY` rowid alias) while failing
+///| closed on nullable `UNIQUE` columns and mismatched collations.
+
+fn uis_find_join_step(plan : PreparedSelectPlan) -> Option[PreparedJoinStep] {
+  for core in plan.cores {
+    if core.from_plan is Some(fp) && fp.join_steps.length() > 0 {
+      return Some(fp.join_steps[fp.join_steps.length() - 1])
+    }
+  }
+  None
+}
+
+fn uis_run_warm(cat : MemoryCatalog, sql : String, ext : CatalogExtHooks) -> (String, PreparedSelectPlan) {
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse failed: " + sql) }
+  guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic("prepare failed: " + sql) }
+  let params = QueryParams::empty()
+  let r1 = match execute_select_with_plan(cat, stmt, params, ext, plan) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("exec1 failed: " + e.to_string())
+  }
+  let r2 = match execute_select_with_plan(cat, stmt, params, ext, plan) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("exec2 failed: " + e.to_string())
+  }
+  let r3 = match execute_select_with_plan(cat, stmt, params, ext, plan) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("exec3 failed: " + e.to_string())
+  }
+  guard r1 == r2 && r2 == r3 else {
+    panic("warm parity drift for `" + sql + "`: r1=`" + r1 + "` r2=`" + r2 + "` r3=`" + r3 + "`")
+  }
+  (r3, plan)
+}
+
+fn uis_assert_not_indexed_parity(cat : MemoryCatalog, label : String, indexed_sql : String, scan_sql : String, ext : CatalogExtHooks) -> (String, PreparedSelectPlan) {
+  let (got, plan) = uis_run_warm(cat, indexed_sql, ext)
+  let (exp, _) = uis_run_warm(cat, scan_sql, ext)
+  guard got == exp else {
+    panic("parity mismatch [" + label + "]: got=`" + got + "` exp=`" + exp + "`")
+  }
+  (got, plan)
+}
+
+test "2B: WITHOUT ROWID PK IS join enters UniqueJoinProbePlan without residual re-eval" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE drv(ord INT PRIMARY KEY, k1 TEXT, k2 TEXT)",
+    "INSERT INTO drv VALUES (1,'s1','t1'),(2,'s1','t2'),(3,'s1',NULL),(4,NULL,'t1'),(5,'miss','t9')",
+    "CREATE TABLE span(station TEXT, thread TEXT, n INT, PRIMARY KEY(station, thread)) WITHOUT ROWID",
+    "INSERT INTO span VALUES ('s1','t1',10),('s1','t2',20),('s2','t1',30)",
+  ] { let _ = must_exec(cat, sql) }
+
+  let calls_k0 = [0]
+  let calls_k1 = [0]
+  let base_ext = cat.ext_hooks()
+  let ext = CatalogExtHooks::{
+    ..base_ext,
+    has_scalar_ext: Some(fn(name, arity) { name == "->>" && arity == 2 }),
+    scalar_ext_deterministic: Some(fn(_, _) { true }),
+    call_scalar_ext: Some(fn(name, args) {
+      if name == "->>" && args.length() == 2 {
+        match args[1].0 {
+          Integer(0L) => { calls_k0[0] = calls_k0[0] + 1; return Some(Ok((args[0].0, 0))) }
+          Integer(1L) => { calls_k1[0] = calls_k1[0] + 1; return Some(Ok((args[0].0, 0))) }
+          _ => return Some(Ok((Value::Null, 0)))
+        }
+      }
+      None
+    }),
+  }
+
+  // CROSS JOIN, INNER JOIN, LEFT JOIN on WITHOUT ROWID PK with IS + NULL/miss/hit
+  let cross_sql = "SELECT d.ord, s.n FROM drv d CROSS JOIN span s ON s.station IS (d.k1 ->> 0) AND s.thread IS (d.k2 ->> 1) ORDER BY d.ord"
+  let cross_scan = "SELECT d.ord, s.n FROM drv d CROSS JOIN span s NOT INDEXED ON s.station IS (d.k1 ->> 0) AND s.thread IS (d.k2 ->> 1) ORDER BY d.ord"
+  let (cross_got, cross_plan) = uis_assert_not_indexed_parity(cat, "wr_cross_is", cross_sql, cross_scan, ext)
+  guard cross_got == "I:1\tI:10\nI:2\tI:20" else { panic("wr_cross_is unexpected: " + cross_got) }
+
+  // Verify UniqueJoinProbePlan is admitted with ZERO residual ON expressions.
+  guard uis_find_join_step(cross_plan) is Some(step) &&
+  step.probe is Some(RightDriverIndex(_, _, _, _, _, _, _, _, _, _, _, _, _, Some(uplan))) else {
+    panic("expected UniqueJoinProbePlan for WITHOUT ROWID PK IS join")
+  }
+  guard uplan.res_right_expr is None && uplan.res_combined_expr is None else {
+    panic("expected IS on WITHOUT ROWID PK to be fully covered with no residual expressions")
+  }
+
+  // Verify warm execution evaluates ->> 0 / ->> 1 exactly ONCE per driver row (5 rows -> 5 calls each, not 5 + 2 residual).
+  guard parse_stmt(cross_sql) is Ok(Select(stmt)) else { panic("parse failed") }
+  calls_k0[0] = 0
+  calls_k1[0] = 0
+  let _ = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, cross_plan) {
+    Ok(_) => ()
+    Err(e) => panic("warm exec failed: " + e.to_string())
+  }
+  guard calls_k0[0] == 5 && calls_k1[0] == 5 else {
+    panic("expected 5 calls each (no residual re-eval), got k0=" + calls_k0[0].to_string() + " k1=" + calls_k1[0].to_string())
+  }
+
+  // INNER JOIN and LEFT JOIN parity (NULLs & misses must be skipped in INNER and NULL-padded in LEFT)
+  let (inner_got, _) = uis_assert_not_indexed_parity(
+    cat,
+    "wr_inner_is",
+    "SELECT d.ord, s.n FROM drv d INNER JOIN span s ON s.station IS d.k1 AND s.thread IS d.k2 ORDER BY d.ord",
+    "SELECT d.ord, s.n FROM drv d INNER JOIN span s NOT INDEXED ON s.station IS d.k1 AND s.thread IS d.k2 ORDER BY d.ord",
+    base_ext,
+  )
+  guard inner_got == "I:1\tI:10\nI:2\tI:20" else { panic("wr_inner_is unexpected: " + inner_got) }
+
+  let (left_got, left_plan) = uis_assert_not_indexed_parity(
+    cat,
+    "wr_left_is",
+    "SELECT d.ord, s.n FROM drv d LEFT JOIN span s ON s.station IS d.k1 AND s.thread IS d.k2 ORDER BY d.ord",
+    "SELECT d.ord, s.n FROM drv d LEFT JOIN span s NOT INDEXED ON s.station IS d.k1 AND s.thread IS d.k2 ORDER BY d.ord",
+    base_ext,
+  )
+  guard left_got == "I:1\tI:10\nI:2\tI:20\nI:3\tNULL\nI:4\tNULL\nI:5\tNULL" else {
+    panic("wr_left_is unexpected: " + left_got)
+  }
+  guard uis_find_join_step(left_plan) is Some(lstep) &&
+  lstep.probe is Some(RightDriverIndex(_, _, _, _, _, _, _, _, _, _, _, _, _, Some(luplan))) &&
+  luplan.res_combined_expr is None else {
+    panic("expected UniqueJoinProbePlan with no residual for LEFT JOIN WITHOUT ROWID PK IS")
+  }
+
+  // Constant IS NULL on NOT NULL PK column: 0 rows for INNER, all NULL-padded for LEFT.
+  let (cn_inner, _) = uis_assert_not_indexed_parity(
+    cat,
+    "wr_const_is_null_inner",
+    "SELECT d.ord, s.n FROM drv d INNER JOIN span s ON s.station IS NULL AND s.thread IS d.k2 ORDER BY d.ord",
+    "SELECT d.ord, s.n FROM drv d INNER JOIN span s NOT INDEXED ON s.station IS NULL AND s.thread IS d.k2 ORDER BY d.ord",
+    base_ext,
+  )
+  guard cn_inner == "" else { panic("wr_const_is_null_inner expected empty, got: " + cn_inner) }
+  let (cn_left, _) = uis_assert_not_indexed_parity(
+    cat,
+    "wr_const_is_null_left",
+    "SELECT d.ord, s.n FROM drv d LEFT JOIN span s ON s.station IS NULL AND s.thread IS d.k2 ORDER BY d.ord",
+    "SELECT d.ord, s.n FROM drv d LEFT JOIN span s NOT INDEXED ON s.station IS NULL AND s.thread IS d.k2 ORDER BY d.ord",
+    base_ext,
+  )
+  guard cn_left == "I:1\tNULL\nI:2\tNULL\nI:3\tNULL\nI:4\tNULL\nI:5\tNULL" else {
+    panic("wr_const_is_null_left unexpected: " + cn_left)
+  }
+
+  // json_each + (j.value ->> 0) / (j.value ->> 1) CROSS JOIN WITHOUT ROWID PK: exact 2*N ->> calls (zero residual re-eval).
+  let jarrow_calls = [0]
+  let jext = CatalogExtHooks::{
+    ..base_ext,
+    has_scalar_ext: Some(fn(name, arity) { name == "->>" && arity == 2 }),
+    scalar_ext_deterministic: Some(fn(_, _) { true }),
+    call_scalar_ext: Some(fn(name, args) {
+      if name == "->>" && args.length() == 2 {
+        jarrow_calls[0] = jarrow_calls[0] + 1
+        let idx = match args[1].0 { Integer(i) => i.to_int(); _ => -1 }
+        match args[0].0 {
+          Text(raw) => {
+            if raw == "s1|t1" { return Some(Ok((if idx == 0 { Value::Text("s1") } else { Value::Text("t1") }, 0))) }
+            if raw == "s1|t2" { return Some(Ok((if idx == 0 { Value::Text("s1") } else { Value::Text("t2") }, 0))) }
+            if raw == "s1|NULL" { return Some(Ok((if idx == 0 { Value::Text("s1") } else { Value::Null }, 0))) }
+            if raw == "miss|t9" { return Some(Ok((if idx == 0 { Value::Text("miss") } else { Value::Text("t9") }, 0))) }
+            return Some(Ok((Value::Null, 0)))
+          }
+          _ => return Some(Ok((Value::Null, 0)))
+        }
+      }
+      None
+    }),
+    is_table_valued_ext: Some(fn(name) { ascii_eq_ignore_case(name, "json_each") }),
+    query_table_valued_ext: Some(fn(name, _args) {
+      if ascii_eq_ignore_case(name, "json_each") {
+        return Ok((
+          ["key", "value"],
+          [
+            [(Integer(0L), 0), (Text("s1|t1"), 74)],
+            [(Integer(1L), 0), (Text("s1|t2"), 74)],
+            [(Integer(2L), 0), (Text("s1|NULL"), 74)],
+            [(Integer(3L), 0), (Text("miss|t9"), 74)],
+          ],
+        ))
+      }
+      Err(SqlError::Runtime("unexpected tvf: " + name))
+    }),
+  }
+  let jsql = "SELECT j.key, s.n FROM json_each('[]') AS j CROSS JOIN span AS s ON s.station IS (j.value ->> 0) AND s.thread IS (j.value ->> 1) ORDER BY j.key"
+  let jscan = "SELECT j.key, s.n FROM json_each('[]') AS j CROSS JOIN span AS s NOT INDEXED ON s.station IS (j.value ->> 0) AND s.thread IS (j.value ->> 1) ORDER BY j.key"
+  let (jgot, jplan) = uis_assert_not_indexed_parity(cat, "json_each_wr_is", jsql, jscan, jext)
+  guard jgot == "I:0\tI:10\nI:1\tI:20" else { panic("json_each_wr_is unexpected: " + jgot) }
+  guard uis_find_join_step(jplan) is Some(jstep) &&
+  jstep.probe is Some(RightDriverIndex(_, _, _, _, _, _, _, _, _, _, _, _, _, Some(juplan))) &&
+  juplan.res_right_expr is None && juplan.res_combined_expr is None else {
+    panic("expected UniqueJoinProbePlan with no residual for json_each ->> IS join")
+  }
+  guard parse_stmt(jsql) is Ok(Select(jstmt)) else { panic("parse failed") }
+  jarrow_calls[0] = 0
+  let _ = match execute_select_with_plan(cat, jstmt, QueryParams::empty(), jext, jplan) {
+    Ok(_) => ()
+    Err(e) => panic("warm json_each exec failed: " + e.to_string())
+  }
+  // 4 driver rows * 2 (->> 0 and ->> 1) = 8 calls; residual re-eval would add 2*2 = 4 extra calls (= 12).
+  guard jarrow_calls[0] == 8 else {
+    panic("expected 8 ->> calls (zero residual re-eval), got " + jarrow_calls[0].to_string())
+  }
+}
+
+test "2B: NOT NULL UNIQUE and INTEGER PRIMARY KEY rowid alias IS joins" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE t(ord INT PRIMARY KEY, x INT)",
+    "INSERT INTO t VALUES (1, 10), (2, 20), (3, NULL), (4, 99)",
+    "CREATE TABLE sn(k INT NOT NULL UNIQUE, v TEXT)",
+    "INSERT INTO sn VALUES (10, 'ten'), (20, 'twenty')",
+    "CREATE TABLE sipk(id INTEGER PRIMARY KEY, v TEXT)",
+    "INSERT INTO sipk VALUES (10, 'r10'), (20, 'r20')",
+  ] { let _ = must_exec(cat, sql) }
+  let ext = cat.ext_hooks()
+
+  // NOT NULL UNIQUE: INNER & LEFT + UniqueJoinProbePlan check
+  let (nn_in, nn_plan) = uis_assert_not_indexed_parity(
+    cat,
+    "notnull_unique_inner",
+    "SELECT t.ord, s.v FROM t INNER JOIN sn s ON s.k IS t.x ORDER BY t.ord",
+    "SELECT t.ord, s.v FROM t INNER JOIN sn s NOT INDEXED ON s.k IS t.x ORDER BY t.ord",
+    ext,
+  )
+  guard nn_in == "I:1\tT:ten\nI:2\tT:twenty" else { panic("notnull_unique_inner unexpected: " + nn_in) }
+  guard uis_find_join_step(nn_plan) is Some(step) &&
+  step.probe is Some(RightDriverIndex(_, _, _, _, _, _, _, _, _, _, _, _, _, Some(uplan))) &&
+  uplan.res_right_expr is None && uplan.res_combined_expr is None else {
+    panic("expected UniqueJoinProbePlan with no residual for NOT NULL UNIQUE IS")
+  }
+
+  let (nn_left, _) = uis_assert_not_indexed_parity(
+    cat,
+    "notnull_unique_left",
+    "SELECT t.ord, s.v FROM t LEFT JOIN sn s ON s.k IS t.x ORDER BY t.ord",
+    "SELECT t.ord, s.v FROM t LEFT JOIN sn s NOT INDEXED ON s.k IS t.x ORDER BY t.ord",
+    ext,
+  )
+  guard nn_left == "I:1\tT:ten\nI:2\tT:twenty\nI:3\tNULL\nI:4\tNULL" else {
+    panic("notnull_unique_left unexpected: " + nn_left)
+  }
+
+  // INTEGER PRIMARY KEY rowid alias: INNER & LEFT + RightDriverRowid link.null_matches == false
+  let (ipk_in, ipk_plan) = uis_assert_not_indexed_parity(
+    cat,
+    "ipk_inner",
+    "SELECT t.ord, s.v FROM t INNER JOIN sipk s ON s.id IS t.x ORDER BY t.ord",
+    "SELECT t.ord, s.v FROM t INNER JOIN sipk s NOT INDEXED ON s.id IS t.x ORDER BY t.ord",
+    ext,
+  )
+  guard ipk_in == "I:1\tT:r10\nI:2\tT:r20" else { panic("ipk_inner unexpected: " + ipk_in) }
+  guard uis_find_join_step(ipk_plan) is Some(rstep) &&
+  rstep.probe is Some(RightDriverRowid(_, _, _, _, _, links)) &&
+  links.length() == 1 && !links[0].null_matches else {
+    panic("expected RightDriverRowid with null_matches=false for INTEGER PRIMARY KEY IS")
+  }
+
+  let (ipk_left, _) = uis_assert_not_indexed_parity(
+    cat,
+    "ipk_left",
+    "SELECT t.ord, s.v FROM t LEFT JOIN sipk s ON s.id IS t.x ORDER BY t.ord",
+    "SELECT t.ord, s.v FROM t LEFT JOIN sipk s NOT INDEXED ON s.id IS t.x ORDER BY t.ord",
+    ext,
+  )
+  guard ipk_left == "I:1\tT:r10\nI:2\tT:r20\nI:3\tNULL\nI:4\tNULL" else {
+    panic("ipk_left unexpected: " + ipk_left)
+  }
+}
+
+test "2B: safety redline — nullable UNIQUE IS NULL MUST match all NULL rows" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE t(ord INT PRIMARY KEY, x INT)",
+    "INSERT INTO t VALUES (1, 10), (2, NULL), (3, 99)",
+    "CREATE TABLE s(k INT UNIQUE, v INT)",
+    "INSERT INTO s VALUES (10, 100), (NULL, 200), (NULL, 201)",
+  ] { let _ = must_exec(cat, sql) }
+  let ext = cat.ext_hooks()
+
+  // INNER JOIN: t.x IS NULL must match BOTH (NULL, 200) and (NULL, 201).
+  let (got_in, plan_in) = uis_assert_not_indexed_parity(
+    cat,
+    "nullable_unique_inner",
+    "SELECT t.ord, s.v FROM t INNER JOIN s ON s.k IS t.x ORDER BY t.ord, s.v",
+    "SELECT t.ord, s.v FROM t INNER JOIN s NOT INDEXED ON s.k IS t.x ORDER BY t.ord, s.v",
+    ext,
+  )
+  guard got_in == "I:1\tI:100\nI:2\tI:200\nI:2\tI:201" else {
+    panic("nullable UNIQUE INNER IS NULL mismatch: " + got_in)
+  }
+  guard uis_find_join_step(plan_in) is Some(step) &&
+  step.probe is Some(RightDriverIndex(_, _, _, _, _, _, _, _, _, _, _, _, _, None)) else {
+    panic("nullable UNIQUE IS MUST NOT enter UniqueJoinProbePlan")
+  }
+
+  // LEFT JOIN: t.x IS NULL must match BOTH NULL rows; t.x=99 pads NULL.
+  let (got_left, _) = uis_assert_not_indexed_parity(
+    cat,
+    "nullable_unique_left",
+    "SELECT t.ord, s.v FROM t LEFT JOIN s ON s.k IS t.x ORDER BY t.ord, s.v",
+    "SELECT t.ord, s.v FROM t LEFT JOIN s NOT INDEXED ON s.k IS t.x ORDER BY t.ord, s.v",
+    ext,
+  )
+  guard got_left == "I:1\tI:100\nI:2\tI:200\nI:2\tI:201\nI:3\tNULL" else {
+    panic("nullable UNIQUE LEFT IS NULL mismatch: " + got_left)
+  }
+
+  // Direct white-box guard on unique_conjunct_covered_by_ucols: nullable column + IS MUST return false.
+  guard cat.get_table("t") is Some(tschema) && cat.get_table("s") is Some(sschema) else { panic("missing schema") }
+  let ixs = cat.list_indexes("s")
+  guard ixs.length() > 0 else { panic("missing unique index on s") }
+  let lcols = table_bound_cols(tschema, "t")
+  let rcols = table_bound_cols(sschema, "s")
+  let ccols : Array[BoundCol] = []
+  for c in lcols { ccols.push(c) }
+  for c in rcols { ccols.push(c) }
+  let dummy_l = BoundSource::{ cols: lcols, table_rowid_flags: [("t", true)], rows: [], row_subtypes: [] }
+  let dummy_r = BoundSource::{ cols: rcols, table_rowid_flags: [("s", true)], rows: [], row_subtypes: [] }
+  let conj = Expr::Binary(Is, Column(Some("s"), "k"), Column(Some("t"), "x"))
+  let ucol = UniqueProbeCol::UDriver(DriverCol(JoinColumn(1)), AffInteger, AffInteger, sqlite_verify_core::Collation::Binary)
+  let ctx = EvalCtx::empty().with_ext(ext)
+  guard !unique_conjunct_covered_by_ucols(conj, sschema, ixs[0], [ucol], dummy_l, dummy_r, ccols, ctx) else {
+    panic("unique_conjunct_covered_by_ucols MUST return false for nullable column with IS")
+  }
+}
+
+test "2B: composite UNIQUE(a NOT NULL, b) mixed non-null/nullable IS join" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE d(ord INT PRIMARY KEY, a INT, b INT)",
+    "INSERT INTO d VALUES (1, 1, 10), (2, 1, NULL), (3, NULL, 10), (4, 2, 20)",
+    "CREATE TABLE m(a INT NOT NULL, b INT, v TEXT, UNIQUE(a, b))",
+    "INSERT INTO m VALUES (1, 10, 'hit'), (1, NULL, 'n1'), (1, NULL, 'n2')",
+  ] { let _ = must_exec(cat, sql) }
+  let ext = cat.ext_hooks()
+
+  // Both IS: a is NOT NULL (normalized), b is nullable (keeps null_matches=true -> matches both n1 and n2).
+  let (both_in, both_plan) = uis_assert_not_indexed_parity(
+    cat,
+    "mixed_both_is_inner",
+    "SELECT d.ord, m.v FROM d INNER JOIN m ON m.a IS d.a AND m.b IS d.b ORDER BY d.ord, m.v",
+    "SELECT d.ord, m.v FROM d INNER JOIN m NOT INDEXED ON m.a IS d.a AND m.b IS d.b ORDER BY d.ord, m.v",
+    ext,
+  )
+  guard both_in == "I:1\tT:hit\nI:2\tT:n1\nI:2\tT:n2" else {
+    panic("mixed_both_is_inner mismatch: " + both_in)
+  }
+  guard uis_find_join_step(both_plan) is Some(bstep) &&
+  bstep.probe is Some(RightDriverIndex(_, _, _, _, _, _, _, _, _, _, _, _, _, None)) else {
+    panic("mixed UNIQUE(a NOT NULL, b) with b IS MUST NOT enter UniqueJoinProbePlan")
+  }
+
+  let (both_left, _) = uis_assert_not_indexed_parity(
+    cat,
+    "mixed_both_is_left",
+    "SELECT d.ord, m.v FROM d LEFT JOIN m ON m.a IS d.a AND m.b IS d.b ORDER BY d.ord, m.v",
+    "SELECT d.ord, m.v FROM d LEFT JOIN m NOT INDEXED ON m.a IS d.a AND m.b IS d.b ORDER BY d.ord, m.v",
+    ext,
+  )
+  guard both_left == "I:1\tT:hit\nI:2\tT:n1\nI:2\tT:n2\nI:3\tNULL\nI:4\tNULL" else {
+    panic("mixed_both_is_left mismatch: " + both_left)
+  }
+
+  // Non-null a uses IS, nullable b uses = -> enters UniqueJoinProbePlan cleanly with no residual.
+  let (mix_eq, mix_plan) = uis_assert_not_indexed_parity(
+    cat,
+    "mixed_a_is_b_eq_left",
+    "SELECT d.ord, m.v FROM d LEFT JOIN m ON m.a IS d.a AND m.b = d.b ORDER BY d.ord, m.v",
+    "SELECT d.ord, m.v FROM d LEFT JOIN m NOT INDEXED ON m.a IS d.a AND m.b = d.b ORDER BY d.ord, m.v",
+    ext,
+  )
+  guard mix_eq == "I:1\tT:hit\nI:2\tNULL\nI:3\tNULL\nI:4\tNULL" else {
+    panic("mixed_a_is_b_eq_left mismatch: " + mix_eq)
+  }
+  guard uis_find_join_step(mix_plan) is Some(mstep) &&
+  mstep.probe is Some(RightDriverIndex(_, _, _, _, _, _, _, _, _, _, _, _, _, Some(muplan))) &&
+  muplan.res_right_expr is None && muplan.res_combined_expr is None else {
+    panic("expected UniqueJoinProbePlan with no residual for (a NOT NULL IS, b =)")
+  }
+
+  // const_eqs nullable IS guard: m.a IS d.a AND m.b IS NULL / m.b IS ?1 (bound NULL) MUST match BOTH n1 and n2.
+  let (cn_lit, cn_lit_plan) = uis_assert_not_indexed_parity(
+    cat,
+    "mixed_const_is_null_lit",
+    "SELECT d.ord, m.v FROM d INNER JOIN m ON m.a IS d.a AND m.b IS NULL ORDER BY d.ord, m.v",
+    "SELECT d.ord, m.v FROM d INNER JOIN m NOT INDEXED ON m.a IS d.a AND m.b IS NULL ORDER BY d.ord, m.v",
+    ext,
+  )
+  guard cn_lit == "I:1\tT:n1\nI:1\tT:n2\nI:2\tT:n1\nI:2\tT:n2" else {
+    panic("mixed_const_is_null_lit mismatch: " + cn_lit)
+  }
+  guard uis_find_join_step(cn_lit_plan) is Some(clstep) &&
+  clstep.probe is Some(RightDriverIndex(_, _, _, _, _, _, _, _, _, _, _, _, _, None)) else {
+    panic("nullable const_eqs IS NULL MUST NOT enter UniqueJoinProbePlan")
+  }
+
+  let param_sql = "SELECT d.ord, m.v FROM d INNER JOIN m ON m.a IS d.a AND m.b IS ?1 ORDER BY d.ord, m.v"
+  guard parse_stmt(param_sql) is Ok(Select(pstmt)) else { panic("parse param_sql failed") }
+  guard prepare_select_plan(cat, pstmt, ext) is Ok(pplan) else { panic("prepare param_sql failed") }
+  let null_params = QueryParams::from_positional([Value::Null])
+  let mut pgot = ""
+  for _ in 0..<3 {
+    pgot = match execute_select_with_plan(cat, pstmt, null_params, ext, pplan) {
+      Ok(r) => astra_rows_str(r.rows)
+      Err(e) => panic("param exec failed: " + e.to_string())
+    }
+  }
+  guard pgot == "I:1\tT:n1\nI:1\tT:n2\nI:2\tT:n1\nI:2\tT:n2" else {
+    panic("mixed_const_is_null_param mismatch: " + pgot)
+  }
+  guard uis_find_join_step(pplan) is Some(cpstep) &&
+  cpstep.probe is Some(RightDriverIndex(_, _, _, _, _, _, _, _, _, _, _, _, _, None)) else {
+    panic("nullable const_eqs IS ?1 MUST NOT enter UniqueJoinProbePlan")
+  }
+}
+
+test "2B: IS collation checks (NOCASE vs BINARY) are never bypassed" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE d(ord INT PRIMARY KEY, x TEXT)",
+    "INSERT INTO d VALUES (1, 'abc'), (2, 'Abc'), (3, NULL)",
+    "CREATE TABLE c(k TEXT NOT NULL COLLATE NOCASE UNIQUE, v INT)",
+    "INSERT INTO c VALUES ('Abc', 1)",
+  ] { let _ = must_exec(cat, sql) }
+  let ext = cat.ext_hooks()
+
+  // Matching NOCASE collation enters UniqueJoinProbePlan and matches both 'abc' and 'Abc'.
+  let (nc_got, nc_plan) = uis_assert_not_indexed_parity(
+    cat,
+    "collate_nocase_is",
+    "SELECT d.ord, c.v FROM d LEFT JOIN c ON c.k IS d.x ORDER BY d.ord",
+    "SELECT d.ord, c.v FROM d LEFT JOIN c NOT INDEXED ON c.k IS d.x ORDER BY d.ord",
+    ext,
+  )
+  guard nc_got == "I:1\tI:1\nI:2\tI:1\nI:3\tNULL" else { panic("collate_nocase_is mismatch: " + nc_got) }
+  guard uis_find_join_step(nc_plan) is Some(nstep) &&
+  nstep.probe is Some(RightDriverIndex(_, _, _, _, _, _, _, _, _, _, _, _, _, Some(nuplan))) &&
+  nuplan.res_combined_expr is None else {
+    panic("expected UniqueJoinProbePlan for NOCASE IS matching index collation")
+  }
+
+  // Explicit BINARY collation must NOT match 'abc' against 'Abc'.
+  let (bin_got, _) = uis_assert_not_indexed_parity(
+    cat,
+    "collate_binary_override_is",
+    "SELECT d.ord, c.v FROM d LEFT JOIN c ON c.k IS d.x COLLATE BINARY ORDER BY d.ord",
+    "SELECT d.ord, c.v FROM d LEFT JOIN c NOT INDEXED ON c.k IS d.x COLLATE BINARY ORDER BY d.ord",
+    ext,
+  )
+  guard bin_got == "I:1\tNULL\nI:2\tI:1\nI:3\tNULL" else {
+    panic("collate_binary_override_is mismatch: " + bin_got)
+  }
+
+  // Extra BINARY conjunct on NOCASE index must stay in res_combined_expr (never stripped as covered).
+  let (extra_got, extra_plan) = uis_assert_not_indexed_parity(
+    cat,
+    "collate_extra_binary_is",
+    "SELECT d.ord, c.v FROM d LEFT JOIN c ON c.k IS d.x AND c.k IS d.x COLLATE BINARY ORDER BY d.ord",
+    "SELECT d.ord, c.v FROM d LEFT JOIN c NOT INDEXED ON c.k IS d.x AND c.k IS d.x COLLATE BINARY ORDER BY d.ord",
+    ext,
+  )
+  guard extra_got == "I:1\tNULL\nI:2\tI:1\nI:3\tNULL" else {
+    panic("collate_extra_binary_is mismatch: " + extra_got)
+  }
+  guard uis_find_join_step(extra_plan) is Some(estep) &&
+  estep.probe is Some(RightDriverIndex(_, _, _, _, _, _, _, _, _, _, _, _, _, Some(euplan))) &&
+  euplan.res_combined_expr is Some(_) else {
+    panic("expected extra BINARY IS conjunct to remain in res_combined_expr")
+  }
+}
