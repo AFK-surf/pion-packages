@@ -1,0 +1,841 @@
+///| Sans-IO Google Drive API v3 (`appDataFolder` / `drive.appdata`) DAL adapter.
+
+import "json"
+import "seep_webdav"
+import "url"
+
+let gdrive_hex_upper : String = "0123456789ABCDEF"
+let gdrive_file_fields : String = "id,name,size,version,md5Checksum,modifiedTime,mimeType"
+
+///| Google Drive API v3 configuration.
+pub struct GdriveConfig {
+  pub access_token : String
+  pub api_base : String
+  pub upload_base : String
+}
+
+///| Construct a default `GdriveConfig` targeting `https://www.googleapis.com`.
+pub fn GdriveConfig::new(access_token : String) -> GdriveConfig {
+  GdriveConfig::{
+    access_token: access_token,
+    api_base: "https://www.googleapis.com/drive/v3",
+    upload_base: "https://www.googleapis.com/upload/drive/v3",
+  }
+}
+
+///| Construct a `GdriveConfig` with custom API and upload base URLs.
+pub fn GdriveConfig::with_endpoints(
+  access_token : String,
+  api_base : String,
+  upload_base : String,
+) -> GdriveConfig {
+  GdriveConfig::{ access_token: access_token, api_base: api_base, upload_base: upload_base }
+}
+
+///| Capabilities of the Google Drive `appDataFolder` backend.
+///| `if_match` is `false` because Google Drive API v3 does not expose `etag` on File resources
+///| and does not enforce HTTP `If-Match` conditional writes on `files.update` (writes are LWW).
+pub fn gdrive_capabilities() -> Capabilities {
+  Capabilities::{
+    range_read: true,
+    if_match: false,
+    list_prefix: true,
+    list_recursive: true,
+    app_folder: true,
+  }
+}
+
+///| Cached Google Drive file entry for a logical path.
+#derive(Eq)
+pub struct GdrivePathEntry {
+  pub file_id : String
+  pub version : Option[String]
+  pub size : Option[Int64]
+  pub modified_time : Option[String]
+}
+
+///| Pure in-memory `path -> file_id` / observational version cache.
+pub struct GdrivePathIndex {
+  entries : Map[String, GdrivePathEntry]
+}
+
+///| Create an empty `GdrivePathIndex`.
+pub fn GdrivePathIndex::new() -> GdrivePathIndex {
+  GdrivePathIndex::{ entries: Map::new() }
+}
+
+///| Look up a cached entry by logical path.
+pub fn GdrivePathIndex::get(self : GdrivePathIndex, path : String) -> Option[GdrivePathEntry] {
+  self.entries.get(path)
+}
+
+///| Insert or update a cached entry for a validated logical path.
+pub fn GdrivePathIndex::put(
+  self : GdrivePathIndex,
+  path : String,
+  entry : GdrivePathEntry,
+) -> Result[Unit, DalError] {
+  let norm = match validate_path(path) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  if entry.file_id.length() == 0 {
+    return Err(DalError::InvalidConfig("gdrive file_id cannot be empty"))
+  }
+  self.entries.set(norm, entry)
+  Ok(())
+}
+
+///| Remove a cached entry by logical path.
+pub fn GdrivePathIndex::remove(self : GdrivePathIndex, path : String) -> Unit {
+  let _ = self.entries.remove(path)
+}
+
+///| Number of entries currently cached.
+pub fn GdrivePathIndex::len(self : GdrivePathIndex) -> Int {
+  self.entries.length()
+}
+
+///| Return all cached entries under `prefix` in deterministic lexicographical order.
+pub fn GdrivePathIndex::list_prefix(
+  self : GdrivePathIndex,
+  prefix : String,
+) -> Result[Array[(String, GdrivePathEntry)], DalError] {
+  let norm = match validate_prefix(prefix) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  let out : Array[(String, GdrivePathEntry)] = []
+  for k in self.entries.keys() {
+    if path_matches_prefix(k, norm) {
+      match self.entries.get(k) {
+        Some(v) => out.push((k, v))
+        None => ()
+      }
+    }
+  }
+  sort_gdrive_pairs(out)
+  Ok(out)
+}
+
+fn sort_gdrive_pairs(pairs : Array[(String, GdrivePathEntry)]) -> Unit {
+  let n = pairs.length()
+  let mut i = 1
+  while i < n {
+    let key = pairs[i]
+    let (key_path, _) = key
+    let mut j = i - 1
+    while j >= 0 {
+      let (cur_path, _) = pairs[j]
+      if str_cmp_bytes(cur_path, key_path) > 0 {
+        pairs[j + 1] = pairs[j]
+        j = j - 1
+      } else {
+        break
+      }
+    }
+    pairs[j + 1] = key
+    i = i + 1
+  }
+}
+
+fn validate_gdrive_token(cfg : GdriveConfig) -> Result[String, DalError] {
+  if cfg.access_token.length() == 0 || has_crlf_or_nul(cfg.access_token) {
+    return Err(DalError::InvalidConfig("invalid Google Drive access_token"))
+  }
+  Ok("Bearer " + cfg.access_token)
+}
+
+fn validate_gdrive_file_id(file_id : String) -> Result[String, DalError] {
+  if file_id.length() == 0 {
+    return Err(DalError::InvalidPath("file_id cannot be empty"))
+  }
+  let mut i = 0
+  while i < file_id.length() {
+    let c = file_id.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c == 45 ||
+    c == 95
+    if !ok {
+      return Err(DalError::InvalidPath("invalid character in Google Drive file_id"))
+    }
+    i = i + 1
+  }
+  Ok(file_id)
+}
+
+fn strip_trailing_slash(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 && s.code_unit_at(end - 1) == 47 {
+    end = end - 1
+  }
+  s.slice(0, end)
+}
+
+fn build_gdrive_request(
+  cfg : GdriveConfig,
+  base_url : String,
+  method : String,
+  rel_url_path : String,
+  query : String,
+  extra_headers : Array[seep_webdav::HttpHeader],
+  body : Bytes,
+) -> Result[seep_webdav::HttpRequestSpec, DalError] {
+  let auth = match validate_gdrive_token(cfg) {
+    Ok(a) => a
+    Err(e) => return Err(e)
+  }
+  let clean_base = strip_trailing_slash(base_url)
+  let parsed_base = match url::Url::parse(clean_base) {
+    Ok(u) => u
+    Err(e) => return Err(DalError::InvalidConfig("invalid base URL: " + e.to_string()))
+  }
+  let scheme = parsed_base.scheme()
+  if scheme != "https" && scheme != "http" {
+    return Err(DalError::InvalidConfig("unsupported URL scheme: " + scheme))
+  }
+  let host = match parsed_base.host() {
+    Some(h) => h
+    None => return Err(DalError::InvalidConfig("base URL missing host"))
+  }
+  let host_str = url::host_to_string(host)
+  let default_port = if scheme == "https" { 443 } else { 80 }
+  let host_header = match parsed_base.port() {
+    Some(p) =>
+    if p == default_port {
+      host_str
+    } else {
+      host_str + ":" + p.to_string()
+    }
+    None => host_str
+  }
+  let full_path = if query.length() > 0 {
+    parsed_base.path() + rel_url_path + "?" + query
+  } else {
+    parsed_base.path() + rel_url_path
+  }
+  let full_url = if query.length() > 0 {
+    clean_base + rel_url_path + "?" + query
+  } else {
+    clean_base + rel_url_path
+  }
+  let headers : Array[seep_webdav::HttpHeader] = [
+    seep_webdav::HttpHeader::new("host", host_header),
+    seep_webdav::HttpHeader::new("authorization", auth),
+  ]
+  let mut i = 0
+  while i < extra_headers.length() {
+    headers.push(extra_headers[i])
+    i = i + 1
+  }
+  Ok(
+    seep_webdav::HttpRequestSpec::{
+      method: method,
+      url: full_url,
+      path: full_path,
+      headers: headers,
+      body: body,
+      allow_redirects: false,
+    },
+  )
+}
+
+fn is_url_unreserved(b : Int) -> Bool {
+  (b >= 65 && b <= 90) ||
+  (b >= 97 && b <= 122) ||
+  (b >= 48 && b <= 57) ||
+  b == 45 ||
+  b == 46 ||
+  b == 95 ||
+  b == 126
+}
+
+fn percent_encode_query_value(s : String) -> String {
+  let bytes = s.to_bytes()
+  let n = bytes.length()
+  let sb = StringBuilder::with_capacity(n + 16)
+  let mut i = 0
+  while i < n {
+    let b = bytes[i].to_int() & 0xFF
+    if is_url_unreserved(b) {
+      sb.write_byte(b.to_byte())
+    } else {
+      sb.write_byte(b'%')
+      sb.write_byte(gdrive_hex_upper.code_unit_at((b >> 4) & 0xF).to_byte())
+      sb.write_byte(gdrive_hex_upper.code_unit_at(b & 0xF).to_byte())
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn escape_gdrive_query_literal(s : String) -> String {
+  let bytes = s.to_bytes()
+  let n = bytes.length()
+  let sb = StringBuilder::with_capacity(n + 8)
+  let mut i = 0
+  while i < n {
+    let b = bytes[i].to_int() & 0xFF
+    if b == 39 || b == 92 {
+      sb.write_byte(b'\\')
+    }
+    sb.write_byte(bytes[i])
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn json_obj_field(obj : json::JsonValue, key : String) -> Option[json::JsonValue] {
+  match obj {
+    json::JsonValue::JObj(fields) => {
+      let mut i = fields.length()
+      while i > 0 {
+        i = i - 1
+        if fields[i].key == key {
+          return Some(fields[i].value)
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn json_str_field(obj : json::JsonValue, key : String) -> Option[String] {
+  match json_obj_field(obj, key) {
+    Some(json::JsonValue::JStr(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn json_i64_or_str_field(obj : json::JsonValue, key : String) -> Option[Int64] {
+  match json_obj_field(obj, key) {
+    Some(json::JsonValue::JInt(n)) => Some(n)
+    Some(json::JsonValue::JStr(s)) => parse_nonneg_i64(trim_ascii_ws(s))
+    _ => None
+  }
+}
+
+fn extract_gdrive_error_reason(body : Bytes) -> Option[String] {
+  if body.length() == 0 {
+    return None
+  }
+  let parsed = match json::parse(body.to_string()) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let err_obj = match json_obj_field(parsed, "error") {
+    Some(v) => v
+    None => return None
+  }
+  match json_obj_field(err_obj, "errors") {
+    Some(json::JsonValue::JArr(items)) =>
+    if items.length() > 0 {
+      json_str_field(items[0], "reason")
+    } else {
+      None
+    }
+    _ => None
+  }
+}
+
+fn classify_gdrive_http_error(resp : seep_webdav::HttpResponseView) -> DalError {
+  let s = resp.status
+  let detail = "HTTP " + s.to_string()
+  if s == 401 {
+    return DalError::AuthFailed(401, detail)
+  }
+  if s == 403 {
+    match extract_gdrive_error_reason(resp.body) {
+      Some("storageQuotaExceeded") => return DalError::QuotaExceeded(detail)
+      Some("userRateLimitExceeded") =>
+      return DalError::RateLimited(403, parse_retry_after_ms(resp.header("retry-after")), detail)
+      Some("rateLimitExceeded") =>
+      return DalError::RateLimited(403, parse_retry_after_ms(resp.header("retry-after")), detail)
+      _ => return DalError::AuthFailed(403, detail)
+    }
+  }
+  if s == 404 || s == 410 {
+    return DalError::NotFound(detail)
+  }
+  if s == 409 {
+    return DalError::Conflict(detail)
+  }
+  if s == 412 {
+    return DalError::PreconditionFailed(detail)
+  }
+  if s == 416 {
+    return DalError::InvalidRange("HTTP 416 Range Not Satisfiable")
+  }
+  if s == 429 {
+    return DalError::RateLimited(429, parse_retry_after_ms(resp.header("retry-after")), detail)
+  }
+  if s >= 500 && s <= 599 {
+    return DalError::ServerError(s, parse_retry_after_ms(resp.header("retry-after")), detail)
+  }
+  DalError::InvalidResponse("unexpected Google Drive HTTP status " + s.to_string())
+}
+
+fn extract_observational_etag(obj : json::JsonValue) -> Option[String] {
+  match json_str_field(obj, "version") {
+    Some(v) => if v.length() > 0 { Some(v) } else { json_str_field(obj, "md5Checksum") }
+    None => json_str_field(obj, "md5Checksum")
+  }
+}
+
+///| Build a Drive v3 `files.list` query to stat a single logical path inside `appDataFolder`.
+pub fn gdrive_stat_request(
+  cfg : GdriveConfig,
+  path : String,
+) -> Result[seep_webdav::HttpRequestSpec, DalError] {
+  let norm = match validate_path(path) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  let q = "name='" + escape_gdrive_query_literal(norm) + "' and trashed=false"
+  let query = "spaces=appDataFolder&q=" +
+  percent_encode_query_value(q) +
+  "&fields=" +
+  percent_encode_query_value("files(" + gdrive_file_fields + ")") +
+  "&pageSize=2"
+  build_gdrive_request(cfg, cfg.api_base, "GET", "/files", query, [], Bytes::new(0))
+}
+
+///| Parse a `gdrive_stat_request` response (`Ok(None)` when no matching file exists).
+///| Returns `Err(DalError::Conflict)` if multiple non-trashed `appDataFolder` entries share `path`
+///| (e.g. after concurrent creates from multiple devices).
+pub fn parse_gdrive_stat_response(
+  path : String,
+  resp : seep_webdav::HttpResponseView,
+) -> Result[Option[(Metadata, String)], DalError] {
+  let norm = match validate_path(path) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  if resp.status == 404 {
+    return Ok(None)
+  }
+  if resp.status != 200 {
+    return Err(classify_gdrive_http_error(resp))
+  }
+  let parsed = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(DalError::InvalidResponse("malformed Drive stat JSON: " + e))
+  }
+  let files = match json_obj_field(parsed, "files") {
+    Some(json::JsonValue::JArr(arr)) => arr
+    _ => return Err(DalError::InvalidResponse("Drive stat JSON missing 'files' array"))
+  }
+  let mut match_count = 0
+  let mut first_match : Option[(Metadata, String)] = None
+  let mut i = 0
+  while i < files.length() {
+    let f = files[i]
+    let name = match json_str_field(f, "name") {
+      Some(s) => s
+      None => ""
+    }
+    if name == norm {
+      match_count = match_count + 1
+      if match_count >= 2 {
+        return Err(DalError::Conflict("duplicate Drive appDataFolder entries for path: " + norm))
+      }
+      let file_id = match json_str_field(f, "id") {
+        Some(id) =>
+        if id.length() > 0 {
+          id
+        } else {
+          return Err(DalError::InvalidResponse("Drive file missing id"))
+        }
+        None => return Err(DalError::InvalidResponse("Drive file missing id"))
+      }
+      let meta = Metadata::{
+        path: norm,
+        size: json_i64_or_str_field(f, "size"),
+        etag: extract_observational_etag(f),
+        last_modified: json_str_field(f, "modifiedTime"),
+      }
+      first_match = Some((meta, file_id))
+    }
+    i = i + 1
+  }
+  Ok(first_match)
+}
+
+///| Build a Drive v3 `files.get?alt=media` request with optional `ByteRange`.
+pub fn gdrive_read_request(
+  cfg : GdriveConfig,
+  file_id : String,
+  range : Option[ByteRange],
+) -> Result[seep_webdav::HttpRequestSpec, DalError] {
+  let fid = match validate_gdrive_file_id(file_id) {
+    Ok(id) => id
+    Err(e) => return Err(e)
+  }
+  let extra : Array[seep_webdav::HttpHeader] = []
+  match range {
+    None => ()
+    Some(r) => {
+      match r.validate() {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      let range_val = match r.end_inclusive {
+        Some(end_inc) => "bytes=" + r.start.to_string() + "-" + end_inc.to_string()
+        None => "bytes=" + r.start.to_string() + "-"
+      }
+      extra.push(seep_webdav::HttpHeader::new("range", range_val))
+    }
+  }
+  build_gdrive_request(cfg, cfg.api_base, "GET", "/files/" + fid, "alt=media", extra, Bytes::new(0))
+}
+
+///| Parse a Drive v3 media download response.
+///| Always sets `ReadResult.etag = None` because Drive media download HTTP `ETag` headers
+///| do not match the observational `version`/`md5Checksum` returned by stat/list/write.
+pub fn parse_gdrive_read_response(
+  resp : seep_webdav::HttpResponseView,
+  range : Option[ByteRange],
+  max_bytes : Int64,
+) -> Result[ReadResult, DalError] {
+  if max_bytes < 0L {
+    return Err(DalError::InvalidConfig("max_bytes must be non-negative"))
+  }
+  if resp.status == 416 {
+    return Err(DalError::InvalidRange("HTTP 416 Range Not Satisfiable"))
+  }
+  let body_len = resp.body.length().to_int64()
+  match range {
+    None => {
+      if resp.status != 200 {
+        return Err(classify_gdrive_http_error(resp))
+      }
+      if body_len > max_bytes {
+        return Err(DalError::SizeLimitExceeded(body_len, max_bytes))
+      }
+      match verify_content_length_headers(resp, body_len) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      Ok(
+        ReadResult::{
+          data: resp.body,
+          etag: None,
+          total_size: Some(body_len),
+          eof: true,
+        },
+      )
+    }
+    Some(req_range) => {
+      match req_range.validate() {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      if resp.status == 200 {
+        return Err(
+          DalError::InvalidResponse("expected 206 Partial Content for ranged Drive GET, got 200"),
+        )
+      }
+      if resp.status != 206 {
+        return Err(classify_gdrive_http_error(resp))
+      }
+      parse_ranged_206_response(resp, req_range, max_bytes, false)
+    }
+  }
+}
+
+fn validate_boundary(boundary : String) -> Result[Unit, DalError] {
+  if boundary.length() == 0 || boundary.length() > 70 || has_crlf_or_nul(boundary) {
+    return Err(DalError::InvalidConfig("invalid multipart boundary"))
+  }
+  let mut i = 0
+  while i < boundary.length() {
+    let c = boundary.code_unit_at(i)
+    if c <= 32 || c >= 127 || c == 34 || c == 59 {
+      return Err(DalError::InvalidConfig("multipart boundary contains invalid character"))
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn copy_bytes_into(dst : Bytes, offset : Int, src : Bytes) -> Int {
+  let mut i = 0
+  while i < src.length() {
+    dst[offset + i] = src[i]
+    i = i + 1
+  }
+  offset + src.length()
+}
+
+fn bytes_contains_subseq(haystack : Bytes, needle : Bytes) -> Bool {
+  let hn = haystack.length()
+  let nn = needle.length()
+  if nn == 0 {
+    return true
+  }
+  if nn > hn {
+    return false
+  }
+  let mut i = 0
+  while i <= hn - nn {
+    let mut j = 0
+    while j < nn && haystack[i + j] == needle[j] {
+      j = j + 1
+    }
+    if j == nn {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| Build a Drive v3 `multipart/related` create request targeting `parents: ["appDataFolder"]`.
+///| Rejects payloads that contain `--<boundary>` to prevent accidental multipart truncation.
+pub fn gdrive_write_create_request(
+  cfg : GdriveConfig,
+  path : String,
+  data : Bytes,
+  boundary : String,
+) -> Result[seep_webdav::HttpRequestSpec, DalError] {
+  let norm = match validate_path(path) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  match validate_boundary(boundary) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if bytes_contains_subseq(data, ("--" + boundary).to_bytes()) {
+    return Err(DalError::InvalidConfig("multipart boundary collides with payload"))
+  }
+  let meta_json = json::stringify(
+    json::JsonValue::JObj([
+      json::field("name", json::JsonValue::JStr(norm)),
+      json::field("parents", json::JsonValue::JArr([json::JsonValue::JStr("appDataFolder")])),
+    ]),
+  )
+  let part1 = ("--" +
+    boundary +
+    "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" +
+    meta_json +
+    "\r\n--" +
+    boundary +
+    "\r\nContent-Type: application/octet-stream\r\n\r\n").to_bytes()
+  let trailer = ("\r\n--" + boundary + "--\r\n").to_bytes()
+
+  let body = Bytes::new(part1.length() + data.length() + trailer.length())
+  let mut off = copy_bytes_into(body, 0, part1)
+  off = copy_bytes_into(body, off, data)
+  let _ = copy_bytes_into(body, off, trailer)
+
+  let extra : Array[seep_webdav::HttpHeader] = [
+    seep_webdav::HttpHeader::new("content-type", "multipart/related; boundary=" + boundary),
+    seep_webdav::HttpHeader::new("content-length", body.length().to_string()),
+  ]
+  let query = "uploadType=multipart&fields=" + percent_encode_query_value(gdrive_file_fields)
+  build_gdrive_request(cfg, cfg.upload_base, "POST", "/files", query, extra, body)
+}
+
+///| Build a Drive v3 `PATCH` media update request for an existing `file_id`.
+pub fn gdrive_write_update_request(
+  cfg : GdriveConfig,
+  file_id : String,
+  data : Bytes,
+) -> Result[seep_webdav::HttpRequestSpec, DalError] {
+  let fid = match validate_gdrive_file_id(file_id) {
+    Ok(id) => id
+    Err(e) => return Err(e)
+  }
+  let extra : Array[seep_webdav::HttpHeader] = [
+    seep_webdav::HttpHeader::new("content-type", "application/octet-stream"),
+    seep_webdav::HttpHeader::new("content-length", data.length().to_string()),
+  ]
+  let query = "uploadType=media&fields=" + percent_encode_query_value(gdrive_file_fields)
+  build_gdrive_request(cfg, cfg.upload_base, "PATCH", "/files/" + fid, query, extra, data)
+}
+
+///| Parse a Drive v3 create/update response, returning `(WriteResult, file_id)`.
+pub fn parse_gdrive_write_response(
+  resp : seep_webdav::HttpResponseView,
+) -> Result[(WriteResult, String), DalError] {
+  if resp.status != 200 && resp.status != 201 {
+    return Err(classify_gdrive_http_error(resp))
+  }
+  let parsed = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(DalError::InvalidResponse("malformed Drive write JSON: " + e))
+  }
+  let file_id = match json_str_field(parsed, "id") {
+    Some(id) =>
+    if id.length() > 0 {
+      id
+    } else {
+      return Err(DalError::InvalidResponse("Drive write response missing id"))
+    }
+    None => return Err(DalError::InvalidResponse("Drive write response missing id"))
+  }
+  Ok((WriteResult::{ etag: extract_observational_etag(parsed) }, file_id))
+}
+
+///| Build a Drive v3 `files.list` request scoped to `spaces=appDataFolder` with optional `pageToken` and `pageSize`.
+///| Note: `orderBy=name` uses Google Drive's server-side collation rather than strict UTF-8 byte order,
+///| so cross-page ordering is not guaranteed to match global byte order.
+pub fn gdrive_list_request(
+  cfg : GdriveConfig,
+  prefix : String,
+  cursor : Option[String],
+  limit : Option[Int],
+) -> Result[seep_webdav::HttpRequestSpec, DalError] {
+  let _ = match validate_prefix(prefix) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  match limit {
+    Some(n) =>
+    if n <= 0 || n > 1000 {
+      return Err(DalError::InvalidConfig("Google Drive pageSize must be in 1..=1000"))
+    }
+    None => ()
+  }
+  let mut query = "spaces=appDataFolder&q=" +
+  percent_encode_query_value("trashed=false") +
+  "&fields=" +
+  percent_encode_query_value("nextPageToken,files(" + gdrive_file_fields + ")") +
+  "&orderBy=name"
+  match limit {
+    Some(n) => query = query + "&pageSize=" + n.to_string()
+    None => ()
+  }
+  match cursor {
+    Some(tok) => {
+      if tok.length() == 0 || has_crlf_or_nul(tok) {
+        return Err(DalError::InvalidConfig("invalid Google Drive pageToken"))
+      }
+      query = query + "&pageToken=" + percent_encode_query_value(tok)
+    }
+    None => ()
+  }
+  build_gdrive_request(cfg, cfg.api_base, "GET", "/files", query, [], Bytes::new(0))
+}
+
+///| Parse a Drive v3 `files.list` response, filtering by `prefix` and returning `(ListPage, index_entries)`.
+///| Note: Google Drive `appDataFolder` allows multiple non-trashed files with the same `name`;
+///| all matching entries are preserved in both `ListPage.entries` and `index_entries` without
+///| silent deduplication, so callers building a `path -> file_id` index must handle duplicates.
+pub fn parse_gdrive_list_response(
+  prefix : String,
+  resp : seep_webdav::HttpResponseView,
+) -> Result[(ListPage, Array[(String, GdrivePathEntry)]), DalError] {
+  let norm_prefix = match validate_prefix(prefix) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  if resp.status != 200 {
+    return Err(classify_gdrive_http_error(resp))
+  }
+  let parsed = match json::parse(resp.body.to_string()) {
+    Ok(v) => v
+    Err(e) => return Err(DalError::InvalidResponse("malformed Drive list JSON: " + e))
+  }
+  let next_token = match json_str_field(parsed, "nextPageToken") {
+    Some(t) => if t.length() > 0 { Some(t) } else { None }
+    None => None
+  }
+  let files = match json_obj_field(parsed, "files") {
+    Some(json::JsonValue::JArr(arr)) => arr
+    _ => return Err(DalError::InvalidResponse("Drive list JSON missing 'files' array"))
+  }
+
+  let entries : Array[ListEntry] = []
+  let index_entries : Array[(String, GdrivePathEntry)] = []
+  let mut i = 0
+  while i < files.length() {
+    let f = files[i]
+    let raw_name = match json_str_field(f, "name") {
+      Some(s) => s
+      None => return Err(DalError::InvalidResponse("Drive list item missing 'name'"))
+    }
+    let file_id = match json_str_field(f, "id") {
+      Some(id) =>
+      if id.length() > 0 {
+        id
+      } else {
+        return Err(DalError::InvalidResponse("Drive list item missing 'id'"))
+      }
+      None => return Err(DalError::InvalidResponse("Drive list item missing 'id'"))
+    }
+    match validate_path(raw_name) {
+      Ok(norm_name) =>
+      if path_matches_prefix(norm_name, norm_prefix) {
+        let is_dir = match json_str_field(f, "mimeType") {
+          Some("application/vnd.google-apps.folder") => true
+          _ => false
+        }
+        let size = json_i64_or_str_field(f, "size")
+        let etag = extract_observational_etag(f)
+        let mod_time = json_str_field(f, "modifiedTime")
+        entries.push(
+          ListEntry::{
+            path: norm_name,
+            is_dir: is_dir,
+            size: size,
+            etag: etag,
+            last_modified: mod_time,
+          },
+        )
+        index_entries.push(
+          (
+            norm_name,
+            GdrivePathEntry::{
+              file_id: file_id,
+              version: etag,
+              size: size,
+              modified_time: mod_time,
+            },
+          ),
+        )
+      }
+      Err(_) => ()
+    }
+    i = i + 1
+  }
+
+  sort_list_entries(entries)
+  sort_gdrive_pairs(index_entries)
+  let truncated = match next_token {
+    Some(_) => true
+    None => false
+  }
+  Ok(
+    (
+      ListPage::{ entries: entries, next_cursor: next_token, truncated: truncated },
+      index_entries,
+    ),
+  )
+}
+
+///| Build a Drive v3 `files.delete` request.
+pub fn gdrive_delete_request(
+  cfg : GdriveConfig,
+  file_id : String,
+) -> Result[seep_webdav::HttpRequestSpec, DalError] {
+  let fid = match validate_gdrive_file_id(file_id) {
+    Ok(id) => id
+    Err(e) => return Err(e)
+  }
+  build_gdrive_request(cfg, cfg.api_base, "DELETE", "/files/" + fid, "", [], Bytes::new(0))
+}
+
+///| Parse a Drive v3 `files.delete` response (`200`/`204`/`404` -> `Ok(())`).
+pub fn parse_gdrive_delete_response(
+  resp : seep_webdav::HttpResponseView,
+) -> Result[Unit, DalError] {
+  if resp.status == 200 || resp.status == 204 || resp.status == 404 {
+    return Ok(())
+  }
+  Err(classify_gdrive_http_error(resp))
+}
