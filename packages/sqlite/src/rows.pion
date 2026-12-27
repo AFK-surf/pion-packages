@@ -2556,19 +2556,87 @@ fn StorageCatalog::index_entry_key(
   Ok(Some((values, plan.terms)))
 }
 
-fn StorageCatalog::write_row(self : StorageCatalog, table : sqlite_sql::TableSchema, root : UInt, row : sqlite_sql::Row, insert : Bool) -> Result[Unit, sqlite_sql::SqlError] {
+/// The row as `write_row` stores it, in column order.
+fn encode_columns(table : sqlite_sql::TableSchema, row : sqlite_sql::Row, enc : sqlite_verify_core::TextEnc) -> Result[Array[sqlite_storage::SqlValue], sqlite_sql::SqlError] {
+  if !table.without_rowid { return encode_row(table, row.values, enc) }
+  if row.values.length() != table.columns.length() { return corrupt() }
+  let encoded : Array[sqlite_storage::SqlValue] = Array::with_capacity(row.values.length())
+  for v in row.values { encoded.push(to_storage(v, enc)) }
+  Ok(encoded)
+}
+
+/// The first `count` columns of an index over plain columns.
+fn slot_values(plan : FastIndexPlan, count : Int, row : sqlite_sql::Row, enc : sqlite_verify_core::TextEnc) -> Result[Array[sqlite_storage::SqlValue], sqlite_sql::SqlError] {
+  let values : Array[sqlite_storage::SqlValue] = Array::with_capacity(count)
+  for i in 0..<count {
+    guard plan.cols[i] is Slot(slot) && slot >= 0 && slot < row.values.length() else { return corrupt() }
+    values.push(to_storage(row.values[slot], enc))
+  }
+  Ok(values)
+}
+
+/// Insert a row whose only unique key, besides a rowid known to be free, is that of one
+/// B-tree. That tree is written first, so a conflict is found before anything changes,
+/// and before columns outside the key are encoded.
+fn StorageCatalog::write_unique_row(self : StorageCatalog, table : sqlite_sql::TableSchema, root : UInt, row : sqlite_sql::Row, want_row : Bool) -> Result[sqlite_sql::UniqueInsert, sqlite_sql::SqlError] {
   let txn = self.ensure_txn()?
   let enc = page_encoding(txn.view())
-  let col_encoded : Option[Array[sqlite_storage::SqlValue]] = if !insert {
-    None
-  } else if table.without_rowid {
+  let table_key = sqlite_sql::ascii_lower_string(table.name)
+  if table.without_rowid {
     if row.values.length() != table.columns.length() { return corrupt() }
-    let encoded : Array[sqlite_storage::SqlValue] = Array::with_capacity(row.values.length())
-    for v in row.values { encoded.push(to_storage(v, enc)) }
-    Some(encoded)
-  } else {
-    Some(encode_row(table, row.values, enc)?)
+    let plan = self.fast_without_rowid_pk_plan(table, table_key)?
+    let key = slot_values(plan, table.primary_key_columns.length(), row, enc)?
+    let encoded : Array[sqlite_storage::SqlValue] = []
+    let entry = fn() {
+      for v in row.values { encoded.push(to_storage(v, enc)) }
+      let values : Array[sqlite_storage::SqlValue] = Array::with_capacity(plan.cols.length())
+      for fc in plan.cols {
+        guard fc is Slot(slot) && slot >= 0 && slot < encoded.length() else { return Err(sqlite_storage::StorageError::Corrupt) }
+        values.push(encoded[slot])
+      }
+      Ok(values)
+    }
+    if storage_result(txn.insert_entry_unique(root, key, plan.terms, want_row, entry))? is Some(stored) {
+      return Ok(sqlite_sql::UniqueInsert::UniqueRow(if want_row { self.decode_row(table, None, stored)? } else { sqlite_sql::Row::{ rowid: None, values: [] } }))
+    }
+    self.write_row(table, root, row, true, written=root, pre_encoded=Some(encoded))?
+    return Ok(sqlite_sql::UniqueInsert::UniqueInserted(row))
   }
+  guard row.rowid is Some(id) && self.objects.indexes.get(table_key) is Some(indexes) else { return Ok(sqlite_sql::UniqueInsert::UniqueUndecided) }
+  let mut unique : Option[(StoredObject, sqlite_sql::IndexMeta)] = None
+  for entry in indexes {
+    if entry.object is Index(index) && index.unique {
+      if unique is Some(_) { return Ok(sqlite_sql::UniqueInsert::UniqueUndecided) }
+      unique = Some((entry, index))
+    }
+  }
+  guard unique is Some((entry, index)) else { return Ok(sqlite_sql::UniqueInsert::UniqueUndecided) }
+  let plan = self.fast_row_index_plan(table, entry, index)?
+  if !(plan.all_simple_slots && plan.predicate is Always) { return Ok(sqlite_sql::UniqueInsert::UniqueUndecided) }
+  let key = slot_values(plan, plan.cols.length(), row, enc)?
+  let whole = fn() {
+    let values : Array[sqlite_storage::SqlValue] = Array::with_capacity(key.length() + 1)
+    for v in key { values.push(v) }
+    values.push(sqlite_storage::SqlValue::Int(id))
+    Ok(values)
+  }
+  if storage_result(txn.insert_entry_unique(entry.root, key, plan.terms, want_row, whole))? is Some(stored) {
+    if !want_row { return Ok(sqlite_sql::UniqueInsert::UniqueRowid(0L)) }
+    guard stored.length() > 0 && stored[stored.length() - 1] is Int(holder) else { return corrupt() }
+    return Ok(sqlite_sql::UniqueInsert::UniqueRowid(holder))
+  }
+  self.write_row(table, root, row, true, written=entry.root)?
+  Ok(sqlite_sql::UniqueInsert::UniqueInserted(row))
+}
+
+/// `written` is the root of a tree that already has its entry, or 0.
+fn StorageCatalog::write_row(
+  self : StorageCatalog, table : sqlite_sql::TableSchema, root : UInt, row : sqlite_sql::Row, insert : Bool,
+  written : UInt = 0U, pre_encoded : Option[Array[sqlite_storage::SqlValue]] = None,
+) -> Result[Unit, sqlite_sql::SqlError] {
+  let txn = self.ensure_txn()?
+  let enc = page_encoding(txn.view())
+  let col_encoded = if !insert || pre_encoded is Some(_) { pre_encoded } else { Some(encode_columns(table, row, enc)?) }
   let table_key = sqlite_sql::ascii_lower_string(table.name)
   if self.objects.indexes.get(table_key) is Some(indexes) {
     let idx_values : Array[sqlite_storage::SqlValue] = Array::with_capacity(4)
@@ -2576,6 +2644,7 @@ fn StorageCatalog::write_row(self : StorageCatalog, table : sqlite_sql::TableSch
     let mut lazy_ctx_opt : Option[Array[Option[sqlite_sql::EvalCtx]]] = None
     let mut lazy_input_opt : Option[Array[Option[sqlite_sql::EvalRow]]] = None
     for entry in indexes {
+      if entry.root == written { continue }
       guard entry.object is Index(index) else { return corrupt() }
       let plan = match fast_cache {
         Some(cache) if cache.get(entry.id) is Some(cached) => cached
@@ -2621,6 +2690,7 @@ fn StorageCatalog::write_row(self : StorageCatalog, table : sqlite_sql::TableSch
       }
     }
   }
+  if root == written { return Ok(()) }
   if table.without_rowid {
     let pk_plan = self.fast_without_rowid_pk_plan(table, table_key)?
     let values : Array[sqlite_storage::SqlValue] = Array::with_capacity(pk_plan.cols.length())
