@@ -106,6 +106,7 @@ required = {
     "Mldsa65Proofs": {
         "reduce_once_spec", "canonical_spec", "centered_spec",
         "barrett_i64_exact", "fq_mul_spec", "dot5_reduce_spec",
+        "power2round_exact", "decompose_exact", "use_make_hint_sound", "norm_violation_strict",
         "layout_65_bounds", "hint_step_canonical", "nonce_step_bound",
     },
     "WireguardNoiseProofs": set("""
