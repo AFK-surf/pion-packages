@@ -81,6 +81,33 @@ enum PreparedRightProbe {
   RightStaticRowid(String, String, Expr, Option[Expr], ProgSlot, Option[Array[Bool]])
   RightDriverRowid(String, String, Option[Int64], Option[Array[Bool]], Array[CompiledProbeGuard], Array[CompiledProbeLink])
   RightDriverIndex(String, String, IndexMeta, Option[Int64], Bool, Option[Array[Bool]], Bool, Option[(String, IndexMeta)], Array[CompiledProbeGuard], Array[CompiledProbeCol], Option[Expr], Array[Expr], Bool)
+  RightBySize(RightBySizePlan)
+}
+
+///| A scan of a whole index with right-only terms, or a driver probe where the driver has few rows for what that scan
+///| gives. The first scan tells how many rows that is, and the probe is planned when first chosen.
+struct RightBySizePlan {
+  scan : PreparedRightProbe; left_flags : Array[(String, Bool)]
+  proj_map : Option[Map[String, Array[Bool]]]; alias_counts : Map[String, Int]; needs_sort : Bool
+  ///| Rows of the last scan, so at most the entries of the index.
+  mut scanned : Int
+  ///| `Some(None)` once planning found no probe.
+  mut driven : Option[Option[PreparedRightProbe]]
+}
+
+// Which of the two reads less, for so many driver rows. The plan itself stands for the scan.
+fn PreparedRightProbe::for_driver[C : ReadCatalog](
+  self : PreparedRightProbe, catalog : C, step : PreparedJoinStep, rows : Int, projection : Option[JoinProbeProjection],
+  ctx : EvalCtx, visited_views : Array[String],
+) -> PreparedRightProbe {
+  // One probe costs as much as scanning about three entries, and more in a larger index.
+  guard self is RightBySize(plan) && rows > 0 && rows <= plan.scanned / 4 else { return self }
+  if plan.driven is None && projection is Some(pp) && step.join_ref is RefJoin(_, join_type, right_ref, cond) {
+    let plan_ctx = EvalCtx::{ ..ctx, ext: CatalogExtHooks::{ ..ctx.ext, on_vm_step: None, plan_probe: None } }
+    // With no right-only terms given, this plans a driver probe or nothing.
+    plan.driven = Some(build_prepared_right_probe(catalog, pp.needed, join_type, right_ref, cond, step.orig_on, step.compiled_where, None, step.right_hints, step.expected_left_cols, plan.left_flags, step.right_cols, step.right_flags, step.combined_cols, plan.proj_map, plan.alias_counts, plan.needs_sort, plan_ctx, visited_views).0)
+  }
+  match plan.driven { Some(Some(probe)) => probe; _ => self }
 }
 
 struct PreparedSubqueryStep { sub_ref : TableRef; cols : Array[BoundCol]; trivial_single_row_exprs : Option[Array[Expr]] }
@@ -97,7 +124,7 @@ struct PreparedJoinStep {
 struct PreparedFromPlan {
   base_proj_map : Option[Map[String, Array[Bool]]]; alias_counts : Map[String, Int]
   needs_driver_coverage : Bool; has_order_by : Bool; compiled_outer_cols : Array[Array[BoundCol]]
-  subquery_steps : Array[PreparedSubqueryStep]; join_steps : Array[PreparedJoinStep]
+  subquery_steps : Array[PreparedSubqueryStep]; join_steps : Array[PreparedJoinStep]; right_strips : Array[RightStripMemo]
 }
 
 fn pick_best_probe_index[C : ReadCatalog](
@@ -256,7 +283,7 @@ fn probe_join_input[C : ReadCatalog](
   hint_predicates : Option[Expr] = None, extra_where : Option[Expr] = None,
   proj_map : Option[Map[String, Array[Bool]]] = None, probe_projection : Option[JoinProbeProjection] = None,
   probed_index : Array[Option[(String, IndexMeta)]] = [None], needs_sort : Bool = false,
-  join_type : JoinType = JoinType::Inner,
+  join_type : JoinType = JoinType::Inner, alias_counts : Option[Map[String, Int]] = None,
 ) -> Result[Option[BoundSource], SqlError] {
   guard target is RefTable(schema_name, name, alias_opt, hint) && !(hint is NotIndexed) &&
   catalog.get_table(name) is Some(schema) && !ext_is_vtab(ctx.ext, name) else { return Ok(None) }
@@ -290,7 +317,9 @@ fn probe_join_input[C : ReadCatalog](
   guard materialize_probe_cols(catalog, ccols, driver, params, ctx, cache)? is Some(best_cols) else { return Ok(None) }
   if ix.where_clause is Some(_) && probe_projection is Some(_) { probed_index[0] = Some((alias, ix)) }
   let preserve_order = match join_type { Inner | Left | Cross => !probe_cols_unique_no_null_match(ix, best_cols) }
-  execute_probe_index_cols(catalog, schema, alias, cols, ix, best_cols, best_needed, combined_pred, combined, empty, driver, conjuncts, true, params, ctx, preserve_table_order=preserve_order)
+  let probed = execute_probe_index_cols(catalog, schema, alias, cols, ix, best_cols, best_needed, combined_pred, combined, empty, driver, conjuncts, true, params, ctx, preserve_table_order=preserve_order)?
+  if probed is Some(p) { strip_right_partial(probe_projection, join_type, alias_counts, alias, cols, ix, p) }
+  Ok(probed)
 }
 
 fn right_where_has_unique_lookup[C : ReadCatalog](catalog : C, target : TableRef, right_where : Option[Expr], params : QueryParams, ctx : EvalCtx) -> Bool {
@@ -372,7 +401,7 @@ fn build_prepared_from_plan[C : ReadCatalog](
   for m in outer_meta { compiled_outer_cols.push(m.cols) }
   let (subquery_steps, join_steps) : (Array[PreparedSubqueryStep], Array[PreparedJoinStep]) = ([], [])
   collect_prepared_from_steps(catalog, stmt, tref, core, core.resolved_where, select_eval_hint_predicates(stmt.where_clause, core.resolved_where, core.resolved_where), plan_order_by, base_proj_map, alias_counts, needs_driver_coverage, stmt.order_by.length() > 0, outer_meta, plan_ctx, visited_views, subquery_steps, join_steps)
-  Some(PreparedFromPlan::{ base_proj_map, alias_counts, needs_driver_coverage, has_order_by: stmt.order_by.length() > 0, compiled_outer_cols, subquery_steps, join_steps })
+  Some(PreparedFromPlan::{ base_proj_map, alias_counts, needs_driver_coverage, has_order_by: stmt.order_by.length() > 0, compiled_outer_cols, subquery_steps, join_steps, right_strips: [] })
 }
 
 fn collect_prepared_from_steps[C : ReadCatalog](
@@ -430,7 +459,8 @@ fn collect_prepared_from_steps[C : ReadCatalog](
       } else { None }
       let on_has_match = match on_expr { Some(e) => where_needs_match_prep(e); None => false }
       let (probe, sel_partial) = if cond is JoinUsing(_) || on_has_match { (None, None) } else {
-        build_prepared_right_probe(catalog, stmt, join_type, right_ref, cond, on_expr, step_where, right_where, right_hints, left_cols, left_flags, right_cols, right_flags, combined_cols, base_proj_map, alias_counts, has_order_by && !left_ob_matches, core, plan_ctx, visited_views)
+        let needed = join_probe_projection(catalog, stmt, stmt.from.unwrap_or(tref), core.schema_cols, core.proj_exprs, core.aliases, core.resolved_where, core.resolved_group_by, core.resolved_having).needed
+        build_prepared_right_probe(catalog, needed, join_type, right_ref, cond, on_expr, step_where, right_where, right_hints, left_cols, left_flags, right_cols, right_flags, combined_cols, base_proj_map, alias_counts, has_order_by && !left_ob_matches, plan_ctx, visited_views, left_is_tvf=left_ref is RefTableValued(_, _, _))
       }
       let bound_on : Option[Expr] = if cond is JoinUsing(_) || on_has_match { None } else {
         match partial_index_join_condition(catalog, right_ref, cond, selected=sel_partial) { JoinOn(rem) => Some(prebind_expr_slots(rem, combined_cols)); _ => None }
@@ -447,12 +477,16 @@ fn collect_prepared_from_steps[C : ReadCatalog](
   }
 }
 
+fn prepared_access_has_seek_keys(ta : PreparedTableAccess) -> Bool {
+  ta.eq_keys.length() > 0 || ta.lower_bound is Some(_) || ta.upper_bound is Some(_)
+}
+
 fn build_prepared_right_probe[C : ReadCatalog](
-  catalog : C, stmt : SelectStmt, join_type : JoinType, right_ref : TableRef, cond : JoinCondition,
+  catalog : C, needed : (String, IndexMeta) -> Option[Array[Bool]], join_type : JoinType, right_ref : TableRef, cond : JoinCondition,
   on_expr : Option[Expr], step_where : Option[Expr], right_where : Option[Expr], right_hints : Option[Expr],
   left_cols : Array[BoundCol], left_flags : Array[(String, Bool)], right_cols : Array[BoundCol], right_flags : Array[(String, Bool)],
   combined_cols : Array[BoundCol], base_proj_map : Option[Map[String, Array[Bool]]], alias_counts : Map[String, Int],
-  compiled_needs_sort : Bool, core : PreparedSelectCore, plan_ctx : EvalCtx, visited_views : Array[String],
+  compiled_needs_sort : Bool, plan_ctx : EvalCtx, visited_views : Array[String], left_is_tvf : Bool = false,
 ) -> (Option[PreparedRightProbe], Option[(String, IndexMeta)]) {
   guard is_plain_table_ref(catalog, right_ref, plan_ctx) && right_ref is RefTable(None, rname, ralias_opt, rhint) &&
   !(rhint is NotIndexed) && catalog.get_table(rname) is Some(rschema) else { return (None, None) }
@@ -464,6 +498,10 @@ fn build_prepared_right_probe[C : ReadCatalog](
   if right_only_pred is Some(pred) && !expr_has_volatile_call_with_catalog(catalog, pred, plan_ctx.ext, visited_views) {
     let synth = SelectStmt::{ distinct: false, columns: [], from: Some(right_ref), where_clause: Some(pred), group_by: [], having: None, windows: [], order_by: [], limit: None, offset: None, values_rows: None, with_clause: None, compound_terms: [], update_cache_slot: None, plan_slot: None }
     if build_prepared_table_access(catalog, synth, synth, plan_ctx, right_cols, [], Some(pred), [], None, false, false, expr_has_subquery(pred), [], [], false, hint_where=right_hints, base_needed=rneeded, use_select_for_covering=false) is Some(ta) {
+      // As on the first run, the keys of a table-valued function can beat scanning a whole index with right-only terms.
+      if left_is_tvf && !(join_type is Left) && !prepared_access_has_seek_keys(ta) {
+        return (Some(RightBySize(RightBySizePlan::{ scan: RightStaticAccess(ta), left_flags, proj_map: base_proj_map, alias_counts, needs_sort: compiled_needs_sort, scanned: 0, driven: None })), None)
+      }
       return (Some(RightStaticAccess(ta)), None)
     }
     if !(rhint is IndexedBy(_)) && !rschema.without_rowid && extract_rowid_conjunct(rschema, ralias, Some(pred), right_cols, plan_ctx.ext) is Some((cidx, key_expr, conjuncts)) {
@@ -535,13 +573,7 @@ fn build_prepared_right_probe[C : ReadCatalog](
     }
   }
   let hint_conjuncts : Array[Expr] = []; if right_hints is Some(hp) { collect_and_conjuncts(hp, hint_conjuncts) }
-  let partial_needed = fn(ix : IndexMeta) {
-    match stmt.from {
-      Some(root_tref) => match build_select_table_projections(catalog, stmt, root_tref, core.schema_cols, core.proj_exprs, core.aliases, core.resolved_where, core.resolved_group_by, core.resolved_having, selected=Some((ralias, ix))) { Some(pm) => pm.get(ascii_lower_string(ralias)); None => rneeded }
-      None => rneeded
-    }
-  }
-  guard pick_best_probe_index(catalog, rschema, ralias, right_cols, match forced_ix { Some(ix) => [ix]; None => catalog.list_indexes(rschema.name) }, hint_conjuncts, eq_links, const_eqs, const_ins, rneeded, partial_needed, compiled_needs_sort, stat1_rows, plan_ctx) is Some((ix, best_cols, best_needed)) else { return (None, None) }
+  guard pick_best_probe_index(catalog, rschema, ralias, right_cols, match forced_ix { Some(ix) => [ix]; None => catalog.list_indexes(rschema.name) }, hint_conjuncts, eq_links, const_eqs, const_ins, rneeded, fn(cand) { needed(ralias, cand) }, compiled_needs_sort, stat1_rows, plan_ctx) is Some((ix, best_cols, best_needed)) else { return (None, None) }
   let sel_partial : Option[(String, IndexMeta)] = if ix.where_clause is Some(_) { Some((ralias, ix)) } else { None }
   (Some(RightDriverIndex(rschema.name, ralias, ix, stat1_rows, forced_ix is Some(_), best_needed, compiled_needs_sort, sel_partial, guards, best_cols, combined_pred, conjuncts, best_cols.length() < ix.columns.length())), sel_partial)
 }
@@ -559,8 +591,15 @@ fn eval_probe_guards[C : ReadCatalog](catalog : C, guards : Array[CompiledProbeG
 fn execute_prepared_right_probe[C : ReadCatalog](
   catalog : C, step : PreparedJoinStep, probe : PreparedRightProbe, join_type : JoinType, driver : BoundSource,
   join_needs_sort : Bool, params : QueryParams, ctx : EvalCtx, left_keys : Array[JoinKeyResult], probed_index : Array[Option[(String, IndexMeta)]],
+  probe_projection : Option[JoinProbeProjection] = None, alias_counts : Option[Map[String, Int]] = None,
 ) -> Result[ProbeExecResult, SqlError] {
   match probe {
+    RightBySize(plan) => {
+      if driver.rows.length() == 0 { return Ok(ProbeHit(BoundSource::{ cols: step.right_cols, table_rowid_flags: step.right_flags, rows: [], row_subtypes: [] }, true)) }
+      let result = execute_prepared_right_probe(catalog, step, plan.scan, join_type, driver, join_needs_sort, params, ctx, left_keys, probed_index)?
+      if result is ProbeHit(source, _) { plan.scanned = source.rows.length() }
+      Ok(result)
+    }
     RightStaticAccess(ta) => {
       guard catalog.get_table(ta.table_name) is Some(schema) else { return Ok(ProbeFallback) }
       match materialize_table_access(catalog, step.right_cols, ta, params, ctx)? {
@@ -568,7 +607,8 @@ fn execute_prepared_right_probe[C : ReadCatalog](
         AccessEmpty => Ok(ProbeHit(BoundSource::{ cols: step.right_cols, table_rowid_flags: step.right_flags, rows: [], row_subtypes: [] }, true))
         AccessReady(iplan) => {
           let rows = scan_index_plan_rows(catalog, schema, ta.alias, ta.has_rid, step.right_cols, iplan, ta.needed_mask, None, None, ta.bound_residual, Some(ta.residual_prog), params, ctx)?
-          Ok(ProbeHit(BoundSource::{ cols: step.right_cols, table_rowid_flags: step.right_flags, rows, row_subtypes: [] }, false))
+          // The scan already tested the whole right-only ON. A CROSS JOIN probe comes from WHERE and proves no ON.
+          Ok(ProbeHit(BoundSource::{ cols: step.right_cols, table_rowid_flags: step.right_flags, rows, row_subtypes: [] }, join_type is Left))
         }
       }
     }
@@ -606,7 +646,8 @@ fn execute_prepared_right_probe[C : ReadCatalog](
       let empty = BoundSource::{ cols: step.right_cols, table_rowid_flags: step.right_flags, rows: [], row_subtypes: [] }
       let preserve_order = match join_type { Inner | Left | Cross => !probe_cols_unique_no_null_match(ix, best_cols) }
       match execute_probe_index_cols(catalog, schema, ralias, step.right_cols, ix, best_cols, needed, combined_pred, step.combined_cols, empty, driver, conjuncts, check_scalar, params, ctx, preserve_table_order=preserve_order)? {
-        Some(p) => Ok(ProbeHit(p, false)); None => Ok(ProbeSkip)
+        Some(p) => { strip_right_partial(probe_projection, join_type, alias_counts, ralias, step.right_cols, ix, p); Ok(ProbeHit(p, false)) }
+        None => Ok(ProbeSkip)
       }
     }
   }
