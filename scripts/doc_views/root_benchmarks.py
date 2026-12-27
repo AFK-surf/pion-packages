@@ -8,8 +8,8 @@ import statistics
 
 from doc_lib.schema import (DocError, finite_number, json_text, key_order, object_fields, read_csv,
                             read_json, schema_version, validate_head_to_head)
-from doc_views import (crypto_sha1, djvu, dtls, folio_reports, folio_text_gate, json_bench, mldsa65, pkg_benchmarks,
-                       png, sctp, threep, tiff)
+from doc_views import (chisel, crypto_sha1, djvu, dtls, folio_reports, folio_text_gate, json_bench, mldsa65,
+                       pkg_benchmarks, png, sctp, threep, tiff)
 
 OUTPUTS = ("BENCHMARKS.md",)
 HISTORY = "docs/data/history/root"
@@ -25,7 +25,7 @@ SQLITE_INDEX = "docs/data/sqlite_index_bench.json"
 SOURCES = (RANGES, RETEST, GIF, GIF_LZW_FAST_PATH, GIF_PLAY, PROP, TURN, SQLITE_INDEX, ZSTD,
            *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES, *folio_text_gate.SOURCES,
            *tiff.SOURCES, *djvu.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES, *dtls.SOURCES,
-           *sctp.SOURCES, *json_bench.SOURCES, *mldsa65.SOURCES, *threep.SOURCES)
+           *sctp.SOURCES, *json_bench.SOURCES, *mldsa65.SOURCES, *threep.SOURCES, *chisel.SOURCES)
 
 SOURCE_COMMIT = "0e40f34d99e9774099fbc039245088ba772cdb44"
 SOURCE_BLOB = "bc75a15ed2836d0fbe69c2c5e3c0148f967b861a"
@@ -601,6 +601,7 @@ def render(root):
         f"- {json_bench.summary(root)}[用时、内存与复现方法]({json_bench.OUTPUTS[0]})",
         f"- {mldsa65.summary(root)}[完整指标]({mldsa65.OUTPUTS[0]}) · [数据]({mldsa65.SOURCES[0]})",
         f"- {threep.summary(root)}[完整指标]({threep.OUTPUTS[0]}) · [数据]({threep.SOURCES[0]})",
+        f"- {chisel.summary(root)}[完整指标]({chisel.OUTPUTS[0]}) · [数据]({chisel.SOURCES[0]})",
         "- 邮件解析和协议路径的历史结果覆盖签验、MIME 树、握手、数据报和吞吐。"
         "各包页给出比较口径、历史数据和当前样本缺口。",
         "  " + " · ".join(f"[`{pkg}`]({REPORTS[pkg]})" for pkg in pkg_benchmarks.PACKAGES),
