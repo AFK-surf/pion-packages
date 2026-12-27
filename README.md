@@ -26,7 +26,7 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 处理 PDF 时，安装 `folio` 可使用打开、查询、文本提取和渲染的完整接口。只提取文本的项目可以直接安装 `folio_text`。
 
 <!-- docs:begin:readme -->
-共 220 个注册包。
+共 221 个注册包。
 
 ### 结构化数据与序列化（18）
 
@@ -36,9 +36,9 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 
 [`brotli`](packages/brotli) · [`bzip2`](packages/bzip2) · [`flate`](packages/flate) · [`preflate`](packages/preflate) · [`tar`](packages/tar) · [`zip`](packages/zip) · [`zstd`](packages/zstd)
 
-### 密码学、编码与鉴权（16）
+### 密码学、编码与鉴权（17）
 
-[`argon2`](packages/argon2) · [`base64`](packages/base64) · [`crypto`](packages/crypto) · [`crypto_accel`](packages/crypto_accel) · [`hpke`](packages/hpke) · [`jwt`](packages/jwt) · [`mldsa87`](packages/mldsa87) · [`mlkem1024`](packages/mlkem1024) · [`mlkem768`](packages/mlkem768) · [`mlkem_core`](packages/mlkem_core) · [`noise`](packages/noise) · [`sha3`](packages/sha3) · [`sqlite_crypto`](packages/sqlite_crypto) · [`ssh`](packages/ssh) · [`totp`](packages/totp) · [`uuid`](packages/uuid)
+[`argon2`](packages/argon2) · [`base64`](packages/base64) · [`crypto`](packages/crypto) · [`crypto_accel`](packages/crypto_accel) · [`hpke`](packages/hpke) · [`jwt`](packages/jwt) · [`mldsa65`](packages/mldsa65) · [`mldsa87`](packages/mldsa87) · [`mlkem1024`](packages/mlkem1024) · [`mlkem768`](packages/mlkem768) · [`mlkem_core`](packages/mlkem_core) · [`noise`](packages/noise) · [`sha3`](packages/sha3) · [`sqlite_crypto`](packages/sqlite_crypto) · [`ssh`](packages/ssh) · [`totp`](packages/totp) · [`uuid`](packages/uuid)
 
 ### 网络、HTTP、实时通信与代理（50）
 

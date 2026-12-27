@@ -31,6 +31,7 @@ REGISTERED = {
     "packages/folio_std14/src/data.pion": ("data", 355464, "scripts/gen_folio_data.py"),
     "packages/folio_cmaps/src/data.pion": ("data", 334670, "scripts/gen_folio_data.py"),
     "packages/mldsa87/acvp_test.pion": ("vectors", 928660, None),
+    "packages/mldsa65/acvp_test.pion": ("vectors", 788258, None),
     "packages/strs/src/go_diff_test.pion": ("vectors", 777610, None),
     "packages/crypto/rsa_pss_wycheproof_test.pion": ("vectors", 569194, None),
     "packages/ansi/src/vectors_strip_test.pion": ("vectors", 432133, None),
