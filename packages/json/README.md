@@ -10,7 +10,7 @@
 > ```toml
 > [dependencies]
 > json = { std = true }
-> strict_json = { package = "json", git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.4", subdir = "packages/json" }
+> strict_json = { package = "json", git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.5", subdir = "packages/json" }
 > ```
 >
 > `import "strict_json"` then reaches this package. Both copies are named `json`, so
@@ -68,9 +68,17 @@ fn example() -> Result[String, json::JsonError] {
 
 ```sh
 sh scripts/verify.sh packages/json
+pionc test --target wasm32 --json packages/json
+python3 packages/json/tools/gen_pow5.py --check
 ```
 
-All 28 test suites pass on Native, and `packages/json/wasm_smoke` builds and executes identically across all 4 modes (`native_dbg`, `native_rel`, `wasm_dbg` `152,195 B`, `wasm_rel` `152,273 B`, exit 0, identical stdout SHA-256 `0c0ec01bb7ab362dcf231b0bef02bde9c8cd31e640054d5940dd8586a475f8f9`).
+Eisel-Lemire and Ryu share the normalized powers of five for exponents −342 through 325.
+Native looks up the full table. Wasm32 reconstructs each requested word from every 27th
+power, small exact powers and two-bit corrections. The tests check every multiplier by
+long division and keep the Wasm32 table below 1 KB.
+
+The `packages/json/wasm_smoke` program produces the same output in debug and release
+on both targets (stdout SHA-256 `0c0ec01bb7ab362dcf231b0bef02bde9c8cd31e640054d5940dd8586a475f8f9`).
 
 ## Head-to-Head Benchmarks
 
