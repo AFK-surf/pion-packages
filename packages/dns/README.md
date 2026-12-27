@@ -2,7 +2,7 @@
 
 Pure Pion, zero-dependency, Sans-IO DNS wire protocol codec and domain name engine (`Native` + `Wasm32`, no `World` dependency).
 
-Designed alongside Go [`miekg/dns`](https://github.com/miekg/dns) and Rust [`hickory-proto`](https://github.com/hickory-dns/hickory-dns), covering RFC 1035, 2782, 2915, 3596, 4034, 4343, 5952, 6891 (EDNS0), 7830, 7871 (ECS), 7873 (Cookies), 8484 (DoH), 8659 (CAA), and 9460 (SVCB/HTTPS).
+Designed alongside Go [`miekg/dns`](https://github.com/miekg/dns) and Rust [`hickory-proto`](https://github.com/hickory-dns/hickory-dns), covering RFC 1035, 2782, 2915, 3596, 4034, 4343, 5952, 6891 (EDNS0), 7830, 7871 (ECS), 7873 (Cookies), 8484 (DoH), 8659 (CAA), 9250 (DoQ), and 9460 (SVCB/HTTPS).
 
 ## Features
 
@@ -24,6 +24,7 @@ Designed alongside Go [`miekg/dns`](https://github.com/miekg/dns) and Rust [`hic
   - Zone-file and `dig`-style `ResourceRecord::to_text()` / `Message::to_text()`.
   - RFC 1035 §4.2.2 TCP 2-byte length-prefixed framing (`encode_tcp`, `decode_tcp` with `Complete` / `Incomplete` streaming status).
   - RFC 8484 §4.1 DoH GET `dns=` base64url (no padding) codec (`encode_doh_get_param`, `decode_doh_get_param`, `doh_media_type`).
+  - RFC 9250 DNS over Dedicated QUIC Connections (DoQ) wire framing (`DOQ_ALPN`, `DOQ_DEFAULT_PORT`, `DOQ_*` error codes, `doq_error_name`, `doq_normalize_error_code`, `encode_doq_query`, `encode_doq_wire`, `decode_doq_frame`, `decode_doq_message`, and streaming `decode_doq_prefix`, enforcing `Message ID == 0` per §4.2.1 / §4.3.3).
 
 ## Security & Day-1 Red-Team Defenses
 
