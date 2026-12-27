@@ -471,6 +471,68 @@ pub struct PreparedSelectPlan {
   priv mut in_use : Bool
 }
 
+pub fn PreparedSelectPlan::out_names(self : PreparedSelectPlan) -> Option[Array[String]] {
+  match planned_core_for(self.stmt, self) { Some(core) => Some(core.out_names); None => None }
+}
+
+pub fn PreparedSelectPlan::has_compound_merge(self : PreparedSelectPlan) -> Bool { self.compound_merge is Some(_) }
+
+// Defensive runtime-state reset: isolates mutable per-execution caches/slots across connections.
+fn PreparedSelectCore::clone_fresh_runtime(self : PreparedSelectCore, plan_epoch : Int64) -> PreparedSelectCore {
+  let table_access = match self.table_access { Some(ta) => Some(ta.clone_fresh_runtime()); None => None }
+  let from_plan = match self.from_plan { Some(fp) => Some(fp.clone_fresh_runtime()); None => None }
+  PreparedSelectCore::{
+    ..self, table_access_epoch: if self.table_access_state == 2 { plan_epoch } else { -1L }, table_access,
+    from_plan_epoch: if self.from_plan_state == 2 { plan_epoch } else { -1L }, from_plan,
+    where_prog: ProgSlot::new(), index_prog: ProgSlot::new(), scan_prog: ProgSlot::new(),
+    cached_sarg_len: -1, cached_sarg_terms: None,
+  }
+}
+
+pub fn PreparedSelectPlan::clone_fresh_runtime(self : PreparedSelectPlan, plan_epoch : Int64) -> PreparedSelectPlan {
+  let cores : Array[PreparedSelectCore] = Array::with_capacity(self.cores.length())
+  for c in self.cores { cores.push(c.clone_fresh_runtime(plan_epoch)) }
+  PreparedSelectPlan::{ ..self, cores, persisted_cache: Array::make(self.once_slots, None), persisted_cache_epoch: -1L, in_use: false }
+}
+
+fn table_ref_has_tvf(tref : TableRef) -> Bool {
+  match tref {
+    RefTableValued(_, _, _) => true
+    RefJoin(l, _, r, _) => table_ref_has_tvf(l) || table_ref_has_tvf(r)
+    RefTable(_, _, _, _) | RefSubquery(_, _) => false
+  }
+}
+
+fn prebuild_core_plans[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, core : PreparedSelectCore, ctx : EvalCtx, cores : Array[PreparedSelectCore],
+  visited_views : Array[String], allow_table_access : Bool = true, has_limit_override : Option[Bool] = None,
+) -> Unit {
+  guard stmt.from is Some(tref) else { return }
+  let need_ta = allow_table_access && core.table_access_state == 0 && tref is RefTable(None, _, _, _)
+  let need_fp = core.from_plan_state == 0 && (tref is RefSubquery(_, _) || (tref is RefJoin(_, _, _, _) && !table_ref_has_tvf(tref)))
+  if !need_ta && !need_fp { return }
+  let can_plan_ob = tref is RefTable(_, _, _, _) || tref is RefJoin(_, _, _, _) || tref is RefTableValued(_, _, _)
+  let plan_order_by = if !core.has_window && !stmt.distinct && stmt.order_by.length() > 0 && can_plan_ob &&
+  (!core.is_agg || (core.resolved_group_by.length() > 0 && tref is RefTable(_, _, _, _))) &&
+  select_order_by_safe_for_index(stmt.order_by, stmt.columns) { stmt.order_by } else { [] }
+  let written_limit = match has_limit_override { Some(v) => v; None => stmt.limit is Some(_) }
+  let plan_has_limit = !core.is_agg && !core.has_window && !stmt.distinct && written_limit
+  let stub_plan = PreparedSelectPlan::{ stmt, cores, once_slots: 0, has_read_source: false, compound_merge: None, persisted_cache: [], persisted_cache_epoch: -1L, in_use: false }
+  let plan_ctx = EvalCtx::{ ..ctx, ext: CatalogExtHooks::{ ..ctx.ext, on_vm_step: None, plan_probe: None }, prepared_plan: Some(stub_plan) }
+  let cur_epoch = catalog.plan_epoch()
+  if need_ta {
+    core.table_access_state = 2; core.table_access_epoch = cur_epoch
+    core.table_access = build_prepared_table_access(
+      catalog, stmt, stmt, plan_ctx, core.schema_cols, core.bound_proj_exprs, core.resolved_where,
+      core.resolved_group_by, core.resolved_having, core.is_agg, core.has_window, core.has_subquery,
+      core.bound_order_by, plan_order_by, plan_has_limit, hint_where=select_hint_where(stmt.where_clause, core.resolved_where),
+    )
+  } else if need_fp {
+    core.from_plan_state = 2; core.from_plan_epoch = cur_epoch
+    core.from_plan = build_prepared_from_plan(catalog, stmt, tref, core, plan_order_by, plan_ctx, visited_views)
+  }
+}
+
 fn PreparedSelectPlan::acquire_update_cache[C : ReadCatalog](
   self : PreparedSelectPlan, catalog : C,
 ) -> (Array[Option[CachedUpdateQuery]], Bool) {
@@ -1005,6 +1067,7 @@ pub fn prepare_select_plan[C : ReadCatalog](
   catalog : C,
   stmt : SelectStmt,
   ext : CatalogExtHooks,
+  prebuild : Bool = true,
 ) -> Result[PreparedSelectPlan, SqlError] {
   let ctx = EvalCtx::empty().with_ext(ext)
   let refs = TableReferences::new(prune_short_circuits=true)
@@ -1019,9 +1082,11 @@ pub fn prepare_select_plan[C : ReadCatalog](
     let (cols, flags) = bind_from_schema_ctx(catalog, stmt.from, [], [], [], ext)?
     let core_ctx = if stmt.from is Some(_) { ctx.with_table_aliases(collect_from_table_aliases(stmt.from)) } else { ctx }
     let core = build_select_core(catalog, stmt, stmt, core_ctx, cols, flags, false, [], with_fast=true)?
+    let cores = [core]
+    if prebuild { prebuild_core_plans(catalog, stmt, core, core_ctx, cores, []) }
     return Ok(PreparedSelectPlan::{
       stmt,
-      cores: [core],
+      cores,
       once_slots: 0,
       has_read_source,
       compound_merge: None,
@@ -1030,9 +1095,13 @@ pub fn prepare_select_plan[C : ReadCatalog](
       in_use: false,
     })
   }
-  let plan = build_select_plan(catalog, stmt, ctx, [])?
+  let plan = build_select_plan(catalog, stmt, ctx, [], prebuild=prebuild)?
   if stmt.with_clause is None && stmt.compound_terms.length() == 0 && plan.stmt.plan_slot is Some(top) {
     plan.cores[top] = with_fast_path(catalog, plan.stmt, plan.cores[top], ext)
+    let top_core = plan.cores[top]
+    if prebuild && top_core.table_access_state == 0 {
+      prebuild_core_plans(catalog, plan.stmt, top_core, ctx.with_table_aliases(top_core.table_aliases), plan.cores, [])
+    }
   }
   let compound_merge = if stmt.values_rows is None && stmt.with_clause is None &&
   (stmt.compound_terms.length() > 0 || stmt.from is Some(RefSubquery(_, _))) {
@@ -1046,17 +1115,17 @@ pub fn prepare_select_plan[C : ReadCatalog](
 ///| Validates `stmt` in the scopes of `ctx`, then rewrites and binds every
 ///| SELECT nested in it.
 fn build_select_plan[C : ReadCatalog](
-  catalog : C, stmt : SelectStmt, ctx : EvalCtx, visited_views : Array[String], exists_probe : Bool = false,
+  catalog : C, stmt : SelectStmt, ctx : EvalCtx, visited_views : Array[String], exists_probe : Bool = false, prebuild : Bool = true,
 ) -> Result[PreparedSelectPlan, SqlError] {
   note_plan_build(ctx.ext)
   validate_select_ctx(catalog, stmt, execution_outer_meta(ctx), ctx.ctes, visited_views, ctx.ext)?
   note_plan_inline_cte(ctx.ext)
   let enclosing_slots = match ctx.update_cache { Some(cache) => cache.length(); None => 0 }
   let fixed_scopes = if ctx.update_cache is None { Some(ctx.outer_scopes.length()) } else { None }
-  let b = SelectPlanBuild::{ cores: [], slots: enclosing_slots, fixed_scopes, cache_volatile: false, visited_views, error: None }
+  let b = SelectPlanBuild::{ cores: [], slots: enclosing_slots, fixed_scopes, cache_volatile: false, visited_views, prebuild, error: None }
   let metadata = EvalCtx::{ ..ctx, update_cache: None, prepared_plan: None }
   let site = SelectPlanScope::{ ctx: metadata, changing: [], fresh: None, has_subquery: [false] }
-  let planned = plan_select_node(catalog, stmt, site, b, exists_probe=exists_probe)?
+  let planned = plan_select_node(catalog, stmt, site, b, exists_probe=exists_probe, is_top=true)?
   if b.slots > 0 && b.cores.length() > 0 {
     let mut any_const = false
     for c in b.cores { if c.const_once_slot >= 0 && c.const_once_slot < b.slots { any_const = true; break } }
@@ -1085,7 +1154,7 @@ fn with_select_plan[C : ReadCatalog](
   (stmt.plan_slot is Some(_) || (plan.cores.length() == 1 && physical_equal(stmt, plan.stmt)) || stmt.values_rows is Some(_)) {
     return Ok((stmt, ctx))
   }
-  let plan = build_select_plan(catalog, stmt, ctx, visited_views, exists_probe=exists_probe)?
+  let plan = build_select_plan(catalog, stmt, ctx, visited_views, exists_probe=exists_probe, prebuild=false)?
   if ctx.update_cache is Some(cache) {
     for _ in cache.length()..<plan.once_slots { cache.push(None) }
   }
