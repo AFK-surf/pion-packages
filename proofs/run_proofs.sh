@@ -88,7 +88,7 @@ required = {
     "TlsProofs": {
         "verify_policy_conjunction", "signer_follows_server_authentication",
         "signer_rejects_stale_generation", "signer_requires_pending_request",
-        "signer_requires_binding",
+        "signer_requires_binding", "grease_bijection_and_disjoint",
         "hello_snapshot_requires_opt_in", "hello_snapshot_cleared_after_retire",
         "hello_snapshot_requires_active_handshake", "hello_snapshot_iff",
         "ech_config_list_bounds", "ech_layout_bounds", "ech_rejection_is_final",
