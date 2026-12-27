@@ -37,6 +37,8 @@ enum ExprOp {
   OpConcat
   OpChar
   OpInstr
+  OpJumpInSet
+  OpInSet
 }
 
 ///| Why a node is left to the tree evaluator. Every kind but `EvalUnlisted` is allowed
@@ -296,6 +298,25 @@ fn compile_comparison[C : ReadCatalog](
   Ok(ExprInstr::{ op: OpJumpCmp, a, b, c: flags, to: 0, mask, rule })
 }
 
+fn compile_in_subquery[C : ReadCatalog](
+  cc : ExprCompiler[C], out : Array[ExprInstr], expr : Expr, val_e : Expr,
+  sub : SelectStmt, negated : Bool, in_init : Bool,
+) -> Option[(Int, Int, Int, ComparisonRule)] {
+  if in_init || sub.compound_terms.length() > 0 || sub.values_rows is Some(_) { return None }
+  let inner = strip_outer_collate(val_e)
+  if inner is RowValue(_) || inner is Subquery(_) { return None }
+  guard sub.update_cache_slot is Some(slot) && cc.ctx.prepared_plan is Some(plan) &&
+  planned_core_for(sub, plan) is Some(core) && core.out_meta.length() == 1 else { return None }
+  let (raff, rcoll) = core.out_meta[0]
+  guard pick_in_subquery_collation(val_e, sub, rcoll, cc.cols, cc.ctx) is Ok(coll) else { return None }
+  guard expr_facts(val_e, Some(cc.ctx.ext), fn(_) { ColRead::Local(0) }).allows(Infallible, 0) else { return None }
+  let laff = expr_affinity_ctx(cc.catalog, val_e, cc.cols, cc.ctx)
+  let src = compile_operand(cc, out, val_e, false)
+  cc.nodes.push(expr)
+  let packed = ((cc.nodes.length() - 1) << 1) | (if negated { 1 } else { 0 })
+  Some((src, slot, packed, ComparisonRule::{ left: laff, right: raff, coll }))
+}
+
 ///| Compiles `expr` so that its value lands in register `dst`.
 fn compile_value[C : ReadCatalog](cc : ExprCompiler[C], out : Array[ExprInstr], expr : Expr, dst : Int, in_init : Bool) -> Unit {
   if is_covered_key(expr, cc.cols, cc.ctx) { emit_eval(cc, out, expr, dst, EvalCoveredKey, false); return }
@@ -356,6 +377,10 @@ fn compile_value[C : ReadCatalog](cc : ExprCompiler[C], out : Array[ExprInstr], 
       }
       _ => emit_eval(cc, out, expr, dst, EvalCall, false)
     }
+    InSubquery(val_e, sub, negated) => match compile_in_subquery(cc, out, expr, val_e, sub, negated, in_init) {
+      Some((src, slot, packed, rule)) => out.push(ExprInstr::{ op: OpInSet, a: src, b: slot, c: packed, to: dst, mask: 0, rule })
+      None => emit_eval(cc, out, expr, dst, EvalInSubquery, false)
+    }
     _ => emit_eval(cc, out, expr, dst, eval_kind(expr), false)
   }
 }
@@ -407,6 +432,12 @@ fn compile_jump[C : ReadCatalog](
           Err(reason) => kind = reason
         }
       }
+      InSubquery(val_e, sub, negated) => if compile_in_subquery(cc, code, expr, val_e, sub, negated, false) is Some((src, slot, packed, rule)) {
+        let hit = if want { 2 } else { 1 }
+        holes.push(code.length())
+        code.push(ExprInstr::{ op: OpJumpInSet, a: src, b: slot, c: packed, to: 0, mask: if jump_if { hit } else { 15 - hit }, rule })
+        return
+      }
       _ => ()
     }
   }
@@ -437,7 +468,7 @@ fn compile_predicate[C : ReadCatalog](catalog : C, expr : Expr, cols : Array[Bou
     match ins.op {
       OpCol | OpParam | OpEval | OpChar | OpCopy => temps.push(ins.a)
       OpAnd | OpOr | OpTruth | OpIsNull => { temps.push(ins.a); has_tags = true }
-      OpCmp => { temps.push(ins.to); has_tags = true }
+      OpCmp | OpInSet => { temps.push(ins.to); has_tags = true }
       OpConcat | OpInstr => { temps.push(ins.a); has_tags = true; has_buf = true }
       _ => ()
     }
@@ -615,6 +646,24 @@ fn ExprProg::instr_fn(self : ExprProg, dst : Int, a : Int, b : Int) -> Unit {
 let run_no_match : Int = 0
 let run_match : Int = 1
 
+fn ExprProg::in_set_outcome(
+  self : ExprProg, ins : ExprInstr, update_cache : Option[Array[Option[CachedUpdateQuery]]],
+  enc : sqlite_verify_core::TextEnc,
+) -> Int {
+  let slot = ins.b
+  guard update_cache is Some(cache) && slot >= 0 && slot < cache.length() &&
+  cache[slot] is Some(QueryRows(res, _, _, indexes)) && res.columns.length() == 1 else {
+    return -1
+  }
+  let negated = (ins.c & 1) != 0
+  if res.rows.length() == 0 { return if negated { 1 } else { 0 } }
+  if self.is_null_reg(ins.a) { return 3 }
+  let index = in_membership(indexes, res.rows, ins.rule.left, ins.rule.right, ins.rule.coll, enc)
+  let needle = apply_comparison_affinities(self.value(ins.a), ins.rule.left, Null, ins.rule.right).0
+  if index.contains(needle) { if negated { 0 } else { 1 } }
+  else if index.has_null { 3 }
+  else { if negated { 1 } else { 0 } }
+}
 ///| Runs `code` from `start`. Returns `run_match`, `run_no_match`, or `-1 - pc` when the
 ///| instruction at `pc` needs the tree evaluator; resume at `pc + 1`.
 fn ExprProg::run(self : ExprProg, start : Int, row : Array[Value], params : QueryParams, deferred : Bool, enc : sqlite_verify_core::TextEnc) -> Int {
@@ -631,7 +680,7 @@ fn ExprProg::run_code(self : ExprProg, code : Array[ExprInstr], start : Int, row
     match ins.op {
       OpMatch | OpEnd => { status = run_match; break }
       OpNoMatch => break
-      OpEval => { status = -1 - pc; break }
+      OpEval | OpJumpInSet | OpInSet => { status = -1 - pc; break }
       OpCol => {
         if deferred || ins.b >= row.length() { status = -1 - pc; break }
         self.regs[ins.a] = row[ins.b]; if self.has_ext && self.ext is Some(ex) { ex.tags[ins.a] = tag_val }
@@ -718,6 +767,7 @@ fn rules_read_outer(expr : Expr, cols : Array[BoundCol]) -> Bool {
     Binary(op, lhs, rhs) if comparison_truth_mask(op) != 0 =>
     rule_reads_outer(lhs, cols) || rule_reads_outer(rhs, cols) || rules_read_outer(lhs, cols) || rules_read_outer(rhs, cols)
     Call(_, false, args, false) => { for arg in args { if rules_read_outer(arg, cols) { return true } }; false }
+    InSubquery(lhs, _, _) => rule_reads_outer(lhs, cols) || rules_read_outer(lhs, cols)
     _ => false
   }
 }
@@ -804,7 +854,7 @@ fn check_reuse(kept : ExprProg, fresh : ExprProg) -> Unit {
   let list = fn(code : Array[ExprInstr]) -> String {
     let out = StringBuilder::new()
     for ins in code {
-      let op = match ins.op { OpMatch => 0; OpNoMatch => 1; OpEnd => 2; OpJump => 3; OpCol => 4; OpParam => 5; OpEval => 6; OpJumpCmp => 7; OpJumpTruth => 8; OpJumpNull => 9; OpCmp => 10; OpAnd => 11; OpOr => 12; OpTruth => 13; OpIsNull => 14; OpCopy => 15; OpConcat => 16; OpChar => 17; OpInstr => 18 }
+      let op = match ins.op { OpMatch => 0; OpNoMatch => 1; OpEnd => 2; OpJump => 3; OpCol => 4; OpParam => 5; OpEval => 6; OpJumpCmp => 7; OpJumpTruth => 8; OpJumpNull => 9; OpCmp => 10; OpAnd => 11; OpOr => 12; OpTruth => 13; OpIsNull => 14; OpCopy => 15; OpConcat => 16; OpChar => 17; OpInstr => 18; OpJumpInSet => 19; OpInSet => 20 }
       let coll = match ins.rule.coll { sqlite_verify_core::Collation::Binary => 0; sqlite_verify_core::Collation::NoCase => 1; sqlite_verify_core::Collation::RTrim => 2 }
       out.write_string("\{op} \{ins.a} \{ins.b} \{ins.c} \{ins.to} \{ins.mask} \{coll};")
     }
@@ -873,16 +923,38 @@ fn WhereFilter::run_program[C : ReadCatalog](
   while status < 0 {
     let pc = -1 - status
     let ins = prog.code[pc]
-    let result = if ins.op is OpEval && ins.b == 1 {
-      eval_comparison_operand(catalog, prog.nodes[ins.c], self.cols, row, None, params, ctx)
+    let mut next_pc = pc + 1
+    if ins.op is OpJumpInSet || ins.op is OpInSet {
+      let o = prog.in_set_outcome(ins, ctx.update_cache, enc)
+      if o >= 0 {
+        prog.steps = prog.steps + 1
+        if ins.op is OpInSet {
+          if prog.ext is Some(ex) { if o == 3 { prog.set_null(ex, ins.to) } else { prog.set_int(ex, ins.to, o.to_int64()) } }
+        } else if ((ins.mask >> o) & 1) != 0 { next_pc = ins.to }
+      } else {
+        match eval_expr_ctx(catalog, prog.nodes[ins.c >> 1], self.cols, row, None, params, ctx) {
+          Ok(v) => if ins.op is OpInSet {
+            prog.regs[ins.to] = v
+            if prog.has_ext && prog.ext is Some(ex) { ex.tags[ins.to] = tag_val }
+          } else {
+            let ev_o = match v { Null => 3; Integer(i) => if i != 0L { 1 } else { 0 }; _ => if value_to_bool(v) is Some(true) { 1 } else { 0 } }
+            if ((ins.mask >> ev_o) & 1) != 0 { next_pc = ins.to }
+          }
+          Err(e) => { failure = Some(e); break }
+        }
+      }
     } else {
-      eval_expr_ctx(catalog, prog.nodes[ins.c], self.cols, row, None, params, ctx)
+      let result = if ins.op is OpEval && ins.b == 1 {
+        eval_comparison_operand(catalog, prog.nodes[ins.c], self.cols, row, None, params, ctx)
+      } else {
+        eval_expr_ctx(catalog, prog.nodes[ins.c], self.cols, row, None, params, ctx)
+      }
+      match result {
+        Ok(v) => { prog.regs[ins.a] = v; if prog.has_ext && prog.ext is Some(ex) { ex.tags[ins.a] = tag_val } }
+        Err(e) => { failure = Some(e); break }
+      }
     }
-    match result {
-      Ok(v) => { prog.regs[ins.a] = v; if prog.has_ext && prog.ext is Some(ex) { ex.tags[ins.a] = tag_val } }
-      Err(e) => { failure = Some(e); break }
-    }
-    status = prog.run_code(prog.code, pc + 1, row.values, params, deferred, enc)
+    status = prog.run_code(prog.code, next_pc, row.values, params, deferred, enc)
   }
   prog.running = false
   if prog.has_ext && prog.ext is Some(ex) {
