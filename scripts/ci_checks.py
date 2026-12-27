@@ -33,6 +33,7 @@ CHECKS = [
     "python3 -B scripts/check_release_asserts.py",
     "python3 -B packages/psl/scripts/gen_psl_index.py --check",
     "python3 -B packages/crypto/scripts/gen_base_tables.py --check",
+    "python3 -B packages/json/tools/gen_pow5.py --check",
     "python3 -B packages/brotli/scripts/gen_tables.py --check",
     "python3 -B packages/djvu/tools/gen_zp_table.py --check",
     "python3 -I -B packages/unicode_width/tools/gen_tables.py --check",
