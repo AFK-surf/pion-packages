@@ -1,9 +1,13 @@
-"""Decide on `push: main` whether `sqlite-platforms.yml` already passed on an identical PR tree.
+"""Decide whether `sqlite-platforms.yml` can skip a PR or `push: main` run.
 
-Fail-closed by design: any API error, missing/truncated response, retry (`run_attempt != 1`),
-non-matching `base.sha`/`tree`, workflow edit, `PION_REV` change, cold 4-hour main CAS bucket,
-missing main CAS entry, or non-`push: main` event resolves to `skip_all=false` (run all 4 jobs)
-and exits 0 so transient glitches never turn `main` red or starve main CAS.
+Confirmed-irrelevant PRs and single-commit `push: main` commits (where `PUSH_BEFORE == HEAD^1`
+and no SQLite-relevant path changed, matching the workflow `paths:` filter semantics) skip
+with zero GitHub API calls. Any unsafe or ambiguous state (`must_run`, including missing or
+mismatched `PUSH_BEFORE`, non-2-parent PRs, missing manifests, git errors, or non-canonical
+`pion.toml`) fails closed to `skip_all=false` with zero API calls and never enters PR reuse.
+SQLite-relevant `push: main` commits skip only when an exact-tree first-attempt PR run passed
+all 4 jobs AND the current 4-hour main CAS bucket is already warmed by a same-`PION_REV`
+`push: main` run; otherwise all 4 jobs run to keep main green and CAS warm.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ import base64
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import pathlib
 import re
 import subprocess
 import sys
@@ -21,9 +26,34 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+_SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import ci_path_gate  # noqa: E402
+
 SQLITE_WORKFLOW_PATH = ".github/workflows/sqlite-platforms.yml"
 CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
 DEFAULT_BRANCH_REF = "refs/heads/main"
+
+SQLITE_ROOT_PACKAGES: tuple[str, ...] = (
+    "packages/sqlite",
+    "packages/sqlite_storage",
+    "packages/sqlite_sql",
+    "packages/sqlite_crypto",
+    "packages/sqlite_ext",
+    "packages/sqlite_verify_core",
+    "packages/sqlite/interop",
+    "packages/sqlite/interop/adversarial_driver",
+)
+
+SQLITE_INFRA_FILES: frozenset[str] = frozenset({
+    SQLITE_WORKFLOW_PATH,
+    "scripts/ci_test_tmp.sh",
+    "scripts/sqlite_main_reuse.py",
+    "scripts/ci_path_gate.py",
+    "scripts/run_sqlite_win_suite.py",
+})
 
 TARGET_JOB_IDS: tuple[str, ...] = (
     "linux-arm64",
@@ -111,6 +141,10 @@ def parse_pion_rev(ci_workflow_text: str) -> str:
     return matches[0]
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def bucket_info(now_utc: datetime) -> tuple[str, datetime]:
     """Return `(YYYY-MM-DD-hHH, bucket_start_utc)` for setup-pion's 4-hour UTC bucket."""
     utc = now_utc.astimezone(timezone.utc)
@@ -128,10 +162,11 @@ def _parse_iso_utc(raw: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def default_git_info() -> tuple[str, str, bool]:
+def default_git_info(repo_root: pathlib.Path | None = None) -> tuple[str, str, bool]:
     """Return `(head_tree, first_parent_sha, workflow_changed)` from local checkout."""
+    git_prefix = ["git"] if repo_root is None else ["git", "-C", str(repo_root)]
     parents_out = subprocess.run(
-        ["git", "rev-list", "--parents", "-n", "1", "HEAD"],
+        git_prefix + ["rev-list", "--parents", "-n", "1", "HEAD"],
         capture_output=True,
         text=True,
     )
@@ -143,7 +178,7 @@ def default_git_info() -> tuple[str, str, bool]:
     parent_sha = parts[1]
 
     tree_out = subprocess.run(
-        ["git", "rev-parse", "HEAD^{tree}"],
+        git_prefix + ["rev-parse", "HEAD^{tree}"],
         capture_output=True,
         text=True,
     )
@@ -152,12 +187,116 @@ def default_git_info() -> tuple[str, str, bool]:
         raise ReuseError("failed to inspect HEAD tree")
 
     wf_diff = subprocess.run(
-        ["git", "diff", "--quiet", parent_sha, "HEAD", "--", SQLITE_WORKFLOW_PATH],
+        git_prefix
+        + [
+            "diff",
+            "--quiet",
+            parent_sha,
+            "HEAD",
+            "--",
+            SQLITE_WORKFLOW_PATH,
+            "scripts/sqlite_main_reuse.py",
+            "scripts/ci_path_gate.py",
+            "scripts/run_sqlite_win_suite.py",
+        ],
         capture_output=True,
     )
     if wf_diff.returncode not in (0, 1):
         raise ReuseError(f"workflow diff failed (rc={wf_diff.returncode})")
     return tree_sha, parent_sha, wf_diff.returncode == 1
+
+
+def _git_head_parents(repo_root: pathlib.Path) -> list[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-list", "--parents", "-n", "1", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise ReuseError(f"failed to inspect HEAD parents (rc={proc.returncode})")
+    parts = proc.stdout.strip().split()
+    if not parts or not _SHA_RE.match(parts[0]):
+        raise ReuseError("malformed rev-list --parents output")
+    parents = parts[1:]
+    for sha in parents:
+        if not _SHA_RE.match(sha):
+            raise ReuseError(f"invalid parent sha `{sha}`")
+    return parents
+
+
+def evaluate_relevance(
+    env: dict[str, str],
+    repo_root: pathlib.Path,
+    get_changed_files: Callable[[pathlib.Path], list[str]] | None = None,
+    get_file_at_rev: Callable[[pathlib.Path, str, str], str] | None = None,
+    get_parents: Callable[[pathlib.Path], list[str]] | None = None,
+) -> tuple[str, str]:
+    """Return `("irrelevant" | "relevant" | "must_run", reason)`; strictly fail-closed."""
+    event = env.get("GITHUB_EVENT_NAME", "")
+    ref = env.get("GITHUB_REF", "")
+    if event == "pull_request":
+        is_pr = True
+    elif event == "push" and ref == DEFAULT_BRANCH_REF:
+        is_pr = False
+    else:
+        return "must_run", f"event={event!r} ref={ref!r} always runs"
+
+    changed_fn = ci_path_gate._git_changed_files if get_changed_files is None else get_changed_files
+    show_fn = ci_path_gate._git_show_file if get_file_at_rev is None else get_file_at_rev
+    parents_fn = _git_head_parents if get_parents is None else get_parents
+
+    try:
+        parents = parents_fn(repo_root)
+        if is_pr:
+            if len(parents) != 2:
+                return "must_run", f"expected 2 parents on PR merge commit, got {len(parents)}"
+        else:
+            if len(parents) != 1:
+                return "must_run", f"expected 1 parent on push:main commit, got {len(parents)}"
+            push_before = env.get("PUSH_BEFORE", "")
+            if not _SHA_RE.match(push_before) or push_before != parents[0]:
+                return (
+                    "must_run",
+                    f"PUSH_BEFORE mismatch (before={push_before[:8] or '<missing>'}, parent={parents[0][:8]})",
+                )
+
+        changed = changed_fn(repo_root)
+        sqlite_closure = ci_path_gate._union_closures(repo_root, SQLITE_ROOT_PACKAGES)
+        relevant_reason: str | None = None
+
+        for raw in changed:
+            p = ci_path_gate._normalize_repo_path(raw)
+            if p in SQLITE_INFRA_FILES or ci_path_gate._matches_any([p], sqlite_closure):
+                if relevant_reason is None:
+                    relevant_reason = f"matched {p}"
+                continue
+            if p == CI_WORKFLOW_PATH:
+                before_ci = show_fn(repo_root, "HEAD^1", CI_WORKFLOW_PATH)
+                after_ci = show_fn(repo_root, "HEAD", CI_WORKFLOW_PATH)
+                try:
+                    before_rev = parse_pion_rev(before_ci)
+                    after_rev = parse_pion_rev(after_ci)
+                except ReuseError as exc:
+                    return "must_run", f"PION_REV check failed in {CI_WORKFLOW_PATH}: {exc}"
+                if before_rev != after_rev and relevant_reason is None:
+                    relevant_reason = f"PION_REV changed in {CI_WORKFLOW_PATH}"
+                continue
+            if p == ci_path_gate.ROOT_MANIFEST_PATH:
+                before_toml = show_fn(repo_root, "HEAD^1", ci_path_gate.ROOT_MANIFEST_PATH)
+                after_toml = show_fn(repo_root, "HEAD", ci_path_gate.ROOT_MANIFEST_PATH)
+                targets = ci_path_gate.changed_root_manifest_targets(before_toml, after_toml)
+                if targets is None:
+                    return "must_run", "root pion.toml global/unrecognized change"
+                if ci_path_gate._matches_any_or_parent(sorted(targets), sqlite_closure):
+                    if relevant_reason is None:
+                        relevant_reason = "root pion.toml touched SQLite closure"
+                continue
+
+        if relevant_reason is not None:
+            return "relevant", relevant_reason
+        return "irrelevant", "no SQLite-relevant paths changed (ignoring unrelated pion.toml / non-PION_REV ci.yml edits)"
+    except (ci_path_gate.GateError, ReuseError, subprocess.SubprocessError, OSError, ValueError, TypeError) as exc:
+        return "must_run", f"relevance check error: {exc}"
 
 
 def make_github_getter(
@@ -172,7 +311,7 @@ def make_github_getter(
     def get(path: str) -> Any:
         remaining = deadline - clock()
         if remaining <= 0:
-            raise BudgetExceededError("API time budget exhausted")
+            raise BudgetExceededError("API request budget exhausted")
         req_timeout = max(0.5, min(timeout_s, remaining))
         url = f"https://api.github.com/{path.lstrip('/')}"
         req = urllib.request.Request(
@@ -318,12 +457,33 @@ def evaluate_reuse(
     sqlite_workflow_text: str,
     ci_workflow_text: str,
     get_json: ApiGetter,
-    get_git_info: GitInfoGetter = default_git_info,
+    get_git_info: GitInfoGetter | None = None,
     now_utc: datetime | None = None,
+    check_relevance: Callable[[dict[str, str], pathlib.Path], tuple[str, str]] | None = None,
+    repo_root: pathlib.Path | None = None,
 ) -> tuple[bool, str]:
     """Return `(skip_all, reason)`, always fail-closed."""
-    if env.get("GITHUB_EVENT_NAME") != "push" or env.get("GITHUB_REF") != DEFAULT_BRANCH_REF:
+    event = env.get("GITHUB_EVENT_NAME", "")
+    ref = env.get("GITHUB_REF", "")
+    rel_fn = evaluate_relevance if check_relevance is None else check_relevance
+    root = pathlib.Path(".") if repo_root is None else repo_root
+    git_info_fn = (lambda: default_git_info(root)) if get_git_info is None else get_git_info
+
+    rel_status, rel_reason = rel_fn(env, root)
+    if rel_status == "must_run":
+        return False, f"must run: {rel_reason}"
+
+    if event == "pull_request":
+        if rel_status == "irrelevant":
+            return True, f"irrelevant PR: {rel_reason}"
+        return False, f"SQLite-relevant PR: {rel_reason}"
+
+    if event != "push" or ref != DEFAULT_BRANCH_REF:
         return False, f"not push to {DEFAULT_BRANCH_REF}"
+
+    if rel_status == "irrelevant":
+        return True, f"irrelevant main push: {rel_reason}"
+
     sha = env.get("GITHUB_SHA", "")
     if not _SHA_RE.match(sha):
         return False, f"invalid GITHUB_SHA `{sha}`"
@@ -339,7 +499,7 @@ def evaluate_reuse(
     try:
         job_names = parse_job_names(sqlite_workflow_text)
         pion_rev = parse_pion_rev(ci_workflow_text)
-        head_tree, parent_sha, wf_changed = get_git_info()
+        head_tree, parent_sha, wf_changed = git_info_fn()
         if wf_changed:
             return False, f"{SQLITE_WORKFLOW_PATH} changed in commit"
 
@@ -413,7 +573,8 @@ def evaluate_reuse(
         if matched_pr_run is None:
             return False, last_reason
 
-        bucket_tag, bucket_start = bucket_info(now_utc or datetime.now(timezone.utc))
+        now = _utc_now() if now_utc is None else now_utc
+        bucket_tag, bucket_start = bucket_info(now)
         warm, warm_reason = _check_bucket_warm(
             get_json, repo, sha, current_run_id, pion_rev, job_names, bucket_tag, bucket_start
         )
@@ -429,23 +590,50 @@ def evaluate_reuse(
 def main(argv: list[str] | None = None) -> int:
     _ = argv
     env = dict(os.environ)
-    sqlite_wf = env.get("SQLITE_WORKFLOW_PATH", SQLITE_WORKFLOW_PATH)
-    ci_wf = env.get("CI_WORKFLOW_PATH", CI_WORKFLOW_PATH)
+    repo_root = pathlib.Path(env.get("REPO_ROOT", ".")).resolve()
+    sqlite_wf = pathlib.Path(env.get("SQLITE_WORKFLOW_PATH") or (repo_root / SQLITE_WORKFLOW_PATH))
+    ci_wf = pathlib.Path(env.get("CI_WORKFLOW_PATH") or (repo_root / CI_WORKFLOW_PATH))
 
     skip_all = False
     reason = "uninitialized"
-    token = env.get("GITHUB_TOKEN", "")
-    if not token:
-        reason = "missing GITHUB_TOKEN"
+    event = env.get("GITHUB_EVENT_NAME", "")
+    ref = env.get("GITHUB_REF", "")
+    rel_status, rel_reason = evaluate_relevance(env, repo_root)
+
+    if rel_status == "must_run":
+        skip_all = False
+        reason = f"must run: {rel_reason}"
+    elif event == "pull_request":
+        if rel_status == "irrelevant":
+            skip_all = True
+            reason = f"irrelevant PR: {rel_reason}"
+        else:
+            skip_all = False
+            reason = f"SQLite-relevant PR: {rel_reason}"
+    elif event == "push" and ref == DEFAULT_BRANCH_REF:
+        if rel_status == "irrelevant":
+            skip_all = True
+            reason = f"irrelevant main push: {rel_reason}"
+        else:
+            token = env.get("GITHUB_TOKEN", "")
+            if not token:
+                reason = "missing GITHUB_TOKEN"
+            else:
+                try:
+                    sqlite_text = sqlite_wf.read_text(encoding="utf-8")
+                    ci_text = ci_wf.read_text(encoding="utf-8")
+                    skip_all, reason = evaluate_reuse(
+                        env,
+                        sqlite_text,
+                        ci_text,
+                        make_github_getter(token),
+                        check_relevance=lambda _e, _r: (rel_status, rel_reason),
+                        repo_root=repo_root,
+                    )
+                except OSError as exc:
+                    reason = f"failed to read workflow file: {exc}"
     else:
-        try:
-            with open(sqlite_wf, encoding="utf-8") as fh:
-                sqlite_text = fh.read()
-            with open(ci_wf, encoding="utf-8") as fh:
-                ci_text = fh.read()
-            skip_all, reason = evaluate_reuse(env, sqlite_text, ci_text, make_github_getter(token))
-        except OSError as exc:
-            reason = f"failed to read workflow file: {exc}"
+        reason = f"not push to {DEFAULT_BRANCH_REF}"
 
     out_path = env.get("GITHUB_OUTPUT", "")
     if out_path:
