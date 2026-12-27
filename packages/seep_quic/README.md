@@ -57,6 +57,12 @@ while ep.poll_output() is Some(o) {
 
 A relay: `accept` a channel, write what `poll_transmit` returns while the channel takes it, pass messages to `handle_message` and disconnects to `close`, and run `handle_timeout` at `next_timeout_us`. `RelayServerEvent::Admitted` names the key a client proved; closing the connection is how an owner refuses it.
 
+## Host Requirements and Memory-Constrained Profiles
+
+- **UDP Socket Buffers (for default BBRv3).** The default endpoint enables BBRv3 and sets `mtu_discovery_limit = 1452`. On paths with a high bandwidth-delay product, set the unicast socket's `SO_RCVBUF` to 1-4 MiB and `SO_SNDBUF` to 0.5-2 MiB. Start at 4 MiB receive and 2 MiB send, then step down through 2/1 MiB to 1/0.5 MiB if needed. Linux silently caps `setsockopt` requests at `net.core.rmem_max` and `net.core.wmem_max` (commonly 212,992 B each). Check the effective sizes, accounting for Linux doubling the reported values. On hosts with low defaults, raise `net.core.rmem_max` to reduce kernel receive drops, or select CUBIC with `bbr3: None` if tuning is unavailable.
+- **Timer Precision, Drain, and Post-Write Flush.** Use event-driven wakeups (for example, kqueue, epoll, or IOCP) or poll at the endpoint's deadline. Drain the UDP socket in batches on each wakeup (for example, up to 512 packets, then wake again if more are queued). Call `flush(now_us)` promptly after stream writes and drain the endpoint's output. Hosts driven by a coarse loop (for example, a 33 ms frame interval) require `quic >= 0.3.32`.
+- **Memory-Constrained Environments (e.g., Mobile / Network Extensions).** Since `quic 0.3.31`, the default cap for buffered stream sends is 2 MiB per connection, shared by its streams. Idle connections allocate 0 B for stream payloads. The buffer grows as writes queue and retains sent bytes until they are acknowledged. For multiple concurrent connections in a process with a tight budget (for example, a network extension with a 50 MB hard limit), set `EndpointConfig.send_buffer_limit` explicitly (for example, to `262144` for 256 KiB) and cap the unicast socket buffers to fit the process budget.
+
 ## Tests
 
 `pionc test packages/seep_quic`, in debug and `--release`:
