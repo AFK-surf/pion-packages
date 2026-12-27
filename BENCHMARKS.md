@@ -8,6 +8,7 @@
 
 - JSON 读写共用幂表后，基准程序的 Wasm 经 Brotli 11 压缩从 38,616 降至 28,562 字节（-26.0%）。[用时、内存与复现方法](packages/json/bench/README.md)
 - ML-DSA-65 对 @noble/post-quantum@0.7.1（256 次操作，stdout 逐字节一致）：keygen 11.53×、sign 10.41×、verify 11.83×。[完整指标](packages/mldsa65/BENCHMARKS.md) · [数据](docs/data/mldsa65_bench.json)
+- ThreeP 纯 Pion CPU 基准（无硬件 GPU 对照）：`scene` 25.65 ms、`wgsl` 29.02 ms、`render` 143.56 ms。[完整指标](packages/threep/BENCHMARKS.md) · [数据](docs/data/threep_bench.json)
 - 邮件解析和协议路径的历史结果覆盖签验、MIME 树、握手、数据报和吞吐。各包页给出比较口径、历史数据和当前样本缺口。
   [`email`](packages/email/BENCHMARKS.md) · [`iroh_endpoint`](packages/iroh_endpoint/BENCHMARKS.md) · [`mime`](packages/mime/BENCHMARKS.md) · [`quic`](packages/quic/BENCHMARKS.md) · [`tls13`](packages/tls13/BENCHMARKS.md) · [`wireguard`](packages/wireguard/BENCHMARKS.md)
 - Folio 的页面渲染、稳态内核、Wasm 体积与内存由报告索引汇总。渲染按页呈现领先、落后和区间跨过持平线的结果，附像素校验与原始样本。
