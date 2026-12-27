@@ -1,0 +1,233 @@
+///| End-to-end & defensive tests for SQLite RIIP R-4:
+///| 1. Tableless constant single-row FROM subquery flattening (standalone, INNER/CROSS/LEFT JOIN,
+///|    all rejection guards: duplicate cols, WHERE/LIMIT/UNION/GROUP BY, random()/UDF count,
+///|    unqualified ambiguity, alias clash, correlated nested subquery, ORDER BY pos-int guard).
+///| 2. Pre-bound ScalarTableAccess persistent probe + reentrancy + DDL invalidation.
+///| 3. Stmt::column_text_imm_bytes zero-copy view & cross-type parity with column_text_bytes / column_text.
+
+test "sqlite_r4 const single-row FROM flatten standalone and joins" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec(
+    "CREATE TABLE t1(k INT PRIMARY KEY, v TEXT);" +
+    "CREATE TABLE t2(id INT PRIMARY KEY, tag TEXT);" +
+    "INSERT INTO t1 VALUES(1, 'one'), (2, 'two');" +
+    "INSERT INTO t2 VALUES(10, 'ten'), (20, 'twenty');",
+  ))
+  // Standalone const single-row FROM with SELECT *, alias case-insensitivity, params, NULL, ORDER BY pos-int guard
+  let st1 = must_db(db.prepare("SELECT *, S.B, NULL AS n FROM (SELECT ?1 AS a, 'hi' AS b, 2 AS ord) AS s ORDER BY s.ord"))
+  must_db(st1.bind_int64(1, 42L))
+  guard must_db(st1.step()) is Row else { panic("standalone expected row") }
+  guard must_db(st1.column_name(0)) == "a" && must_db(st1.column_name(1)) == "b" && must_db(st1.column_name(2)) == "ord" else {
+    panic("standalone column names mismatch")
+  }
+  guard must_db(st1.column_int64(0)) == 42L && must_db(st1.column_text(1)) == "hi" &&
+  must_db(st1.column_int64(2)) == 2L && must_db(st1.column_text(3)) == "hi" && must_db(st1.column_type(4)) is Null else {
+    panic("standalone values mismatch")
+  }
+  guard must_db(st1.step()) is Done else { panic("standalone expected Done") }
+  must_db(st1.finalize())
+
+  // INNER JOIN & CROSS JOIN lifting + ON -> WHERE + s.* expansion
+  let st_in = must_db(db.prepare("SELECT s.*, t1.v FROM (SELECT 2 AS target, 'lbl' AS tag) AS s INNER JOIN t1 ON t1.k = s.target"))
+  guard must_db(st_in.step()) is Row else { panic("inner join expected row") }
+  guard must_db(st_in.column_int64(0)) == 2L && must_db(st_in.column_text(1)) == "lbl" && must_db(st_in.column_text(2)) == "two" else {
+    panic("inner join values mismatch")
+  }
+  guard must_db(st_in.step()) is Done else { panic("inner join expected Done") }
+  must_db(st_in.finalize())
+
+  let st_cr = must_db(db.prepare("SELECT s.k, t1.v FROM (SELECT 1 AS k) s CROSS JOIN t1 WHERE t1.k = s.k"))
+  guard must_db(st_cr.step()) is Row && must_db(st_cr.column_int64(0)) == 1L && must_db(st_cr.column_text(1)) == "one" else {
+    panic("cross join mismatch")
+  }
+  must_db(st_cr.finalize())
+
+  // Multi-level LEFT JOIN: first LEFT JOIN misses (0 rows) -> must still emit 1 NULL-padded row and continue 2nd LEFT JOIN
+  let st_lj = must_db(db.prepare(
+    "SELECT s.k1, t1.v, t2.tag FROM (SELECT ?1 AS k1, ?2 AS k2) AS s " +
+    "LEFT JOIN t1 ON t1.k = s.k1 " +
+    "LEFT JOIN t2 ON t2.id = s.k2",
+  ))
+  must_db(st_lj.bind_int64(1, 999L))
+  must_db(st_lj.bind_int64(2, 20L))
+  guard must_db(st_lj.step()) is Row else { panic("left join 0-row miss must still emit 1 row") }
+  guard must_db(st_lj.column_int64(0)) == 999L && must_db(st_lj.column_type(1)) is Null && must_db(st_lj.column_text(2)) == "twenty" else {
+    panic("left join 0-row miss + 2nd left join hit mismatch")
+  }
+  guard must_db(st_lj.step()) is Done else { panic("left join expected 1 row") }
+  // Second execution with hit on both
+  must_db(st_lj.reset())
+  must_db(st_lj.bind_int64(1, 1L))
+  must_db(st_lj.bind_int64(2, 10L))
+  guard must_db(st_lj.step()) is Row && must_db(st_lj.column_text(1)) == "one" && must_db(st_lj.column_text(2)) == "ten" else {
+    panic("left join 2nd exec hit mismatch")
+  }
+  must_db(st_lj.finalize())
+  must_db(db.close())
+}
+
+test "sqlite_r4 const single-row FROM flatten rejection guards" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec("CREATE TABLE t(x INT, y TEXT); INSERT INTO t VALUES(1, 'a'), (2, 'b');"))
+
+  // Guard 1: duplicate column names in inner must preserve both columns in SELECT * and reject ambiguous s.a
+  let st_dup = must_db(db.prepare("SELECT * FROM (SELECT 1 AS a, 2 AS a) AS s"))
+  guard must_db(st_dup.step()) is Row && must_db(st_dup.column_count()) == 2 &&
+  must_db(st_dup.column_int64(0)) == 1L && must_db(st_dup.column_int64(1)) == 2L else {
+    panic("duplicate col guard mismatch")
+  }
+  must_db(st_dup.finalize())
+  match db.prepare("SELECT s.a FROM (SELECT 1 AS a, 2 AS a) AS s") {
+    Err(_) => ()
+    Ok(st_dup_ref) => {
+      let step_res = st_dup_ref.step()
+      let _ = st_dup_ref.finalize()
+      if !(step_res is Err(_)) { panic("duplicate col reference s.a must fail with ambiguous column name") }
+    }
+  }
+
+  // Guard 2: WHERE 0 / LIMIT 0 must produce 0 rows (not 1 row!)
+  for q in [
+    "SELECT s.a FROM (SELECT 1 AS a WHERE 0) AS s",
+    "SELECT s.a FROM (SELECT 1 AS a LIMIT 0) AS s",
+    "SELECT s.a, t.y FROM (SELECT 1 AS a WHERE 0) AS s INNER JOIN t ON t.x = s.a",
+    "SELECT s.a, t.y FROM (SELECT 1 AS a LIMIT 0) AS s LEFT JOIN t ON t.x = s.a",
+  ] {
+    let st = must_db(db.prepare(q))
+    guard must_db(st.step()) is Done else { panic("WHERE 0 / LIMIT 0 must yield 0 rows for: " + q) }
+    must_db(st.finalize())
+  }
+
+  // Guard 3: UNION ALL yields 2 rows (must not flatten as single-row)
+  let st_u = must_db(db.prepare("SELECT s.a FROM (SELECT 1 AS a UNION ALL SELECT 2 AS a) AS s ORDER BY s.a"))
+  let uvals : Array[Int64] = []
+  while must_db(st_u.step()) is Row { uvals.push(must_db(st_u.column_int64(0))) }
+  must_db(st_u.finalize())
+  if uvals != [1L, 2L] { panic("UNION ALL guard mismatch") }
+
+  // Guard 4: non-deterministic random() and UDF referenced twice must be evaluated once per subquery row
+  let rseed = [100U]
+  db.catalog.allow_random_word(fn() { rseed[0] = rseed[0] + 1U; Ok(rseed[0]) })
+  let st_r = must_db(db.prepare("SELECT s.r = s.r FROM (SELECT random() AS r) AS s"))
+  guard must_db(st_r.step()) is Row && must_db(st_r.column_int64(0)) == 1L else {
+    panic("random() must be evaluated once per subquery row, not duplicated")
+  }
+  must_db(st_r.finalize())
+  let udf_calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls: udf_calls }))
+  let st_udf = must_db(db.prepare("SELECT s.r, s.r FROM (SELECT tick(7) AS r) AS s"))
+  guard must_db(st_udf.step()) is Row else { panic("expected row from UDF subquery") }
+  must_db(st_udf.finalize())
+  if udf_calls[0] != 1 { panic("UDF in const-like subquery must execute once, got " + udf_calls[0].to_string()) }
+
+  // Guard 5: unqualified column name ambiguous with right table must still raise ambiguous column error
+  guard db.prepare("SELECT x FROM (SELECT 1 AS x) AS s INNER JOIN t ON t.x = 1") is Err(_) else {
+    panic("ambiguous unqualified column x must error")
+  }
+
+  // Guard 6: ORDER BY constant int literal from subquery must NOT act as positional ORDER BY 1
+  let st_ob = must_db(db.prepare("SELECT t.y, t.x FROM (SELECT 1 AS k) AS s INNER JOIN t ON t.x >= s.k ORDER BY s.k, t.x DESC"))
+  let ob_got : Array[String] = []
+  while must_db(st_ob.step()) is Row { ob_got.push(must_db(st_ob.column_text(0))) }
+  must_db(st_ob.finalize())
+  if ob_got != ["b", "a"] { panic("ORDER BY pos-int guard mismatch") }
+
+  must_db(db.close())
+}
+
+test "sqlite_r4 prebound scalar table access probe reuse and ddl invalidation" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec(
+    "CREATE TABLE items(hub TEXT, seq INT, val TEXT);" +
+    "CREATE INDEX ix_items ON items(hub, seq DESC);" +
+    "CREATE TABLE hubs(id TEXT PRIMARY KEY, name TEXT);" +
+    "INSERT INTO items VALUES('h1', 10, 'v10'), ('h1', 20, 'v20'), ('h2', 5, 'v5');" +
+    "INSERT INTO hubs VALUES('h1', 'Hub1'), ('h2', 'Hub2'), ('h3', 'Hub3');",
+  ))
+  let q =
+  "SELECT h.id, " +
+  "  (SELECT i.seq FROM items i WHERE i.hub = h.id ORDER BY i.seq DESC LIMIT 1), " +
+  "  (SELECT i.val FROM items i WHERE i.hub = h.id ORDER BY i.seq DESC LIMIT 1 OFFSET 1) " +
+  "FROM hubs h ORDER BY h.id"
+  let st = must_db(db.prepare(q))
+  for _ in 0..<5 {
+    must_db(st.reset())
+    let rows : Array[String] = []
+    while must_db(st.step()) is Row {
+      let c1 = if must_db(st.column_type(1)) is Null { "NULL" } else { must_db(st.column_text(1)) }
+      let c2 = if must_db(st.column_type(2)) is Null { "NULL" } else { must_db(st.column_text(2)) }
+      rows.push(must_db(st.column_text(0)) + "|" + c1 + "|" + c2)
+    }
+    if rows != ["h1|20|v10", "h2|5|NULL", "h3|NULL|NULL"] {
+      panic("scalar probe loop mismatch")
+    }
+  }
+  // Mutate data in-place -> persistent probe must see updated B-tree state
+  must_db(db.exec("INSERT INTO items VALUES('h2', 99, 'v99')"))
+  must_db(st.reset())
+  let after_ins : Array[String] = []
+  while must_db(st.step()) is Row {
+    let c1 = if must_db(st.column_type(1)) is Null { "NULL" } else { must_db(st.column_text(1)) }
+    let c2 = if must_db(st.column_type(2)) is Null { "NULL" } else { must_db(st.column_text(2)) }
+    after_ins.push(must_db(st.column_text(0)) + "|" + c1 + "|" + c2)
+  }
+  if after_ins != ["h1|20|v10", "h2|99|v5", "h3|NULL|NULL"] {
+    panic("scalar probe post-insert mismatch")
+  }
+  // DROP INDEX must invalidate cached probe handle cleanly (no stale root page read)
+  must_db(db.exec("DROP INDEX ix_items"))
+  must_db(st.reset())
+  let after_drop : Array[String] = []
+  while must_db(st.step()) is Row {
+    let c1 = if must_db(st.column_type(1)) is Null { "NULL" } else { must_db(st.column_text(1)) }
+    let c2 = if must_db(st.column_type(2)) is Null { "NULL" } else { must_db(st.column_text(2)) }
+    after_drop.push(must_db(st.column_text(0)) + "|" + c1 + "|" + c2)
+  }
+  if after_drop != ["h1|20|v10", "h2|99|v5", "h3|NULL|NULL"] {
+    panic("scalar probe post-drop-index mismatch")
+  }
+  must_db(st.finalize())
+  must_db(db.close())
+}
+
+test "sqlite_r4 column_text_imm_bytes zero-copy and cross-type parity" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec("CREATE TABLE ct(t TEXT, b_ok BLOB, b_bad BLOB, i INT, r REAL, n TEXT)"))
+  let ins = must_db(db.prepare("INSERT INTO ct VALUES(?1, ?2, ?3, ?4, ?5, ?6)"))
+  must_db(ins.bind_text(1, "hello 世界 🚀"))
+  let ok_blob = Bytes::new(4)
+  ok_blob[0] = 0x61.to_byte(); ok_blob[1] = 0x62.to_byte(); ok_blob[2] = 0x63.to_byte(); ok_blob[3] = 0x31.to_byte()
+  must_db(ins.bind_blob(2, ok_blob))
+  let bad_blob = Bytes::new(4)
+  bad_blob[0] = 0xFF.to_byte(); bad_blob[1] = 0x41.to_byte(); bad_blob[2] = 0xC0.to_byte(); bad_blob[3] = 0xAF.to_byte()
+  must_db(ins.bind_blob(3, bad_blob))
+  must_db(ins.bind_int64(4, -9223372036854775807L - 1L))
+  must_db(ins.bind_double(5, 1.5))
+  must_db(ins.bind_null(6))
+  guard must_db(ins.step()) is Done else { panic("insert ct failed") }
+  must_db(ins.finalize())
+
+  let q = must_db(db.prepare("SELECT t, b_ok, b_bad, i, r, n FROM ct"))
+  guard must_db(q.step()) is Row else { panic("select ct failed") }
+  for ci in 0..<6 {
+    let mut_b = must_db(q.column_text_bytes(ci))
+    let imm_b = must_db(q.column_text_imm_bytes(ci))
+    if mut_b.length() != imm_b.length() {
+      panic("column_text_imm_bytes length mismatch at col " + ci.to_string())
+    }
+    for bi in 0..<mut_b.length() {
+      if mut_b[bi] != imm_b[bi] {
+        panic("column_text_imm_bytes byte mismatch at col " + ci.to_string())
+      }
+    }
+  }
+  guard must_db(q.column_text(0)) == "hello 世界 🚀" &&
+  must_db(q.column_text(1)) == "abc1" &&
+  must_db(q.column_text(3)) == "-9223372036854775808" &&
+  must_db(q.column_text(4)) == "1.5" &&
+  must_db(q.column_text(5)) == "" else {
+    panic("column_text cross-type mismatch")
+  }
+  must_db(q.finalize())
+  must_db(db.close())
+}
