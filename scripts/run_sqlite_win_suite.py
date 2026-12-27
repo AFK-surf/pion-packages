@@ -5,12 +5,34 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 import secrets
 import subprocess
 import sys
 import time
 from typing import Any
+
+# Measured heavy SQLite tests (seconds-scale weight) scheduled across shards
+# with longest-processing-time (LPT) balancing and dispatched as chunk_size=1
+# at t=0. Matched strictly by exact test name, never by drifting index.
+SLOW_TEST_WEIGHTS: dict[str, float] = {
+    "SQLITE_FULL on ANALYZE rolls back sqlite_stat1 cleanly in autocommit and explicit tx (DELETE & WAL)": 85.0,
+    "cross-process C SQLite and Pion mutual exclusion in DELETE and WAL modes": 75.0,
+    "tables made by CREATE TABLE AS SELECT open again": 65.0,
+    "a check of the stored schema is worth nothing after its transaction": 60.0,
+    "names stored before the schema cookie was set back stay taken after a rollback": 50.0,
+    "IN subquery materialization: linear vm_steps, 3VL, lazy boom, correlated, volatile, affinity/collation, row-value, progress (DELETE + WAL)": 25.0,
+    "shared syntax: a schema changed by a peer, under an old cookie and rolled back reads as if parsed again": 22.0,
+    "SQLITE_FULL stmt-journal parity for UPSERT, FK cascade, DDL ON CONFLICT REPLACE, NOT INDEXED, and self-ref WHERE (DELETE & WAL)": 20.0,
+    "creations that each commit cost the same in a schema ten times the size": 20.0,
+    "names another connection stored before it set the schema cookie back are taken": 18.0,
+    "trigger templates: WITHOUT ROWID, UPDATE OF, BEFORE/AFTER/INSTEAD OF, RAISE, and cache invalidation (DELETE + WAL)": 18.0,
+    "bidirectional C SQLite -> Pion -> C SQLite auto_vacuum and VACUUM mode conversion": 18.0,
+    "index catalog cache follows peer DDL and VACUUM roots in DELETE and WAL": 16.0,
+    "WAL wrap preserves the file length and advances the peer version": 15.0,
+    "SQLITE_FULL on triggerless multi-write DML and triggered DELETE preserves explicit tx (DELETE & WAL)": 15.0,
+}
 
 
 def _sanitize_ascii_line(text: str, max_len: int = 180) -> str:
@@ -61,12 +83,37 @@ def parse_batch_tokens(raw_stdout: bytes, token: str) -> tuple[int, bool, str]:
     return count, ended_with_tok, cleaned
 
 
+def _alternating_order(count: int) -> list[int]:
+    order: list[int] = []
+    lo, hi = 0, count - 1
+    while lo < hi:
+        order.append(hi)
+        order.append(lo)
+        lo += 1
+        hi -= 1
+    if lo == hi:
+        order.append(lo)
+    return order
+
+
+def _validate_slow_weights(weights: dict[str, float]) -> None:
+    if not isinstance(weights, dict):
+        raise ValueError(f"slow_weights must be a dict, got {type(weights).__name__}")
+    for name, weight in weights.items():
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+            raise ValueError(f"invalid slow weight for {name!r}: {weight!r}")
+        if not math.isfinite(weight) or weight <= 0:
+            raise ValueError(f"invalid slow weight for {name!r}: {weight!r}")
+
+
 def build_chunk_plan(
     total_tests: int,
     rem: int,
     mod: int,
     workers: int,
     chunk_size: int,
+    test_names: list[str] | None = None,
+    slow_weights: dict[str, float] | None = None,
 ) -> tuple[list[int], list[list[int]], list[int]]:
     """Return `(indices, raw_chunks, submission_order)` for a shard."""
     if mod < 1 or not (0 <= rem < mod):
@@ -78,17 +125,62 @@ def build_chunk_plan(
     if total_tests < 1:
         raise ValueError(f"invalid total_tests={total_tests}")
 
-    indices = [i for i in range(total_tests) if i % mod == rem]
-    raw_chunks = [indices[k : k + chunk_size] for k in range(0, len(indices), chunk_size)]
-    order: list[int] = []
-    lo, hi = 0, len(raw_chunks) - 1
-    while lo < hi:
-        order.append(hi)
-        order.append(lo)
-        lo += 1
-        hi -= 1
-    if lo == hi:
-        order.append(lo)
+    if test_names is None:
+        indices = [i for i in range(total_tests) if i % mod == rem]
+        raw_chunks = [indices[k : k + chunk_size] for k in range(0, len(indices), chunk_size)]
+        order = _alternating_order(len(raw_chunks))
+        if sorted(order) != list(range(len(raw_chunks))):
+            raise ValueError("submission order is not an exact permutation of chunk indices")
+        return indices, raw_chunks, order
+
+    if len(test_names) != total_tests:
+        raise ValueError(
+            f"test_names length ({len(test_names)}) does not match total_tests ({total_tests})"
+        )
+    weights = SLOW_TEST_WEIGHTS if slow_weights is None else slow_weights
+    _validate_slow_weights(weights)
+
+    heavy: list[tuple[float, int]] = []
+    normal: list[int] = []
+    for idx, name in enumerate(test_names):
+        if name in weights:
+            heavy.append((float(weights[name]), idx))
+        else:
+            normal.append(idx)
+    heavy.sort(key=lambda item: (-item[0], item[1]))
+
+    # Deterministic cross-shard LPT assignment computed identically on every shard
+    # so shards partition range(total_tests) strictly with zero overlap or gap.
+    shard_load = [0.0] * mod
+    shard_heavy: list[list[int]] = [[] for _ in range(mod)]
+    for weight, idx in heavy:
+        target = min(range(mod), key=lambda k: (shard_load[k], len(shard_heavy[k]), k))
+        shard_heavy[target].append(idx)
+        shard_load[target] += weight
+
+    shard_normal: list[list[int]] = [[] for _ in range(mod)]
+    for pos, idx in enumerate(normal):
+        shard_normal[pos % mod].append(idx)
+
+    all_assigned = [idx for s in range(mod) for idx in shard_heavy[s]] + [
+        idx for s in range(mod) for idx in shard_normal[s]
+    ]
+    if sorted(all_assigned) != list(range(total_tests)):
+        raise ValueError("shard assignment does not partition range(total_tests)")
+
+    heavy_chunks = [[idx] for idx in shard_heavy[rem]]
+    normal_indices = shard_normal[rem]
+    normal_chunks = [
+        normal_indices[k : k + chunk_size] for k in range(0, len(normal_indices), chunk_size)
+    ]
+    raw_chunks = heavy_chunks + normal_chunks
+    indices = shard_heavy[rem] + normal_indices
+    heavy_count = len(heavy_chunks)
+    order = list(range(heavy_count)) + [
+        heavy_count + cid for cid in _alternating_order(len(normal_chunks))
+    ]
+    if [i for c in raw_chunks for i in c] != indices:
+        raise ValueError("raw_chunks do not flatten to shard indices")
     if sorted(order) != list(range(len(raw_chunks))):
         raise ValueError("submission order is not an exact permutation of chunk indices")
     return indices, raw_chunks, order
@@ -102,6 +194,7 @@ def run_suite(
     chunk_size: int,
     build_s: str,
     top_slow: int = 8,
+    slow_weights: dict[str, float] | None = None,
 ) -> int:
     if top_slow < 0:
         raise ValueError(f"invalid top_slow={top_slow}")
@@ -129,7 +222,22 @@ def run_suite(
         raise ValueError("malformed env map in build json")
     env.update(extra_env)
 
-    indices, raw_chunks, order = build_chunk_plan(len(tests), rem, mod, workers, chunk_size)
+    weights = SLOW_TEST_WEIGHTS if slow_weights is None else slow_weights
+    test_names = [_format_test_name(entry) for entry in tests]
+    indices, raw_chunks, order = build_chunk_plan(
+        len(tests),
+        rem,
+        mod,
+        workers,
+        chunk_size,
+        test_names=test_names,
+        slow_weights=weights,
+    )
+    slow_in_pkg = sum(1 for name in test_names if name in weights)
+    slow_in_shard = sum(1 for idx in indices if test_names[idx] in weights)
+    slow_chunk_count = sum(
+        1 for chunk in raw_chunks if len(chunk) == 1 and test_names[chunk[0]] in weights
+    )
 
     def run_chunk(chunk_id: int, idxs: list[int]) -> dict[str, Any]:
         token = f"__PION_CHUNK_DONE_{secrets.token_hex(12)}__"
@@ -219,7 +327,8 @@ def run_suite(
     sum_s = sum(res["elapsed_s"] for res in results)
     print(
         f"windows-sqlite suite {rem}/{mod}: build_s={build_s}s run_s={run_s:.2f}s "
-        f"workers={workers} chunk_size={chunk_size} chunks={len(raw_chunks)} "
+        f"workers={workers} chunk_size={chunk_size} slow_chunks={slow_chunk_count} "
+        f"slow_matched={slow_in_shard}/{slow_in_pkg} chunks={len(raw_chunks)} "
         f"verified_ran={verified_ran} planned={len(indices)} total_pkg={len(tests)} "
         f"sum_chunk_s={sum_s:.2f}s failed_chunks={len(failed)}/{len(raw_chunks)}",
         flush=True,

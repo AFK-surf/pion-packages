@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import pathlib
 import shlex
 import sys
@@ -31,7 +32,13 @@ class RunSqliteWinSuiteTest(unittest.TestCase):
         wrapper.chmod(0o755)
         return str(wrapper)
 
-    def _write_build_json(self, directory: pathlib.Path, exe: str, tests: list[str], ok: bool = True) -> str:
+    def _write_build_json(
+        self,
+        directory: pathlib.Path,
+        exe: str,
+        tests: list[object],
+        ok: bool = True,
+    ) -> str:
         path = directory / "build.json"
         doc = {
             "ok": ok,
@@ -202,6 +209,193 @@ class RunSqliteWinSuiteTest(unittest.TestCase):
             empty_tests = self._write_build_json(d, "/bin/true", [], ok=True)
             with self.assertRaises(ValueError):
                 run_sqlite_win_suite.run_suite(empty_tests, 0, 1, 1, 1, "0")
+
+    def test_lpt_cross_shard_partition_and_priority(self) -> None:
+        slow_names = list(run_sqlite_win_suite.SLOW_TEST_WEIGHTS.keys())
+        self.assertEqual(len(slow_names), 15)
+        for name, weight in run_sqlite_win_suite.SLOW_TEST_WEIGHTS.items():
+            self.assertTrue(isinstance(weight, float) and math.isfinite(weight) and weight > 0, name)
+
+        # Case 1: all 15 real slow tests + normal tests + duplicate slow/normal names
+        cases = [
+            ("real_15_plus_dups", slow_names + [f"normal_{i}" for i in range(37)] + [slow_names[0], "normal_0"]),
+            ("all_heavy", slow_names[:10]),
+            ("zero_heavy", [f"plain_{i}" for i in range(29)]),
+        ]
+        for label, names in cases:
+            for mod in (1, 2, 3, 4):
+                all_idxs: list[int] = []
+                shard_loads: list[float] = []
+                for rem in range(mod):
+                    idxs, chunks, order = run_sqlite_win_suite.build_chunk_plan(
+                        len(names), rem, mod, workers=4, chunk_size=2, test_names=names
+                    )
+                    all_idxs.extend(idxs)
+                    self.assertEqual([i for c in chunks for i in c], idxs, f"{label} mod={mod} rem={rem}")
+                    self.assertEqual(sorted(order), list(range(len(chunks))), f"{label} mod={mod} rem={rem}")
+                    heavy_in_shard = [i for i in idxs if names[i] in run_sqlite_win_suite.SLOW_TEST_WEIGHTS]
+                    # Every heavy test is chunk_size=1 and ordered strictly before normal chunks.
+                    heavy_cids = [cid for cid, c in enumerate(chunks) if any(i in heavy_in_shard for i in c)]
+                    self.assertEqual(heavy_cids, list(range(len(heavy_in_shard))))
+                    for cid in heavy_cids:
+                        self.assertEqual(len(chunks[cid]), 1)
+                    self.assertEqual(order[: len(heavy_cids)], heavy_cids)
+                    # Heavy chunks are sorted by (-weight, index).
+                    heavy_keys = [
+                        (-run_sqlite_win_suite.SLOW_TEST_WEIGHTS[chunks_i_name], chunks[cid][0])
+                        for cid in heavy_cids
+                        for chunks_i_name in (names[chunks[cid][0]],)
+                    ]
+                    self.assertEqual(heavy_keys, sorted(heavy_keys))
+                    shard_loads.append(
+                        sum(run_sqlite_win_suite.SLOW_TEST_WEIGHTS[names[i]] for i in heavy_in_shard)
+                    )
+                self.assertEqual(sorted(all_idxs), list(range(len(names))), f"{label} mod={mod}")
+                if mod == 2 and label == "real_15_plus_dups":
+                    # LPT balances the 15+1 heavy tests tightly across 2 shards.
+                    self.assertLessEqual(abs(shard_loads[0] - shard_loads[1]), 20.0, shard_loads)
+
+    def test_lpt_parity_shift_immunity(self) -> None:
+        # Place the 5 heaviest tests at even indices [0, 2, 4, 6, 8], then shift
+        # by inserting 1, 2, 3 dummy tests at the head. Regardless of parity shift,
+        # LPT must balance them evenly across rem=0 and rem=1 and partition cleanly.
+        top5 = [
+            "SQLITE_FULL on ANALYZE rolls back sqlite_stat1 cleanly in autocommit and explicit tx (DELETE & WAL)",
+            "cross-process C SQLite and Pion mutual exclusion in DELETE and WAL modes",
+            "tables made by CREATE TABLE AS SELECT open again",
+            "a check of the stored schema is worth nothing after its transaction",
+            "names stored before the schema cookie was set back stay taken after a rollback",
+        ]
+        base: list[str] = []
+        for i in range(5):
+            base.append(top5[i])
+            base.append(f"filler_{i}")
+        for shift in (0, 1, 2, 3):
+            names = [f"head_{k}" for k in range(shift)] + base
+            s0, c0, o0 = run_sqlite_win_suite.build_chunk_plan(
+                len(names), 0, 2, workers=4, chunk_size=2, test_names=names
+            )
+            s1, c1, o1 = run_sqlite_win_suite.build_chunk_plan(
+                len(names), 1, 2, workers=4, chunk_size=2, test_names=names
+            )
+            self.assertEqual(sorted(s0 + s1), list(range(len(names))))
+            w0 = sum(run_sqlite_win_suite.SLOW_TEST_WEIGHTS.get(names[i], 0.0) for i in s0)
+            w1 = sum(run_sqlite_win_suite.SLOW_TEST_WEIGHTS.get(names[i], 0.0) for i in s1)
+            # Weights [85, 75, 65, 60, 50] -> LPT gives (85, 60)=145 vs (75, 65, 50)=190.
+            self.assertEqual(sorted([w0, w1]), [145.0, 190.0], f"shift={shift}: w0={w0} w1={w1}")
+            h0 = [i for i in s0 if names[i] in run_sqlite_win_suite.SLOW_TEST_WEIGHTS]
+            h1 = [i for i in s1 if names[i] in run_sqlite_win_suite.SLOW_TEST_WEIGHTS]
+            self.assertEqual(len(h0) + len(h1), 5)
+            self.assertTrue(all(len(c) == 1 for c in c0[: len(h0)]))
+            self.assertTrue(all(len(c) == 1 for c in c1[: len(h1)]))
+            self.assertEqual(o0[: len(h0)], list(range(len(h0))))
+            self.assertEqual(o1[: len(h1)], list(range(len(h1))))
+
+    def test_lpt_invalid_weights_and_length_mismatch(self) -> None:
+        with self.assertRaises(ValueError):
+            run_sqlite_win_suite.build_chunk_plan(
+                3, 0, 2, 2, 2, test_names=["a", "b"]
+            )
+        for bad_weight in (0, -1.0, float("nan"), float("inf"), float("-inf"), True, False, "10"):
+            with self.subTest(bad_weight=bad_weight):
+                with self.assertRaises(ValueError):
+                    run_sqlite_win_suite.build_chunk_plan(
+                        2, 0, 2, 2, 2, test_names=["slow", "fast"], slow_weights={"slow": bad_weight}  # type: ignore[dict-item]
+                    )
+
+    def test_run_suite_dispatches_heavy_dict_entries_first_and_logs_counts(self) -> None:
+        heavy_a = "SQLITE_FULL on ANALYZE rolls back sqlite_stat1 cleanly in autocommit and explicit tx (DELETE & WAL)"
+        heavy_b = "cross-process C SQLite and Pion mutual exclusion in DELETE and WAL modes"
+        heavy_c = "tables made by CREATE TABLE AS SELECT open again"
+        # Put heavy entries as dict {"name": ...} alongside normal and renamed entries.
+        tests: list[object] = [
+            {"name": "normal_0"},
+            {"name": "normal_1"},
+            {"name": heavy_c},
+            {"name": "renamed_old_slow_test"},
+            {"name": "normal_2"},
+            {"name": heavy_a},
+            {"name": "normal_3"},
+            {"name": heavy_b},
+            {"name": "normal_4"},
+            {"name": "normal_5"},
+        ]
+        # With mod=2: LPT assigns heavy_a (85) -> rem=0, heavy_b (75) -> rem=1, heavy_c (65) -> rem=1.
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            log_path = d / "invocations.log"
+            exe = self._write_fake_runner(
+                d,
+                f"""
+                import pathlib, sys
+                assert sys.argv[1] == "-2"
+                token = sys.argv[2]
+                idxs = sys.argv[3:]
+                with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(",".join(idxs) + "\\n")
+                for _ in idxs:
+                    sys.stdout.write(token + "\\n")
+                sys.stdout.write(token + "\\n")
+                sys.stdout.flush()
+                """,
+            )
+            bj = self._write_build_json(d, exe, tests)
+            # Run rem=1 with workers=1 so invocation order strictly equals submission order.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = run_sqlite_win_suite.run_suite(
+                    bj, rem=1, mod=2, workers=1, chunk_size=2, build_s="3", top_slow=3
+                )
+            self.assertEqual(rc, 0, buf.getvalue())
+            invocations = log_path.read_text(encoding="utf-8").splitlines()
+            # heavy_b is index 7 (75.0), heavy_c is index 2 (65.0). Both must run first as chunk_size=1.
+            self.assertEqual(invocations[:2], ["7", "2"])
+            out = buf.getvalue()
+            self.assertIn("slow_chunks=2 slow_matched=2/3", out)
+            self.assertIn("verified_ran=5 planned=5 total_pkg=10", out)
+            self.assertIn("failed_chunks=0/", out)
+
+            # Verify rem=0 gets heavy_a (index 5, weight 85.0) alone first.
+            log_path.unlink()
+            buf0 = io.StringIO()
+            with contextlib.redirect_stdout(buf0):
+                rc0 = run_sqlite_win_suite.run_suite(
+                    bj, rem=0, mod=2, workers=1, chunk_size=2, build_s="3", top_slow=3
+                )
+            self.assertEqual(rc0, 0, buf0.getvalue())
+            invocations0 = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(invocations0[0], "5")
+            out0 = buf0.getvalue()
+            self.assertIn("slow_chunks=1 slow_matched=1/3", out0)
+            self.assertIn("verified_ran=5 planned=5 total_pkg=10", out0)
+
+    def test_run_suite_handles_renamed_or_unmatched_entries_gracefully(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            exe = self._write_fake_runner(
+                d,
+                """
+                import sys
+                assert sys.argv[1] == "-2"
+                token = sys.argv[2]
+                idxs = sys.argv[3:]
+                for _ in idxs:
+                    sys.stdout.write(token + "\\n")
+                sys.stdout.write(token + "\\n")
+                sys.stdout.flush()
+                """,
+            )
+            tests: list[object] = [{"name": f"renamed_{i}"} for i in range(6)]
+            bj = self._write_build_json(d, exe, tests)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = run_sqlite_win_suite.run_suite(
+                    bj, rem=0, mod=2, workers=2, chunk_size=2, build_s="1", top_slow=2
+                )
+            self.assertEqual(rc, 0, buf.getvalue())
+            out = buf.getvalue()
+            self.assertIn("slow_chunks=0 slow_matched=0/0", out)
+            self.assertIn("verified_ran=3 planned=3 total_pkg=6", out)
 
 
 if __name__ == "__main__":
