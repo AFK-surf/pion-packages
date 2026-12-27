@@ -1,0 +1,293 @@
+///| Streaming derived-table (`CO-ROUTINE`) execution & scalar subquery single-value fast path.
+
+struct DerivedStreamPlan {
+  inner_stmt : SelectStmt
+  inner_core : PreparedSelectCore
+  outer_all_bound_cols : Bool
+  outer_proj_slots : Array[Int]
+  direct_remap : Bool
+  remapped_where : Option[Expr]
+  remapped_where_prog : ProgSlot
+  remapped_proj_slots : Array[Int]
+  remapped_proj_exprs : Array[Expr]
+}
+
+fn remap_bound_cols_arr(exprs : Array[Expr], islots : Array[Int]) -> Option[Array[Expr]] {
+  let out : Array[Expr] = Array::with_capacity(exprs.length())
+  for e in exprs {
+    guard remap_bound_cols(e, islots) is Some(re) else { return None }
+    out.push(re)
+  }
+  Some(out)
+}
+
+fn remap_bound_cols_opt(expr_opt : Option[Expr], islots : Array[Int]) -> Option[Option[Expr]] {
+  match expr_opt { Some(e) => match remap_bound_cols(e, islots) { Some(re) => Some(Some(re)); None => None }; None => Some(None) }
+}
+
+fn remap_bound_cols(expr : Expr, islots : Array[Int]) -> Option[Expr] {
+  match expr {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) | RaiseExpr(_, _) => Some(expr)
+    BoundColumn(k) => if k >= 0 && k < islots.length() { Some(BoundColumn(islots[k])) } else { None }
+    Unary(op, a) => match remap_bound_cols(a, islots) { Some(ra) => Some(Unary(op, ra)); None => None }
+    Binary(op, a, b) => match (remap_bound_cols(a, islots), remap_bound_cols(b, islots)) { (Some(ra), Some(rb)) => Some(Binary(op, ra, rb)); _ => None }
+    IsNull(a, neg) => match remap_bound_cols(a, islots) { Some(ra) => Some(IsNull(ra, neg)); None => None }
+    IsBool(a, tv, neg) => match remap_bound_cols(a, islots) { Some(ra) => Some(IsBool(ra, tv, neg)); None => None }
+    Between(a, b, c, neg) => match (remap_bound_cols(a, islots), remap_bound_cols(b, islots), remap_bound_cols(c, islots)) {
+      (Some(ra), Some(rb), Some(rc)) => Some(Between(ra, rb, rc, neg)); _ => None
+    }
+    InList(a, items, neg) => match (remap_bound_cols(a, islots), remap_bound_cols_arr(items, islots)) { (Some(ra), Some(ri)) => Some(InList(ra, ri, neg)); _ => None }
+    Like(a, b, esc_opt, neg) => match (remap_bound_cols(a, islots), remap_bound_cols(b, islots), remap_bound_cols_opt(esc_opt, islots)) {
+      (Some(ra), Some(rb), Some(resc)) => Some(Like(ra, rb, resc, neg)); _ => None
+    }
+    Glob(a, b, neg) => match (remap_bound_cols(a, islots), remap_bound_cols(b, islots)) { (Some(ra), Some(rb)) => Some(Glob(ra, rb, neg)); _ => None }
+    Match(a, b, neg) => match (remap_bound_cols(a, islots), remap_bound_cols(b, islots)) { (Some(ra), Some(rb)) => Some(Match(ra, rb, neg)); _ => None }
+    Case(base_opt, whens, else_opt) => {
+      guard remap_bound_cols_opt(base_opt, islots) is Some(rbase) && remap_bound_cols_opt(else_opt, islots) is Some(relse) else { return None }
+      let rwhens : Array[(Expr, Expr)] = Array::with_capacity(whens.length())
+      for wt in whens {
+        guard remap_bound_cols(wt.0, islots) is Some(rw) && remap_bound_cols(wt.1, islots) is Some(rt) else { return None }
+        rwhens.push((rw, rt))
+      }
+      Some(Case(rbase, rwhens, relse))
+    }
+    Cast(a, ty) => match remap_bound_cols(a, islots) { Some(ra) => Some(Cast(ra, ty)); None => None }
+    Collate(a, c) => match remap_bound_cols(a, islots) { Some(ra) => Some(Collate(ra, c)); None => None }
+    Call(name, dist, args, star) => match remap_bound_cols_arr(args, islots) { Some(ra) => Some(Call(name, dist, ra, star)); None => None }
+    RowValue(items) => match remap_bound_cols_arr(items, islots) { Some(ri) => Some(RowValue(ri)); None => None }
+    Column(_, _) | ColumnSlot(_, _, _) | InSubquery(_, _, _) | MatchRowids(_, _, _) | WindowCall(_, _, _, _, _, _, _) | Subquery(_) | Exists(_, _) => None
+  }
+}
+
+fn seek_index_stream[C : ReadCatalog](
+  catalog : C, index_name : String, is_range : Bool, reverse : Bool, eq_prefix : Array[Value],
+  lower : Option[(Value, Bool)], upper : Option[(Value, Bool)], needed : Option[Array[Bool]],
+  ctx : EvalCtx, visitor : (Row) -> Result[Bool, SqlError],
+) -> Result[Bool, SqlError] {
+  if reverse {
+    guard ctx.ext.seek_index_range_reverse is Some(rf) else { return Ok(false) }
+    rf(index_name, eq_prefix, lower, upper, needed, visitor)?
+  } else {
+    match (ctx.ext.seek_index_covering, needed) {
+      (Some(cf), Some(mask)) => cf(index_name, eq_prefix, lower, upper, mask, visitor)?
+      _ => if is_range || eq_prefix.length() == 0 {
+        match ctx.ext.seek_index_range {
+          Some(f) => f(index_name, eq_prefix, lower, upper, visitor)?
+          None => default_seek_index_range(catalog, index_name, eq_prefix, lower, upper, visitor, ctx)?
+        }
+      } else { catalog.seek_index(index_name, eq_prefix, visitor)? }
+    }
+  }
+  Ok(true)
+}
+
+fn is_streamable_core(s : SelectStmt, c : PreparedSelectCore) -> Bool {
+  s.with_clause is None && s.compound_terms.length() == 0 && s.values_rows is None && !c.is_agg &&
+  !c.has_window && !s.distinct && c.resolved_group_by.length() == 0 && c.resolved_having is None && !c.where_has_match
+}
+
+fn build_derived_stream_plan(stmt : SelectStmt, plan : PreparedSelectPlan, core : PreparedSelectCore) -> Option[DerivedStreamPlan] {
+  if !is_streamable_core(stmt, core) || stmt.order_by.length() > 0 { return None }
+  if core.resolved_where is Some(p) && is_false_literal(p) { return None }
+  guard stmt.from is Some(RefSubquery(inner_stmt, _)) && planned_core_for(inner_stmt, plan) is Some(inner_core) else { return None }
+  if inner_core.resolved_where is Some(p) && is_false_literal(p) { return None }
+  if !is_streamable_core(inner_stmt, inner_core) || inner_core.has_subquery || (inner_stmt.order_by.length() > 0 && !select_order_by_safe_for_index(inner_stmt.order_by, inner_stmt.columns)) { return None }
+  guard inner_stmt.from is Some(RefTable(None, _, _, hint)) && !(hint is NotIndexed) else { return None }
+  let slots : Array[Int] = []
+  let mut all_bound = true
+  for pe in core.bound_proj_exprs { match pe { BoundColumn(idx) => slots.push(idx); _ => { all_bound = false; break } } }
+  let mut direct_remap = !core.has_subquery && inner_core.bound_proj_exprs.length() == core.schema_cols.length()
+  let islots : Array[Int] = []
+  if direct_remap {
+    for pe in inner_core.bound_proj_exprs { match pe { BoundColumn(s) if s >= 0 && s < inner_core.schema_cols.length() => islots.push(s); _ => { direct_remap = false; break } } }
+  }
+  if direct_remap {
+    for k in 0..<islots.length() {
+      let (oc, ic) = (core.schema_cols[k], inner_core.schema_cols[islots[k]])
+      if oc.affinity != ic.affinity || oc.collation != ic.collation || oc.het_compound_scalar != ic.het_compound_scalar { direct_remap = false; break }
+    }
+  }
+  let remapped_where = if direct_remap {
+    match remap_bound_cols_opt(core.bound_where, islots) { Some(rw) => rw; None => { direct_remap = false; None } }
+  } else { None }
+  let remapped_proj_slots : Array[Int] = []
+  let remapped_proj_exprs = if direct_remap && !all_bound {
+    match remap_bound_cols_arr(core.bound_proj_exprs, islots) { Some(arr) => arr; None => { direct_remap = false; [] } }
+  } else { [] }
+  if direct_remap && all_bound {
+    for s in slots { if s >= 0 && s < islots.length() { remapped_proj_slots.push(islots[s]) } else { direct_remap = false; break } }
+  }
+  Some(DerivedStreamPlan::{
+    inner_stmt, inner_core, outer_all_bound_cols: all_bound, outer_proj_slots: slots,
+    direct_remap, remapped_where, remapped_where_prog: ProgSlot::new(), remapped_proj_slots, remapped_proj_exprs,
+  })
+}
+
+fn try_execute_derived_stream[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, params : QueryParams, ext : CatalogExtHooks,
+  plan : PreparedSelectPlan, core : PreparedSelectCore, update_cache : Option[Array[Option[CachedUpdateQuery]]],
+) -> Result[Option[QueryResult], SqlError] {
+  if stmt.with_clause is None && stmt.compound_terms.length() == 0 && stmt.values_rows is None &&
+  stmt.limit is Some(le) && eval_static_const_or_param(le, params) is Some(Integer(0L)) {
+    tick_vm_step(ext)?; return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] }))
+  }
+  if core.derived_stream_state == 0 {
+    guard stmt.from is Some(RefSubquery(is_, _)) && planned_core_for(is_, plan) is Some(ic) else { core.derived_stream_state = 2; return Ok(None) }
+    if ic.fast_index is None { core.derived_stream_state = 1; return Ok(None) }
+  }
+  let cur_epoch = catalog.plan_epoch()
+  if core.derived_stream_state == 2 && core.derived_stream_epoch != cur_epoch {
+    core.derived_stream_plan = None; core.derived_stream_state = 1
+  }
+  if core.derived_stream_state < 2 {
+    core.derived_stream_plan = build_derived_stream_plan(stmt, plan, core)
+    core.derived_stream_state = 2; core.derived_stream_epoch = cur_epoch
+  }
+  guard core.derived_stream_plan is Some(ds) else { return Ok(None) }
+  let inner_ctx = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan).with_table_aliases(ds.inner_core.table_aliases)
+  let use_fi = match ds.inner_core.fast_index { Some(fi) if !fi.plan.has_tuple && !(fi.plan.reverse && ext.seek_index_range_reverse is None) => true; _ => false }
+  let resolved_ta = if use_fi { None } else {
+    if ds.inner_core.table_access_state == 0 { ds.inner_core.table_access_state = 1 }
+    guard resolve_prepared_table_access(catalog, ds.inner_stmt, ds.inner_core, inner_ctx, ds.inner_stmt.order_by, ds.inner_stmt.limit is Some(_)) is Some(ta) && ta.can_stream_top && !(ta.template.reverse && ext.seek_index_range_reverse is None) else { core.derived_stream_plan = None; return Ok(None) }
+    if !check_access_cache_valid(ds.inner_core, ta, ds.inner_stmt, ds.inner_core.schema_cols, ds.inner_core.resolved_where, ds.inner_core.is_agg, ds.inner_core.has_window, ds.inner_core.resolved_group_by, ds.inner_core.resolved_having, ds.inner_stmt.limit is Some(_), ds.inner_stmt.order_by, inner_ctx) { return Ok(None) }
+    Some(ta)
+  }
+  let mut outer_ctx = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan).with_table_aliases(core.table_aliases)
+  if update_cache is Some(c) { outer_ctx = EvalCtx::{ ..outer_ctx, update_cache: Some(c) } }
+  tick_vm_step(ext)?
+  let outer_limit = eval_select_limit_opt(catalog, stmt.limit, params, outer_ctx)?
+  if outer_limit is Some(0) { return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] })) }
+  let outer_offset = eval_select_offset_n(catalog, stmt.offset, params, outer_ctx)?
+  let (ialias, ihrid, iname, irange, irev, ieq, ilo, ihi, ires, iprog, ineeded, iallb, islots, iempty) =
+  match (use_fi, ds.inner_core.fast_index, resolved_ta) {
+    (true, Some(fi), _) => match materialize_static_index_plan(catalog, fi.plan, params, inner_ctx) {
+      StaticFallback => return Ok(None)
+      StaticEmpty => (fi.alias, fi.has_rid, fi.plan.index_name, fi.plan.is_range, fi.plan.reverse, [], None, None, fi.bound_residual, ds.inner_core.index_prog, fi.needed_mask, fi.all_bound_cols, fi.proj_slots, true)
+      StaticReady(eq, lo, hi, _, _) => (fi.alias, fi.has_rid, fi.plan.index_name, fi.plan.is_range, fi.plan.reverse, eq, lo, hi, fi.bound_residual, ds.inner_core.index_prog, fi.needed_mask, fi.all_bound_cols, fi.proj_slots, false)
+    }
+    (_, _, Some(ta)) => match materialize_table_access(catalog, ds.inner_core.schema_cols, ta, params, inner_ctx)? {
+      AccessFallback => return Ok(None)
+      AccessEmpty => (ta.alias, ta.has_rid, ta.template.index_name, ta.template.is_range, ta.template.reverse, [], None, None, ta.bound_residual, ta.residual_prog, ta.needed_mask, ta.all_bound_cols, ta.proj_slots, true)
+      AccessReady(ip) => (ta.alias, ta.has_rid, ip.index_name, ip.is_range, ip.reverse, ip.eq_prefix, ip.lower, ip.upper, ta.bound_residual, ta.residual_prog, ta.needed_mask, ta.all_bound_cols, ta.proj_slots, false)
+    }
+    _ => return Ok(None)
+  }
+  let inner_limit = eval_select_limit_opt(catalog, ds.inner_stmt.limit, params, inner_ctx)?
+  if inner_limit is Some(0) { return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] })) }
+  let inner_offset = eval_select_offset_n(catalog, ds.inner_stmt.offset, params, inner_ctx)?
+  if iempty { return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] })) }
+  let inner_flt = WhereFilter::from_opt(ires, ds.inner_core.schema_cols, slot=Some(iprog))
+  let (outer_flt, ocols, oslots, oexprs) = if ds.direct_remap {
+    (WhereFilter::from_opt(ds.remapped_where, ds.inner_core.schema_cols, slot=Some(ds.remapped_where_prog)), ds.inner_core.schema_cols, ds.remapped_proj_slots, ds.remapped_proj_exprs)
+  } else {
+    (WhereFilter::from_opt(core.bound_where, core.schema_cols, slot=Some(core.where_prog)), core.schema_cols, ds.outer_proj_slots, core.bound_proj_exprs)
+  }
+  let (inner_skip, inner_yielded, outer_skip) = ([inner_offset], [0], [outer_offset])
+  let out_rows : Array[Array[Value]] = []
+  let ok = seek_index_stream(catalog, iname, irange, irev, ieq, ilo, ihi, ineeded, inner_ctx, fn(r) {
+    if (outer_limit is Some(m) && out_rows.length() >= m) || (inner_limit is Some(im) && inner_yielded[0] >= im) { return Ok(false) }
+    tick_vm_step(ext)?
+    let mut ier_opt : Option[EvalRow] = None
+    if inner_flt is Some(iflt) {
+      let ier = EvalRow::{ values: r.values, table_rowids: [(ialias, ihrid, r.rowid)] }
+      if !iflt.test(catalog, ier, params, inner_ctx)? { return Ok(true) }
+      ier_opt = Some(ier)
+    }
+    if inner_skip[0] > 0 { inner_skip[0] = inner_skip[0] - 1; return Ok(true) }
+    inner_yielded[0] = inner_yielded[0] + 1
+    let inner_cont = match inner_limit { Some(im) => inner_yielded[0] < im; None => true }
+    let ovals = if ds.direct_remap { r.values } else {
+      let v : Array[Value] = Array::with_capacity(ds.inner_core.bound_proj_exprs.length())
+      if iallb { for s in islots { v.push(r.values[s]) } } else {
+        let ier = match ier_opt { Some(e) => e; None => EvalRow::{ values: r.values, table_rowids: [(ialias, ihrid, r.rowid)] } }
+        for pe in ds.inner_core.bound_proj_exprs { v.push(eval_expr_ctx(catalog, pe, ds.inner_core.schema_cols, ier, None, params, inner_ctx)?) }
+      }
+      v
+    }
+    let oer = EvalRow::{ values: ovals, table_rowids: [] }
+    if outer_flt is Some(flt) && !flt.test(catalog, oer, params, outer_ctx)? { return Ok(inner_cont) }
+    if outer_skip[0] > 0 { outer_skip[0] = outer_skip[0] - 1; return Ok(inner_cont) }
+    let proj_row : Array[Value] = Array::with_capacity(core.bound_proj_exprs.length())
+    if ds.outer_all_bound_cols { for slot in oslots { proj_row.push(ovals[slot]) } } else {
+      for pe in oexprs { proj_row.push(eval_expr_ctx(catalog, pe, ocols, oer, None, params, outer_ctx)?) }
+    }
+    out_rows.push(proj_row)
+    Ok((match outer_limit { Some(m) => out_rows.length() < m; None => true }) && inner_cont)
+  })?
+  Ok(if ok { Some(QueryResult::{ columns: core.out_names, rows: out_rows }) } else { None })
+}
+
+fn eval_from_subquery[C : ReadCatalog](
+  catalog : C, tref : TableRef, sub : SelectStmt, alias_opt : Option[String],
+  where_clause : Option[Expr], early_stop_limit : Option[Int64], params : QueryParams,
+  ctx : EvalCtx, visited_views : Array[String], from_plan : Option[PreparedFromPlan],
+) -> Result[(BoundSource, Bool), SqlError] {
+  let sq_step = match from_plan { Some(fp) => find_prepared_subquery_step(fp, tref); None => None }
+  if sq_step is Some(sq) && sq.trivial_single_row_exprs is Some(exprs) {
+    let vals : Array[Value] = Array::with_capacity(exprs.length())
+    for e in exprs { vals.push(eval_expr_ctx(catalog, e, [], EvalRow::empty(), None, params, ctx)?) }
+    return Ok((BoundSource::{ cols: sq.cols, table_rowid_flags: [], rows: [EvalRow::{ values: vals, table_rowids: [] }], row_subtypes: [] }, false))
+  }
+  let max_rows = if sub.update_cache_slot is None { source_row_cap(where_clause, early_stop_limit) } else { None }
+  let (res, meta, _) = execute_select_full(catalog, sub, params, ctx, visited_views, max_rows=max_rows)?
+  let cols = match sq_step {
+    Some(sq) if sq.cols.length() == res.columns.length() => sq.cols
+    _ => {
+      let built : Array[BoundCol] = []
+      for i in 0..<res.columns.length() {
+        let (aff, coll) = if i < meta.length() { meta[i] } else { (AffNone, sqlite_verify_core::Collation::Binary) }
+        built.push(BoundCol::{ table_alias: alias_opt.unwrap_or(""), col_name: res.columns[i], affinity: aff, collation: coll, hidden_unqualified: false, hidden_star: false, het_compound_scalar: false })
+      }
+      built
+    }
+  }
+  let eval_rows : Array[EvalRow] = []
+  for r in res.rows { eval_rows.push(EvalRow::{ values: r, table_rowids: [] }) }
+  Ok((BoundSource::{ cols, table_rowid_flags: [], rows: eval_rows, row_subtypes: [] }, false))
+}
+
+fn try_eval_scalar_table_access[C : ReadCatalog](
+  catalog : C, sub : SelectStmt, cols : Array[BoundCol], row : EvalRow,
+  group_rows : Option[Array[EvalRow]], params : QueryParams, ctx : EvalCtx,
+) -> Result[Option[Value], SqlError] {
+  guard ctx.prepared_plan is Some(plan) && planned_core_for(sub, plan) is Some(core0) else { return Ok(None) }
+  if core0.out_names.length() != 1 || !is_streamable_core(sub, core0) || core0.has_subquery { return Ok(None) }
+  let (sub, core, col_idx) = match sub.from {
+    Some(RefSubquery(inner, _)) if sub.where_clause is None && sub.order_by.length() == 0 && sub.limit is None && sub.offset is None =>
+    match (core0.bound_proj_exprs[0], planned_core_for(inner, plan)) {
+      (BoundColumn(k), Some(ic)) if k < ic.out_names.length() && is_streamable_core(inner, ic) && !ic.has_subquery => (inner, ic, k)
+      _ => (sub, core0, 0)
+    }
+    _ => (sub, core0, 0)
+  }
+  guard sub.from is Some(RefTable(None, _, _, hint)) && !(hint is NotIndexed) else { return Ok(None) }
+  if sub.order_by.length() > 0 && !select_order_by_safe_for_index(sub.order_by, sub.columns) { return Ok(None) }
+  let sub_ctx = ctx.push_outer_with_group(cols, row, group_rows).with_table_aliases(core.table_aliases)
+  guard resolve_prepared_table_access(catalog, sub, core, sub_ctx, sub.order_by, sub.limit is Some(_)) is Some(ta) else { return Ok(None) }
+  if !ta.can_stream_top || (ta.template.reverse && ctx.ext.seek_index_range_reverse is None) ||
+  !check_access_cache_valid(core, ta, sub, core.schema_cols, core.resolved_where, core.is_agg, core.has_window, core.resolved_group_by, core.resolved_having, sub.limit is Some(_), sub.order_by, sub_ctx) { return Ok(None) }
+  let lim_opt = eval_select_limit_opt(catalog, sub.limit, params, sub_ctx)?
+  if lim_opt is Some(0) { return Ok(Some(Null)) }
+  let off_n = eval_select_offset_n(catalog, sub.offset, params, sub_ctx)?
+  let ip = match materialize_table_access(catalog, core.schema_cols, ta, params, sub_ctx)? {
+    AccessFallback => return Ok(None); AccessEmpty => return Ok(Some(Null)); AccessReady(p) => p
+  }
+  let (skip, out_val) = ([off_n], [Null])
+  let residual = WhereFilter::from_opt(ta.bound_residual, core.schema_cols, slot=Some(ta.residual_prog))
+  let ok = seek_index_stream(catalog, ip.index_name, ip.is_range, ip.reverse, ip.eq_prefix, ip.lower, ip.upper, ta.needed_mask, sub_ctx, fn(r) {
+    tick_vm_step(ctx.ext)?
+    let mut er_opt : Option[EvalRow] = None
+    if residual is Some(flt) {
+      let er = EvalRow::{ values: r.values, table_rowids: [(ta.alias, ta.has_rid, r.rowid)] }
+      if !flt.test(catalog, er, params, sub_ctx)? { return Ok(true) }
+      er_opt = Some(er)
+    }
+    if skip[0] > 0 { skip[0] = skip[0] - 1; return Ok(true) }
+    out_val[0] = if ta.all_bound_cols { r.values[ta.proj_slots[col_idx]] } else {
+      let er = match er_opt { Some(e) => e; None => EvalRow::{ values: r.values, table_rowids: [(ta.alias, ta.has_rid, r.rowid)] } }
+      eval_expr_ctx(catalog, core.bound_proj_exprs[col_idx], core.schema_cols, er, None, params, sub_ctx)?
+    }
+    Ok(false)
+  })?
+  Ok(if ok { Some(out_val[0]) } else { None })
+}
