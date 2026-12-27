@@ -742,6 +742,177 @@ fn first_ordinary_conflict(conflicts : Array[UniqueConflict]) -> UniqueConflict 
   conflicts[0]
 }
 
+fn table_lock_key(schema : TableSchema) -> String {
+  if schema.name.length() > 0 && schema.name.code_unit_at(0) == 1 { schema.name }
+  else if schema.temp { "\u{01}temp:" + schema.name } else { "\u{01}main:" + schema.name }
+}
+
+fn ExecCtx::with_locked_table(self : ExecCtx, schema : TableSchema) -> ExecCtx {
+  let next : Array[String] = match self.locked_tables {
+    Some(arr) => { let a : Array[String] = Array::with_capacity(arr.length() + 1); for s in arr { a.push(s) }; a }
+    None => Array::with_capacity(1)
+  }
+  next.push(table_lock_key(schema))
+  ExecCtx::{ ..self, locked_tables: Some(next) }
+}
+
+fn is_table_locked(ctx : ExecCtx, schema : TableSchema) -> Bool {
+  if ctx.locked_tables is Some(arr) {
+    let key = table_lock_key(schema)
+    for s in arr { if ascii_eq_ignore_case(s, key) { return true } }
+  }
+  false
+}
+
+fn check_table_unlocked(ctx : ExecCtx, schema : TableSchema) -> Result[Unit, SqlError] {
+  if is_table_locked(ctx, schema) { return Err(ConstraintAction(RaiseAbort, Constraint("constraint failed"))) }
+  Ok(())
+}
+
+fn plan_has_replace(schema : TableSchema, plan : UniqueProbePlan) -> Bool {
+  if schema.pk_conflict is Replace { return true }
+  for au in plan.auto_uniques { if au.action is Replace { return true } }
+  false
+}
+
+fn probe_explicit_unique[C : ReadCatalog](
+  catalog : C, schema : TableSchema, eu : CompiledExplicitUnique, candidate : Row, ignore_row : Option[Row],
+  skip_unchanged : Bool, params : QueryParams, ext : CatalogExtHooks, eval_ctx_opt : Option[EvalCtx],
+) -> Result[Option[Row], SqlError] {
+  let ix = eu.ix
+  let mut matched : Option[Row] = None
+  if eu.simple_slots is Some(slots) {
+    if skip_unchanged && explicit_unique_unchanged(candidate, ignore_row, slots) { return Ok(None) }
+    let vals : Array[Value] = Array::with_capacity(slots.length())
+    let mut all_simple = true
+    for s in slots {
+      let v = candidate.values[s.col_idx]
+      if v.is_null() { return Ok(None) }
+      if !index_seek_preserves_value(v, s.affinity, s.collation) { all_simple = false; break }
+      vals.push(v)
+    }
+    if all_simple {
+      catalog.seek_index(ix.name, vals, fn(row) {
+        if ignore_row is Some(ig) && rows_same_identity(schema, row, ig) { Ok(true) } else { matched = Some(row); Ok(false) }
+      })?
+      return Ok(matched)
+    }
+  }
+  let bcols = table_bound_cols(schema, schema.name)
+  let ctx = match eval_ctx_opt { Some(c) => c; None => EvalCtx::empty().with_ext(ext) }
+  guard eval_index_key(catalog, schema, ix, candidate, bcols, params, ctx)? is Some(key) && !key_has_null(key) else { return Ok(None) }
+  let values : Array[Value] = []
+  let mut seek_ok = true
+  for k, entry in key {
+    let (value, collation) = entry
+    if !index_seek_preserves_value(value, expr_affinity(ix.columns[k].expr, bcols), collation) { seek_ok = false; break }
+    values.push(value)
+  }
+  let probe = if seek_ok { SeekIndex(ix.name, values) } else { ScanTable }
+  first_constraint_match(catalog, schema, probe, ignore_row, ext, fn(row) {
+    if seek_ok { return Ok(true) }
+    match eval_index_key(catalog, schema, ix, row, bcols, params, ctx)? { Some(existing) => Ok(key_tuples_equal(key, existing)); None => Ok(false) }
+  })
+}
+
+fn probe_auto_unique[C : ReadCatalog](
+  catalog : C, schema : TableSchema, indexes : Array[IndexMeta], au : CompiledAutoUnique, candidate : Row,
+  ignore_row : Option[Row], skip_unchanged : Bool, ext : CatalogExtHooks,
+) -> Result[Option[Row], SqlError] {
+  if skip_unchanged && auto_unique_unchanged(candidate, ignore_row, au.slots) { return Ok(None) }
+  for s in au.slots { if candidate.values[s.col_idx].is_null() { return Ok(None) } }
+  let mut matched : Option[Row] = None
+  let mut probed = false
+  if au.rowid_alias_slot is Some(k) {
+    probed = true
+    let id = match candidate.values[au.slots[k].col_idx] { Integer(value) => Some(value); Real(value) => double_to_exact_i64(value); _ => None }
+    if id is Some(rid) && catalog.get_row_by_rowid(schema.name, rid)? is Some(row) && !(ignore_row is Some(ig) && rows_same_identity(schema, row, ig)) && row_matches_auto_slots(row, candidate.values, au.slots) { matched = Some(row) }
+  } else if au.best_index_name is Some(ix_name) {
+    let prefix : Array[Value] = Array::with_capacity(au.best_index_slot_order.length())
+    let mut all_ok = true
+    for si in au.best_index_slot_order {
+      let s = au.slots[si]
+      let v = candidate.values[s.col_idx]
+      if !index_seek_preserves_value(v, s.affinity, s.collation) { all_ok = false; break }
+      prefix.push(v)
+    }
+    if all_ok {
+      probed = true
+      catalog.seek_index(ix_name, prefix, fn(row) {
+        if ignore_row is Some(ig) && rows_same_identity(schema, row, ig) { Ok(true) }
+        else if row_matches_auto_slots(row, candidate.values, au.slots) { matched = Some(row); Ok(false) }
+        else { Ok(true) }
+      })?
+    }
+  }
+  if !probed {
+    let terms : Array[EqualityTerm] = Array::with_capacity(au.slots.length())
+    for s in au.slots { terms.push(EqualityTerm::{ column: s.col_idx, value: candidate.values[s.col_idx], collation: s.collation }) }
+    matched = first_constraint_match(catalog, schema, equality_probe(schema, indexes, terms), ignore_row, ext, fn(row) { Ok(row_matches_auto_slots(row, candidate.values, au.slots)) })?
+  }
+  Ok(matched)
+}
+
+enum LiveConflictOutcome {
+  LiveOk(Bool)
+  LiveIgnored
+}
+
+fn resolve_unique_conflicts_live[C : ReadCatalog + WriteCatalog](
+  catalog : C, schema : TableSchema, candidate : Row, ignore_row : Option[Row], stmt_or : Option[ConflictAction],
+  params : QueryParams, ctx : ExecCtx, eval_ctx_opt : Option[EvalCtx], plan : UniqueProbePlan,
+  rowid_auto_allocated : Bool, is_update : Bool, trigs : Array[TriggerSchema], has_before_del : Bool, has_after_del : Bool,
+) -> Result[LiveConflictOutcome, SqlError] {
+  let fire_del = catalog.get_recursive_triggers()
+  let lock_on_idx = is_update && fire_del && (has_before_del || has_after_del)
+  let del_indexes = if schema.without_rowid { Some(plan.indexes) } else { None }
+  let mut did_delete = false
+  let handle = fn(row : Row, act : ConflictAction, msg : String, lock : Bool) -> Result[Bool, SqlError] {
+    match act {
+      Ignore => Ok(true)
+      Replace => {
+        let _ = delete_single_row(catalog, schema, row, params, ctx, fire_del, prelisted_triggers=Some(trigs), has_before=has_before_del, has_after=has_after_del, prelisted_indexes=del_indexes, lock_table=lock)?
+        did_delete = true; Ok(false)
+      }
+      other => Err(ConstraintAction(conflict_to_raise(other), Constraint(msg)))
+    }
+  }
+  let check_rowid = fn(act : ConflictAction) -> Result[Bool, SqlError] {
+    if !schema.without_rowid && !rowid_auto_allocated && (ignore_row is None || !rowid_unchanged_for_update(candidate, ignore_row)) && candidate.rowid is Some(cand_rid) {
+      if catalog.get_row_by_rowid(schema.name, cand_rid)? is Some(row) && !(ignore_row is Some(ig) && rows_same_identity(schema, row, ig)) {
+        let pk_col = match schema.rowid_alias_col { Some(idx) => schema.columns[idx].name; None => "rowid" }
+        return handle(row, act, "UNIQUE constraint failed: " + schema.name + "." + pk_col, false)
+      }
+    }
+    Ok(false)
+  }
+  let check_explicits = fn(act : ConflictAction, lock : Bool) -> Result[Bool, SqlError] {
+    for eu in plan.explicit_uniques {
+      if probe_explicit_unique(catalog, schema, eu, candidate, ignore_row, !did_delete && ignore_row is Some(_), params, ctx.ext, eval_ctx_opt)? is Some(row) && handle(row, act, "UNIQUE constraint failed: " + eu.detail, lock)? { return Ok(true) }
+    }
+    Ok(false)
+  }
+  let pk_act = resolve_conflict_action(stmt_or, schema.pk_conflict)
+  // Pass 1 (C sqlite3GenerateConstraintChecks): check all non-REPLACE constraints before any REPLACE deletion.
+  if !(stmt_or is Some(Replace)) {
+    if !(pk_act is Replace) && check_rowid(pk_act)? { return Ok(LiveIgnored) }
+    if check_explicits(resolve_conflict_action(stmt_or, Abort), false)? { return Ok(LiveIgnored) }
+    for au in plan.auto_uniques {
+      let act = resolve_conflict_action(stmt_or, au.action)
+      if !(act is Replace) && probe_auto_unique(catalog, schema, plan.indexes, au, candidate, ignore_row, ignore_row is Some(_), ctx.ext)? is Some(row) && handle(row, act, au.message, false)? { return Ok(LiveIgnored) }
+    }
+  }
+  // Pass 2: live per-index probe/delete for REPLACE constraints; defer IPK REPLACE when stmt_or is None.
+  let defer_rowid = stmt_or is None && pk_act is Replace && (plan.explicit_uniques.length() > 0 || plan.auto_uniques.length() > 0)
+  if !defer_rowid && pk_act is Replace && check_rowid(pk_act)? { return Ok(LiveIgnored) }
+  if stmt_or is Some(Replace) && check_explicits(Replace, lock_on_idx)? { return Ok(LiveIgnored) }
+  for au in plan.auto_uniques {
+    if resolve_conflict_action(stmt_or, au.action) is Replace && probe_auto_unique(catalog, schema, plan.indexes, au, candidate, ignore_row, !did_delete && ignore_row is Some(_), ctx.ext)? is Some(row) && handle(row, Replace, au.message, lock_on_idx)? { return Ok(LiveIgnored) }
+  }
+  if defer_rowid && check_rowid(pk_act)? { return Ok(LiveIgnored) }
+  Ok(LiveOk(did_delete))
+}
+
 fn has_incoming_parent_fks[C : ReadCatalog + WriteCatalog](
   catalog : C,
   schema : TableSchema,
@@ -762,6 +933,7 @@ fn delete_single_row[C : ReadCatalog + WriteCatalog](
   has_after : Bool = true,
   check_live_before : Bool = false,
   prelisted_indexes : Option[Array[IndexMeta]] = None,
+  lock_table : Bool = false,
 ) -> Result[Option[Row], SqlError] {
   let eff_old = if check_live_before {
     let idxs = if schema.without_rowid {
@@ -774,8 +946,9 @@ fn delete_single_row[C : ReadCatalog + WriteCatalog](
   } else {
     old_row
   }
+  let sub_ctx = if lock_table { ctx.with_locked_table(schema) } else { ctx }
   let del_row = if fire_del_triggers && has_before {
-    let keep = fire_triggers(catalog, schema, 0, 1, [], Some(eff_old), None, None, params, ctx, prelisted=prelisted_triggers)?
+    let keep = fire_triggers(catalog, schema, 0, 1, [], Some(eff_old), None, None, params, sub_ctx, prelisted=prelisted_triggers)?
     if !keep {
       return Ok(None)
     }
@@ -789,14 +962,15 @@ fn delete_single_row[C : ReadCatalog + WriteCatalog](
   } else {
     eff_old
   }
+  if ctx.locked_tables is Some(_) { check_table_unlocked(ctx, schema)? }
   fk_on_child_delete(catalog, schema, eff_old, None, ctx.ext)?
   let deleted = catalog.delete_row_exact(schema.name, del_row.rowid, del_row.values)?
   if !deleted {
     return Ok(None)
   }
-  apply_parent_fk_delete(catalog, schema, eff_old, params, ctx)?
+  apply_parent_fk_delete(catalog, schema, eff_old, params, sub_ctx)?
   if fire_del_triggers && has_after {
-    let _ = fire_triggers(catalog, schema, 1, 1, [], Some(eff_old), None, None, params, ctx, prelisted=prelisted_triggers)?
+    let _ = fire_triggers(catalog, schema, 1, 1, [], Some(eff_old), None, None, params, sub_ctx, prelisted=prelisted_triggers)?
   }
   Ok(Some(eff_old))
 }
