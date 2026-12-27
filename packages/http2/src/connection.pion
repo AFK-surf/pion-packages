@@ -12,8 +12,7 @@ struct StreamEntry {
   mut final_headers_received : Bool
   mut expected_content_length : Int64
   mut received_data_bytes : Int64
-  mut delivered_data_bytes : Int64
-  mut pending_feed_data : Int64
+  mut unacked_recv : Int64
 }
 
 ///|
@@ -23,14 +22,18 @@ pub struct Connection {
   hpack_encoder : HpackEncoder
   mut remote_max_frame_size : Int
   mut remote_initial_window_size : Int64
+  mut remote_max_concurrent_streams : Int64
   mut local_initial_window_size : Int64
   mut conn_send_win : Int64
   mut conn_recv_win : Int64
-  mut delivered_conn_data : Int64
-  mut pending_feed_conn_data : Int64
+  mut conn_unacked_recv : Int64
+  mut preface_sent : Bool
+  mut local_enable_push_acked : Bool
+  mut pending_settings_enable_push : Array[Bool]
   mut last_remote_stream_id : Int
   mut last_local_stream_id : Int
   mut active_remote_streams : Int
+  mut active_local_streams : Int
   mut goaway_received : Bool
   mut goaway_last_stream_id : Int
   mut rapid_reset_count : Int
@@ -53,25 +56,36 @@ pub struct Connection {
 ///|
 pub fn Connection::new(config : ConnectionConfig) -> Connection {
   let init_win = config.initial_window_size.to_int64()
+  let init_enc_table = if config.max_dynamic_table_size < default_header_table_size {
+    config.max_dynamic_table_size
+  } else {
+    default_header_table_size
+  }
+  let hpack_dec = HpackDecoder::with_limits(
+    default_header_table_size,
+    config.max_header_list_size,
+  )
+  hpack_dec.set_max_table_size(config.max_dynamic_table_size)
   let cap = 16
   Connection::{
     config: config,
-    hpack_decoder: HpackDecoder::with_limits(
-      config.max_dynamic_table_size,
-      config.max_header_list_size,
-    ),
-    hpack_encoder: HpackEncoder::new(config.max_dynamic_table_size),
-    remote_max_frame_size: config.max_frame_size,
+    hpack_decoder: hpack_dec,
+    hpack_encoder: HpackEncoder::new(init_enc_table),
+    remote_max_frame_size: default_max_frame_size,
     remote_initial_window_size: default_initial_window_size.to_int64(),
+    remote_max_concurrent_streams: -1L,
     local_initial_window_size: init_win,
     conn_send_win: default_initial_window_size.to_int64(),
     // RFC 9113 §6.9.2: connection-level initial flow-control window is always 65,535
     conn_recv_win: default_initial_window_size.to_int64(),
-    delivered_conn_data: 0L,
-    pending_feed_conn_data: 0L,
+    conn_unacked_recv: 0L,
+    preface_sent: false,
+    local_enable_push_acked: true,
+    pending_settings_enable_push: [],
     last_remote_stream_id: 0,
     last_local_stream_id: 0,
     active_remote_streams: 0,
+    active_local_streams: 0,
     goaway_received: false,
     goaway_last_stream_id: max_stream_id,
     rapid_reset_count: 0,
@@ -164,6 +178,8 @@ fn Connection::insert_stream(self : Connection, entry : StreamEntry) -> Int {
   self.streams.push(entry)
   if entry.is_remote {
     self.active_remote_streams = self.active_remote_streams + 1
+  } else {
+    self.active_local_streams = self.active_local_streams + 1
   }
   let sid = entry.stream_id
   let keys = self.slot_keys
@@ -190,6 +206,8 @@ fn Connection::remove_stream_at(self : Connection, idx : Int) -> Unit {
   let removed = self.streams[idx]
   if removed.is_remote && self.active_remote_streams > 0 {
     self.active_remote_streams = self.active_remote_streams - 1
+  } else if !removed.is_remote && self.active_local_streams > 0 {
+    self.active_local_streams = self.active_local_streams - 1
   }
   let removed_sid = removed.stream_id
   let keys = self.slot_keys
@@ -260,8 +278,7 @@ fn Connection::create_stream(
     final_headers_received: false,
     expected_content_length: -1L,
     received_data_bytes: 0L,
-    delivered_data_bytes: 0L,
-    pending_feed_data: 0L,
+    unacked_recv: 0L,
   }
   self.insert_stream(entry)
 }
@@ -374,10 +391,10 @@ pub fn Connection::consume_recv_window(
       return Err(H2Error::FlowControlError("connection recv window overflow > 2^31-1"))
     }
     self.conn_recv_win = self.conn_recv_win + inc64
-    if inc64 >= self.delivered_conn_data {
-      self.delivered_conn_data = 0L
+    if inc64 >= self.conn_unacked_recv {
+      self.conn_unacked_recv = 0L
     } else {
-      self.delivered_conn_data = self.delivered_conn_data - inc64
+      self.conn_unacked_recv = self.conn_unacked_recv - inc64
     }
     return Ok(())
   }
@@ -389,10 +406,10 @@ pub fn Connection::consume_recv_window(
     return Err(H2Error::FlowControlError("stream recv window overflow > 2^31-1"))
   }
   self.streams[idx].recv_window = self.streams[idx].recv_window + inc64
-  if inc64 >= self.streams[idx].delivered_data_bytes {
-    self.streams[idx].delivered_data_bytes = 0L
+  if inc64 >= self.streams[idx].unacked_recv {
+    self.streams[idx].unacked_recv = 0L
   } else {
-    self.streams[idx].delivered_data_bytes = self.streams[idx].delivered_data_bytes - inc64
+    self.streams[idx].unacked_recv = self.streams[idx].unacked_recv - inc64
   }
   Ok(())
 }
@@ -680,6 +697,14 @@ fn Connection::receive_frame_with_wire_len(
       if self.config.is_server {
         return Err(H2Error::ProtocolError("server received PUSH_PROMISE"))
       }
+      // RFC 9113 §6.5.2: once peer ACKs SETTINGS_ENABLE_PUSH=0, PUSH_PROMISE is PROTOCOL_ERROR
+      if !self.local_enable_push_acked {
+        return Err(
+          H2Error::ProtocolError(
+            "received PUSH_PROMISE after SETTINGS_ENABLE_PUSH=0 was acknowledged",
+          ),
+        )
+      }
       // RFC 9113 §6.6: associated stream must be Open or HalfClosedLocal,
       // and promised_id must be a new, even, idle stream > last_remote_stream_id
       let aidx = self.find_stream_idx(sid)
@@ -732,28 +757,13 @@ fn Connection::receive_frame_with_wire_len(
       // RFC 9113 §6.9.1: entire DATA frame payload (including pad_length and padding) counts toward flow control
       let fc_len = wire_payload_len.to_int64()
       let body_len = data.length().to_int64()
-      // Replenish from previously delivered real application DATA (never padding) if caller sent WINDOW_UPDATE out-of-band
-      if fc_len > self.conn_recv_win && self.delivered_conn_data > 0L {
-        let credit = self.delivered_conn_data
-        if self.conn_recv_win + credit <= max_window_size.to_int64() {
-          self.conn_recv_win = self.conn_recv_win + credit
-          self.delivered_conn_data = 0L
-        }
-      }
-      if fc_len > self.streams[idx].recv_window && self.streams[idx].delivered_data_bytes > 0L {
-        let credit = self.streams[idx].delivered_data_bytes
-        if self.streams[idx].recv_window + credit <= max_window_size.to_int64() {
-          self.streams[idx].recv_window = self.streams[idx].recv_window + credit
-          self.streams[idx].delivered_data_bytes = 0L
-        }
-      }
       if fc_len > self.conn_recv_win || fc_len > self.streams[idx].recv_window {
         return Err(H2Error::FlowControlError("received DATA exceeds flow control window"))
       }
       self.conn_recv_win = self.conn_recv_win - fc_len
       self.streams[idx].recv_window = self.streams[idx].recv_window - fc_len
-      self.pending_feed_conn_data = self.pending_feed_conn_data + body_len
-      self.streams[idx].pending_feed_data = self.streams[idx].pending_feed_data + body_len
+      self.conn_unacked_recv = self.conn_unacked_recv + fc_len
+      self.streams[idx].unacked_recv = self.streams[idx].unacked_recv + fc_len
 
       // RFC 9113 §8.1.1: enforce declared content-length against unpadded DATA body bytes
       self.streams[idx].received_data_bytes = self.streams[idx].received_data_bytes + body_len
@@ -839,10 +849,25 @@ fn Connection::receive_frame_with_wire_len(
               }
               j = j + 1
             }
+          } else if s.id == setting_max_concurrent_streams {
+            self.remote_max_concurrent_streams = s.value
           } else if s.id == setting_max_frame_size {
             self.remote_max_frame_size = s.value.to_int()
           }
           i = i + 1
+        }
+      } else {
+        // Peer acknowledged our oldest pending local SETTINGS frame
+        let pn = self.pending_settings_enable_push.length()
+        if pn > 0 {
+          self.local_enable_push_acked = self.pending_settings_enable_push[0]
+          let rest : Array[Bool] = []
+          let mut k = 1
+          while k < pn {
+            rest.push(self.pending_settings_enable_push[k])
+            k = k + 1
+          }
+          self.pending_settings_enable_push = rest
         }
       }
       Ok(Some(ConnectionEvent::Settings(settings, ack)))
@@ -896,22 +921,6 @@ pub fn Connection::receive_frame(
   self.receive_frame_with_wire_len(frame, wire_len)
 }
 
-///| Commit delivered real-DATA bytes after a feed() batch returns events to the caller.
-fn Connection::commit_delivered_data(self : Connection) -> Unit {
-  if self.pending_feed_conn_data > 0L {
-    self.delivered_conn_data = self.delivered_conn_data + self.pending_feed_conn_data
-    self.pending_feed_conn_data = 0L
-    let mut i = 0
-    while i < self.streams.length() {
-      if self.streams[i].pending_feed_data > 0L {
-        self.streams[i].delivered_data_bytes = self.streams[i].delivered_data_bytes + self.streams[i].pending_feed_data
-        self.streams[i].pending_feed_data = 0L
-      }
-      i = i + 1
-    }
-  }
-}
-
 ///| Feed a chunk of wire bytes, decoding and processing as many complete frames as possible.
 ///| Returns `Ok((events, bytes_consumed))`. If a later frame errors after earlier frames already
 ///| produced events, returns `Ok((events, pos_before_bad_frame))` so applied events are never lost.
@@ -934,7 +943,6 @@ pub fn Connection::feed(
           Ok(None) => pos = next_pos
           Err(e) => {
             if events.length() > 0 {
-              self.commit_delivered_data()
               return Ok((events, pos))
             }
             return Err(e)
@@ -944,14 +952,12 @@ pub fn Connection::feed(
       Err(H2Error::Incomplete) => break
       Err(e) => {
         if events.length() > 0 {
-          self.commit_delivered_data()
           return Ok((events, pos))
         }
         return Err(e)
       }
     }
   }
-  self.commit_delivered_data()
   Ok((events, pos))
 }
 
@@ -969,6 +975,28 @@ pub fn Connection::open_stream(
     // Opening a brand-new Idle stream
     if self.goaway_received {
       return Err(H2Error::ProtocolError("cannot open new stream after receiving GOAWAY"))
+    }
+    if !self.config.is_server {
+      if (stream_id & 1) == 0 {
+        return Err(H2Error::ProtocolError("client-initiated stream_id must be odd"))
+      }
+      if stream_id <= self.last_local_stream_id {
+        return Err(
+          H2Error::ProtocolError("client stream_id must be strictly increasing"),
+        )
+      }
+      if self.remote_max_concurrent_streams >= 0L &&
+      self.active_local_streams.to_int64() >= self.remote_max_concurrent_streams {
+        return Err(
+          H2Error::ProtocolError("peer max_concurrent_streams exceeded"),
+        )
+      }
+    } else if (stream_id & 1) != 0 {
+      return Err(H2Error::ProtocolError("server-initiated stream_id must be even"))
+    } else if stream_id <= self.last_local_stream_id {
+      return Err(
+        H2Error::ProtocolError("server stream_id must be strictly increasing"),
+      )
     }
     if stream_state_eq(self.stream_state(stream_id), StreamState::Closed) {
       return Err(H2Error::StreamClosed(stream_id))
@@ -1073,4 +1101,414 @@ pub fn Connection::send_rst_stream(
   }
   self.remove_stream_at(idx)
   Ok(())
+}
+
+///| Encode a header block as a single HEADERS frame or HEADERS + CONTINUATION frames.
+fn Connection::encode_header_frames(
+  self : Connection,
+  stream_id : Int,
+  block : Bytes,
+  end_stream : Bool,
+  priority : Option[PrioritySpec],
+) -> Result[Bytes, H2Error] {
+  let limit = if self.remote_max_frame_size > 0 {
+    self.remote_max_frame_size
+  } else {
+    default_max_frame_size
+  }
+  let first_limit = match priority {
+    Some(_) => limit - 5
+    None => limit
+  }
+  let total = block.length()
+  if total <= first_limit {
+    return encode_frame(
+      Frame::Headers(stream_id, block, end_stream, true, priority),
+    )
+  }
+  let buf = ByteBuf::new(total + 32)
+  let first = match
+  encode_frame(
+    Frame::Headers(
+      stream_id,
+      block.slice(0, first_limit),
+      end_stream,
+      false,
+      priority,
+    ),
+  ) {
+    Ok(b) => b
+    Err(e) => return Err(e)
+  }
+  buf.push_bytes(first)
+  let mut off = first_limit
+  while off < total {
+    let end = if off + limit < total { off + limit } else { total }
+    let is_last = end == total
+    let cont = match
+    encode_frame(Frame::Continuation(stream_id, block.slice(off, end), is_last)) {
+      Ok(b) => b
+      Err(e) => return Err(e)
+    }
+    buf.push_bytes(cont)
+    off = end
+  }
+  Ok(buf.to_bytes())
+}
+
+///| Build the client connection preface + initial SETTINGS + optional connection WINDOW_UPDATE.
+pub fn Connection::build_client_preface(self : Connection) -> Result[Bytes, H2Error] {
+  if self.config.is_server {
+    return Err(
+      H2Error::ProtocolError("build_client_preface is only valid for client connections"),
+    )
+  }
+  if self.config.max_frame_size < default_max_frame_size ||
+  self.config.max_frame_size > max_frame_size_upper {
+    return Err(
+      H2Error::ProtocolError("config max_frame_size out of range 16384..=16777215"),
+    )
+  }
+  if self.config.initial_window_size < 0 ||
+  self.config.initial_window_size > max_window_size {
+    return Err(
+      H2Error::ProtocolError("config initial_window_size out of range 0..=2147483647"),
+    )
+  }
+  let settings = initial_settings_for_config(self.config)
+  let buf = ByteBuf::new(96)
+  buf.push_bytes(client_preface_bytes())
+  let settings_wire = match encode_frame(Frame::Settings(settings, false)) {
+    Ok(b) => b
+    Err(e) => return Err(e)
+  }
+  buf.push_bytes(settings_wire)
+  if self.config.initial_conn_window_increment > 0 {
+    let wu_wire = if !self.preface_sent {
+      match self.send_window_update(0, self.config.initial_conn_window_increment) {
+        Ok(b) => b
+        Err(e) => return Err(e)
+      }
+    } else {
+      match
+      encode_frame(
+        Frame::WindowUpdate(0, self.config.initial_conn_window_increment),
+      ) {
+        Ok(b) => b
+        Err(e) => return Err(e)
+      }
+    }
+    buf.push_bytes(wu_wire)
+  }
+  // Track effective ENABLE_PUSH value for this SETTINGS frame until peer ACKs it (RFC 9113 §6.5.2)
+  let mut next_push = if self.pending_settings_enable_push.length() > 0 {
+    self.pending_settings_enable_push[self.pending_settings_enable_push.length() - 1]
+  } else {
+    self.local_enable_push_acked
+  }
+  let mut si = 0
+  while si < settings.length() {
+    if settings[si].id == setting_enable_push {
+      next_push = settings[si].value != 0L
+    }
+    si = si + 1
+  }
+  self.pending_settings_enable_push.push(next_push)
+  self.preface_sent = true
+  Ok(buf.to_bytes())
+}
+
+///| Compute the next client-initiated stream identifier based on `initial_client_stream_id`.
+pub fn Connection::next_client_stream_id(self : Connection) -> Result[Int, H2Error] {
+  if self.config.is_server {
+    return Err(
+      H2Error::ProtocolError("next_client_stream_id is only valid for client connections"),
+    )
+  }
+  if self.last_local_stream_id == 0 {
+    let first = self.config.initial_client_stream_id
+    if first <= 0 || (first & 1) == 0 || first > max_stream_id {
+      return Err(
+        H2Error::ProtocolError("initial_client_stream_id must be a positive odd 31-bit integer"),
+      )
+    }
+    return Ok(first)
+  }
+  if self.last_local_stream_id > max_stream_id - 2 {
+    return Err(H2Error::ProtocolError("client stream_id space exhausted"))
+  }
+  Ok(self.last_local_stream_id + 2)
+}
+
+///| Open a specific stream and encode its HEADERS (and CONTINUATION if needed) wire bytes.
+///| Normalizes request pseudo-headers when a non-Default BrowserProfile is active, and
+///| validates outbound headers before mutating stream state or HPACK dynamic table.
+pub fn Connection::open_stream_with_headers(
+  self : Connection,
+  stream_id : Int,
+  headers : Array[HeaderField],
+  end_stream : Bool,
+) -> Result[Bytes, H2Error] {
+  let ordered = if !self.config.is_server &&
+  self.config.browser_profile != BrowserProfile::Default {
+    order_request_headers(self.config.browser_profile, headers)
+  } else {
+    headers
+  }
+  if self.config.validate_headers {
+    if self.config.is_server {
+      match validate_response_headers(ordered) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    } else {
+      match validate_request_headers(ordered) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+  }
+  let prio = if !self.config.is_server {
+    self.config.default_headers_priority
+  } else {
+    None
+  }
+  match prio {
+    Some(p) => {
+      if p.dependency == stream_id {
+        return Err(H2Error::ProtocolError("HEADERS stream depends on itself"))
+      }
+      if p.dependency < 0 || p.dependency > max_stream_id {
+        return Err(
+          H2Error::ProtocolError("HEADERS priority dependency out of range"),
+        )
+      }
+      if p.weight < 0 || p.weight > 255 {
+        return Err(
+          H2Error::ProtocolError("HEADERS priority weight out of range 0..=255"),
+        )
+      }
+    }
+    None => ()
+  }
+  match self.open_stream(stream_id, end_stream) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let prepared = apply_sensitive_policy(
+    ordered,
+    self.config.hpack_never_index_sensitive,
+  )
+  let block = self.hpack_encoder.encode(prepared)
+  self.encode_header_frames(stream_id, block, end_stream, prio)
+}
+
+///| Open the next client request stream, normalizing pseudo-headers per BrowserProfile
+///| and applying `hpack_never_index_sensitive`, returning `(stream_id, wire_bytes)`.
+pub fn Connection::open_request_stream(
+  self : Connection,
+  headers : Array[HeaderField],
+  end_stream : Bool,
+) -> Result[(Int, Bytes), H2Error] {
+  let sid = match self.next_client_stream_id() {
+    Ok(id) => id
+    Err(e) => return Err(e)
+  }
+  match self.open_stream_with_headers(sid, headers, end_stream) {
+    Ok(wire) => Ok((sid, wire))
+    Err(e) => Err(e)
+  }
+}
+
+///| Encode response HEADERS on an existing stream and update stream state.
+///| Validates server role, stream existence/state, and outbound response headers
+///| before mutating stream state or HPACK dynamic table.
+pub fn Connection::send_response_headers(
+  self : Connection,
+  stream_id : Int,
+  headers : Array[HeaderField],
+  end_stream : Bool,
+) -> Result[Bytes, H2Error] {
+  if !self.config.is_server {
+    return Err(
+      H2Error::ProtocolError("send_response_headers is only valid for server connections"),
+    )
+  }
+  let existing = self.find_stream_idx(stream_id)
+  if existing < 0 {
+    if stream_state_eq(self.stream_state(stream_id), StreamState::Closed) {
+      return Err(H2Error::StreamClosed(stream_id))
+    }
+    return Err(H2Error::ProtocolError("send_response_headers on non-existent stream"))
+  }
+  match self.streams[existing].state {
+    StreamState::Open | StreamState::HalfClosedRemote | StreamState::ReservedLocal => ()
+    _ => return Err(H2Error::ProtocolError("send_response_headers in invalid stream state"))
+  }
+  if self.config.validate_headers {
+    match validate_response_headers(headers) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  match self.open_stream(stream_id, end_stream) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let prepared = apply_sensitive_policy(
+    headers,
+    self.config.hpack_never_index_sensitive,
+  )
+  let block = self.hpack_encoder.encode(prepared)
+  self.encode_header_frames(stream_id, block, end_stream, None)
+}
+
+///| Send DATA payload split according to `max_outbound_data_frame_size` and peer max_frame_size.
+pub fn Connection::send_data_frames(
+  self : Connection,
+  stream_id : Int,
+  payload : Bytes,
+  end_stream : Bool,
+) -> Result[Bytes, H2Error] {
+  let mut chunk_limit = if self.remote_max_frame_size > 0 {
+    self.remote_max_frame_size
+  } else {
+    default_max_frame_size
+  }
+  if self.config.max_outbound_data_frame_size > 0 &&
+  self.config.max_outbound_data_frame_size < chunk_limit {
+    chunk_limit = self.config.max_outbound_data_frame_size
+  }
+  let total = payload.length()
+  let total64 = total.to_int64()
+  let limit64 = chunk_limit.to_int64()
+  let num_frames64 = if total64 == 0L {
+    1L
+  } else {
+    (total64 + limit64 - 1L) / limit64
+  }
+  let est_wire64 = total64 + num_frames64 * 9L
+  if est_wire64 > max_window_size.to_int64() {
+    return Err(
+      H2Error::FrameSizeError("send_data_frames total wire size exceeds 31-bit capacity"),
+    )
+  }
+  match self.send_data(stream_id, total, end_stream) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if total == 0 {
+    return encode_frame(Frame::Data(stream_id, Bytes::new(0), end_stream))
+  }
+  if total <= chunk_limit {
+    return encode_frame(Frame::Data(stream_id, payload, end_stream))
+  }
+  let buf = ByteBuf::new(est_wire64.to_int())
+  let mut off = 0
+  while off < total {
+    let end = if off + chunk_limit < total { off + chunk_limit } else { total }
+    let is_last = end == total
+    let frame_wire = match
+    encode_frame(
+      Frame::Data(stream_id, payload.slice(off, end), is_last && end_stream),
+    ) {
+      Ok(b) => b
+      Err(e) => return Err(e)
+    }
+    buf.push_bytes(frame_wire)
+    off = end
+  }
+  Ok(buf.to_bytes())
+}
+
+///| Return the pending WINDOW_UPDATE increment if unacked recv bytes >= effective hold threshold, else 0.
+pub fn Connection::pending_window_update(
+  self : Connection,
+  stream_id : Int,
+) -> Int {
+  let threshold = self.config.recv_window_hold_threshold.to_int64()
+  if threshold <= 0L {
+    return 0
+  }
+  if stream_id == 0 {
+    let cap = self.conn_recv_win + self.conn_unacked_recv
+    if cap <= 0L {
+      return 0
+    }
+    let eff_threshold = if threshold > cap { cap } else { threshold }
+    let eff_threshold = if eff_threshold <= 0L { 1L } else { eff_threshold }
+    if self.conn_unacked_recv < eff_threshold {
+      return 0
+    }
+    let headroom = max_window_size.to_int64() - self.conn_recv_win
+    if headroom <= 0L {
+      return 0
+    }
+    let inc = if self.conn_unacked_recv > headroom {
+      headroom
+    } else {
+      self.conn_unacked_recv
+    }
+    return inc.to_int()
+  }
+  let idx = self.find_stream_idx(stream_id)
+  if idx < 0 {
+    return 0
+  }
+  match self.streams[idx].state {
+    StreamState::Open | StreamState::HalfClosedLocal => ()
+    _ => return 0
+  }
+  let unacked = self.streams[idx].unacked_recv
+  let cap = self.streams[idx].recv_window + unacked
+  if cap <= 0L {
+    return 0
+  }
+  let eff_threshold = if threshold > cap { cap } else { threshold }
+  let eff_threshold = if eff_threshold <= 0L { 1L } else { eff_threshold }
+  if unacked < eff_threshold {
+    return 0
+  }
+  let headroom = max_window_size.to_int64() - self.streams[idx].recv_window
+  if headroom <= 0L {
+    return 0
+  }
+  let inc = if unacked > headroom { headroom } else { unacked }
+  inc.to_int()
+}
+
+///| Emit a WINDOW_UPDATE wire frame for `stream_id` (0 = connection) if hold threshold is reached.
+pub fn Connection::maybe_send_window_update(
+  self : Connection,
+  stream_id : Int,
+) -> Result[Option[Bytes], H2Error] {
+  let inc = self.pending_window_update(stream_id)
+  if inc <= 0 {
+    return Ok(None)
+  }
+  match self.send_window_update(stream_id, inc) {
+    Ok(wire) => Ok(Some(wire))
+    Err(e) => Err(e)
+  }
+}
+
+///| Collect all due connection and active-stream WINDOW_UPDATE frames whose hold threshold is reached.
+pub fn Connection::collect_window_updates(self : Connection) -> Result[Bytes, H2Error] {
+  let buf = ByteBuf::new(32)
+  match self.maybe_send_window_update(0) {
+    Ok(Some(wire)) => buf.push_bytes(wire)
+    Ok(None) => ()
+    Err(e) => return Err(e)
+  }
+  let mut i = 0
+  while i < self.streams.length() {
+    let sid = self.streams[i].stream_id
+    match self.maybe_send_window_update(sid) {
+      Ok(Some(wire)) => buf.push_bytes(wire)
+      Ok(None) => ()
+      Err(e) => return Err(e)
+    }
+    i = i + 1
+  }
+  Ok(buf.to_bytes())
 }
