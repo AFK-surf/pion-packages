@@ -6,6 +6,9 @@ array literal of machine words per curve. The compiler places such a literal in 
 once at package initialization, so the tables are complete before any thread can read them and are
 never written.
 
+Wasm uses every eighth signing row of the native Ed25519 radix-2^51 table.
+Its public verification window reuses odd multiples from the first row.
+
 Usage: python3 -B packages/crypto/scripts/gen_base_tables.py [--check]
 """
 import os
@@ -121,14 +124,21 @@ def niels51(odd=False):
 def outputs():
     ed = ["0x%08XU" % (w & 0xFFFFFFFF) for x, y in points(ed_base(), ed_add) for v in (x, y, x * y % EP) for w in ed_limbs(v)]
     p256 = ["0x%016XUL" % w for x, y in points(PG, p256_add) for v in (x, y) for w in p256_words(v)]
+    base51 = niels51()
+    row_words = 8 * 15
+    wasm51 = [w for row in range(0, 32, 8) for w in base51[row * row_words:(row + 1) * row_words]]
     return {
         "ed25519_base_table51.pion": render(
             ["Signing: [j * 256^i]B, i = 0..31, j = 1..8, affine (y+x, y-x, 2dxy)."],
-            "ed25519_base_table51", "UInt64", niels51(), 5,
+            "ed25519_base_table51", "UInt64", base51, 5,
         ),
         "ed25519_odd_table51.pion": render(
             ["Public verification: [1, 3, ..., 127]B in affine Niels form."],
             "ed25519_odd_table51", "UInt64", niels51(odd=True), 5,
+        ),
+        "ed25519_base_table51_wasm.pion": render(
+            ["Signing: [j * 2^(64 * i)]B, i = 0..3, j = 1..8, affine (y+x, y-x, 2dxy)."],
+            "ed25519_base_table51", "UInt64", wasm51, 5,
         ),
         "ed25519_base_table.pion": render(
             [
