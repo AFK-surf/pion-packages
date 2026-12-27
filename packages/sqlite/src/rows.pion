@@ -750,7 +750,8 @@ fn StorageCatalog::index_read_plan(self : StorageCatalog, index : sqlite_sql::In
   let binding = objects.table_bindings(table)
   let (columns, pk_slots, pk_terms) = self.secondary_columns(table, index, binding)?
   let terms = index_terms(columns, binding)?
-  let plan = IndexReadPlan::{ table, table_root, binding, columns, terms, pk_slots, pk_terms }
+  let wr_layout = if table.without_rowid { Some(self.without_rowid_read_layout(table)?) } else { None }
+  let plan = IndexReadPlan::{ table, table_root, binding, columns, terms, pk_slots, pk_terms, wr_layout }
   cache.set(index.name, plan)
   Ok(plan)
 }
@@ -761,17 +762,56 @@ fn index_col_matches_name(expr : sqlite_sql::Expr, cname : String) -> Bool {
   match e { Column(_, cn) => sqlite_sql::ascii_eq_ignore_case(cn, cname); _ => false }
 }
 
+fn StorageCatalog::without_rowid_read_layout(self : StorageCatalog, table : sqlite_sql::TableSchema) -> Result[WithoutRowidReadLayout, sqlite_sql::SqlError] {
+  let cache = match self.objects.wr_read_layouts { Some(c) => c; None => { let c = Map::new(); self.objects.wr_read_layouts = Some(c); c } }
+  let table_key = sqlite_sql::ascii_lower_string(table.name)
+  if cache.get(table_key) is Some(layout) { return Ok(layout) }
+  let slots = table_slots(table)?; let width = table.columns.length(); let max_rec_cols = stored_width(table, slots)
+  let pk_len = table.primary_key_columns.length()
+  if width <= 0 || max_rec_cols < width || pk_len <= 0 || pk_len > max_rec_cols { return corrupt() }
+  let col_to_phys = Array::make(width, -1); let pk_mask = Array::make(width, false)
+  for phys_idx in 0..<max_rec_cols {
+    let ci = slots[phys_idx]
+    if ci < 0 || ci >= width { return corrupt() }
+    if col_to_phys[ci] < 0 { col_to_phys[ci] = phys_idx }
+    if phys_idx < pk_len { pk_mask[ci] = true }
+  }
+  for ci in 0..<width { if col_to_phys[ci] < 0 || col_to_phys[ci] >= max_rec_cols { return corrupt() } }
+  let layout = WithoutRowidReadLayout::{ col_to_phys, pk_mask, max_rec_cols }
+  cache.set(table_key, layout); Ok(layout)
+}
+
+fn without_rowid_covering_map(
+  layout : WithoutRowidReadLayout, table : sqlite_sql::TableSchema, index : sqlite_sql::IndexMeta,
+  needed : Array[Bool], preserve_pk : Bool = true,
+) -> Result[Option[(Array[Int], Int)], sqlite_sql::SqlError] {
+  let width = table.columns.length()
+  if needed.length() != width && needed.length() != width + index.columns.length() { return Ok(None) }
+  if layout.col_to_phys.length() != width || layout.pk_mask.length() != width { return corrupt() }
+  let col_map : Array[Int] = Array::with_capacity(needed.length())
+  for ci in 0..<width {
+    if needed[ci] || (preserve_pk && layout.pk_mask[ci]) {
+      let phys = layout.col_to_phys[ci]; if phys < 0 || phys >= layout.max_rec_cols { return corrupt() }; col_map.push(phys)
+    } else { col_map.push(-1) }
+  }
+  if needed.length() > width {
+    for i in 0..<index.columns.length() { if i >= layout.max_rec_cols { return corrupt() }; col_map.push(if needed[width + i] { i } else { -1 }) }
+  }
+  Ok(Some((col_map, layout.max_rec_cols)))
+}
+
 fn covering_index_column_map(
   table : sqlite_sql::TableSchema,
   index : sqlite_sql::IndexMeta,
   needed : Array[Bool],
   record_columns : Array[sqlite_sql::IndexColumn],
+  preserve_pk : Bool = true,
 ) -> Option[Array[Int]] {
   let width = table.columns.length()
   if needed.length() != width && needed.length() != width + index.columns.length() { return None }
   // Multi-probe callers can restore table order using the implicit primary key.
   let primary_slots = FixedArray::make(width, false)
-  if table.without_rowid {
+  if table.without_rowid && preserve_pk {
     for name in table.primary_key_columns {
       if table.find_column(name) is Some(slot) { primary_slots[slot] = true }
     }
@@ -943,21 +983,182 @@ fn map_storage_err(e : sqlite_storage::StorageError) -> sqlite_sql::SqlError {
   }
 }
 
-fn primary_wr_needed_all_in_pk(table : sqlite_sql::TableSchema, needed : Array[Bool]) -> Bool {
-  let width = table.columns.length()
-  if needed.length() != width { return false }
-  let pk_cols = table.primary_key_columns
-  for ci in 0..<width {
-    if needed[ci] {
-      let cname = table.columns[ci].name
-      let mut in_pk = false
-      for pk_name in pk_cols {
-        if pk_name == cname || sqlite_sql::ascii_eq_ignore_case(pk_name, cname) { in_pk = true; break }
-      }
-      if !in_pk { return false }
+fn StorageCatalog::build_covering_plan_opt(
+  self : StorageCatalog, plan : IndexReadPlan, index : sqlite_sql::IndexMeta,
+  is_primary_without_rowid : Bool, covering_needed : Option[Array[Bool]],
+  preserve_pk : Bool = true, build_active : Bool = false,
+) -> Result[Option[CoveringDecodePlan], sqlite_sql::SqlError] {
+  guard covering_needed is Some(needed) else { return Ok(None) }
+  let table = plan.table
+  if is_primary_without_rowid {
+    let layout = match plan.wr_layout { Some(l) => l; None => self.without_rowid_read_layout(table)? }
+    match without_rowid_covering_map(layout, table, index, needed, preserve_pk=preserve_pk)? {
+      Some((cmap, max_rec_cols)) => Ok(Some(build_covering_decode_plan(table, cmap, is_primary_without_rowid=true, max_rec_cols=max_rec_cols, build_active=build_active)))
+      None => Ok(None)
+    }
+  } else {
+    match covering_index_column_map(table, index, needed, plan.columns, preserve_pk=preserve_pk) {
+      Some(cmap) => Ok(Some(build_covering_decode_plan(table, cmap, is_primary_without_rowid=false, min_index_cols=plan.columns.length() + (if table.without_rowid { 0 } else { 1 }), build_active=build_active)))
+      None => Ok(None)
     }
   }
-  true
+}
+
+fn fill_unboxed_val(v : sqlite_sql::Value, enc : sqlite_verify_core::TextEnc) -> (Int, Int64, String, sqlite_storage::SqlValue) {
+  match v { Null => (0, 0L, "", sqlite_storage::SqlValue::Null); Integer(i) => (1, i, "", sqlite_storage::SqlValue::Null); Text(s) if enc is Utf8 => (2, 0L, s, sqlite_storage::SqlValue::Null); _ => (3, 0L, "", to_storage(v, enc)) }
+}
+
+fn fill_unboxed_probe_buf(
+  ubuf : sqlite_storage::UnboxedProbeBuf, index : sqlite_sql::IndexMeta, plan : IndexReadPlan,
+  key : Array[sqlite_sql::Value], lower : Option[(sqlite_sql::Value, Bool)],
+  upper : Option[(sqlite_sql::Value, Bool)], enc : sqlite_verify_core::TextEnc, reverse : Bool,
+) -> Result[Bool, sqlite_sql::SqlError] {
+  if key.length() > index.columns.length() { return corrupt() }
+  let plen = key.length()
+  let has_range = plen < index.columns.length() && (lower is Some(_) || upper is Some(_))
+  let mut norm_lo : Option[(sqlite_sql::Value, Bool)] = None; let mut norm_hi : Option[(sqlite_sql::Value, Bool)] = None
+  let mut start_bound : Option[(sqlite_sql::Value, Bool)] = None; let mut seek_strict = false
+  if has_range {
+    let ic = index.columns[plen]; let col_aff = sqlite_sql::expr_affinity(ic.expr, plan.binding)
+    norm_lo = normalize_range_bound(col_aff, lower); norm_hi = normalize_range_bound(col_aff, upper)
+    start_bound = if reverse { if ic.desc { norm_lo } else { norm_hi } } else { if ic.desc { norm_hi } else { norm_lo } }
+    if reverse && start_bound is Some((_, incl)) { seek_strict = !incl }
+  }
+  ubuf.reset(plen, plen + (if start_bound is Some(_) { 1 } else { 0 }))
+  for i in 0..<plen { let (t, iv, tv, ov) = fill_unboxed_val(key[i], enc); ubuf.set_key(i, t, iv, tv, ov, plan.terms[i]) }
+  if start_bound is Some((sv, _)) { let (t, iv, tv, ov) = fill_unboxed_val(sv, enc); ubuf.set_key(plen, t, iv, tv, ov, plan.terms[plen]) }
+  if has_range {
+    let rt = plan.terms[plen]
+    ubuf.has_range = true; ubuf.rterm = if reverse { sqlite_storage::IndexTerm::{ collation: rt.collation, descending: !rt.descending } } else { rt }
+    if norm_lo is Some((lv, incl)) { let (t, iv, tv, ov) = fill_unboxed_val(lv, enc); ubuf.set_bound(false, t, iv, tv, ov, incl) }
+    if norm_hi is Some((uv, incl)) { let (t, iv, tv, ov) = fill_unboxed_val(uv, enc); ubuf.set_bound(true, t, iv, tv, ov, incl) }
+  }
+  Ok(seek_strict)
+}
+
+struct PersistentProbeResolved {
+  plan_epoch : Int64; objects_version : Int64; temp_version : Int64
+  index : sqlite_sql::IndexMeta; root : UInt; read_plan : IndexReadPlan; cov_plan : Option[CoveringDecodePlan]
+}
+
+struct PersistentProbeState {
+  ns : Int; bare : String; covering_needed : Option[Array[Bool]]; preserve_pk : Bool; reverse : Bool; reuse_row : Bool
+  mut cursor : Option[sqlite_storage::IndexCursor]; mut cursor_busy : Bool
+  mut scratch_row : Option[sqlite_sql::Row]; mut row_busy : Bool; mut resolved : Option[PersistentProbeResolved]
+}
+
+fn StorageCatalog::scan_unboxed_rows(
+  self : StorageCatalog, cursor : sqlite_storage::IndexCursor, ubuf : sqlite_storage::UnboxedProbeBuf,
+  reverse : Bool, ss : Bool, pager : sqlite_storage::Pager, enc : sqlite_verify_core::TextEnc,
+  table : sqlite_sql::TableSchema, table_root : UInt, cov_plan : Option[CoveringDecodePlan],
+  covering_needed : Option[Array[Bool]], visit : (sqlite_sql::Row) -> Result[Bool, sqlite_sql::SqlError],
+) -> Result[Unit, sqlite_sql::SqlError] {
+  match cov_plan {
+    Some(cplan) => cursor.scan_range_raw_unboxed(ubuf, reverse, ss, map_storage_err, fn(p) {
+      visit(self.decode_covering_record_direct(p, enc, table, cplan)?)
+    })
+    None => match covering_needed {
+      Some(needed) if needed.length() == table.columns.length() => cursor.scan_range_rowids_unboxed(ubuf, reverse, ss, map_storage_err, fn(id) {
+        guard self.find_table_row_direct(pager, table_root, id, enc, table, needed, cursor.record_cursor())? is Some(values) else { return corrupt() }
+        visit(sqlite_sql::Row::{ rowid: Some(id), values })
+      })
+      _ => cursor.scan_range_rowids_unboxed(ubuf, reverse, ss, map_storage_err, fn(id) {
+        guard self.read_rowid(table, table_root, id)? is Some(row) else { return corrupt() }
+        visit(row)
+      })
+    }
+  }
+}
+
+fn StorageCatalog::take_scratch_ubuf(self : StorageCatalog) -> sqlite_storage::UnboxedProbeBuf {
+  match self.scratch_ubuf { Some(u) => { self.scratch_ubuf = None; u }; None => sqlite_storage::UnboxedProbeBuf::new() }
+}
+
+fn StorageCatalog::put_scratch_ubuf(self : StorageCatalog, ubuf : sqlite_storage::UnboxedProbeBuf) -> Unit {
+  ubuf.clear_refs(); self.scratch_ubuf = Some(ubuf)
+}
+
+fn StorageCatalog::prepare_index_probe(
+  self : StorageCatalog, index_name : String, covering_needed : Option[Array[Bool]],
+  preserve_pk : Bool, reverse : Bool, reuse_row : Bool,
+) -> (
+  Array[sqlite_sql::Value], Option[(sqlite_sql::Value, Bool)], Option[(sqlite_sql::Value, Bool)],
+  (sqlite_sql::Row) -> Result[Bool, sqlite_sql::SqlError],
+) -> Result[Unit, sqlite_sql::SqlError] {
+  let (ns, bare) = split_qualified_name(index_name)
+  let state = PersistentProbeState::{
+    ns, bare, covering_needed, preserve_pk, reverse, reuse_row,
+    cursor: None, cursor_busy: false, scratch_row: None, row_busy: false, resolved: None,
+  }
+  fn(key, lower, upper, visit) {
+    let r = match state.resolved {
+      Some(prev) if prev.plan_epoch == self.plan_epoch && prev.objects_version == self.objects.version && prev.temp_version == self.temp_schema_version => prev
+      _ => {
+        state.resolved = None; state.cursor = None
+        if state.ns == 1 || (state.ns == 0 && self.temp_db.get_index(state.bare) is Some(_)) {
+          return if state.reverse { self.temp_db.seek_index_range_reverse(state.bare, key, lower, upper, visit) }
+          else { self.temp_db.seek_index_range(state.bare, key, lower, upper, visit) }
+        }
+        guard self.find_index_root(state.bare) is Some((index, root)) else { return Err(sqlite_sql::SqlError::Bind("no such index: " + state.bare)) }
+        let read_plan = self.index_read_plan(index)?
+        let is_primary_wr = read_plan.table.without_rowid && root == read_plan.table_root
+        let cov_plan = self.build_covering_plan_opt(read_plan, index, is_primary_wr, state.covering_needed, preserve_pk=state.preserve_pk, build_active=state.reuse_row)?
+        let fresh = PersistentProbeResolved::{
+          plan_epoch: self.plan_epoch, objects_version: self.objects.version, temp_version: self.temp_schema_version,
+          index, root, read_plan, cov_plan,
+        }
+        state.resolved = Some(fresh); fresh
+      }
+    }
+    let table = r.read_plan.table; let table_root = r.read_plan.table_root
+    if r.cov_plan is None && table.without_rowid {
+      return if state.reverse { self.seek_rows_range_reverse_impl(r.index, r.root, key, lower, upper, state.covering_needed, visit, skip_cov=true) }
+      else { self.seek_rows_range_impl(r.index, r.root, key, lower, upper, state.covering_needed, visit, skip_cov=true) }
+    }
+    let pager = self.pager(); let enc = page_encoding(pager)
+    let use_owned = !state.cursor_busy
+    let cursor = if use_owned {
+      state.cursor_busy = true
+      match state.cursor {
+        Some(prev) if prev.same_pager(pager) => match storage_result(prev.rebind_root(r.root)) {
+          Ok(_) => prev
+          Err(e) => { prev.park(); state.cursor_busy = false; return Err(e) }
+        }
+        _ => match storage_result(sqlite_storage::IndexCursor::open(pager, r.root)) {
+          Ok(opened) => { state.cursor = Some(opened); opened }
+          Err(e) => { state.cursor_busy = false; return Err(e) }
+        }
+      }
+    } else { storage_result(sqlite_storage::IndexCursor::open(pager, r.root))? }
+    let ubuf = self.take_scratch_ubuf()
+    let seek_strict = match fill_unboxed_probe_buf(ubuf, r.index, r.read_plan, key, lower, upper, enc, state.reverse) {
+      Ok(s) => s
+      Err(e) => { self.put_scratch_ubuf(ubuf); if use_owned { cursor.park(); state.cursor_busy = false }; return Err(e) }
+    }
+    let res = match r.cov_plan {
+      Some(cplan) if state.reuse_row && !state.row_busy => {
+        state.row_busy = true
+        let mut used_srow : Option[sqlite_sql::Row] = None
+        let scan_res = cursor.scan_range_raw_unboxed(ubuf, state.reverse, seek_strict, map_storage_err, fn(p) {
+          let srow = match used_srow {
+            Some(sr) => sr
+            None => {
+              let sr = match state.scratch_row { Some(prev) if prev.values.length() == cplan.slots.length() => prev; _ => { let fresh = sqlite_sql::Row::{ rowid: None, values: Array::make(cplan.slots.length(), sqlite_sql::Value::Null) }; state.scratch_row = Some(fresh); fresh } }
+              used_srow = Some(sr); sr
+            }
+          }
+          let rid = self.decode_covering_record_into(p, enc, table, cplan, srow.values)?
+          visit(sqlite_sql::Row::{ rowid: rid, values: srow.values })
+        })
+        if used_srow is Some(sr) { for ci in cplan.active_cols { sr.values[ci] = sqlite_sql::Value::Null } }
+        state.row_busy = false; scan_res
+      }
+      _ => self.scan_unboxed_rows(cursor, ubuf, state.reverse, seek_strict, pager, enc, table, table_root, r.cov_plan, state.covering_needed, visit)
+    }
+    self.put_scratch_ubuf(ubuf)
+    if use_owned { cursor.park(); state.cursor_busy = false }
+    res
+  }
 }
 
 fn StorageCatalog::seek_rows_range_impl(
@@ -969,6 +1170,7 @@ fn StorageCatalog::seek_rows_range_impl(
   upper : Option[(sqlite_sql::Value, Bool)],
   covering_needed : Option[Array[Bool]],
   visit : (sqlite_sql::Row) -> Result[Bool, sqlite_sql::SqlError],
+  skip_cov : Bool = false,
 ) -> Result[Unit, sqlite_sql::SqlError] {
   let pager = self.pager()
   let enc = page_encoding(pager)
@@ -980,15 +1182,13 @@ fn StorageCatalog::seek_rows_range_impl(
   let pk_terms = plan.pk_terms
   let record_columns = plan.columns
   let is_primary_without_rowid = table.without_rowid && root == table_root
-  let cov_map : Option[Array[Int]] = match covering_needed {
-    Some(needed) if !is_primary_without_rowid || primary_wr_needed_all_in_pk(table, needed) =>
-    covering_index_column_map(table, index, needed, record_columns)
-    _ => None
-  }
-  let row_phys_needed : Option[(Array[Bool], Array[Bool])] = match (cov_map, covering_needed) {
-    (None, Some(needed)) if !table.without_rowid && needed.length() == table.columns.length() =>
-    Some((needed, physical_needed_mask(table, [], needed)))
-    _ => None
+  let cov_plan = if skip_cov { None } else { self.build_covering_plan_opt(plan, index, is_primary_without_rowid, covering_needed)? }
+  if cov_plan is Some(_) || !table.without_rowid {
+    let ubuf = self.take_scratch_ubuf()
+    let ss = match fill_unboxed_probe_buf(ubuf, index, plan, key, lower, upper, enc, false) { Ok(v) => v; Err(e) => { self.put_scratch_ubuf(ubuf); return Err(e) } }
+    let cursor = match storage_result(sqlite_storage::IndexCursor::open(pager, root)) { Ok(c) => c; Err(e) => { self.put_scratch_ubuf(ubuf); return Err(e) } }
+    let res = self.scan_unboxed_rows(cursor, ubuf, false, ss, pager, enc, table, table_root, cov_plan, covering_needed, visit)
+    self.put_scratch_ubuf(ubuf); return res
   }
   let plen = key.length()
   let has_range = plen < index.columns.length() && (lower is Some(_) || upper is Some(_))
@@ -1005,68 +1205,33 @@ fn StorageCatalog::seek_rows_range_impl(
   }
   let keys : Array[sqlite_storage::SqlValue] = Array::with_capacity(plen)
   let prefix : Array[sqlite_storage::IndexTerm] = Array::with_capacity(plen)
-  for i, value in key {
-    keys.push(to_storage(value, enc))
-    prefix.push(terms[i])
-  }
+  for i, value in key { keys.push(to_storage(value, enc)); prefix.push(terms[i]) }
   let start_bound = if has_range { if range_term.descending { s_upper } else { s_lower } } else { None }
   let (seek_keys, seek_terms) = match start_bound {
     Some((sv, _)) => {
       let sk : Array[sqlite_storage::SqlValue] = Array::with_capacity(plen + 1)
       let st : Array[sqlite_storage::IndexTerm] = Array::with_capacity(plen + 1)
-      for v in keys { sk.push(v) }
-      for t in prefix { st.push(t) }
-      sk.push(sv)
-      st.push(range_term)
-      (sk, st)
+      for v in keys { sk.push(v) }; for t in prefix { st.push(t) }; sk.push(sv); st.push(range_term); (sk, st)
     }
     None => (keys, prefix)
   }
   let cursor = storage_result(sqlite_storage::IndexCursor::open(pager, root))?
-  match cov_map {
-    None if !table.without_rowid => {
-      match row_phys_needed {
-        Some((needed, _)) => {
-          cursor.scan_range_rowids(seek_keys, seek_terms, keys, prefix, has_range, s_lower, s_upper, range_term, map_storage_err, fn(id) {
-            guard self.find_table_row_direct(pager, table_root, id, enc, table, needed, cursor.record_cursor())? is Some(values) else { return corrupt() }
-            visit(sqlite_sql::Row::{ rowid: Some(id), values })
-          })
-        }
-        None => {
-          cursor.scan_range_rowids(seek_keys, seek_terms, keys, prefix, has_range, s_lower, s_upper, range_term, map_storage_err, fn(id) {
-            guard self.read_rowid(table, table_root, id)? is Some(r) else { return corrupt() }
-            visit(r)
-          })
-        }
+  cursor.scan_range_entries(seek_keys, seek_terms, keys, prefix, has_range, s_lower, s_upper, range_term, None, map_storage_err, fn(record) {
+    let row = if root == table_root {
+      self.decode_row(table, None, record)?
+    } else {
+      let pk : Array[sqlite_storage::SqlValue] = []
+      for slot in pk_slots {
+        if slot >= record.length() { return corrupt() }
+        pk.push(record[slot])
       }
+      let primary = storage_result(sqlite_storage::IndexCursor::open(pager, table_root))?
+      guard storage_result(primary.seek_key(pk, pk_terms))? is Some(values) &&
+      storage_result(primary.matches_prefix(values, pk, pk_terms))? else { return corrupt() }
+      self.decode_row(table, None, values)?
     }
-    Some(cmap) => {
-      let max_rec_cols = if is_primary_without_rowid { stored_width(table, table_slots(table)?) } else { table.columns.length() }
-      let cov_plan = build_covering_decode_plan(table, cmap, is_primary_without_rowid=is_primary_without_rowid, max_rec_cols=max_rec_cols)
-      cursor.scan_range_raw(
-        seek_keys, seek_terms, keys, prefix, has_range, s_lower, s_upper, range_term, false, false, map_storage_err,
-        fn(p) { visit(self.decode_covering_record_direct(p, enc, table, cov_plan)?) },
-      )
-    }
-    None => {
-      cursor.scan_range_entries(seek_keys, seek_terms, keys, prefix, has_range, s_lower, s_upper, range_term, None, map_storage_err, fn(record) {
-        let row = if root == table_root {
-          self.decode_row(table, None, record)?
-        } else {
-          let pk : Array[sqlite_storage::SqlValue] = []
-          for slot in pk_slots {
-            if slot >= record.length() { return corrupt() }
-            pk.push(record[slot])
-          }
-          let primary = storage_result(sqlite_storage::IndexCursor::open(pager, table_root))?
-          guard storage_result(primary.seek_key(pk, pk_terms))? is Some(values) &&
-          storage_result(primary.matches_prefix(values, pk, pk_terms))? else { return corrupt() }
-          self.decode_row(table, None, values)?
-        }
-        visit(row)
-      })
-    }
-  }
+    visit(row)
+  })
 }
 
 pub fn StorageCatalog::seek_index_col_length(
@@ -1564,6 +1729,7 @@ fn StorageCatalog::seek_rows_range_reverse_impl(
   upper : Option[(sqlite_sql::Value, Bool)],
   covering_needed : Option[Array[Bool]],
   visit : (sqlite_sql::Row) -> Result[Bool, sqlite_sql::SqlError],
+  skip_cov : Bool = false,
 ) -> Result[Unit, sqlite_sql::SqlError] {
   let pager = self.pager()
   let enc = page_encoding(pager)
@@ -1608,48 +1774,13 @@ fn StorageCatalog::seek_rows_range_reverse_impl(
     }
   }
   let is_primary_without_rowid = table.without_rowid && root == table_root
-  let cov_map : Option[Array[Int]] = match covering_needed {
-    Some(needed) if !is_primary_without_rowid || primary_wr_needed_all_in_pk(table, needed) =>
-    covering_index_column_map(table, index, needed, columns)
-    _ => None
-  }
-  if cov_map is Some(_) || !table.without_rowid {
-    let s_keys : Array[sqlite_storage::SqlValue] = Array::with_capacity(plen)
-    for v in key { s_keys.push(to_storage(v, enc)) }
-    let s_seek : Array[sqlite_storage::SqlValue] = Array::with_capacity(seek_keys.length())
-    for v in seek_keys { s_seek.push(to_storage(v, enc)) }
-    let s_lo = match norm_lower { Some((lv, incl)) => Some((to_storage(lv, enc), incl)); None => None }
-    let s_hi = match norm_upper { Some((uv, incl)) => Some((to_storage(uv, enc), incl)); None => None }
-    let r_term = sqlite_storage::IndexTerm::{ collation: range_coll, descending: !range_desc }
-    let ic = storage_result(sqlite_storage::IndexCursor::open(pager, root))?
-    return match cov_map {
-      Some(cmap) => {
-        let max_rec_cols = if is_primary_without_rowid { stored_width(table, table_slots(table)?) } else { table.columns.length() }
-        let cov_plan = build_covering_decode_plan(table, cmap, is_primary_without_rowid=is_primary_without_rowid, max_rec_cols=max_rec_cols)
-        ic.scan_range_raw(
-          s_seek, seek_terms, s_keys, prefix_terms, has_range, s_lo, s_hi, r_term, true, seek_strict, map_storage_err,
-          fn(p) { visit(self.decode_covering_record_direct(p, enc, table, cov_plan)?) },
-        )
-      }
-      None => match covering_needed {
-        Some(needed) if needed.length() == table.columns.length() => ic.scan_range_raw(
-          s_seek, seek_terms, s_keys, prefix_terms, has_range, s_lo, s_hi, r_term, true, seek_strict, map_storage_err,
-          fn(p) {
-            let id = decode_index_rowid_direct(p)?
-            guard self.find_table_row_direct_scratch(pager, table_root, id, enc, table, needed)? is Some(values) else { return corrupt() }
-            visit(sqlite_sql::Row::{ rowid: Some(id), values })
-          },
-        )
-        _ => ic.scan_range_raw(
-          s_seek, seek_terms, s_keys, prefix_terms, has_range, s_lo, s_hi, r_term, true, seek_strict, map_storage_err,
-          fn(p) {
-            let id = decode_index_rowid_direct(p)?
-            guard self.read_rowid(table, table_root, id)? is Some(row) else { return corrupt() }
-            visit(row)
-          },
-        )
-      }
-    }
+  let cov_plan = if skip_cov { None } else { self.build_covering_plan_opt(plan, index, is_primary_without_rowid, covering_needed)? }
+  if cov_plan is Some(_) || !table.without_rowid {
+    let ubuf = self.take_scratch_ubuf()
+    let ss = match fill_unboxed_probe_buf(ubuf, index, plan, key, lower, upper, enc, true) { Ok(v) => v; Err(e) => { self.put_scratch_ubuf(ubuf); return Err(e) } }
+    let ic = match storage_result(sqlite_storage::IndexCursor::open(pager, root)) { Ok(c) => c; Err(e) => { self.put_scratch_ubuf(ubuf); return Err(e) } }
+    let res = self.scan_unboxed_rows(ic, ubuf, true, ss, pager, enc, table, table_root, cov_plan, covering_needed, visit)
+    self.put_scratch_ubuf(ubuf); return res
   }
   let cursor = RevIndexCursor::{ pager, root, usable: pager.header().usable, encoding: enc, path: [] }
   let mut current = if seek_keys.length() == 0 {
@@ -1683,26 +1814,18 @@ fn StorageCatalog::seek_rows_range_reverse_impl(
         }
       }
     }
-    let row = match cov_map {
-      Some(cmap) => decode_covering_index_row(table, record, cmap)?
-      None =>
-      if !table.without_rowid {
-        guard record.length() > 0 && record[record.length() - 1] is Int(id) else { return corrupt() }
-        guard self.read_rowid(table, table_root, id)? is Some(row) else { return corrupt() }
-        row
-      } else if root == table_root {
-        self.decode_row(table, None, record)?
-      } else {
-        let pk : Array[sqlite_storage::SqlValue] = []
-        for slot in pk_slots {
-          if slot >= record.length() { return corrupt() }
-          pk.push(record[slot])
-        }
-        let primary = storage_result(sqlite_storage::IndexCursor::open(pager, table_root))?
-        guard storage_result(primary.seek_key(pk, pk_terms))? is Some(values) &&
-        storage_result(primary.matches_prefix(values, pk, pk_terms))? else { return corrupt() }
-        self.decode_row(table, None, values)?
+    let row = if root == table_root {
+      self.decode_row(table, None, record)?
+    } else {
+      let pk : Array[sqlite_storage::SqlValue] = []
+      for slot in pk_slots {
+        if slot >= record.length() { return corrupt() }
+        pk.push(record[slot])
       }
+      let primary = storage_result(sqlite_storage::IndexCursor::open(pager, table_root))?
+      guard storage_result(primary.seek_key(pk, pk_terms))? is Some(values) &&
+      storage_result(primary.matches_prefix(values, pk, pk_terms))? else { return corrupt() }
+      self.decode_row(table, None, values)?
     }
     if !visit(row)? { break }
     current = cursor.prev()?
