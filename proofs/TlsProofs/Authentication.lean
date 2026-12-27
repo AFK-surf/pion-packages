@@ -27,4 +27,21 @@ theorem signer_requires_binding (waiting generation credential scheme token : Bo
       waiting = true ∧ generation = true ∧ credential = true ∧ scheme = true ∧ token = true := by
   cases waiting <;> cases generation <;> cases credential <;> cases scheme <;> cases token <;> simp [allow_signature_result]
 
+theorem hello_snapshot_requires_opt_in (in_handshake retired : Bool) :
+    allow_hello_snapshot false in_handshake retired = ok false := by
+  rfl
+
+theorem hello_snapshot_cleared_after_retire (capture in_handshake : Bool) :
+    allow_hello_snapshot capture in_handshake true = ok false := by
+  cases capture <;> cases in_handshake <;> rfl
+
+theorem hello_snapshot_requires_active_handshake (capture retired : Bool) :
+    allow_hello_snapshot capture false retired = ok false := by
+  cases capture <;> rfl
+
+theorem hello_snapshot_iff (capture in_handshake retired : Bool) :
+    allow_hello_snapshot capture in_handshake retired = ok true ↔
+      capture = true ∧ in_handshake = true ∧ retired = false := by
+  cases capture <;> cases in_handshake <;> cases retired <;> simp [allow_hello_snapshot]
+
 end TlsProofs
