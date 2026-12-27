@@ -75,6 +75,8 @@ PACKAGE_META = {
             ["cel", "expression", "policy", "type-check", "evaluator", "rules", "表达式"]),
     "cellbuf": ("core-utils", "2D terminal character grid with clipping, wide-glyph safety and minimal double-buffered ANSI diff renderer",
                 ["cellbuf", "tui", "terminal", "ansi", "diff", "grid", "screen", "终端渲染"]),
+    "chisel": ("media-graphics", "Pure-Pion 3D hard-surface CAD kernel: SoA mesh, CSG, bevel/shell, audit, GLB/OBJ/STL, DSL & CPU preview",
+               ["chisel", "3d", "cad", "csg", "mesh", "bevel", "shell", "glb", "gltf", "stl", "obj", "hard-surface", "建模"]),
     "cli": ("core-utils", "clap-style CLI parser: typed keys, arg groups, wrapped help, 5-shell + dynamic completion, man/Markdown docs",
             ["cli", "args", "argv", "flags", "subcommand", "clap", "cobra", "completion", "powershell", "manpage", "命令行"]),
     "cli_lex": ("core-utils", "lexopt-style command-line lexer: Short / Long / Value one at a time; the token rules `cli` builds on",
