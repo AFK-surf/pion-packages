@@ -23,17 +23,14 @@ datagrams to its connections.
 
 ## Driving the connection
 
-- Construct `QuicClient` with a TLS configuration, fresh entropy, local transport
-  parameters, and independently generated connection IDs. Use `with_bbr` to enable
-  the BBRv1 controller with batch delivery-rate sampling, or pass a fresh `dyn CongestionControl` to `with_congestion_control`.
-- Since 0.3.21, `QuicClient::with_bbr3`, `QuicServer::with_bbr3` and
-  `QuicEndpoint::with_bbr3` opt in to BBRv3. Use `Bbr3Config::default()` for a
-  2% loss threshold or `Bbr3Config::new(loss_threshold_bps, gate_lower_bounds_on_loss_thresh)`
-  to choose a threshold from 0 to 10,000 basis points and whether it also gates
-  the short-term bandwidth and in-flight bounds. Read the settings with
-  `loss_threshold_bps()` and `gate_lower_bounds_on_loss_thresh()`. The endpoint
-  constructor takes precedence over `EndpointConfig.use_bbr` and applies the
-  other endpoint settings to each accepted connection.
+- Construct `QuicClient` with TLS settings, fresh entropy, local parameters and independent
+  CIDs. A client can pass `Bytes::new(0)` as `source_id`, including with the Chrome profile.
+  Route by socket addresses and dedicate a local address and port when migration, rebinding
+  or port reuse is possible. Multipath and NAT traversal require a nonempty source CID.
+- Use `with_bbr` for BBRv1 or `with_congestion_control` for a fresh custom controller.
+  The `with_bbr3` constructors opt in to BBRv3 and take a `Bbr3Config`. Its default loss
+  threshold is 2%. `Bbr3Config::new` takes a threshold in basis points (0–10,000) and whether
+  to gate short-term bandwidth and in-flight bounds. On endpoints, this overrides `use_bbr`.
 - Since 0.3.24, `set_max_transmit_datagrams(n)` (`EndpointConfig.max_transmit_datagrams` for accepted
   connections) makes at most `n` 1-RTT packets for each path in one call. While more may leave,
   `next_timeout_us` is now: send what one call made, then `poll_us` again. The default 0 sets no limit.
