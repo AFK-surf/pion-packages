@@ -10,6 +10,7 @@ import tempfile
 CHECKS = [
     "python3 -B scripts/docs.py --check",
     "python3 -B scripts/test_docs.py",
+    "python3 -B scripts/test_check_pion_rev_prewarm.py",
     "python3 -B scripts/test_main_reuse.py",
     "python3 -B scripts/test_ci_path_gate.py",
     "python3 -B scripts/test_sqlite_main_reuse.py",
