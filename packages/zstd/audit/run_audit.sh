@@ -180,7 +180,7 @@ PY
     "$PIONC" check --json "$P" 2>&1 | $PY -c 'import json,sys; d=json.load(sys.stdin); print("ok" if d.get("ok") else ",".join(x.get("code","?") for x in d.get("diagnostics",[])))' 2> /dev/null
   }
   for v in "zstd::ZstdLimits:Send" "zstd::ZstdError:Send" "zstd::ZstdCompressor:!Send" "Int64:Send" "Bytes:!Send" "Result[Bytes, zstd::ZstdError]:!Send" \
-    "zstd::ZstdStreamDecoder:!Send" "zstd::ZstdStreamEncoder:!Send" "zstd::ZstdDecodeOutput:!Send" "zstd::ZstdFrameInfo:Send"; do
+    "zstd::ZstdStreamDecoder:!Send" "zstd::ZstdStreamEncoder:!Send" "zstd::ZstdDecodeOutput:!Send" "zstd::ZstdDecodeIntoOutput:Send" "zstd::ZstdFrameInfo:Send"; do
     t=${v%:*}; claim=${v##*:}
     r=$(probe "$t" '  scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = v }) })')
     if [ "$t" = "zstd::ZstdCompressor" ] && [ "$r" != E_NOT_SEND ]; then
@@ -350,7 +350,7 @@ crafted() {
   diffgroup crafted
 }
 
-sdec_all() { # <cmd: sdec|sdec_fresh> <group> <mode> <in_piece> <chunk_limit> <tag> -> $R/pion_<group>_<tag>_<mode>.txt
+sdec_all() { # <cmd: sdec|sdec_fresh|sdec_into> <group> <mode> <in_piece> <chunk_limit> <tag> -> $R/pion_<group>_<tag>_<mode>.txt
   cmd=$1; g=$2; m=$3; ip=$4; cl=$5; tag=$6
   # shellcheck disable=SC2046
   $(runner $m) "$cmd" "$C/$g.bin" "$ip" "$cl" > "$R/pion_${g}_${tag}_$m.txt" 2> "$R/pion_${g}_${tag}_$m.err" || fail "$g ($tag): $m exited non-zero ($(tail -1 "$R/pion_${g}_${tag}_$m.err"))"
@@ -366,16 +366,20 @@ fuzz() {
   sdec_all sdec_fresh ring_fuzz native_rel 0 0 fresh_cl0
   sdec_all sdec_fresh ring_fuzz native_rel 137 256 fresh_cl256
   sdec_all sdec ring_fuzz native_rel 137 256 reuse_cl256
+  sdec_all sdec_into ring_fuzz native_rel 137 256 into_256
+  sdec_all sdec_into ring_fuzz native_rel 0 1048576 into_1m
   "$BIN/oracle" dec "$C/ring_fuzz.bin" > "$R/oracle_ring_fuzz.txt" || fail "oracle crashed on ring_fuzz"
-  $PY - "$C/ring_fuzz.json" "$R/pion_ring_fuzz_native_rel.txt" "$R/pion_ring_fuzz_fresh_cl0_native_rel.txt" "$R/pion_ring_fuzz_fresh_cl256_native_rel.txt" "$R/pion_ring_fuzz_reuse_cl256_native_rel.txt" "$R/oracle_ring_fuzz.txt" <<'PY' || fail "ring_fuzz: divergence between one-shot, streaming ring decoder, and oracle"
+  $PY - "$C/ring_fuzz.json" "$R/pion_ring_fuzz_native_rel.txt" "$R/pion_ring_fuzz_fresh_cl0_native_rel.txt" "$R/pion_ring_fuzz_fresh_cl256_native_rel.txt" "$R/pion_ring_fuzz_reuse_cl256_native_rel.txt" "$R/pion_ring_fuzz_into_256_native_rel.txt" "$R/pion_ring_fuzz_into_1m_native_rel.txt" "$R/oracle_ring_fuzz.txt" <<'PY' || fail "ring_fuzz: divergence between one-shot, streaming ring decoder, and oracle"
 import json, sys
 idx = [json.loads(l) for l in open(sys.argv[1])]
 one = [l.rstrip("\n") for l in open(sys.argv[2])]
 f0 = [l.rstrip("\n") for l in open(sys.argv[3])]
 f2 = [l.rstrip("\n") for l in open(sys.argv[4])]
 r2 = [l.rstrip("\n") for l in open(sys.argv[5])]
-orc = [l.rstrip("\n") for l in open(sys.argv[6])]
-assert len(idx) == len(one) == len(f0) == len(f2) == len(r2) == len(orc), (len(idx), len(one), len(f0), len(f2), len(r2), len(orc))
+i2 = [l.rstrip("\n") for l in open(sys.argv[6])]
+im = [l.rstrip("\n") for l in open(sys.argv[7])]
+orc = [l.rstrip("\n") for l in open(sys.argv[8])]
+assert len(idx) == len(one) == len(f0) == len(f2) == len(r2) == len(i2) == len(im) == len(orc), (len(idx), len(one), len(f0), len(f2), len(r2), len(i2), len(im), len(orc))
 
 def explain_lz(r, p, lz):
     if not p.startswith("OK") and lz.startswith("OK"):
@@ -402,15 +406,15 @@ model_n = 0
 ru_both_ok = 0
 lz_diff = {}
 for i, r in enumerate(idx):
-    p, s_f0, s_f2, s_r2 = one[i], f0[i], f2[i], r2[i]
+    p, s_f0, s_f2, s_r2, s_i2, s_im = one[i], f0[i], f2[i], r2[i], i2[i], im[i]
     ru, lz = orc[i].split("\t")
-    if "ERR Stall" in (s_f0, s_f2, s_r2):
+    if "ERR Stall" in (s_f0, s_f2, s_r2, s_i2, s_im):
         bad += 1
         if bad <= 10:
-            print("  RING_STALL %s fresh_cl0=%s fresh_cl256=%s reuse_cl256=%s" % (r["name"], s_f0, s_f2, s_r2))
+            print("  RING_STALL %s fresh_cl0=%s fresh_cl256=%s reuse_cl256=%s into_256=%s into_1m=%s" % (r["name"], s_f0, s_f2, s_r2, s_i2, s_im))
     if p.startswith("OK"):
         ok_n += 1
-    for label, s in (("FRESH_CL0", s_f0), ("FRESH_CL256", s_f2), ("REUSE_CL256", s_r2)):
+    for label, s in (("FRESH_CL0", s_f0), ("FRESH_CL256", s_f2), ("REUSE_CL256", s_r2), ("INTO_256", s_i2), ("INTO_1M", s_im)):
         if (p.startswith("OK") != s.startswith("OK")) or (p.startswith("OK") and p != s):
             bad += 1
             if bad <= 10:
@@ -418,10 +422,10 @@ for i, r in enumerate(idx):
     if r.get("want") == "ok" and "fnv" in r:
         want_ok_n += 1
         want_line = "OK %d %s" % (r["len"], r["fnv"])
-        if p != want_line or s_f0 != want_line or s_f2 != want_line or s_r2 != want_line:
+        if p != want_line or s_f0 != want_line or s_f2 != want_line or s_r2 != want_line or s_i2 != want_line or s_im != want_line:
             bad += 1
             if bad <= 10:
-                print("  RING_WANT_MISMATCH %s want=%s one=%s f0=%s f2=%s r2=%s" % (r["name"], want_line, p, s_f0, s_f2, s_r2))
+                print("  RING_WANT_MISMATCH %s want=%s one=%s f0=%s f2=%s r2=%s i2=%s im=%s" % (r["name"], want_line, p, s_f0, s_f2, s_r2, s_i2, s_im))
     if p.startswith("OK") and lz.startswith("OK"):
         if p != lz:
             bad += 1
@@ -449,11 +453,11 @@ for i, r in enumerate(idx):
             if bad <= 10:
                 print("  RING!=MODEL %s pion=%s model=%s" % (r["name"], p, m))
 diff_note = ", ".join("%s=%d" % kv for kv in sorted(lz_diff.items())) if lz_diff else "0"
-print("  ring_fuzz: %d records (OK %d / ERR %d, want=ok %d, model %d, ruzstd-both-OK %d, libzstd-classified-diffs %s): one-shot == sdec_fresh(cl=0,256) == sdec_reuse(cl=256) (%d problems)" % (
+print("  ring_fuzz: %d records (OK %d / ERR %d, want=ok %d, model %d, ruzstd-both-OK %d, libzstd-classified-diffs %s): one-shot == sdec_fresh(cl=0,256) == sdec_reuse(cl=256) == sdec_into(256,1m) (%d problems)" % (
     len(idx), ok_n, len(idx) - ok_n, want_ok_n, model_n, ru_both_ok, diff_note, bad))
 sys.exit(1 if bad else 0)
 PY
-  echo "  wall time for ring_fuzz (one-shot + sdec_fresh cl=0/256 + sdec_reuse cl=256 + oracle): $(( $(date +%s) - t1 )) s"
+  echo "  wall time for ring_fuzz (one-shot + sdec_fresh cl=0/256 + sdec_reuse cl=256 + sdec_into 256/1m + oracle): $(( $(date +%s) - t1 )) s"
 }
 
 determinism() {
@@ -472,10 +476,16 @@ determinism() {
     cmp -s "$R/pion_ring_fuzz_fresh_cl256_native_rel.txt" "$R/pion_ring_fuzz_fresh_cl256_$m.txt" || fail "ring_fuzz(fresh_cl256): $m differs from native_rel"
     sdec_all sdec ring_fuzz "$m" 137 256 reuse_cl256
     cmp -s "$R/pion_ring_fuzz_reuse_cl256_native_rel.txt" "$R/pion_ring_fuzz_reuse_cl256_$m.txt" || fail "ring_fuzz(reuse_cl256): $m differs from native_rel"
+    sdec_all sdec_into ring_fuzz "$m" 137 256 into_256
+    cmp -s "$R/pion_ring_fuzz_into_256_native_rel.txt" "$R/pion_ring_fuzz_into_256_$m.txt" || fail "ring_fuzz(into_256): $m differs from native_rel"
+    sdec_all sdec_into ring_fuzz "$m" 0 1048576 into_1m
+    cmp -s "$R/pion_ring_fuzz_into_1m_native_rel.txt" "$R/pion_ring_fuzz_into_1m_$m.txt" || fail "ring_fuzz(into_1m): $m differs from native_rel"
   done
   echo "  [ring_fuzz fresh cl=0] $(wc -l < "$R/pion_ring_fuzz_fresh_cl0_native_rel.txt" | tr -d ' ') records, results sha256 $(SHA "$R/pion_ring_fuzz_fresh_cl0_native_rel.txt" | cut -c1-16), 4 modes byte-identical"
   echo "  [ring_fuzz fresh cl=256] $(wc -l < "$R/pion_ring_fuzz_fresh_cl256_native_rel.txt" | tr -d ' ') records, results sha256 $(SHA "$R/pion_ring_fuzz_fresh_cl256_native_rel.txt" | cut -c1-16), 4 modes byte-identical"
   echo "  [ring_fuzz reuse cl=256] $(wc -l < "$R/pion_ring_fuzz_reuse_cl256_native_rel.txt" | tr -d ' ') records, results sha256 $(SHA "$R/pion_ring_fuzz_reuse_cl256_native_rel.txt" | cut -c1-16), 4 modes byte-identical"
+  echo "  [ring_fuzz into 256] $(wc -l < "$R/pion_ring_fuzz_into_256_native_rel.txt" | tr -d ' ') records, results sha256 $(SHA "$R/pion_ring_fuzz_into_256_native_rel.txt" | cut -c1-16), 4 modes byte-identical"
+  echo "  [ring_fuzz into 1m] $(wc -l < "$R/pion_ring_fuzz_into_1m_native_rel.txt" | tr -d ' ') records, results sha256 $(SHA "$R/pion_ring_fuzz_into_1m_native_rel.txt" | cut -c1-16), 4 modes byte-identical"
 }
 
 encoder() {
