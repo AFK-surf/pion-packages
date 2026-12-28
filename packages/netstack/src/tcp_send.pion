@@ -14,11 +14,63 @@ fn TcpConnection::sample_ack(self : TcpConnection, ack : UInt, now : Int64) -> U
     self.srtt = (7L * self.srtt + sample) / 8L
   }
   self.rto = self.measured_rto()
+  self.tlp_needs_rtt = false
 }
 
 ///| RFC 6298 §2.3 with Linux's 200 ms floor rather than the conservative 1 s.
 fn TcpConnection::measured_rto(self : TcpConnection) -> Int64 {
   max64(200L, min64(60000L, self.srtt + max64(1L, 4L * self.rttvar)))
+}
+
+///| RFC 8985 §7.2 Tail Loss Probe timeout (PTO), armed only when earlier than the RTO deadline.
+fn TcpConnection::arm_tlp(self : TcpConnection, now : Int64) -> Unit {
+  let flight = self.flight()
+  if self.srtt <= 0L || self.recovering || self.tlp_sent || self.tlp_needs_rtt || self.retries > 0 || self.snd_wnd == 0 || flight <= 0 || flight > self.snd_wnd || self.scoreboard.length() > 0 || self.rto_at <= 0L {
+    self.tlp_at = -1L
+    return
+  }
+  match self.state {
+    TcpState::SynSent | TcpState::SynReceived | TcpState::Closed | TcpState::Listen | TcpState::TimeWait => {
+      self.tlp_at = -1L
+      return
+    }
+    _ => ()
+  }
+  let mss = self.mss()
+  let extra = if flight <= mss { max64(10L, 2L * self.rttvar) } else { 10L }
+  let pto = max64(200L, 2L * self.srtt + extra)
+  let deadline = now + pto
+  self.tlp_at = if deadline < self.rto_at { deadline } else { -1L }
+}
+
+///| Emit a single highest-sequence tail probe (data segment or lone FIN) without resetting RTO or RTT sampling.
+fn TcpConnection::send_tlp(self : TcpConnection, output : Array[NetEffect], options : Bytes) -> Unit {
+  let flight = self.flight()
+  if flight <= 0 {
+    self.tlp_at = -1L
+    return
+  }
+  let mss = max_int(1, self.mss() - options.length())
+  if self.sent_fin {
+    let data_flight = min_int(max_int(0, flight - 1), self.send_len)
+    let len = min_int(data_flight, mss)
+    let seq = self.snd_nxt - (len + 1).to_uint()
+    self.emit_data(output, seq, len, true, options)
+  } else {
+    let len = min_int(min_int(flight, self.send_len), mss)
+    if len <= 0 {
+      self.tlp_at = -1L
+      return
+    }
+    let seq = self.snd_nxt - len.to_uint()
+    self.emit_data(output, seq, len, false, options)
+  }
+  self.tlp_sent = true
+  self.tlp_end = self.snd_nxt
+  self.tlp_needs_rtt = true
+  self.tlp_at = -1L
+  self.rtt_at = -1L
+  self.retransmitted += 1
 }
 
 ///|
@@ -168,9 +220,14 @@ fn TcpConnection::receive_ack(self : TcpConnection, seg : TcpSegment, advance : 
     self.persist_delay = 1000L
     self.schedule_repair(self.mss(), false)
     self.rto_at = if self.flight() > 0 { now + self.rto } else { 0L }
+    self.tlp_at = -1L
   }
   if self.flight() <= 0 || self.snd_wnd == 0 {
+    self.tlp_at = -1L
     return
+  }
+  if self.scoreboard.length() > 0 || self.flight() > self.snd_wnd {
+    self.tlp_at = -1L
   }
   if advance > 0 {
     if self.recovering {
@@ -194,6 +251,7 @@ fn TcpConnection::receive_ack(self : TcpConnection, seg : TcpSegment, advance : 
     self.cwnd = self.threshold + 3 * mss
     self.avoidance_bytes = 0
     self.recovering = true
+    self.tlp_at = -1L
     self.recovery_end = self.snd_nxt
     self.fast_repair()
   } else if self.recovering {
@@ -235,6 +293,9 @@ fn TcpConnection::advance_send(self : TcpConnection, ack : UInt, advance : Int, 
   self.snd_una = ack
   self.last_active = now
   self.retries = 0
+  if self.tlp_sent && sequence_distance(ack, self.tlp_end) >= 0 {
+    self.tlp_sent = false
+  }
   self.duplicate_acks = 0
   prune_ranges(self.scoreboard, self.snd_una)
   self.rto_at = if self.flight() > 0 { now + self.rto } else { 0L }
@@ -267,6 +328,11 @@ fn TcpConnection::advance_send(self : TcpConnection, ack : UInt, advance : Int, 
       state => state
     }
   }
+  if self.flight() > 0 {
+    self.arm_tlp(now)
+  } else {
+    self.tlp_at = -1L
+  }
 }
 
 ///|
@@ -285,11 +351,11 @@ fn NetStack::poll_syn(self : NetStack, c : TcpConnection, output : Array[NetEffe
   } else {
     c.rtt_at = -1L
     if timeout {
-      if c.syn_timeouts == 0 {
+      if c.syn_timeouts >= 1 {
         self.path_rtt.invalidate(c.flow.remote.address)
       }
       c.syn_timeouts += 1
-      c.rto = min64(60000L, max64(1000L, c.rto * 2L))
+      c.rto = min64(60000L, max64(200L, c.rto * 2L))
     }
   }
   let synack = c.state == TcpState::SynReceived
@@ -405,6 +471,7 @@ fn TcpConnection::send_new(self : TcpConnection, output : Array[NetEffect], limi
       self.last_active = now
       self.state = if self.state == TcpState::CloseWait { TcpState::LastAck } else { TcpState::FinWait1 }
     }
+    self.arm_tlp(now)
   }
 }
 
@@ -452,6 +519,7 @@ fn NetStack::poll_tcp(self : NetStack, c : TcpConnection, output : Array[NetEffe
   }
   let options = if c.mss() > sack.length() { sack } else { empty_payload }
   if c.snd_wnd == 0 {
+    c.tlp_at = -1L
     c.poll_persist(output, options, now)
   } else {
     if c.flight() > 0 && c.rto_at > 0L && now >= c.rto_at {
@@ -465,6 +533,7 @@ fn NetStack::poll_tcp(self : NetStack, c : TcpConnection, output : Array[NetEffe
       c.avoidance_bytes = 0
       c.duplicate_acks = 0
       c.recovering = false
+      c.tlp_at = -1L
       c.clear_sacks()
       c.rto = min64(60000L, c.rto * 2L)
       c.rto_at = now + c.rto
@@ -474,6 +543,16 @@ fn NetStack::poll_tcp(self : NetStack, c : TcpConnection, output : Array[NetEffe
     }
     c.repair(output, limit, options)
     c.send_new(output, limit, options, now)
+    if c.tlp_at >= 0L && now >= c.tlp_at {
+      let flight = c.flight()
+      if flight > 0 && flight <= c.snd_wnd && !c.tlp_sent && !c.tlp_needs_rtt && !c.recovering && c.retries == 0 && c.scoreboard.length() == 0 && sequence_distance(c.repair_end, c.repair_at) <= 0 {
+        if output.length() < limit {
+          c.send_tlp(output, options)
+        }
+      } else {
+        c.tlp_at = -1L
+      }
+    }
   }
   if c.ack_pending && output.length() < limit {
     c.emit_data(output, c.snd_nxt, 0, false, sack)
