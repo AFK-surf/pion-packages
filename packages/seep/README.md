@@ -204,7 +204,7 @@ connections require mutual Ed25519 RPK TLS 1.3 with `X25519MLKEM768` and no resu
 - **Blobs.** Inline values are at most 16 KiB. Manifests use BLAKE3 and FastCDC 256 KiB chunks (64 KiB–1 MiB).
   Offers omit blob entries. `ManifestQuery` (Want 12) and `ManifestPage` (Data 13, up to 4,096 `[hash32 | len_u32_be]` entries)
   verify page hashes against `BlobRef.manifest_root` before use; continuation frames carry whole chunks.
-  `set_swarm_limits` configures a 32–64 chunk window (default 32) and 16–32 MiB credit (default 16 MiB). Both roles can seed.
+  `set_swarm_limits` configures a 32-64 chunk window (default 64) and 16-32 MiB credit (default 16 MiB). Both roles can seed.
 - **Rendezvous.** TCP starts with
   `"SEEP" | 01 | l/d | flags | 00 | slot[32] | [mac[16]]`. WebSocket uses
   `/v1/meet/<64hex>?r=l|d[&m=<32hex>]` on an endpoint such as
