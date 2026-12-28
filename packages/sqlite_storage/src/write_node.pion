@@ -87,7 +87,7 @@ fn read_write_node(tx : WriteTxn, number : UInt, table : Bool, root : Bool) -> R
   let interior = page.kind.interior()
   let cached_slot = tx.node_cache_slot(number)
   if tx.write_nodes[cached_slot] is Some((prior, bytes, largest_child, node)) &&
-  prior == number && largest_child <= tx.page_count && physical_equal(bytes, page.bytes) {
+  prior == number && node.origin == number && largest_child <= tx.page_count && physical_equal(bytes, page.bytes) {
     return Ok((page, node))
   }
   let cells : Array[Bytes] = Array::with_capacity(page.count)
@@ -200,6 +200,131 @@ fn store_node(tx : WriteTxn, number : UInt, node : WriteNode) -> Result[Unit, St
     tx.write_nodes[tx.node_cache_slot(number)] = Some((number, page, largest, cached))
   }
   Ok(())
+}
+
+// The only callers pass a changed parent from the recursive write path.
+fn store_parent_node(tx : WriteTxn, number : UInt, node : WriteNode) -> Result[Unit, StorageError] {
+  if !try_patch_parent(tx, number, node)? { return store_node(tx, number, node) }
+  Ok(())
+}
+
+fn try_patch_parent(tx : WriteTxn, number : UInt, node : WriteNode) -> Result[Bool, StorageError] {
+  let added = node.new_cell_count
+  if number == 1U || !node.kind.interior() || node.origin != number || added == 0 { return Ok(false) }
+  let usable = tx.base.header.usable
+  if tx.has_ptrmap && ptrmap_is_page(usable, tx.base.header.page_size, number) { return Ok(false) }
+  let slot = tx.node_cache_slot(number)
+  guard tx.write_nodes[slot] is Some((prior, buf, old_largest, old)) &&
+  prior == number && old_largest <= tx.page_count &&
+  old.origin == number && old.kind.interior() && old.kind.table() == node.kind.table() &&
+  tx.dirty.get(number) is Some(dirty) && physical_equal(buf, dirty) else { return Ok(false) }
+
+  let count = node.cells.length()
+  let old_count = old.cells.length()
+  let start = node.new_cell_start
+  let stop = start + added
+  let child_stop = node.new_child_start + node.new_child_count
+  if old_count + added != count || start > old_count || be16(buf, 1) != 0 || buf[7].to_int() != 0 {
+    return Ok(false)
+  }
+  let mut top = usable
+  for i, cell in old.cells {
+    top = top - cell_size(old.kind, cell)
+    if be16(buf, 12 + 2 * i) != top { return Ok(false) }
+  }
+  if top != be16(buf, 5) { return Ok(false) }
+  let mut new_top = top
+  for i in start..<stop { new_top = new_top - cell_size(node.kind, node.cells[i]) }
+  if 12 + 2 * count > new_top { return Ok(false) }
+
+  let mut largest = old_largest
+  for i in node.new_child_start..<child_stop {
+    let child = node.children[i]
+    if child <= 1U || child == number || child > tx.page_count || !valid_page_number(tx.base.header.page_size, child) {
+      return Ok(false)
+    }
+    if child > largest { largest = child }
+  }
+  // Copy on the first write under an undo scope, or when a restored page
+  // still shares its buffer with an outer savepoint.
+  let inplace = can_mutate_dirty_page_inplace(tx, number, buf)
+  let page = if inplace { buf } else { buf.slice(0, buf.length()) }
+  page.blit_to(page, 12 + 2 * start, 12 + 2 * stop, 2 * (old_count - start))
+  for i in start..<stop {
+    let cell = node.cells[i]
+    top = top - cell_size(node.kind, cell)
+    put16(page, 12 + 2 * i, top)
+    put32(page, top, node.children[i])
+    cell.blit_to(page, 0, top + 4, cell.length())
+  }
+  for i in node.new_child_start..<child_stop {
+    let at = if i == count { 8 } else { be16(page, 12 + 2 * i) }
+    put32(page, at, node.children[i])
+  }
+  put16(page, 3, count)
+  put16(page, 5, new_top)
+  if !inplace { tx.stage(number, page) }
+  tx.write_nodes[slot] = None
+  set_node_child_ptrmaps(tx, number, node)?
+  let cached = WriteNode::{ ..node, new_cell_start: 0, new_cell_count: 0, new_child_start: 0, new_child_count: 0 }
+  tx.write_nodes[tx.node_cache_slot(number)] = Some((number, page, largest, cached))
+  Ok(true)
+}
+
+// Validate the common descending layout directly when no parent node is
+// needed. For any other layout, let the full decoder check cell overlap.
+fn validate_parent_without_node(tx : WriteTxn, page : BtreePage) -> Result[Bool, StorageError] {
+  let bytes = page.bytes
+  if tx.dirty.get(page.number) is Some(current) && !physical_equal(current, bytes) { return Ok(false) }
+  if tx.write_nodes[tx.node_cache_slot(page.number)] is Some((number, saved, largest, _)) &&
+  number == page.number && largest <= tx.page_count && physical_equal(saved, bytes) {
+    return Ok(true)
+  }
+  let usable = tx.base.header.usable
+  let table = page.kind is TableInterior
+  let max_local = page.max_local.to_int64().to_uint64()
+  let mut previous = usable
+  let mut child = page.right_child
+  let mut largest = 0U
+  for i in 0..=page.count {
+    if child <= 1U || child == page.number || child > tx.page_count ||
+    (child >= 16385U && !valid_page_number(tx.base.header.page_size, child)) { return Err(Corrupt) }
+    if child > largest { largest = child }
+    if i == page.count { break }
+    let at = be16(bytes, page.pointer_start + 2 * i)
+    if at < page.content_start || at > usable - 5 { return Err(Corrupt) }
+    let first = bytes[at + 4].to_int()
+    let (length, payload) = if first < 128 {
+      (first.to_int64().to_uint64(), at + 5)
+    } else {
+      read_varint_fast(bytes, at + 4, usable)?
+    }
+    let end = if table {
+      payload
+    } else if length <= max_local {
+      payload + length.to_int64().to_int()
+    } else {
+      payload + checked(sqlite_verify_core::local_payload(usable, length, false))? + 4
+    }
+    if end > previous { return Ok(false) }
+    previous = at
+    child = be32(bytes, at)
+  }
+  // A cache entry with origin zero records validation of these exact bytes.
+  // Readers that need a decoded node still materialize it on demand.
+  tx.grow_write_nodes()
+  tx.write_nodes[tx.node_cache_slot(page.number)] = Some((page.number, bytes, largest, empty_write_node(page.kind)))
+  Ok(true)
+}
+
+fn store_fitting_child(tx : WriteTxn, page : BtreePage, number : UInt, node : WriteNode, deleting : Bool) -> Result[Bool, StorageError] {
+  if page.count == 0 { return Ok(false) }
+  let capacity = tx.base.header.usable - node_header(node.kind, number)
+  let size = node_size(node)
+  if size > capacity || (deleting && size < capacity / 3) { return Ok(false) }
+  if !validate_parent_without_node(tx, page)? { return Ok(false) }
+  store_parent_node(tx, number, node)?
+  Ok(true)
 }
 
 fn splice[T](items : Array[T], start : Int, removed : Int, replacement : Array[T]) -> Array[T] {
@@ -925,7 +1050,7 @@ fn store_root(tx : WriteTxn, root : UInt, node : WriteNode, rightmost_append : B
     }
     if root != 1U { return Err(Corrupt) }
   }
-  if fits_node(tx, root, node) { return store_node(tx, root, node) }
+  if fits_node(tx, root, node) { return store_parent_node(tx, root, node) }
   let left = allocate_page(tx)?
   let split = distribute_node(tx, node, left, None, rightmost_append)?
   let kind : PageKind = if node.kind.table() { TableInterior } else { IndexInterior }
@@ -1018,7 +1143,7 @@ fn replace_child(tx : WriteTxn, number : UInt, parent : WriteNode, slot : Int, c
     }
   }
   if size <= capacity {
-    store_node(tx, child_number, child)?
+    store_parent_node(tx, child_number, child)?
     return Ok(None)
   }
   let split = distribute_node(tx, child, child_number, None, rightmost_append)?
