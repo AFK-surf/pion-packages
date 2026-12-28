@@ -1,0 +1,125 @@
+///| End-to-end storage + page-cache miss verification for `RefJoin` `early_stop_limit` pushdown.
+///| Verifies a dense multi-key EXISTS join (`json_each` CROSS JOIN `items INDEXED BY idx_items_grp`
+///| `WHERE c.grp = s.value AND c.archived = 0 LIMIT 1 OFFSET ?2`) stays bounded in both VM steps
+///| and cold page misses as rows grow 10x (3k -> 30k).
+
+fn jese_step_rows(stmt : Stmt) -> String {
+  let rows : Array[String] = []
+  while true {
+    match stmt.step() {
+      Ok(Row) => {
+        let cols : Array[String] = []
+        for i in 0..<must_db(stmt.column_count()) {
+          cols.push(if must_db(stmt.column_type(i)) is Null { "NULL" } else { must_db(stmt.column_text(i)) })
+        }
+        rows.push(cols.join("|"))
+      }
+      Ok(Done) => return rows.join("\n")
+      Err(e) => panic("jese_step_rows: " + e.message)
+    }
+  }
+  ""
+}
+
+fn jese_cold_cache(db : Db) -> Unit {
+  must_db(db.exec("PRAGMA cache_size = 0"))
+  must_db(db.exec("PRAGMA cache_size = -2000"))
+  let _ = db.cache_misses(reset=true)
+}
+
+fn jese_make_db(n_rows : Int) -> Db {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE items(grp TEXT, id TEXT, tag TEXT, ord INT, archived INT, payload TEXT);" +
+      "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < " + (n_rows - 1).to_string() + ") " +
+      "INSERT INTO items SELECT 'g' || (i % 6), printf('r%05d', i), printf('r%05d', i), i, CASE WHEN i % 20 = 19 THEN 1 ELSE 0 END, hex(zeroblob(200)) FROM n;" +
+      "CREATE INDEX idx_items_grp ON items(grp, id, tag, ord) WHERE archived = 0;",
+    ),
+  )
+  db
+}
+
+test "join_early_stop_e2e: dense multi-key EXISTS join 3k vs 30k cold page misses and VM steps stay bounded" {
+  let sql = "SELECT EXISTS (SELECT 1 FROM json_each(?1) AS s CROSS JOIN items AS c INDEXED BY idx_items_grp WHERE c.grp = s.value AND c.archived = 0 LIMIT 1 OFFSET ?2)"
+  let db3k = jese_make_db(3000)
+  let db30k = jese_make_db(30000)
+  let st3k = must_db(db3k.prepare(sql))
+  let st30k = must_db(db30k.prepare(sql))
+
+  let cases = [
+    ("1grp", "[\"g0\"]", 200L),
+    ("6grp", "[\"g0\",\"g1\",\"g2\",\"g3\",\"g4\",\"g5\"]", 200L),
+  ]
+  for tc in cases {
+    let (label, groups, off) = tc
+    for run in 0..<4 {
+      must_db(st3k.bind_text(1, groups))
+      must_db(st3k.bind_int64(2, off))
+      jese_cold_cache(db3k)
+      let steps3k = [0]
+      db3k.set_progress_handler(1, Some(fn() { steps3k[0] = steps3k[0] + 1; false }))
+      let r3k = jese_step_rows(st3k)
+      db3k.set_progress_handler(0, None)
+      let misses3k = db3k.cache_misses(reset=true)
+      must_db(st3k.reset())
+
+      must_db(st30k.bind_text(1, groups))
+      must_db(st30k.bind_int64(2, off))
+      jese_cold_cache(db30k)
+      let steps30k = [0]
+      db30k.set_progress_handler(1, Some(fn() { steps30k[0] = steps30k[0] + 1; false }))
+      let r30k = jese_step_rows(st30k)
+      db30k.set_progress_handler(0, None)
+      let misses30k = db30k.cache_misses(reset=true)
+      must_db(st30k.reset())
+
+      if r3k != "1" || r30k != "1" {
+        panic(label + " run=" + run.to_string() + ": expected 1, got r3k=" + r3k + " r30k=" + r30k)
+      }
+      // Bounded VM steps (must NOT scale 10x with 30k rows!)
+      if steps30k[0] > 1000 || steps3k[0] > 1000 {
+        panic(label + " run=" + run.to_string() + ": unbounded VM steps 3k=" + steps3k[0].to_string() + " 30k=" + steps30k[0].to_string())
+      }
+      // Bounded cold page misses (covering deferred index scan, well below Gate 3 limit 424!)
+      if misses30k > 50L || misses3k > 50L {
+        panic(label + " run=" + run.to_string() + ": unbounded cold page misses 3k=" + misses3k.to_string() + " 30k=" + misses30k.to_string())
+      }
+    }
+  }
+  must_db(st3k.finalize())
+  must_db(st30k.finalize())
+}
+
+test "join_early_stop_e2e: JoinUsing fallback guard and json_each lsub subtype preservation" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE a(k INT, t TEXT);" +
+      "CREATE TABLE b(k INT, t TEXT);" +
+      "CREATE INDEX it ON b(t);" +
+      "INSERT INTO a VALUES (1, 'x');" +
+      "INSERT INTO b VALUES (2, 'x');" +
+      "CREATE TABLE c(k INT);" +
+      "CREATE INDEX ix ON c(k);" +
+      "INSERT INTO c VALUES (0);",
+    ),
+  )
+  // 1. JoinUsing fallback guard: USING(k) must enforce a.k = b.k -> empty result
+  let st_u = must_db(db.prepare("SELECT a.rowid, b.rowid FROM a CROSS JOIN b INDEXED BY it USING(k) WHERE b.t = a.t LIMIT 1"))
+  for run in 0..<4 {
+    let got = jese_step_rows(st_u)
+    must_db(st_u.reset())
+    if got != "" { panic("JoinUsing guard run=" + run.to_string() + ": expected empty, got [" + got + "]") }
+  }
+  must_db(st_u.finalize())
+
+  // 2. lsub subtype preservation: json_each object value keeps JSON subtype 74 into json_array()
+  let st_sub = must_db(db.prepare("SELECT json_array(s.value) FROM json_each('[{\"z\":3}]') AS s CROSS JOIN c INDEXED BY ix WHERE c.k = s.key LIMIT 1"))
+  for run in 0..<4 {
+    let got = jese_step_rows(st_sub)
+    must_db(st_sub.reset())
+    if got != "[{\"z\":3}]" { panic("lsub subtype guard run=" + run.to_string() + ": expected [{\"z\":3}], got [" + got + "]") }
+  }
+  must_db(st_sub.finalize())
+}
