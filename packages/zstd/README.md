@@ -13,9 +13,9 @@ Pure Pion implementation of **Zstandard (RFC 8878)** compression and decompressi
   - Complete `Sequences_Section`: 0/1/2/3-byte sequence counts, `Predefined`/`RLE`/`FSE_Compressed`/`Repeat` modes (with strict rejection of non-zero reserved mode bits and missing prior tables), Repeat Offsets 1/2/3 (initial `[1, 4, 8]`, including the `LL == 0` special case), overlapping match copies, exact `Frame_Content_Size` verification, and optional 4-byte `xxHash64` content checksum verification.
 - **Streaming decoder** (`ZstdStreamDecoder`):
   - Input cut anywhere (down to one byte at a time, across frame headers, block headers, literals, sequences and checksums). Units that arrive whole are decoded in place; a unit split across calls is gathered in an internal buffer.
-  - Output pulled in bounded pieces: `chunk_limit` caps what one call returns and `has_more` says more is ready (call again with empty input); input not decoded yet stays buffered. A block is decoded only after the previous one has been handed out.
+  - Output pulled in bounded pieces: `chunk_limit` caps what one call returns and `has_more` says more is ready (call again with empty input); input not decoded yet stays buffered. When the caller accepts larger output (`chunk_limit == 0` or larger than a block) and the history buffer has headroom, consecutive blocks of the same frame are decoded into the window buffer and handed out together.
   - `whole` / `at_frame_boundary()` report exactly when the input taken so far ends at the end of a frame with all of its output returned; a call that takes no input, produces nothing and ends no frame leaves the mark as it was. `finish()` fails on an empty stream, a cut frame or undrained output.
-  - Only the frame window is kept as history (at most two windows plus one block, or the frame itself when its size is declared), so long streams decode in constant memory.
+  - Only the frame window plus bounded sliding headroom (`1.25×` window for large windows, or the frame itself when its size is declared) is kept as history, so long streams decode in constant memory.
   - Per-call `max_output`, and with `with_limits` a total output limit, a frame-count limit, a buffered-input limit and the per-frame window limit, checked on the frame header **before** any window buffer is allocated.
   - 64-bit total output limits past the 2 GiB - 1 that `ZstdLimits.max_output_bytes : Int` holds: `with_max_output(Int64)` (other limits as `new()`) and `with_limits_max_output(limits, Int64)` (window, frame and buffered-input limits from `limits`). A declared `Frame_Content_Size` over what is left is refused on the frame header; `0L` allows no output; a negative bound is `LimitExceeded`.
   - `take_frame_infos()` lists completed frames (compressed size, content size, checksum present, skippable) for frame-by-frame verification of multi-frame streams.
@@ -67,6 +67,12 @@ pub enum ZstdError {
 pub fn xxhash64(data : Bytes, seed : Int64) -> Int64
 pub fn decompress(data : Bytes) -> Result[Bytes, ZstdError]
 pub fn decompress_with_limits(data : Bytes, limits : ZstdLimits) -> Result[Bytes, ZstdError]
+pub fn ZstdDecompressor::new() -> ZstdDecompressor  // !Send; construct one per worker and reuse across calls
+pub fn ZstdDecompressor::decompress(self : ZstdDecompressor, data : Bytes) -> Result[Bytes, ZstdError]
+pub fn ZstdDecompressor::decompress_with_limits(self : ZstdDecompressor, data : Bytes, limits : ZstdLimits) -> Result[Bytes, ZstdError]
+pub fn ZstdDecompressor::decompress_into(self : ZstdDecompressor, data : Bytes, dst : Bytes) -> Result[Int, ZstdError]
+pub fn ZstdDecompressor::decompress_into_with_limits(self : ZstdDecompressor, data : Bytes, dst : Bytes, limits : ZstdLimits) -> Result[Int, ZstdError]
+pub fn ZstdDecompressor::retained_bytes(self : ZstdDecompressor) -> Int
 pub fn compress(data : Bytes) -> Result[Bytes, ZstdError]
 pub fn compress_with_level(data : Bytes, level : Int) -> Result[Bytes, ZstdError]  // levels 0..=19
 pub fn compress_with_checksum(data : Bytes, level : Int) -> Result[Bytes, ZstdError]
@@ -92,6 +98,7 @@ pub fn ZstdStreamDecoder::with_limits(limits : ZstdLimits) -> Result[ZstdStreamD
 pub fn ZstdStreamDecoder::with_max_output(max_output_bytes : Int64) -> Result[ZstdStreamDecoder, ZstdError]
 pub fn ZstdStreamDecoder::with_limits_max_output(limits : ZstdLimits, max_output_bytes : Int64) -> Result[ZstdStreamDecoder, ZstdError]
 pub fn ZstdStreamDecoder::decode(self : ZstdStreamDecoder, input : Bytes, max_output : Int, chunk_limit : Int) -> Result[ZstdDecodeOutput, ZstdError]
+pub fn ZstdStreamDecoder::reset(self : ZstdStreamDecoder) -> Unit
 pub fn ZstdStreamDecoder::at_frame_boundary(self : ZstdStreamDecoder) -> Bool
 pub fn ZstdStreamDecoder::finish(self : ZstdStreamDecoder) -> Result[Unit, ZstdError]
 pub fn ZstdStreamDecoder::take_frame_infos(self : ZstdStreamDecoder) -> Array[ZstdFrameInfo]

@@ -3,8 +3,9 @@
 ///|
 ///| Input is consumed in units (frame magic, frame header, block header, block body,
 ///| checksum). A unit split across calls is gathered in an internal buffer; units wholly
-///| inside one call's input are decoded in place. A block is decoded only once the output of
-///| the previous one has been handed out, which is what bounds memory under backpressure.
+///| inside one call's input are decoded in place. Ready same-frame blocks may batch in
+///| `hist` while headroom and output limits permit, bounding memory under backpressure
+///| without sliding past unemitted output.
 
 let st_magic : Int = 0
 let st_skip_size : Int = 1
@@ -72,7 +73,7 @@ fn stream_decoder(
     max_total_out: max_total_out,
     max_frames: max_frames,
     max_buffered: max_buffered,
-    core: DecCore::new(),
+    core: DecCore::new_lazy(),
     h: FrameHeader::new(),
     xxh: Xxh64::new(0UL),
     failed: None,
@@ -309,8 +310,20 @@ fn ZstdStreamDecoder::start_frame(self : ZstdStreamDecoder) -> Result[Unit, Zstd
   }
   self.window = h.window_size
   self.block_max = h.block_max
-  // History plus room to slide into: one window more, or two blocks if that is larger.
-  let room = if self.window > 2 * self.block_max { self.window } else { 2 * self.block_max }
+  // History plus bounded multi-block sliding room:
+  // - W <= 2 MiB: clamp(W / 2, 2 * block_max, 4 * block_max) (keeps small/medium RSS tight).
+  // - W > 2 MiB: W / 4 floor so amortized sliding memmove stays <= 4x output while hist = 1.25 * W.
+  let min_room = 2 * self.block_max
+  let quarter_win = self.window >> 2
+  let max_room = if quarter_win > 4 * self.block_max { quarter_win } else { 4 * self.block_max }
+  let half_win = self.window >> 1
+  let room = if half_win <= min_room {
+    min_room
+  } else if half_win < max_room {
+    half_win
+  } else {
+    max_room
+  }
   if h.single_segment && h.fcs > (max_container_bytes - wild_slack).to_int64().to_uint64() {
     return Err(ZstdError::LimitExceeded("single-segment Frame_Content_Size exceeds buffer limit"))
   }
@@ -586,80 +599,95 @@ fn ZstdStreamDecoder::run(
   let frames_before = self.frames_done
   let mut stalled = false
   while true {
-    // Hand out pending output first.
+    // Batch ready same-frame units in `self.hist` while room permits without sliding past `emit`,
+    // then allocate `out` at exact size once per `decode()` call when input stalls.
     let pending = self.hist_len - self.emit
     if pending > 0 {
-      let room = cap - produced
-      if room == 0 {
-        break
-      }
-      let n = if pending < room { pending } else { room }
-      if produced.to_int64() + n.to_int64() > max_output.to_int64() {
-        return Err(
-          ZstdError::LimitExceeded(
-            "more than " + max_output.to_string() + " bytes decompressed in one call",
-          ),
-        )
-      }
-      if produced + n > out.length() {
-        // Strictly cap allocations by chunk_limit, per-call max_output, container limit,
-        // and remaining stream max_total_out budget (without risking Int/Int64 overflow).
-        let mut out_cap = if max_output < cap { max_output } else { cap }
-        if out_cap > max_container_bytes {
-          out_cap = max_container_bytes
+      let avail_in = (self.in_len - self.in_head) + (input.length() - pos)
+      let step_bound = (if max_output < cap { max_output } else { cap }).to_int64()
+      let can_batch = (self.stage == st_block_header || self.stage == st_block_body || self.stage == st_checksum) &&
+      avail_in >= self.need &&
+      self.hist.length() == self.hist_cap &&
+      self.hist_len + self.block_max + wild_slack <= self.hist.length() &&
+      produced.to_int64() + pending.to_int64() + self.block_max.to_int64() <= step_bound &&
+      (self.max_total_out < 0L ||
+        self.total_out + pending.to_int64() + self.block_max.to_int64() <= self.max_total_out)
+      if !can_batch {
+        let room = cap - produced
+        if room == 0 {
+          break
         }
-        if self.max_total_out >= 0L {
-          let rem_total = self.max_total_out - self.total_out
-          let rem_cap = (out_cap - produced).to_int64()
-          if rem_total < rem_cap {
-            out_cap = produced + (if rem_total < 0L { 0 } else { rem_total.to_int() })
+        let n = if pending < room { pending } else { room }
+        if produced.to_int64() + n.to_int64() > max_output.to_int64() {
+          return Err(
+            ZstdError::LimitExceeded(
+              "more than " + max_output.to_string() + " bytes decompressed in one call",
+            ),
+          )
+        }
+        if produced + n > out.length() {
+          let mut out_cap = if max_output < cap { max_output } else { cap }
+          if out_cap > max_container_bytes {
+            out_cap = max_container_bytes
           }
-        }
-        let mut want = produced + n
-        if out.length() == 0 {
-          // Reuse the previous call's output size only when more output is actually waiting,
-          // avoiding over-allocation on small single-block inputs.
-          let has_more_work = self.hist_len - self.emit > n ||
-          ((self.stage == st_block_header || self.stage == st_block_body) &&
-            (input.length() - pos >= 3 || self.unit_ready()))
-          if has_more_work && self.prev_out_len > want {
-            let mut hint = self.prev_out_len
-            if self.h.has_fcs && self.stage != st_magic && self.frame_out >= pending.to_int64() {
-              let frame_emitted = self.frame_out - pending.to_int64()
-              if self.h.fcs > frame_emitted.to_uint64() {
-                let frame_rem = self.h.fcs - frame_emitted.to_uint64()
-                if frame_rem < hint.to_int64().to_uint64() {
-                  hint = frame_rem.to_int64().to_int()
+          if self.max_total_out >= 0L {
+            let rem_total = self.max_total_out - self.total_out
+            let rem_cap = (out_cap - produced).to_int64()
+            if rem_total < rem_cap {
+              out_cap = produced + (if rem_total < 0L { 0 } else { rem_total.to_int() })
+            }
+          }
+          let mut want = produced + n
+          if out.length() == 0 {
+            let hint_ok = produced + n < cap &&
+            (self.hist_len - self.emit > n ||
+              ((self.stage == st_block_header || self.stage == st_block_body) &&
+                avail_in >= self.need))
+            if hint_ok && self.prev_out_len > want {
+              let mut hint = self.prev_out_len
+              if self.h.has_fcs && self.stage != st_magic && self.frame_out >= pending.to_int64() {
+                let frame_emitted = self.frame_out - pending.to_int64()
+                if self.h.fcs > frame_emitted.to_uint64() {
+                  let frame_rem = self.h.fcs - frame_emitted.to_uint64()
+                  if frame_rem < hint.to_int64().to_uint64() {
+                    hint = frame_rem.to_int64().to_int()
+                  }
                 }
               }
+              if hint > want {
+                want = hint
+              }
             }
-            if hint > want {
-              want = hint
+          } else {
+            let more_will_run = produced + n < cap &&
+            (self.hist_len - self.emit > n ||
+              (self.stage == st_skip_body && (avail_in > 0 || self.skip_left == 0L)) ||
+              (self.stage != st_skip_body && avail_in >= self.need))
+            if more_will_run {
+              let grown = out.length().to_int64() * 2L
+              if grown > want.to_int64() {
+                want = if grown > out_cap.to_int64() { out_cap } else { grown.to_int() }
+              }
             }
           }
-        } else {
-          let grown = out.length().to_int64() * 4L
-          if grown > want.to_int64() {
-            want = if grown > out_cap.to_int64() { out_cap } else { grown.to_int() }
+          if want > out_cap {
+            want = out_cap
           }
+          if want < produced + n {
+            want = produced + n
+          }
+          let nb = Bytes::new(want)
+          out.blit_to(nb, 0, 0, produced)
+          out = nb
         }
-        if want > out_cap {
-          want = out_cap
-        }
-        if want < produced + n {
-          want = produced + n
-        }
-        let nb = Bytes::new(want)
-        out.blit_to(nb, 0, 0, produced)
-        out = nb
+        self.hist.blit_to(out, self.emit, produced, n)
+        self.emit = self.emit + n
+        produced = produced + n
+        self.total_out = self.total_out + n.to_int64()
+        continue
       }
-      self.hist.blit_to(out, self.emit, produced, n)
-      self.emit = self.emit + n
-      produced = produced + n
-      self.total_out = self.total_out + n.to_int64()
-      continue
     }
-    // Nothing pending: take the next unit.
+    // Nothing pending (or batching same-frame units in `self.hist`): take the next unit.
     if self.stage == st_skip_body {
       let held = self.in_len - self.in_head
       if held > 0 && self.skip_left > 0L {
@@ -767,6 +795,42 @@ pub fn ZstdStreamDecoder::total_in(self : ZstdStreamDecoder) -> Int64 {
 ///| Decompressed bytes returned so far.
 pub fn ZstdStreamDecoder::total_out(self : ZstdStreamDecoder) -> Int64 {
   self.total_out
+}
+
+///| Reset the decoder to a fresh stream state while retaining its configured limits
+///| and allocated workspace buffers (`core`, `inbuf`, `hist`).
+pub fn ZstdStreamDecoder::reset(self : ZstdStreamDecoder) -> Unit {
+  self.core.reset_frame()
+  self.h.reset()
+  self.xxh.reset()
+  self.failed = None
+  self.stage = st_magic
+  self.need = 4
+  self.whole = true
+  self.in_head = 0
+  self.in_len = 0
+  self.unit = Bytes::new(0)
+  self.unit_pos = 0
+  self.hist_cap = 0
+  self.hist_len = 0
+  self.emit = 0
+  self.frame_lo = 0
+  self.window = 0
+  self.block_max = 0
+  self.fhd = 0
+  self.block_type = 0
+  self.block_size = 0
+  self.last_block = false
+  self.skip_left = 0L
+  self.frame_out = 0L
+  self.frame_in_start = 0L
+  self.consumed = 0L
+  self.total_in = 0L
+  self.total_out = 0L
+  self.prev_out_len = 0
+  self.frames_started = 0L
+  self.frames_done = 0L
+  self.infos = []
 }
 
 ///| Bytes the decoder holds allocated for history, buffered input and tables.
