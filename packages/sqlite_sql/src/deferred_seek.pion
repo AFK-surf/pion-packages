@@ -21,6 +21,8 @@ struct DeferredTable {
   origin_cols : Option[Array[BoundCol]]
 }
 
+struct WhereProbe { cols : Array[BoundCol]; covered : Array[Bool]; load : () -> Result[Array[Value], SqlError] }
+
 struct DeferredRowStore {
   tables : Array[DeferredTable]
   next_token : Array[Int64]
@@ -30,13 +32,14 @@ struct DeferredRowStore {
   ///| Slot maps built so far, for tests.
   mut slot_map_builds : Int
   priv core_slot_ref : Option[(PreparedSelectCore, Int64)]
+  mut where_probe : Option[WhereProbe]
 }
 
 fn DeferredRowStore::new() -> DeferredRowStore {
   DeferredRowStore::{
     tables: [], next_token: [1L], rowid_alias_counts: [None],
     slot_cache: Array::make(4, None), slot_cache_hand: 0, slot_map_builds: 0,
-    core_slot_ref: None,
+    core_slot_ref: None, where_probe: None,
   }
 }
 
@@ -44,7 +47,7 @@ fn DeferredRowStore::for_core[C : ReadCatalog](catalog : C, core : PreparedSelec
   DeferredRowStore::{
     tables: [], next_token: [1L], rowid_alias_counts: [None],
     slot_cache: Array::make(4, None), slot_cache_hand: 0, slot_map_builds: 0,
-    core_slot_ref: Some((core, catalog.plan_epoch())),
+    core_slot_ref: Some((core, catalog.plan_epoch())), where_probe: None,
   }
 }
 
@@ -230,6 +233,11 @@ fn deferred_get_value(
   guard store_opt is Some(store) && store.tables.length() > 0 && idx >= 0 && idx < cols.length() else {
     return Ok(row.values[idx])
   }
+  if store.where_probe is Some(wp) && physical_equal(wp.cols, cols) {
+    if idx < wp.covered.length() && wp.covered[idx] { return Ok(row.values[idx]) }
+    let full_vals = (wp.load)()?
+    return Ok(if idx < full_vals.length() { full_vals[idx] } else { row.values[idx] })
+  }
   let (dtable, local_idx) = if store.core_slot_ref is Some(_) && store.tables.length() == 1 &&
   store.tables[0].origin_cols is Some(oc) && physical_equal(oc, cols) {
     let dt = store.tables[0]
@@ -323,6 +331,89 @@ fn deferred_materialize_join_keys(
   Ok(())
 }
 
+fn deferred_mark_unconditional_cols(expr : Expr, cols : Array[BoundCol], out : Array[Bool]) -> Unit {
+  match expr {
+    ColumnSlot(idx, _, _) | BoundColumn(idx) => if idx >= 0 && idx < out.length() { out[idx] = true }
+    Column(qual, name) => if resolve_column_index(cols, qual, name) is Ok(Some(idx)) && idx < out.length() { out[idx] = true }
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) | Binary(And, e, _) | Binary(Or, e, _) | Between(e, _, _, _) | InList(e, _, _) | InSubquery(e, _, _) | Case(Some(e), _, _) => deferred_mark_unconditional_cols(e, cols, out)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) | Like(a, b, _, _) => { deferred_mark_unconditional_cols(a, cols, out); deferred_mark_unconditional_cols(b, cols, out) }
+    Call(name, _, args, _) => if ascii_eq_ignore_case(name, "coalesce") || ascii_eq_ignore_case(name, "ifnull") || ascii_eq_ignore_case(name, "iif") { if args.length() > 0 { deferred_mark_unconditional_cols(args[0], cols, out) } } else { for a in args { deferred_mark_unconditional_cols(a, cols, out) } }
+    RowValue(elems) => if elems.length() > 0 { deferred_mark_unconditional_cols(elems[0], cols, out) }
+    Case(None, _, _) | NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) | MatchRowids(_, _, _) | RaiseExpr(_, _) | Subquery(_) | Exists(_, _) | WindowCall(_, _, _, _, _, _, _) => ()
+  }
+}
+
+struct ScanBits { mut u : UInt64; mut a : UInt64; mut ov : Bool }
+
+fn deferred_scan_where_bits(expr : Expr, cols : Array[BoundCol], top_and : Bool, st : ScanBits) -> Unit {
+  match expr {
+    ColumnSlot(i, _, _) | BoundColumn(i) => if i >= 0 && i < 64 { let b = 1UL << i; st.a = st.a | b; if top_and { st.u = st.u | b } } else { st.ov = true }
+    Column(None, n) => { let mut hit = -1; for i, c in cols { if c.col_name == n || ascii_eq_ignore_case(c.col_name, n) { hit = i; break } }; if hit >= 0 && hit < 64 { let b = 1UL << hit; st.a = st.a | b; if top_and { st.u = st.u | b } } else { st.ov = true } }
+    Column(Some(q), n) => if resolve_column_index(cols, Some(q), n) is Ok(Some(i)) && i >= 0 && i < 64 { let b = 1UL << i; st.a = st.a | b; if top_and { st.u = st.u | b } } else { st.ov = true }
+    Binary(And, a, b) => { deferred_scan_where_bits(a, cols, top_and, st); deferred_scan_where_bits(b, cols, top_and, st) }
+    Binary(Or, a, b) => { deferred_scan_where_bits(a, cols, top_and, st); deferred_scan_where_bits(b, cols, false, st) }
+    Unary(Not, e) | IsBool(e, _, _) => deferred_scan_where_bits(e, cols, false, st)
+    Unary(_, e) | IsNull(e, _) | Cast(e, _) | Collate(e, _) => deferred_scan_where_bits(e, cols, top_and, st)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) => { deferred_scan_where_bits(a, cols, top_and, st); deferred_scan_where_bits(b, cols, top_and, st) }
+    Like(a, b, esc, _) => { deferred_scan_where_bits(a, cols, top_and, st); deferred_scan_where_bits(b, cols, top_and, st); if esc is Some(e) { deferred_scan_where_bits(e, cols, false, st) } }
+    Between(a, b, c, _) => { deferred_scan_where_bits(a, cols, top_and, st); deferred_scan_where_bits(b, cols, false, st); deferred_scan_where_bits(c, cols, false, st) }
+    InList(a, es, _) => { deferred_scan_where_bits(a, cols, top_and, st); for e in es { deferred_scan_where_bits(e, cols, false, st) } }
+    Call(name, _, args, _) => { let sc = ascii_eq_ignore_case(name, "coalesce") || ascii_eq_ignore_case(name, "ifnull") || ascii_eq_ignore_case(name, "iif"); for i, arg in args { deferred_scan_where_bits(arg, cols, top_and && (!sc || i == 0), st) } }
+    RowValue(es) => { for i, e in es { deferred_scan_where_bits(e, cols, top_and && i == 0, st) } }
+    Case(b, ws, el) => { if b is Some(x) { deferred_scan_where_bits(x, cols, top_and, st) }; for w in ws { deferred_scan_where_bits(w.0, cols, false, st); deferred_scan_where_bits(w.1, cols, false, st) }; if el is Some(x) { deferred_scan_where_bits(x, cols, false, st) } }
+    InSubquery(a, _, _) => { deferred_scan_where_bits(a, cols, top_and, st); st.ov = true }
+    Subquery(_) | Exists(_, _) | MatchRowids(_, _, _) | RaiseExpr(_, _) | WindowCall(_, _, _, _, _, _, _) => st.ov = true
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => ()
+  }
+}
+
+fn deferred_uncond_post_mask(store : DeferredRowStore, cols : Array[BoundCol], plan : IndexPlan) -> Array[Bool] {
+  guard store.core_slot_ref is Some((core, _)) && core.table_aliases.length() == 1 && physical_equal(core.schema_cols, cols) && !core.exists_probe && !core.has_window else { return [] }
+  let need_ob = !plan.order_by_satisfied && core.bound_order_by.length() > 0; let need_gb = !plan.group_by_satisfied && core.resolved_group_by.length() > 0
+  let need_agg = !need_gb && core.is_agg && core.resolved_group_by.length() == 0 && core.bound_having is None
+  if !need_ob && !need_gb && !need_agg { return [] }
+  let out = Array::make(cols.length(), false)
+  if need_ob { for ob in core.bound_order_by { match ob {
+    OrderInputSlot(i, _) => if i >= 0 && i < out.length() { out[i] = true }
+    OrderOrdinal(oi, _) | OrderOutputCol(oi, _) => if oi >= 0 && oi < core.bound_proj_exprs.length() { deferred_mark_unconditional_cols(core.bound_proj_exprs[oi], cols, out) }
+    OrderExpr(e, _) => deferred_mark_unconditional_cols(e, cols, out)
+  } } }
+  if need_gb { for g in core.resolved_group_by { deferred_mark_unconditional_cols(g, cols, out) } } else if need_agg { for pe in core.bound_proj_exprs { deferred_mark_unconditional_cols(pe, cols, out) } }
+  out
+}
+
+fn seek_index_deferred_try_staged[C : ReadCatalog](
+  catalog : C, alias : String, cols : Array[BoundCol], plan : IndexPlan, eff_lo : Option[(Array[Value], Bool)], eff_hi : Option[(Array[Value], Bool)],
+  has_rid : Bool, eff_limit : Option[Int64], bound_scan_where : Option[WhereFilter], needed : Array[Bool], where_needed : Array[Bool], uncond_post : Array[Bool],
+  params : QueryParams, ctx : EvalCtx, store : DeferredRowStore, dtable_box : Array[Option[DeferredTable]], eval_rows : Array[EvalRow],
+  seek_staged : (CatalogExtHooks, String, Array[Value], Option[(Array[Value], Bool)], Option[(Array[Value], Bool)], Bool, Array[Bool], Array[Bool], Array[Bool], (Array[Bool], Array[Bool], Option[() -> Result[Array[Value], SqlError]]) -> Unit, (Option[Int64], Array[Value]) -> Result[Int, SqlError], (Option[Int64], Array[Value], Option[() -> Result[Array[Value], SqlError]]) -> Result[Bool, SqlError]) -> Result[Bool, SqlError],
+) -> Result[Bool, SqlError] {
+  let where_rids : Array[(String, Bool, Option[Int64])] = [(alias, has_rid, None)]
+  let prev_probe = store.where_probe; let sentinel_pushed = [false]; let cov_box : Array[Array[Bool]] = [[]]
+  let on_init = fn(cov : Array[Bool], w_cov : Array[Bool], w_load : Option[() -> Result[Array[Value], SqlError]]) {
+    cov_box[0] = cov
+    match w_load {
+      Some(lf) => { store.where_probe = Some(WhereProbe::{ cols, covered: w_cov, load: lf }); if !sentinel_pushed[0] && store.tables.length() == 0 { store.tables.push(DeferredTable::{ alias: "", alias_lower: "", col_names: [], col_names_lower: [], covered: [], loaders: Map::new(), origin_cols: None }); sentinel_pushed[0] = true } }
+      None => store.where_probe = None
+    }
+  }
+  let on_where = fn(rid : Option[Int64], vals : Array[Value]) -> Result[Int, SqlError] {
+    if eff_limit is Some(max_n) && eval_rows.length().to_int64() >= max_n { return Ok(-1) }
+    tick_vm_step(ctx.ext)?; guard bound_scan_where is Some(filter) else { return Ok(1) }
+    where_rids[0] = (alias, has_rid, if has_rid { rid } else { None })
+    if filter.test(catalog, EvalRow::{ values: vals, table_rowids: where_rids }, params, ctx)? { Ok(1) } else { Ok(0) }
+  }
+  let on_keep = fn(rid : Option[Int64], vals : Array[Value], p_load : Option[() -> Result[Array[Value], SqlError]]) -> Result[Bool, SqlError] {
+    let row_key : Option[Int64] = match p_load {
+      None => if has_rid { rid } else { None }
+      Some(load) => { let dt = match dtable_box[0] { Some(d) => d; None => { if sentinel_pushed[0] { let _ = store.tables.pop(); sentinel_pushed[0] = false }; let d = store.register_table(alias, cols, cov_box[0]); dtable_box[0] = Some(d); d } }; if has_rid { match rid { Some(id) => { dt.register_row(id, load); Some(id) }; None => None } } else { let tok = store.next_key(); dt.register_row(tok, load); Some(tok) } }
+    }
+    eval_rows.push(EvalRow::{ values: vals, table_rowids: [(alias, has_rid, row_key)] }); match eff_limit { Some(max_n) => Ok(eval_rows.length().to_int64() < max_n); None => Ok(true) }
+  }
+  let res = seek_staged(ctx.ext, plan.index_name, plan.eq_prefix, eff_lo, eff_hi, plan.reverse, needed, where_needed, uncond_post, on_init, on_where, on_keep)
+  if sentinel_pushed[0] { let _ = store.tables.pop() }; store.where_probe = prev_probe; res
+}
+
 fn seek_index_with_deferred[C : ReadCatalog](
   catalog : C,
   schema : TableSchema,
@@ -387,12 +478,13 @@ fn seek_index_with_deferred[C : ReadCatalog](
     }
   }
   // If the index already covers every needed column, use the zero-overhead covering scan path.
+  let mut uncov_cnt = 0; let mut uncov_bits = 0UL; let mut uncov_hi : Option[Array[Int]] = None
   for ix in catalog.list_indexes(schema.name) {
     if ascii_eq_ignore_case(ix.name, plan.index_name) {
-      if index_covers_needed_cols(schema, ix, cols, needed) {
-        return Ok(false)
+      for i in 0..<needed.length() {
+        if i < cols.length() && needed[i] && !index_covers_col(schema, ix, cols, i) { uncov_cnt = uncov_cnt + 1; if i < 64 { uncov_bits = uncov_bits | (1UL << i) } else { match uncov_hi { Some(a) => a.push(i); None => uncov_hi = Some([i]) } } }
       }
-      break
+      if uncov_cnt == 0 { return Ok(false) }; break
     }
   }
   let eff_lo : Option[(Array[Value], Bool)] = match plan.lower_tuple {
@@ -407,6 +499,20 @@ fn seek_index_with_deferred[C : ReadCatalog](
   let bound_scan_where = WhereFilter::from_opt(scan_where, cols)
   let dtable_box : Array[Option[DeferredTable]] = [None]
   let has_uncovered_box = [false]
+  let uncond_post = deferred_uncond_post_mask(store, cols, plan)
+  if (scan_where is Some(_) || uncond_post.length() > 0) && ctx.ext.seek_index_deferred_staged is Some(seek_staged) {
+    let st = ScanBits::{ u: 0UL, a: 0UL, ov: false }
+    if scan_where is Some(w) { deferred_scan_where_bits(w, cols, true, st) }
+    let fast_no_post = !st.ov && uncov_hi is None && (uncov_bits & (st.a ^ 0xffffffffffffffffUL)) == 0UL
+    let uncond_where = (st.u & uncov_bits) != 0UL || (st.ov && uncov_hi is Some(_))
+    if !fast_no_post && (uncond_where || uncond_post.length() > 0) {
+      let where_needed = if !st.ov && uncov_hi is None { if st.a == 0UL { [] } else { let m = Array::make(cols.length(), false); for i in 0..<cols.length() { if i < 64 && ((st.a >> i) & 1UL) != 0UL { m[i] = true } }; m } }
+      else { match scan_where { Some(w) => match collect_where_needed_cols(cols, w) { Some(m) => m; None => [] }; None => [] } }
+      let mut has_uncov_post = false; let mut all_post_uncond = uncond_post.length() == cols.length()
+      for i in 0..<needed.length() { if (if i < 64 { ((uncov_bits >> i) & 1UL) != 0UL } else { match uncov_hi { Some(a) => a.contains(i); None => false } }) && !(i < where_needed.length() && where_needed[i]) { has_uncov_post = true; if all_post_uncond && !uncond_post[i] { all_post_uncond = false } } }
+      if has_uncov_post && (uncond_where || all_post_uncond) && seek_index_deferred_try_staged(catalog, alias, cols, plan, eff_lo, eff_hi, has_rid, eff_limit, bound_scan_where, needed, where_needed, uncond_post, params, ctx, store, dtable_box, eval_rows, seek_staged)? { return Ok(true) }
+    }
+  }
   let visit = fn(
     r : Row,
     covered : Array[Bool],
