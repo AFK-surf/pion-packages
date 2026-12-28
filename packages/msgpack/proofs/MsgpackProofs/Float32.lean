@@ -6,13 +6,13 @@ namespace MsgpackProofs
 
 private lemma i64_shl_i32_const (x : Std.I64) (k : Std.I32) (h0 : 0 ≤ k.val) (h64 : k.val < 64) :
     Pion.I64.shl_i32 x k = ok (⟨x.bv <<< k.val.toNat⟩ : Std.I64) := by
-  unfold Pion.I64.shl_i32
+  rw [Pion.I64.shl_i32_if]
   have hc : 0 ≤ k.val ∧ k.val < 64 := ⟨h0, h64⟩
   simp only [hc, and_self, ↓reduceIte]
 
 private lemma i64_shr_i32_const (x : Std.I64) (k : Std.I32) (h0 : 0 ≤ k.val) (h64 : k.val < 64) :
     Pion.I64.shr_i32 x k = ok (⟨x.bv.sshiftRight k.val.toNat⟩ : Std.I64) := by
-  unfold Pion.I64.shr_i32
+  rw [Pion.I64.shr_i32_if]
   have hc : 0 ≤ k.val ∧ k.val < 64 := ⟨h0, h64⟩
   simp only [hc, and_self, ↓reduceIte]
 

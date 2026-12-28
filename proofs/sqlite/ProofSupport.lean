@@ -1,4 +1,4 @@
-import SqliteVerifyCore.Funs
+import Models.SqliteVerifyCore
 
 open Aeneas Aeneas.Std Result ControlFlow
 open sqlite_verify_core

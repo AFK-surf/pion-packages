@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Flate.Types
-import Flate.Funs
+import Models.Flate
 
 open Aeneas Aeneas.Std Result Pion flate
 

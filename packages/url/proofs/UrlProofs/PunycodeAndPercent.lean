@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Url.Types
-import Url.Funs
+import Models.Url
 
 open Aeneas Aeneas.Std Result Pion url
 
@@ -238,10 +237,10 @@ theorem puny_digit_roundtrip (d : Std.I64) (hlo : 0 ≤ d.val) (hhi : d.val ≤ 
   · have hbv := hge (by omega)
     have hc1 : ((decide (bi >= 97#i32)) && (decide (bi <= 122#i32))) = false := by
       have hf : decide (bi >= 97#i32) = false := decide_eq_false (by intro h; change bi.val ≥ 97 at h; omega)
-      rw [hf]; rfl
+      rw [hf]
     have hc2 : ((decide (bi >= 65#i32)) && (decide (bi <= 90#i32))) = false := by
       have hf : decide (bi >= 65#i32) = false := decide_eq_false (by intro h; change bi.val ≥ 65 at h; omega)
-      rw [hf]; rfl
+      rw [hf]
     have hc3 : ((decide (bi >= 48#i32)) && (decide (bi <= 57#i32))) = true := by
       simp only [Bool.and_eq_true, decide_eq_true_eq]
       exact ⟨by change bi.val ≥ 48; omega, by change bi.val ≤ 57; omega⟩
@@ -265,7 +264,7 @@ theorem puny_decode_digit_case_insensitive (b : Std.I32) (hlo : 65 ≤ b.val) (h
   unfold puny_decode_digit
   have hb1 : ((decide (b >= 97#i32)) && (decide (b <= 122#i32))) = false := by
     have hf : decide (b >= 97#i32) = false := decide_eq_false (by intro h; change b.val ≥ 97 at h; omega)
-    rw [hf]; rfl
+    rw [hf]
   have hb2 : ((decide (b >= 65#i32)) && (decide (b <= 90#i32))) = true := by
     simp only [Bool.and_eq_true, decide_eq_true_eq]
     exact ⟨by change b.val ≥ 65; omega, by change b.val ≤ 90; omega⟩

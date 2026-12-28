@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Mime.Types
-import Mime.Funs
+import Models.Mime
 import MimeProofs.Codec
 
 open Aeneas Aeneas.Std Result Pion mime

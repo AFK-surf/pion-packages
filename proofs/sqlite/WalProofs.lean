@@ -7,7 +7,7 @@ namespace SqliteProofs
 
 /-- The newest frame for a page in a prefix, independent of the main file. -/
 def walPage (frames : List WalFrame) (page : U32) : Option U64 :=
-  (frames.reverse.find? fun frame => frame.pgno == page).map WalFrame.version
+  (frames.reverse.find? fun frame => frame.pgno == page).map Pt.sqlite_verify_core.WalFrame.version
 
 private theorem walPage_snoc (frames : List WalFrame) (frame : WalFrame) (page : U32) :
     walPage (frames ++ [frame]) page =

@@ -10,7 +10,7 @@ Design:
   `proofs/sqlite/**`.
 - Shared infrastructure triggers both jobs: `.github/workflows/proofs.yml`,
   `scripts/proofs_gate_reuse.py`, `scripts/ci_path_gate.py`, `pion.lock`,
-  `PION_REV` changes in `.github/workflows/ci.yml` (ignoring all other lines),
+  `PROOFS_PION_REV` changes in `.github/workflows/ci.yml` (ignoring all other lines),
   and canonical root `pion.toml` edits hitting a job's scope (non-canonical
   root `pion.toml` edits fail closed and trigger both jobs).
 - Workspace member integrity and bare `--pkg` name uniqueness are verified for
@@ -26,8 +26,8 @@ Design:
   (locally if available, else via GitHub compare API) for reuse-invalidating
   edits and still allow per-job scope proof reuse. A job is skipped on `main`
   only when its exact `refs/heads/main` caches (`pionc` and full-hash
-  `proofs-packages-v4-...`) are warm (backed by a prior successful `push: main`
-  run for the same `PION_REV`, `AENEAS_REV`, and `lean-toolchain`) and a
+  `proofs-packages-v5-...`) are warm (backed by a prior successful `push: main`
+  run for the same `PROOFS_PION_REV` and `AENEAS_REV`) and a
   same-repo, `main`-targeted, first-attempt, green `pull_request` run carries a
   matching `proofs-scope-proof` entry.
 - Any error, ambiguity, or budget exhaustion fails closed (`run=true`, exit 0).
@@ -65,6 +65,7 @@ WORKFLOW_PATH = ".github/workflows/proofs.yml"
 WORKFLOW_NAME = "proofs.yml"
 CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
 PION_REPO = "AFK-surf/pion"
+PION_LEAN_TOOLCHAIN_PATH = "lean/lean-toolchain"
 PION_LAKE_MANIFEST_PATH = "lean/lake-manifest.json"
 RUN_PROOFS_PATH = "proofs/run_proofs.sh"
 DEFAULT_BRANCH_REF = "refs/heads/main"
@@ -73,19 +74,13 @@ PROOF_FILE_NAME = "proof.txt"
 PROOF_VERSION = "v1"
 ZERO_SHA = "0" * 40
 
-JOB_SPECS: tuple[tuple[str, str, str, str], ...] = (
-    ("proofs", "run_proofs", "Lean proof and axiom check", "proofs/lean-toolchain"),
-    (
-        "sqlite-proofs",
-        "run_sqlite_proofs",
-        "SQLite Lean proof and axiom check",
-        "proofs/sqlite/lean-toolchain",
-    ),
+JOB_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("proofs", "run_proofs", "Lean proof and axiom check"),
+    ("sqlite-proofs", "run_sqlite_proofs", "SQLite Lean proof and axiom check"),
 )
 JOB_IDS: tuple[str, ...] = tuple(spec[0] for spec in JOB_SPECS)
-JOB_OUTPUT_KEYS: dict[str, str] = {jid: out_key for jid, out_key, _, _ in JOB_SPECS}
-JOB_NAMES: dict[str, str] = {jid: name for jid, _, name, _ in JOB_SPECS}
-JOB_TOOLCHAINS: dict[str, str] = {jid: tc for jid, _, _, tc in JOB_SPECS}
+JOB_OUTPUT_KEYS: dict[str, str] = {jid: out_key for jid, out_key, _ in JOB_SPECS}
+JOB_NAMES: dict[str, str] = {jid: name for jid, _, name in JOB_SPECS}
 
 SQLITE_ROOT_PACKAGES: tuple[str, ...] = ("packages/sqlite_verify_core",)
 
@@ -99,8 +94,9 @@ SHARED_INFRA_FILES: frozenset[str] = REUSE_INVALIDATING_FILES | frozenset({"pion
 
 AENEAS_ENV_KEYS: tuple[str, ...] = (
     "AENEAS_REV",
-    "AENEAS_RELEASE",
-    "AENEAS_ARCHIVE_SHA256",
+    "LEAN_SEED_SHA256",
+    "PROOFS_SEED",
+    "PROOFS_SEED_SHA256",
 )
 
 FALLBACK_RUN_LIMIT = 15
@@ -121,7 +117,7 @@ _REPO_RE = re.compile(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _SAFE_TOKEN_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 _PKG_NAME_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 _POS_INT_RE = re.compile(r"\A[1-9][0-9]*\Z")
-_PION_REV_RE = re.compile(r"^  PION_REV: ([0-9a-f]{40})$", re.M)
+_PION_REV_RE = re.compile(r"^  PROOFS_PION_REV: ([0-9a-f]{40})$", re.M)
 _PACKAGES_MUTATION_RE = re.compile(r"\bpackages(?:\[[^\n\]]*\])?\+?=")
 _PACKAGES_DECL_WRITE_RE = re.compile(
     r"\b(?:declare|typeset|local|readonly|export|unset|printf[ \t]+-v|mapfile|readarray)\b[^\n;|&]*\bpackages\b"
@@ -221,7 +217,7 @@ def parse_job_names(workflow_text: str) -> dict[str, str]:
 
 
 def parse_job_aeneas_env(workflow_text: str, job_id: str) -> dict[str, str]:
-    """Extract and validate AENEAS_* env vars from `jobs.<job_id>.env`."""
+    """Extract and validate the pins of Aeneas and the seeds from `jobs.<job_id>.env`."""
     block = _extract_job_block(workflow_text, job_id)
     lines = block.splitlines()
     env_start: int | None = None
@@ -255,17 +251,18 @@ def parse_job_aeneas_env(workflow_text: str, job_id: str) -> dict[str, str]:
         raise GateReuseError(f"job `{job_id}` missing env var(s): {', '.join(missing)}")
     if not _SHA_RE.fullmatch(env_map["AENEAS_REV"]):
         raise GateReuseError(f"job `{job_id}` has invalid AENEAS_REV")
-    if "${{" in env_map["AENEAS_RELEASE"] or not _SAFE_TOKEN_RE.fullmatch(env_map["AENEAS_RELEASE"]):
-        raise GateReuseError(f"job `{job_id}` has invalid AENEAS_RELEASE")
-    if not _SHA256_RE.fullmatch(env_map["AENEAS_ARCHIVE_SHA256"]):
-        raise GateReuseError(f"job `{job_id}` has invalid AENEAS_ARCHIVE_SHA256")
+    if "${{" in env_map["PROOFS_SEED"] or not _SAFE_TOKEN_RE.fullmatch(env_map["PROOFS_SEED"]):
+        raise GateReuseError(f"job `{job_id}` has invalid PROOFS_SEED")
+    for key in ("LEAN_SEED_SHA256", "PROOFS_SEED_SHA256"):
+        if not _SHA256_RE.fullmatch(env_map[key]):
+            raise GateReuseError(f"job `{job_id}` has invalid {key}")
     return {k: env_map[k] for k in AENEAS_ENV_KEYS}
 
 
 def parse_pion_rev(ci_workflow_text: str) -> str:
     matches = _PION_REV_RE.findall(ci_workflow_text)
     if len(matches) != 1:
-        raise GateReuseError(f"expected exactly 1 PION_REV in {CI_WORKFLOW_PATH}, found {len(matches)}")
+        raise GateReuseError(f"expected exactly 1 PROOFS_PION_REV in {CI_WORKFLOW_PATH}, found {len(matches)}")
     return matches[0]
 
 
@@ -449,17 +446,6 @@ def _git_head_parents(repo_root: pathlib.Path) -> list[str]:
     return parents
 
 
-def _git_show_file_bytes(repo_root: pathlib.Path, rev: str, path: str) -> bytes:
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), "show", f"{rev}:{path}"],
-        capture_output=True,
-    )
-    if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise GateReuseError(f"git show {rev}:{path} failed (rc={proc.returncode}): {stderr[:120]}")
-    return proc.stdout
-
-
 def _git_range_changed_files(repo_root: pathlib.Path, base_sha: str) -> list[str] | None:
     """Return changed paths in `base_sha..HEAD` if `base_sha` exists locally, else `None`."""
     verify = subprocess.run(
@@ -561,7 +547,7 @@ def compute_scope_hash(
 
 
 def compute_lean_cache_hash(toolchain_bytes: bytes, lake_manifest_bytes: bytes) -> str:
-    """Match GitHub Actions `hashFiles(tc_path, '.proof-deps/pion/lean/lake-manifest.json')`."""
+    """Match GitHub Actions `hashFiles` of Pion's `lean-toolchain` and `lake-manifest.json`."""
     return hashlib.sha256(
         hashlib.sha256(toolchain_bytes).digest() + hashlib.sha256(lake_manifest_bytes).digest()
     ).hexdigest()
@@ -828,7 +814,7 @@ def evaluate_diff_relevance(
         closure = closures[job_id]
         if pion_rev_changed:
             needed[job_id] = True
-            reasons[job_id] = f"PION_REV changed in {CI_WORKFLOW_PATH}"
+            reasons[job_id] = f"PROOFS_PION_REV changed in {CI_WORKFLOW_PATH}"
             continue
         matched_path = next((p for p in non_special if _path_matches_job(job_id, p, closure)), None)
         if matched_path is not None:
@@ -993,7 +979,6 @@ def _check_job_cache_warm(
     runner_arch: str,
     pion_rev: str,
     aeneas_rev: str,
-    toolchain_bytes: bytes,
     get_json: ApiGetter,
     cache_memo: dict[str, tuple[bool, str]],
     jobs_memo: dict[int, list[dict[str, Any]]],
@@ -1005,21 +990,17 @@ def _check_job_cache_warm(
     if not ok_pionc:
         return False, why_pionc
 
-    try:
-        lake_manifest_bytes = _fetch_repo_bytes_at_ref(
-            get_json,
-            PION_REPO,
-            pion_rev,
-            PION_LAKE_MANIFEST_PATH,
-            bytes_memo,
-        )
-    except BudgetExceededError:
-        raise
-    except _API_EXCEPTIONS as exc:
-        return False, f"cache cold: failed to fetch {PION_REPO}@{pion_rev[:8]}:{PION_LAKE_MANIFEST_PATH}: {exc}"
+    lean_pins: list[bytes] = []
+    for path in (PION_LEAN_TOOLCHAIN_PATH, PION_LAKE_MANIFEST_PATH):
+        try:
+            lean_pins.append(_fetch_repo_bytes_at_ref(get_json, PION_REPO, pion_rev, path, bytes_memo))
+        except BudgetExceededError:
+            raise
+        except _API_EXCEPTIONS as exc:
+            return False, f"cache cold: failed to fetch {PION_REPO}@{pion_rev[:8]}:{path}: {exc}"
 
-    lean_hash = compute_lean_cache_hash(toolchain_bytes, lake_manifest_bytes)
-    lean_key = f"proofs-packages-v4-{runner_os}-{runner_arch}-{aeneas_rev}-{lean_hash}"
+    lean_hash = compute_lean_cache_hash(*lean_pins)
+    lean_key = f"proofs-packages-v5-{runner_os}-{runner_arch}-{aeneas_rev}-{lean_hash}"
     ok_lean, why_lean = _cache_exists(repo, lean_key, get_json, cache_memo)
     if not ok_lean:
         return False, why_lean
@@ -1034,7 +1015,6 @@ def _check_job_cache_warm(
         push_runs_holder["runs"] = [r for r in data["workflow_runs"] if isinstance(r, dict)]
 
     job_name = JOB_NAMES[job_id]
-    tc_path = JOB_TOOLCHAINS[job_id]
     for run in push_runs_holder["runs"]:
         rid = run.get("id")
         rsha = run.get("head_sha")
@@ -1057,9 +1037,6 @@ def _check_job_cache_warm(
             prev_ci = _fetch_repo_text_at_ref(get_json, repo, rsha, CI_WORKFLOW_PATH, bytes_memo)
             if parse_pion_rev(prev_ci) != pion_rev:
                 continue
-            prev_tc = _fetch_repo_bytes_at_ref(get_json, repo, rsha, tc_path, bytes_memo)
-            if prev_tc != toolchain_bytes:
-                continue
             prev_wf = _fetch_repo_text_at_ref(get_json, repo, rsha, WORKFLOW_PATH, bytes_memo)
             if parse_job_aeneas_env(prev_wf, job_id)["AENEAS_REV"] != aeneas_rev:
                 continue
@@ -1067,9 +1044,9 @@ def _check_job_cache_warm(
             raise
         except _API_EXCEPTIONS:
             continue
-        return True, f"main caches warm (push run {rid}, exact keys, same PION_REV/AENEAS_REV/lean-toolchain)"
+        return True, f"main caches warm (push run {rid}, exact keys, same PION_REV/AENEAS_REV)"
 
-    return False, f"no prior push:main run warmed `{job_id}` for PION_REV {pion_rev[:8]} and current lean-toolchain"
+    return False, f"no prior push:main run warmed `{job_id}` for PION_REV {pion_rev[:8]}"
 
 
 def _run_matches_main_pr(
@@ -1335,11 +1312,6 @@ def evaluate_gate_and_reuse(
 
     read_text = ci_path_gate._git_show_file if get_file_at_rev is None else get_file_at_rev
 
-    def read_bytes(root: pathlib.Path, rev: str, path: str) -> bytes:
-        if get_file_at_rev is None:
-            return _git_show_file_bytes(root, rev, path)
-        return get_file_at_rev(root, rev, path).encode("utf-8")
-
     try:
         proof_root_dirs = parse_proof_packages(repo_root)
         closures = {
@@ -1524,13 +1496,11 @@ def evaluate_gate_and_reuse(
         tree_entries = get_tree(repo_root)
         scope_hashes: dict[str, str] = {}
         aeneas_envs: dict[str, dict[str, str]] = {}
-        toolchains: dict[str, bytes] = {}
         for jid in reuse_candidates:
             if parsed_names[jid] != JOB_NAMES[jid]:
                 raise GateReuseError(f"job `{jid}` name changed (`{parsed_names[jid]}` != `{JOB_NAMES[jid]}`)")
             aeneas_env = parse_job_aeneas_env(wf_text, jid)
             aeneas_envs[jid] = aeneas_env
-            toolchains[jid] = read_bytes(repo_root, "HEAD", JOB_TOOLCHAINS[jid])
             scope_hashes[jid] = compute_scope_hash(
                 jid,
                 closures[jid],
@@ -1575,7 +1545,6 @@ def evaluate_gate_and_reuse(
                 runner_arch,
                 pion_rev,
                 aeneas_envs[jid]["AENEAS_REV"],
-                toolchains[jid],
                 get_json,
                 cache_memo,
                 jobs_memo,

@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Cel.Types
-import Cel.Funs
+import Models.Cel
 
 open Aeneas Aeneas.Std Result Pion cel
 

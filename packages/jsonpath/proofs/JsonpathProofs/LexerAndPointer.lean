@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Jsonpath.Types
-import Jsonpath.Funs
+import Models.Jsonpath
 
 open Aeneas Aeneas.Std Result ControlFlow Error Pion jsonpath
 
@@ -59,7 +58,6 @@ theorem is_name_first_subset_name_char (cp : Std.I32) (hf : is_name_first cp = o
     is_name_char cp = ok true := by
   unfold is_name_char
   rw [hf, result_bind_ok]
-  simp only [Bool.true_or]
 
 /-- Theorem 5: ASCII digits `'0'..'9'` are rejected by `is_name_first` but accepted by `is_name_char`. -/
 theorem is_name_first_disjoint_digit (cp : Std.I32) (h0 : 48 ≤ cp.val) (h9 : cp.val ≤ 57) :

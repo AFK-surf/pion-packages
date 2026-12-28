@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Crypto.Types
-import Crypto.Funs
+import Models.Crypto
 
 open Aeneas Aeneas.Std Result ControlFlow Error Pion crypto
 

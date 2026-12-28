@@ -6,14 +6,14 @@ namespace DnsProofs
 
 private lemma i32_shl_3 (x : Std.I32) :
     Pion.I32.shl x 3#i32 = ok (⟨x.bv <<< 3⟩ : Std.I32) := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   have hc : 0 ≤ (3#i32).val ∧ (3#i32).val < 32 := by norm_num
   have h3 : (3#i32).val.toNat = 3 := by norm_num
   simp only [hc, and_self, ↓reduceIte, h3]
 
 private lemma i32_shr_3 (x : Std.I32) :
     Pion.I32.shr x 3#i32 = ok (⟨x.bv.sshiftRight 3⟩ : Std.I32) := by
-  unfold Pion.I32.shr
+  rw [Pion.I32.shr_if]
   have hc : 0 ≤ (3#i32).val ∧ (3#i32).val < 32 := by norm_num
   have h3 : (3#i32).val.toNat = 3 := by norm_num
   simp only [hc, and_self, ↓reduceIte, h3]

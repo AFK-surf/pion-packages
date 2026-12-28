@@ -73,7 +73,7 @@ theorem Decimal.serialize_spec (d : Decimal) :
   obtain ⟨s32, hs32, _⟩ := u64_shr32_ok d.lo64
   have hs32_eq : s32 = ⟨d.lo64.bv >>> 32⟩ := by
     apply u64_eq_of_bv_eq
-    unfold Pion.U64.shr at hs32
+    rw [Pion.U64.shr_if] at hs32
     simp only [show (32#u64 : Std.U64).val < 64 from by decide, ↓reduceIte] at hs32
     have := ok_inj hs32
     rw [← this]; rfl

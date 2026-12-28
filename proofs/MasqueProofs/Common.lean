@@ -1,13 +1,10 @@
 import Aeneas
 import PionLean
-import Quic.Types
-import Quic.Funs
-import Http3.Types
-import Http3.Funs
-import Masque.Types
-import Masque.Funs
+import Models.Quic
+import Models.Http3
+import Models.Masque
 
-open Aeneas Aeneas.Std Result ControlFlow WP
+open Aeneas Aeneas.Std Result ControlFlow «WP»
 open masque
 
 namespace MasqueProofs

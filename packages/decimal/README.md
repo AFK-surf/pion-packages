@@ -53,12 +53,12 @@ pionc run --release --target wasm32 packages/decimal/wasm_smoke
 sh packages/decimal/audit/run_audit.sh
 
 # End-to-end Lean 4 formal verification (0 sorry / 0 admit / standard axioms + native diff)
-sh packages/decimal/proofs/run_proofs.sh
+bash proofs/run_proofs.sh decimal
 ```
 
 ## Formal Verification (Lean 4)
 
-The pure 96/128-bit arithmetic, flag/sign/scale, wire-format, comparison, and truncation kernels in `packages/decimal/src/*.pion` are annotated with `#verify`, extracted directly into Lean 4 (`Decimal.Types` / `Decimal.Funs`) via `pionc extract-lean`, and machine-checked in [`proofs/DecimalProofs.lean`](proofs/DecimalProofs.lean) with **0 `sorry`**, **0 `admit`**, **0 `native_decide`**, and **0 `bv_decide`**, depending strictly on Lean's 3 standard axioms (`propext`, `Classical.choice`, `Quot.sound`):
+The pure 96/128-bit arithmetic, flag/sign/scale, wire-format, comparison, and truncation kernels in `packages/decimal/src/*.pion` have pure models in `proofs/Models/Decimal.lean`, which the program that `pionc extract-lean` gives refines, and are machine-checked in [`proofs/DecimalProofs.lean`](proofs/DecimalProofs.lean) with **0 `sorry`**, **0 `admit`**, **0 `native_decide`**, and **0 `bv_decide`**, depending strictly on Lean's 3 standard axioms (`propext`, `Classical.choice`, `Quot.sound`):
 
 - **96/128-bit Multi-Precision Arithmetic Kernels**:
   - `u64_mul_wide_spec`: exact 64×64 → 128-bit unsigned multiplication (`lo + 2^64 * hi = a * b`, never traps).
@@ -76,7 +76,7 @@ The pure 96/128-bit arithmetic, flag/sign/scale, wire-format, comparison, and tr
   - `cmp_magnitude_spec`, `Decimal.compare_spec`, `Decimal.compare_neg_zero_eq_pos_zero`, `Decimal.compare_refl`, `Decimal.compare_antisymm`, `Decimal.compare_trans_lt`, `Decimal.eq_spec`, `Decimal.lt_spec`, `Decimal.le_spec`: full cross-scale (`0..=28`) numerical ordering matching exact rational arithmetic (`a * 10^s2 ⋛ b * 10^s1`), with `-0 == +0` at all scales.
   - `truncate_core_spec`, `Decimal.trunc_spec`, `scale_up_96_spec`: exact integer truncation (`dec_mag d / 10^(dec_scale d)`) and overflow-safe scale-up preserving numerical value.
 
-Run `sh packages/decimal/proofs/run_proofs.sh` to reproduce extraction, `lake build`, `#print axioms` audit (`proofs/CheckAxioms.lean`), and the 20-case Lean-vs-Native differential cross-check (`proofs/EvalDiff.lean` + `diff -u`).
+Run `bash proofs/run_proofs.sh decimal` to build the proofs, audit their axioms and compare 20 values between Lean and native Pion (`proofs/EvalDiff.lean`).
 
 ## Head-to-Head Benchmarks (Pion Native `--release` vs Rust `rust_decimal =1.37.2` `--release`)
 

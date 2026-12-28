@@ -1258,7 +1258,7 @@ theorem truncate_core_spec (d : Decimal) (target_scale : Std.U32)
         rw [← this, hq_out, horig, show drop.val.toNat = dec_scale d - target_scale.val by omega]
         rfl
       · dsimp only at hr_out
-        rw [hr_out, horig, show drop.val.toNat = dec_scale d - target_scale.val by omega]; simp
+        rw [hr_out, horig, show drop.val.toNat = dec_scale d - target_scale.val by omega]
 
 /-- Exact specification of `Decimal::trunc`: returns valid integer `Decimal` (`scale = 0`)
     whose mantissa is `dec_mag d / 10^(dec_scale d)`. -/

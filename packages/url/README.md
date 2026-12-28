@@ -109,7 +109,7 @@ sh packages/url/bench/run_bench.sh
 
 ## Formal Verification (Lean 4)
 
-Production pure kernels in `src/types.pion`, `src/percent.pion`, and `src/idna.pion` are annotated with `#verify` and extracted directly to Lean 4 via `pionc extract-lean` (**2 types**, **7 functions**, **0 externals**):
+Production pure kernels in `src/types.pion`, `src/percent.pion`, and `src/idna.pion` are extracted directly to Lean 4 via `pionc extract-lean` (**2 types**, **7 functions**, **0 externals**):
 
 - **Machine-checked proofs** (`proofs/UrlProofs/PunycodeAndPercent.lean`, `proofs/UrlProofs/IpAddrs.lean`): **12** `0-sorry` theorems (strict standard-axiom whitelist `[propext, Classical.choice, Quot.sound]`):
   - **RFC 3492 Punycode bootstring arithmetic**: `puny_threshold` bounds `[1, 26]` & monotonicity in `k`; 36-digit encode→decode roundtrip, case-insensitive `'A'..'Z'` decoding, and exact validity iff.
@@ -118,5 +118,5 @@ Production pure kernels in `src/types.pion`, `src/percent.pion`, and `src/idna.p
 - **Differential cross-check**: `proofs/EvalDiff.lean` + native Pion value-comparing harness (`diff -u`, including `INT32_MIN`/`INT32_MAX`/`INT64_MIN` and out-of-range cases).
 
 ```sh
-bash packages/url/proofs/run_proofs.sh
+bash proofs/run_proofs.sh url
 ```

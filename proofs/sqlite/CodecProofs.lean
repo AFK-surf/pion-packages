@@ -22,7 +22,8 @@ theorem checked_span_in_bounds (start limit : I32) (length : U64) (span : LocalS
     change (Pion.I64.to_uint64 (Pion.I32.to_int64 (Pion.I32.sub limit start))).val ≥ length.val at hl
     have hn := u64_to_i32 length (by omega)
     cases h
-    dsimp only
+    change 0 ≤ start.val ∧ 0 ≤ (Pion.U64.to_int length).val ∧
+      start.val + (Pion.U64.to_int length).val ≤ limit.val
     omega
 
 private def VarintPost (start stop : I32) (r : Pion.Res (U64 × I32) SqliteError) : Prop :=
@@ -51,7 +52,7 @@ private theorem read_prefix (data : Pion.Bytes) (start stop count : I32)
     obtain ⟨byte, hbyte, _⟩ := get_exists data (Pion.I32.add start i) (by omega) (by omega)
     rw [hbyte, bind_ok]
     have hshift : Pion.U64.shl v 7#u64 = ok ⟨v.bv <<< 7⟩ := by
-      simp [Pion.U64.shl]
+      simp [Pion.U64.shl_if]
     rw [hshift, bind_ok]
     by_cases hb : Pion.U8.to_int byte < 128#i32
     · rw [ite_eq_left hb]
@@ -129,7 +130,7 @@ theorem read_varint_terminates (data : Pion.Bytes) (start stop : I32)
         · rw [ite_eq_right h9bytes]
           change ¬ (Pion.I32.sub stop start).val < (9#i32 : I32).val at h9bytes
           have hshift : Pion.U64.shl v 8#u64 = ok ⟨v.bv <<< 8⟩ := by
-            simp [Pion.U64.shl]
+            simp [Pion.U64.shl_if]
           have hoff := add_i32 start 8#i32 (by omega) (by omega)
           obtain ⟨byte, hbyte, _⟩ := get_exists data (Pion.I32.add start 8#i32) (by omega) (by omega)
           rw [hshift, bind_ok, hbyte, bind_ok]

@@ -78,7 +78,7 @@ let res = conn.feed(wire)
 
 ## Formal Verification (Lean 4)
 
-Run `sh packages/http2/proofs/run_proofs.sh` (or `sh scripts/verify-lean.sh http2`) to extract `packages/http2/src/*.pion` via `pionc extract-lean` and machine-check **26 production theorems** (`0 sorry`, `0 admit`, `0 native_decide`, `0 bv_decide`, only `{propext, Classical.choice, Quot.sound}`):
+Run `bash proofs/run_proofs.sh http2` to machine-check **26 production theorems** (`0 sorry`, `0 admit`, `0 native_decide`, `0 bv_decide`, only `{propext, Classical.choice, Quot.sound}`):
 
 - **Core & Stream State Machine (`Http2Proofs/Core.lean`, 6 theorems)**: RFC 7541 §4.1 HPACK dynamic entry size (`name_len + value_len + 32 ≥ 32`), RFC 9113 §5.1 `StreamState` exact decidable equality, §5.1.1 server/client stream ID parity partition, §6.9.1 flow-control window addition overflow immunity (`cur + inc ≤ 2^31 - 1`), §5.1 DATA receive permission classification & `END_STREAM` closure invariant.
 - **Frame Wire Codec & Priority/Flags (`Http2Proofs/Frame.lean`, 10 theorems)**: RFC 9113 §4.1 24-bit frame length pack/unpack roundtrip & byte bounds, 31-bit stream ID pack/unpack roundtrip, reserved R-bit (`0x80`) ignore invariant & non-negativity, §6.2/§6.3 priority dependency word bijection (exclusive bit + 31-bit dependency), §6.2 `HEADERS` flags packing (`PADDED=0`), §6.9 `WINDOW_UPDATE` increment range `[1, 2^31 - 1]`.

@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Jq.Types
-import Jq.Funs
+import Models.Jq
 
 open Aeneas Aeneas.Std Result Pion jq
 
@@ -141,7 +140,7 @@ theorem decode_surrogate_pair_spec (hi lo : Std.I32)
   have hdhi_nat : ((Pion.I32.sub hi 55296#i32).bv.toNat : Int) = (Pion.I32.sub hi 55296#i32).val :=
     i32_bv_toNat_of_nonneg (Pion.I32.sub hi 55296#i32) (by omega)
   have hshl : Pion.I32.shl (Pion.I32.sub hi 55296#i32) 10#i32 = ok ⟨(Pion.I32.sub hi 55296#i32).bv <<< 10⟩ := by
-    unfold Pion.I32.shl
+    rw [Pion.I32.shl_if]
     have h0 : (0 : Int) ≤ (10#i32 : Std.I32).val := by decide
     have h32 : (10#i32 : Std.I32).val < 32 := by decide
     have h10 : ((10#i32 : Std.I32).val).toNat = 10 := by decide

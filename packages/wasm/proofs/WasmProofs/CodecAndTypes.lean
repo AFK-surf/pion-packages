@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Wasm.Types
-import Wasm.Funs
+import Models.Wasm
 
 open Aeneas Aeneas.Std Result Pion wasm
 

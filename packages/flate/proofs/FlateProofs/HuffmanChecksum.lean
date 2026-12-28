@@ -9,7 +9,7 @@ private lemma bv_getLsbD_eq_testBit {w : Nat} (x : BitVec w) (i : Nat) :
 
 private lemma i32_shl_5 (x : Std.I32) :
     Pion.I32.shl x 5#i32 = ok (⟨x.bv <<< 5⟩ : Std.I32) := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   have h5 : (5#i32).val = 5 := by norm_num
   have h5n : (5#i32).val.toNat = 5 := by norm_num
   have hc : 0 ≤ (5#i32).val ∧ (5#i32).val < 32 := by omega
@@ -17,7 +17,7 @@ private lemma i32_shl_5 (x : Std.I32) :
 
 private lemma u32_shl_16 (x : Std.U32) :
     Pion.U32.shl x 16#u32 = ok (⟨x.bv <<< 16⟩ : Std.U32) := by
-  unfold Pion.U32.shl
+  rw [Pion.U32.shl_if]
   simp [UScalar.val]
 
 private lemma i32_nonneg_toNat (x : Std.I32) (h0 : 0 ≤ x.val) :
@@ -108,7 +108,7 @@ theorem huff_direct_entry_roundtrip (sym bits : Std.I32)
           rw [hsub]; rfl
         have h2 : bits.bv.getLsbD 31 = false := by
           rw [bv_getLsbD_eq_testBit]; exact Nat.testBit_eq_false_of_lt (by omega)
-        rw [h1, h2]; rfl
+        rw [h1, h2]
       apply BitVec.eq_of_getLsbD_eq; intro i hi_lt
       rw [BitVec.getLsbD_sshiftRight]
       by_cases h27 : 5 + i < 32
@@ -258,7 +258,7 @@ theorem adler32_pack_roundtrip (s1 s2 : Std.U32)
     rw [BitVec.getLsbD_and, BitVec.getLsbD_zero]
     by_cases hi : i < 16
     · have hl : (s2.bv <<< 16).getLsbD i = false := by rw [BitVec.getLsbD_shiftLeft]; simp [show ¬(16 ≤ i) by omega]
-      rw [hl]; simp
+      rw [hl]
     · have hr : s1.bv.getLsbD i = false := by
         rw [bv_getLsbD_eq_testBit]
         have hpow : 65536 ≤ 2 ^ i := by

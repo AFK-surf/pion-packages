@@ -1,4 +1,4 @@
-import Jwt.Funs
+import Models.Jwt
 
 open Aeneas Aeneas.Std Result Pion jwt
 

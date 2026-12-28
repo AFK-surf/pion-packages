@@ -72,7 +72,7 @@ theorem checked_add_i64_spec (a b : Std.I64) :
         intro h; linarith
       rw [ite_eq_right hcond]
       have hc : ((decide (b > 0#i64)) && (decide (a > Pion.I64.sub i64_max b))) = true := by
-        rw [decide_eq_true hpos', decide_eq_true hov']; rfl
+        rw [decide_eq_true hpos', decide_eq_true hov']
       rw [ite_eq_left hc]
     · have hnov' : ¬ (a > Pion.I64.sub i64_max b) := by
         change ¬ ((Pion.I64.sub i64_max b).val < a.val); rw [hsub]; linarith
@@ -101,7 +101,7 @@ theorem checked_add_i64_spec (a b : Std.I64) :
           intro h; linarith
         rw [ite_eq_right hcond]
         have hc2 : ((decide (b < 0#i64)) && (decide (a < Pion.I64.sub (Pion.I64.sub (-9223372036854775807)#i64 1#i64) b))) = true := by
-          rw [decide_eq_true hneg', decide_eq_true hov']; rfl
+          rw [decide_eq_true hneg', decide_eq_true hov']
         rw [ite_eq_right (by rw [hc1]; decide), ite_eq_left hc2]
       · have hnov' : ¬ (a < Pion.I64.sub (Pion.I64.sub (-9223372036854775807)#i64 1#i64) b) := by
           change ¬ (a.val < (Pion.I64.sub (Pion.I64.sub (-9223372036854775807)#i64 1#i64) b).val); rw [hsub]; linarith
@@ -142,7 +142,7 @@ theorem checked_sub_i64_spec (a b : Std.I64) :
         intro h; linarith
       rw [ite_eq_right hcond]
       have hc : ((decide (b < 0#i64)) && (decide (a > Pion.I64.add i64_max b))) = true := by
-        rw [decide_eq_true hneg', decide_eq_true hov']; rfl
+        rw [decide_eq_true hneg', decide_eq_true hov']
       rw [ite_eq_left hc]
     · have hnov' : ¬ (a > Pion.I64.add i64_max b) := by
         change ¬ ((Pion.I64.add i64_max b).val < a.val); rw [hadd]; linarith
@@ -171,7 +171,7 @@ theorem checked_sub_i64_spec (a b : Std.I64) :
           intro h; linarith
         rw [ite_eq_right hcond]
         have hc2 : ((decide (b > 0#i64)) && (decide (a < Pion.I64.add (Pion.I64.sub (-9223372036854775807)#i64 1#i64) b))) = true := by
-          rw [decide_eq_true hpos', decide_eq_true hov']; rfl
+          rw [decide_eq_true hpos', decide_eq_true hov']
         rw [ite_eq_right (by rw [hc1]; decide), ite_eq_left hc2]
       · have hnov' : ¬ (a < Pion.I64.add (Pion.I64.sub (-9223372036854775807)#i64 1#i64) b) := by
           change ¬ (a.val < (Pion.I64.add (Pion.I64.sub (-9223372036854775807)#i64 1#i64) b).val); rw [hadd]; linarith

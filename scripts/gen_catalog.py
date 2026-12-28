@@ -196,7 +196,7 @@ PACKAGE_META = {
                     ["http-client", "connection-pool", "keep-alive", "http2", "multiplexing", "redirect", "goaway", "sans-io", "客户端"]),
     "http_cache": ("web-net", "RFC 9111 HTTP cache policy engine, conditional requests and bounded LRU store",
                    ["http-cache", "cache-control", "etag", "vary", "lru", "rfc9111", "缓存"]),
-    "huffman": ("web-net", "RFC 7541 static Huffman codec (#verify pure static table, 0 externals) shared by http2 and http3",
+    "huffman": ("web-net", "RFC 7541 static Huffman codec (pure static table) shared by http2 and http3",
                 ["huffman", "rfc7541", "hpack", "qpack", "http2", "http3", "codec", "哈夫曼"]),
     "hyphenation": ("markup-docs", "Knuth-Liang hyphenation engine with en-US patterns and pluggable TeX dictionaries",
                     ["hyphenation", "hyphenate", "knuth-liang", "tex", "typesetting", "line-break", "断字"]),

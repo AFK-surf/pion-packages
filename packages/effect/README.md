@@ -47,7 +47,7 @@ _Note on W2: Pion spawns 20,000 full structured fibers (`Task` + `Fiber` + `slee
 
 ## Formal Verification (Lean 4)
 
-**18** machine-checked, `0-sorry` Lean 4 theorems (**8 A-grade** core invariant theorems + **10 B-grade** primitive theorems; strict standard-axiom whitelist `[propext, Classical.choice, Quot.sound]`, `FunsExternal.lean` 0 axioms, verified via `pionc extract-lean` + Aeneas) cover 12 production `#verify` kernels in `packages/effect/src/`:
+**18** machine-checked, `0-sorry` Lean 4 theorems (**8 A-grade** core invariant theorems + **10 B-grade** primitive theorems; strict standard-axiom whitelist `[propext, Classical.choice, Quot.sound]`, verified via `pionc extract-lean` + Aeneas) cover 12 production kernels in `packages/effect/src/`:
 
 ### Stage 2 A-Grade Core Theorems (`proofs/EffectProofs/CoreInvariants.lean`)
 
@@ -64,9 +64,9 @@ _Note on W2: Pion spawns 20,000 full structured fibers (`Task` + `Fiber` + `slee
 
 - **Existing B-Grade Theorems (`RuntimeAndDeque.lean` & `SchedulerAndSync.lean`, 10 theorems)**: xorshift32 non-zero seeding, `rng_below_val` bounds, `RingDeque` capacity growth & wraparound bounds, `TimerHeap` `(at, seq)` strict partial order, `heap_parent` descent & `heap_left` inverse.
 - **Differential Cross-Check**: `proofs/EvalDiff.lean` + native Pion value-comparing harness (**34** cases identical via `diff -u`, including `INT_MIN`/`INT_MAX` extremes and 2 verified native+Lean `TRAP` checks).
-- **Semantic Mutation Kill Gate (`proofs/mutation_check.sh`)**: **10 / 10 killed (100% ≥ 90%)** across `TimerHeap` sift-down/sift-up/index faults (including the `RT-lean-proofs` flipped sift-down comparison), `xorshift32` shift/mask corruptions, and `RingDeque` wraparound/offset faults.
+- **Faults the proofs notice (`proofs/mutants.toml`)**: 10, across `TimerHeap` sift-down/sift-up/index faults (including the `RT-lean-proofs` flipped sift-down comparison), `xorshift32` shift/mask corruptions, and `RingDeque` wraparound/offset faults.
 
 ```sh
-LEAN_NUM_THREADS=2 LEAN_MEM_LIMIT=8192 bash packages/effect/proofs/run_proofs.sh
-LEAN_NUM_THREADS=2 LEAN_MEM_LIMIT=8192 bash packages/effect/proofs/mutation_check.sh
+bash proofs/run_proofs.sh effect
+python3 proofs/mutate.py effect
 ```

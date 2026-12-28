@@ -24,7 +24,7 @@ private theorem first_loop_step (data : Pion.Bytes) (start count : I32) (b : U8)
     unfold read_varint_loop0
     rw [loop.eq_1]
   have hshift : Pion.U64.shl 0#u64 7#u64 = ok 0#u64 := by
-    simp [Pion.U64.shl]
+    simp [Pion.U64.shl_if]
     rfl
   have h01 : Pion.I32.add 0#i32 1#i32 = 1#i32 := by decide
   simp only [read_varint_loop0.body, hc, ite_true, hzero, hb, bind_ok, hshift, zero_shift_or, h01]
@@ -47,7 +47,7 @@ private theorem second_loop_done (data : Pion.Bytes) (start count : I32) (value 
       (.inl (.Ok (Pion.U64.bor ⟨value.bv <<< 7⟩ (payload7 b), Pion.I32.add (Pion.I32.add start 1#i32) 1#i32))) := by
   unfold read_varint_loop0
   rw [loop.eq_1]
-  have hshift : Pion.U64.shl value 7#u64 = ok ⟨value.bv <<< 7⟩ := by simp [Pion.U64.shl]
+  have hshift : Pion.U64.shl value 7#u64 = ok ⟨value.bv <<< 7⟩ := by simp [Pion.U64.shl_if]
   simp only [read_varint_loop0.body, h, ite_true, hb, hshift, hs, bind_ok, payload7]
 
 private theorem decode_first_two (data : Pion.Bytes) (start stop : I32)
@@ -99,7 +99,7 @@ private theorem decode_first_two (data : Pion.Bytes) (start stop : I32)
     have hsecond : (1#i32 : I32) < count := by change 1 < count.val; omega
     rw [second_loop_done data start count _ b₂ hsecond hb₂ small₂]
     simp only [bind_ok, payload7]
-    simp [Pion.U64.shl]
+    simp [Pion.U64.shl_if]
   · rw [ite_eq_right small₂]
     change (read_varint data start stop >>= pure) = _
     rw [bind_pure]

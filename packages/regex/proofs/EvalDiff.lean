@@ -1,5 +1,4 @@
-import Regex.Types
-import Regex.Funs
+import Models.Regex
 
 open Aeneas Aeneas.Std Result Pion regex
 

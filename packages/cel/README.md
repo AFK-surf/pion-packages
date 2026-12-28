@@ -58,11 +58,11 @@ All 4 modes exit `0` with byte-identical stdout:
 
 ## Formal Verification (Lean 4)
 
-The core CEL checked 64-bit arithmetic guards, heterogeneous numeric comparator, gradual type system predicates, and lexer character classifiers in `packages/cel/src/` (`int_to_u64`, `i64_add_overflows`, `i64_sub_overflows`, `u64_add_overflows`, `u64_mul_overflows`, `cmp_i64_u64`, `CelType`, `cel_type_eq`, `is_assignable`, `is_ident_start`, `is_ident_cont`, `is_digit`, `hex_val`) are annotated with `#verify`, extracted directly into Lean 4 via `pionc extract-lean`, and mechanically proved in `packages/cel/proofs/` (**11 theorems, 0 `sorry` / `admit` / `bv_decide` / `native_decide`, standard axioms only**):
+The core CEL checked 64-bit arithmetic guards, heterogeneous numeric comparator, gradual type system predicates, and lexer character classifiers in `packages/cel/src/` (`int_to_u64`, `i64_add_overflows`, `i64_sub_overflows`, `u64_add_overflows`, `u64_mul_overflows`, `cmp_i64_u64`, `CelType`, `cel_type_eq`, `is_assignable`, `is_ident_start`, `is_ident_cont`, `is_digit`, `hex_val`) are extracted directly into Lean 4 via `pionc extract-lean`, and mechanically proved in `packages/cel/proofs/` (**11 theorems, 0 `sorry` / `admit` / `bv_decide` / `native_decide`, standard axioms only**):
 
 - **`CelProofs/Numeric.lean` (6 theorems)**: Exact signed 64-bit addition/subtraction overflow, exact unsigned 64-bit addition/multiplication overflow, exact mathematical trichotomy in `ℤ` for heterogeneous `cmp_i64_u64`, and value preservation of `int_to_u64` on non-negative `Int`.
 - **`CelProofs/TypesAndLexer.lean` (5 theorems)**: Structural equality (`cel_type_eq` exact), gradual typing consistency (`is_assignable` reflexive & symmetric), plus lexer identifier/digit subset & disjointness and `hex_val` range/case-insensitivity invariants.
-- **Differential Cross-Check**: `packages/cel/proofs/EvalDiff.lean` cross-checks 32 value cases between Native Pion execution and Lean 4 `#eval` (`diff -u` exit `0`). Run `sh packages/cel/proofs/run_proofs.sh` to reproduce end-to-end.
+- **Differential Cross-Check**: `packages/cel/proofs/EvalDiff.lean` cross-checks 32 value cases between Native Pion execution and Lean 4 `#eval` (`diff -u` exit `0`). Run `bash proofs/run_proofs.sh cel` to reproduce end-to-end.
 
 ## Head-to-Head Benchmarks vs Go `google/cel-go` (`v0.24.1`)
 

@@ -1,5 +1,4 @@
-import Fts.Types
-import Fts.Funs
+import Models.Fts
 
 open Aeneas Aeneas.Std Result Pion fts
 

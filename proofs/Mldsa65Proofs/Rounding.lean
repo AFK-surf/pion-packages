@@ -76,7 +76,7 @@ theorem power2round_exact (v : Std.I32) (h0 : 0 ≤ v.val) (h1 : v.val < 8380417
   have h13n : (13#i32 : Std.I32).val.toNat = 13 := by simp
   have h4096 : (4096#i32 : Std.I32).val = 4096 := by simp
   have h1v : (1#i32 : Std.I32).val = 1 := by simp
-  simp only [Pion.I32.shr, Pion.I32.shl, h13, and_self, ite_true, bind_ok, h13n]
+  simp only [Pion.I32.shr_if, Pion.I32.shl_if, h13, and_self, ite_true, bind_ok, h13n]
   set adj := Pion.I32.sub (Pion.I32.add v 4096#i32) 1#i32
   have hadj : adj.val = v.val + 4095 := by
     have hadd := i32_add_exact v 4096#i32 (by omega) (by omega)
@@ -191,7 +191,7 @@ private theorem high_unwrapped_eval (r : Std.I32) (h0 : 0 ≤ r.val) (h1 : r.val
     have hpow : (2 ^ 21 : Int) = 2097152 := by norm_num
     have h := i32_shl_nonneg 1#i32 21 (by omega) (by omega) (by rw [h1v, hpow]; norm_num)
     rw [h1v, hpow] at h; simpa using h
-  simp only [Pion.I32.shr, Pion.I32.shl, h7, h21, h22, and_self, ite_true, bind_ok, h7n, h21n, h22n]
+  simp only [Pion.I32.shr_if, Pion.I32.shl_if, h7, h21, h22, and_self, ite_true, bind_ok, h7n, h21n, h22n]
   have hadd127 : (Pion.I32.add r 127#i32).val = r.val + 127 := by
     rw [i32_add_exact r 127#i32 (by omega) (by omega), h127]
   let t : Std.I32 := ⟨(Pion.I32.add r 127#i32).bv.sshiftRight 7⟩
@@ -233,7 +233,7 @@ private theorem low_bits_eval (r hu : Std.I32) (h0 : 0 ≤ r.val) (h1 : r.val < 
     have h2v : (2#i32 : Std.I32).val = 2 := by simp
     have hgv : gamma2.val = 261888 := by simp [gamma2]
     rw [i32_mul_exact 2#i32 gamma2 (by rw [h2v, hgv]; norm_num) (by rw [h2v, hgv]; norm_num), h2v, hgv]; norm_num
-  simp only [Pion.I32.shr, h4, and_self, ite_true, bind_ok, h4n]
+  simp only [Pion.I32.shr_if, h4, and_self, ite_true, bind_ok, h4n]
   let wrap : Std.I32 := ⟨hu.bv.sshiftRight 4⟩
   have hwrap : wrap.val = hu.val / 16 := by
     have hpow : (2 ^ 4 : Int) = 16 := by norm_num
@@ -415,7 +415,7 @@ theorem use_make_hint_sound :
       have h4 : (0 : Int) ≤ (4#i32 : Std.I32).val ∧ (4#i32 : Std.I32).val < 32 := by simp
       have h4n : (4#i32 : Std.I32).val.toNat = 4 := by simp
       have h15v : (15#i32 : Std.I32).val = 15 := by simp
-      simp only [hhu_eq, hr'_eq, hh_other_eq, Pion.I32.shr, h4, and_self, ite_true, bind_ok, h4n]
+      simp only [hhu_eq, hr'_eq, hh_other_eq, Pion.I32.shr_if, h4, and_self, ite_true, bind_ok, h4n]
       have hband_eq : Pion.I32.band hu 15#i32 = h_orig := by
         unfold high_bits at hh_orig_eq
         simp only [hhu_eq, bind_ok, ok.injEq] at hh_orig_eq
@@ -585,7 +585,7 @@ theorem norm_violation_strict (x bound : Std.I32)
   have h31 : (0 : Int) ≤ (31#i32 : Std.I32).val ∧ (31#i32 : Std.I32).val < 32 := by simp
   have h31n : (31#i32 : Std.I32).val.toNat = 31 := by simp
   have h1v : (1#i32 : Std.I32).val = 1 := by simp
-  simp only [Pion.I32.shr, h31, and_self, ite_true, bind_ok, h31n]
+  simp only [Pion.I32.shr_if, h31, and_self, ite_true, bind_ok, h31n]
   set sign : Std.I32 := ⟨x.bv.sshiftRight 31⟩
   have hlt : x.bv.msb = true ↔ x.val < 0 := bv_msb_iff_toInt_neg x.bv
   have hmag : (Pion.I32.sub (Pion.I32.bxor x sign) sign).val = |x.val| := by

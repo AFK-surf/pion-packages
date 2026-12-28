@@ -168,7 +168,7 @@ private theorem removal_spec (a : Pion.Array SentPing) (i : I32) (hit : SentPing
     (getHit : a.val[i.val.toNat]? = some hit) (lo : 0 ≤ i.val) (hi : i.val < a.val.length) :
     Ensures (removeMatched a i) (fun after =>
       after.val.length = a.val.length - 1 ∧
-      ((a.val.map SentPing.tx).Nodup → ∀ e ∈ after.val, e.tx ≠ hit.tx)) := by
+      ((a.val.map Pt.disco.SentPing.tx).Nodup → ∀ e ∈ after.val, e.tx ≠ hit.tx)) := by
   unfold removeMatched
   refine ensures_bind (length_ensures _) ?_
   intro n nEq
@@ -178,13 +178,13 @@ private theorem removal_spec (a : Pion.Array SentPing) (i : I32) (hit : SentPing
   have lastNat : last.val.toNat = a.val.length - 1 := by omega
   have lastLt : last.val.toNat < a.val.length := by omega
   have hitLt : i.val.toNat < a.val.length := by omega
-  have uniqueAt (unique : (a.val.map SentPing.tx).Nodup) (k : Nat) (e : SentPing)
+  have uniqueAt (unique : (a.val.map Pt.disco.SentPing.tx).Nodup) (k : Nat) (e : SentPing)
       (entry : a.val[k]? = some e) (sameTx : e.tx = hit.tx) : k = i.val.toNat := by
     apply (unique.eq_of_getElem?_eq (i := i.val.toNat) (j := k) (by simpa using hitLt)
       (by simp [List.getElem?_map, getHit, entry, sameTx])).symm
   refine ensures_bind (p := fun (swapped : Pion.Array SentPing) =>
     swapped.val.length = a.val.length ∧
-      ((a.val.map SentPing.tx).Nodup → ∀ k < last.val.toNat, ∀ e,
+      ((a.val.map Pt.disco.SentPing.tx).Nodup → ∀ k < last.val.toNat, ∀ e,
         swapped.val[k]? = some e → e.tx ≠ hit.tx)) ?_ ?_
   · change Ensures (if i ≠ last then a.swap i last else ok a) _
     by_cases same : i = last
@@ -324,7 +324,7 @@ private theorem pong_tables (s : PeerPathCore) (now : I64) (via : RxVia)
       out.endpoints = s.endpoints ∧ (out = s ∨
         out.in_flight.val.length = s.in_flight.val.length - 1 ∧
         ∃ t, tx_from_bytes packet = ok (some t) ∧
-          ((s.in_flight.val.map SentPing.tx).Nodup → ∀ e ∈ out.in_flight.val, e.tx ≠ t))) := by
+          ((s.in_flight.val.map Pt.disco.SentPing.tx).Nodup → ∀ e ∈ out.in_flight.val, e.tx ≠ t))) := by
   rw [pong_factor]
   refine ensures_bind (ensures_record (tx_from_bytes packet)) ?_
   intro decoded h
@@ -384,7 +384,7 @@ private theorem pong_consumes_changed (s out : PeerPathCore) (now : I64) (via : 
     (source : Option netaddr.SocketAddr) (packet : Pion.Bytes) (tx : TxId)
     (decoded : tx_from_bytes packet = ok (some tx))
     (run : s.on_rx_pong now via source packet = ok out)
-    (matched : out ≠ s) (unique : (s.in_flight.val.map SentPing.tx).Nodup) :
+    (matched : out ≠ s) (unique : (s.in_flight.val.map Pt.disco.SentPing.tx).Nodup) :
     ∀ e ∈ out.in_flight.val, e.tx ≠ tx := by
   obtain ⟨_, unchanged | ⟨_, t, h, consumed⟩⟩ := (pong_tables s now via source packet).holds out run
   · exact (matched unchanged).elim
@@ -403,7 +403,7 @@ theorem pong_consumes_tx (s out : PeerPathCore) (now : I64) (via : RxVia)
     (decoded : tx_from_bytes packet = ok (some tx))
     (lookup : find_tx s.in_flight tx = ok i) (hit : 0 ≤ i.val)
     (run : s.on_rx_pong now via source packet = ok out)
-    (unique : (s.in_flight.val.map SentPing.tx).Nodup) :
+    (unique : (s.in_flight.val.map Pt.disco.SentPing.tx).Nodup) :
     ∀ e ∈ out.in_flight.val, e.tx ≠ tx := by
   have shrunk := (pong_hit_shrinks s now via source packet tx i decoded lookup hit).holds out run
   have changed : out ≠ s := by intro eq; subst out; exact (Nat.lt_irrefl _) shrunk
@@ -435,7 +435,7 @@ theorem pong_replay (s out : PeerPathCore) (now again : I64) (via viaAgain : RxV
     (decoded : tx_from_bytes packet = ok (some tx))
     (run : s.on_rx_pong now via source packet = ok out)
     (lookup : find_tx s.in_flight tx = ok i) (hit : 0 ≤ i.val)
-    (unique : (s.in_flight.val.map SentPing.tx).Nodup)
+    (unique : (s.in_flight.val.map Pt.disco.SentPing.tx).Nodup)
     (bounded : Bounded s) :
     out.on_rx_pong again viaAgain sourceAgain packet = ok out := by
   have bound := (pong_bounded s now via source packet bounded).holds out run

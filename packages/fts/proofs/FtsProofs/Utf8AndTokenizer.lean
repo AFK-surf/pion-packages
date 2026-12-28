@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Fts.Types
-import Fts.Funs
+import Models.Fts
 
 open Aeneas Aeneas.Std Result Error Pion
 open fts

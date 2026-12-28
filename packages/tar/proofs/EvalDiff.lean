@@ -1,4 +1,4 @@
-import Tar.Funs
+import Models.Tar
 
 open Aeneas Aeneas.Std Result Pion tar
 

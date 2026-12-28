@@ -1,4 +1,4 @@
-import Uuid.Funs
+import Models.Uuid
 
 open Aeneas Aeneas.Std Result Pion uuid
 

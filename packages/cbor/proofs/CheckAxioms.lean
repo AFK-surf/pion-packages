@@ -1,8 +1,0 @@
-import CborProofs
-
-#print axioms CborProofs.head_size_u64_mono
-#print axioms CborProofs.head_size_int_agrees_u64
-#print axioms CborProofs.canonical_encoder_decoder_duality
-#print axioms CborProofs.double_bits_to_float16_any_nan_canonical
-#print axioms CborProofs.double_bits_to_float16_rejects_excess_precision
-#print axioms CborProofs.float16_to_double_bits_normal_exact

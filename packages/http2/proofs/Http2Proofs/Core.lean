@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Http2.Types
-import Http2.Funs
+import Models.Http2
 
 open Aeneas Aeneas.Std Result Pion http2
 
@@ -35,12 +34,12 @@ lemma i64_bor_bv (a b : I64) : (Pion.I64.bor a b).bv = a.bv ||| b.bv := by
 
 lemma i32_shl_ok (x : I32) (s : I32) (hs0 : 0 ≤ s.val) (hs1 : s.val < 32) :
     Pion.I32.shl x s = ok (⟨x.bv <<< s.val.toNat⟩ : I32) := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   simp [hs0, hs1]
 
 lemma i32_shr_ok (x : I32) (s : I32) (hs0 : 0 ≤ s.val) (hs1 : s.val < 32) :
     Pion.I32.shr x s = ok (⟨x.bv.sshiftRight s.val.toNat⟩ : I32) := by
-  unfold Pion.I32.shr
+  rw [Pion.I32.shr_if]
   simp [hs0, hs1]
 
 lemma i32_val_nonneg_toNat (x : I32) (hx : 0 ≤ x.val) :

@@ -1,4 +1,4 @@
-import Tls13.Funs
+import Models.Tls13
 import QuicProofs.Common
 
 open Aeneas Aeneas.Std Result ControlFlow

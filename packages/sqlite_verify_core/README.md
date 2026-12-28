@@ -1,7 +1,7 @@
 # SQLite verified core M0
 
-This standalone Pion package explores pure, extractable SQLite primitives. Its
-manifest enables `#verify` for every production function.
+This standalone Pion package holds pure SQLite primitives. The Lean proofs about
+them are in [`proofs/sqlite`](../../proofs/sqlite/README.md).
 
 - `codec.pion` handles SQLite varints, the database header, local payload and
   overflow counts, and zero-copy column offsets over a complete assembled

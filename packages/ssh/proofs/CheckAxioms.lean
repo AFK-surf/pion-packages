@@ -1,8 +1,0 @@
-import SshProofs
-
-#print axioms SshProofs.cert_type_from_code_roundtrip
-#print axioms SshProofs.cert_time_valid_code_spec
-#print axioms SshProofs.ssh_packet_padding_len_spec
-#print axioms SshProofs.ssh_packet_padding_len_u8_bound
-#print axioms SshProofs.ssh_packet_header_err_code_valid_iff
-#print axioms SshProofs.ssh_packet_encode_decode_framing_roundtrip

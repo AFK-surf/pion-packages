@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Websocket.Types
-import Websocket.Funs
+import Models.Websocket
 
 open Aeneas Aeneas.Std Result Pion websocket
 

@@ -1,5 +1,4 @@
-import Masque.Types
-import Masque.Funs
+import Models.Masque
 
 open Aeneas Aeneas.Std Result Pion masque
 

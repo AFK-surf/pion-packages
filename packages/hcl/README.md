@@ -104,13 +104,12 @@ SHA-256: `7a4ec307b3a987955ac58fb6a748b43c0242950e35c5a4b48480c14a7de98224`
 
 ## Formal Verification (Lean 4)
 
-The core HCL2 stack-safety depth clamper, `HclLimits`/`Pos`/`Span` constructors, lexer identifier/hex predicates, and Go-compatible Unicode whitespace & case-folding kernels (`src/types.pion`, `src/lexer.pion`, `src/unicode_util.pion`) are annotated with `#verify`, extracted directly via `pionc extract-lean` (`3` types, `14` functions, `0` externals), and formally verified in Lean 4 with **24 theorems**, **0 `sorry`**, **0 `admit`**, **0 custom `axiom`**, **0 `bv_decide`**, **0 `native_decide`**, and **44/44** native-vs-Lean differential cross-checks:
+The core HCL2 stack-safety depth clamper, `HclLimits`/`Pos`/`Span` constructors, lexer identifier/hex predicates, and Go-compatible Unicode whitespace & case-folding kernels (`src/types.pion`, `src/lexer.pion`, `src/unicode_util.pion`) are extracted directly via `pionc extract-lean` (`3` types, `14` functions, `0` externals), and formally verified in Lean 4 with **24 theorems**, **0 `sorry`**, **0 `admit`**, **0 custom `axiom`**, **0 `bv_decide`**, **0 `native_decide`**, and **44/44** native-vs-Lean differential cross-checks:
 
 - `proofs/HclProofs/LimitsAndLexer.lean` (12 theorems): `hcl_effective_max_depth` exact `[1, 160]` clamping, bounds, monotonicity, and idempotency across all `Int32`; `HclLimits::default` and `Pos::zero`/`Span::zero` invariants; `is_hcl_ident_start ⊆ is_hcl_ident_cont`, strict disjointness from `is_hcl_digit`, digit/hyphen continuation inclusion, and `hcl_hex_val` `[0, 15]` / `-1` bounds, digit exactness, and `'A'..'F'` case-insensitivity.
 - `proofs/HclProofs/UnicodeCore.lean` (12 theorems): `is_unicode_space` exact ASCII characterization, all Go `unicode.IsSpace` non-ASCII whitespace codepoints (`U+0085`, `U+00A0`, `U+1680`, `U+2000..U+200A`, `U+2028/2029/202F/205F`, `U+3000`), and strict disjointness from ASCII identifiers; `unicode_cp_to_lower` / `unicode_cp_to_upper` ASCII exactness, bidirectional roundtrips, ASCII idempotency, Latin-1 `À..Ö` and Fullwidth `Ａ..Ｚ` roundtrips, and special Go mappings (`İ→i`, `ı→I`, `ÿ↔Ÿ`, `ς→Σ`, `µ→Μ`).
-- `proofs/CheckAxioms.lean`: verifies all 24 theorems depend only on Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
 - `proofs/EvalDiff.lean`: 44-case Lean vs native Pion differential cross-check (`diff -u` zero differences).
 
 ```sh
-LEAN_NUM_THREADS=2 LEAN_MEM_LIMIT=8192 bash packages/hcl/proofs/run_proofs.sh
+bash proofs/run_proofs.sh hcl
 ```

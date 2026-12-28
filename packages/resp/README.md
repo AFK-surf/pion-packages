@@ -141,13 +141,12 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` | Ops: `2,000,000` | Stdout
 
 ## Formal Verification (Lean 4)
 
-The core RESP2/RESP3 wire-prefix & inline-space classifiers, signed 64-bit decimal overflow guard, `RespLimits` framing-slack invariants, CRC16-XMODEM (`poly 0x1021`) bit-step, and Redis Cluster 16384-slot routing guards (`src/types.pion`, `src/decode.pion`, `src/cluster.pion`) are annotated with `#verify`, extracted directly via `pionc extract-lean` (`1` type, `12` functions, `0` externals), and formally verified in Lean 4 with **24 theorems**, **0 `sorry`**, **0 `admit`**, **0 custom `axiom`**, **0 `bv_decide`**, **0 `native_decide`**, and **44/44** native-vs-Lean differential cross-checks:
+The core RESP2/RESP3 wire-prefix & inline-space classifiers, signed 64-bit decimal overflow guard, `RespLimits` framing-slack invariants, CRC16-XMODEM (`poly 0x1021`) bit-step, and Redis Cluster 16384-slot routing guards (`src/types.pion`, `src/decode.pion`, `src/cluster.pion`) are extracted directly via `pionc extract-lean` (`1` type, `12` functions, `0` externals), and formally verified in Lean 4 with **24 theorems**, **0 `sorry`**, **0 `admit`**, **0 custom `axiom`**, **0 `bv_decide`**, **0 `native_decide`**, and **44/44** native-vs-Lean differential cross-checks:
 
 - `proofs/RespProofs/WireAndLimits.lean` (12 theorems): `RespLimits::default` / `with_max_inline_len` invariants, `effective_max_buffer_bytes` non-shrinking / overflow-free ≥16 B framing slack / idempotency, exact 15-byte `is_resp_prefix` characterization and strict disjointness from both C `isspace()` (`is_inline_space`) and ASCII alphanumerics, `hex_nibble` bounds & `'A'..'F'` case-insensitivity, and exact signed 64-bit `i64_parse_will_overflow` iff characterization.
 - `proofs/RespProofs/ClusterAndCrc16.lean` (12 theorems): `crc16_bit_step` `[0, 65535]` totality, `0 → 0`, `0x8000 → 0x1021` generator polynomial exactness, and `2 * crc` linearity for `0 ≤ crc < 32768`; `crc16_to_slot` `[0, 16383]` validity / `crc % 16384` / idempotency; `is_valid_cluster_slot` & `is_valid_slot_range` exact iff characterizations, boundary checks, endpoint validity, and singleton equivalence.
-- `proofs/CheckAxioms.lean`: verifies all 24 theorems depend only on Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
 - `proofs/EvalDiff.lean`: 44-case Lean vs native Pion differential cross-check (`diff -u` zero differences).
 
 ```sh
-LEAN_NUM_THREADS=2 LEAN_MEM_LIMIT=8192 bash packages/resp/proofs/run_proofs.sh
+bash proofs/run_proofs.sh resp
 ```

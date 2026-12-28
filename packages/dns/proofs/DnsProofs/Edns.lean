@@ -6,35 +6,35 @@ namespace DnsProofs
 
 private lemma i64_shl_24 (x : Std.I64) :
     Pion.I64.shl_i32 x 24#i32 = ok (⟨x.bv <<< 24⟩ : Std.I64) := by
-  unfold Pion.I64.shl_i32
+  rw [Pion.I64.shl_i32_if]
   have hc : 0 ≤ (24#i32).val ∧ (24#i32).val < 64 := by norm_num
   have h24 : (24#i32).val.toNat = 24 := by norm_num
   simp only [hc, and_self, ↓reduceIte, h24]
 
 private lemma i64_shl_16 (x : Std.I64) :
     Pion.I64.shl_i32 x 16#i32 = ok (⟨x.bv <<< 16⟩ : Std.I64) := by
-  unfold Pion.I64.shl_i32
+  rw [Pion.I64.shl_i32_if]
   have hc : 0 ≤ (16#i32).val ∧ (16#i32).val < 64 := by norm_num
   have h16 : (16#i32).val.toNat = 16 := by norm_num
   simp only [hc, and_self, ↓reduceIte, h16]
 
 private lemma i64_shr_24 (x : Std.I64) :
     Pion.I64.shr_i32 x 24#i32 = ok (⟨x.bv.sshiftRight 24⟩ : Std.I64) := by
-  unfold Pion.I64.shr_i32
+  rw [Pion.I64.shr_i32_if]
   have hc : 0 ≤ (24#i32).val ∧ (24#i32).val < 64 := by norm_num
   have h24 : (24#i32).val.toNat = 24 := by norm_num
   simp only [hc, and_self, ↓reduceIte, h24]
 
 private lemma i64_shr_16 (x : Std.I64) :
     Pion.I64.shr_i32 x 16#i32 = ok (⟨x.bv.sshiftRight 16⟩ : Std.I64) := by
-  unfold Pion.I64.shr_i32
+  rw [Pion.I64.shr_i32_if]
   have hc : 0 ≤ (16#i32).val ∧ (16#i32).val < 64 := by norm_num
   have h16 : (16#i32).val.toNat = 16 := by norm_num
   simp only [hc, and_self, ↓reduceIte, h16]
 
 private lemma i32_shl_4 (x : Std.I32) :
     Pion.I32.shl x 4#i32 = ok (⟨x.bv <<< 4⟩ : Std.I32) := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   have hc : 0 ≤ (4#i32).val ∧ (4#i32).val < 32 := by norm_num
   have h4 : (4#i32).val.toNat = 4 := by norm_num
   simp only [hc, and_self, ↓reduceIte, h4]

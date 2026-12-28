@@ -6,13 +6,13 @@ namespace FlateProofs
 
 private lemma i32_shl_const (x k : Std.I32) (h0 : 0 ≤ k.val) (h32 : k.val < 32) :
     Pion.I32.shl x k = ok (⟨x.bv <<< k.val.toNat⟩ : Std.I32) := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   have hc : 0 ≤ k.val ∧ k.val < 32 := ⟨h0, h32⟩
   simp only [hc, and_self, ↓reduceIte]
 
 private lemma i32_shr_const (x k : Std.I32) (h0 : 0 ≤ k.val) (h32 : k.val < 32) :
     Pion.I32.shr x k = ok (⟨x.bv.sshiftRight k.val.toNat⟩ : Std.I32) := by
-  unfold Pion.I32.shr
+  rw [Pion.I32.shr_if]
   have hc : 0 ≤ k.val ∧ k.val < 32 := ⟨h0, h32⟩
   simp only [hc, and_self, ↓reduceIte]
 

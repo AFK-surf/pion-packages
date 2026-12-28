@@ -36,12 +36,12 @@ node "$HOME/.pion/share/pion/pion_wasm_rt.mjs" /tmp/jwt_wasm_smoke.wasm
 
 ## Formal Verification (Lean 4)
 
-The security-critical pure kernels of `packages/jwt` are extracted directly from `packages/jwt/src/*.pion` (`#verify`) via `pionc extract-lean` into Lean 4 (`Jwt.Types`, `Jwt.Funs`) and verified end-to-end in Lean 4 (`v4.36.0-rc2` + `Aeneas` + `PionLean`) with **0 `sorry`**, **0 `admit`**, **0 `native_decide`**, **0 `bv_decide`**, and only the three standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`).
+The security-critical pure kernels of `packages/jwt` have pure models in `proofs/Models/Jwt.lean`, which the extracted program refines, and are verified end-to-end in Lean 4 (`v4.36.0-rc2` + `Aeneas` + `PionLean`) with **0 `sorry`**, **0 `admit`**, **0 `native_decide`**, **0 `bv_decide`**, and only the three standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`).
 
 Reproduce the full proof build, `#print axioms` audit, and Lean-vs-Native Pion differential check:
 
 ```sh
-sh packages/jwt/proofs/run_proofs.sh
+bash proofs/run_proofs.sh jwt
 ```
 
 ### Verified Theorems (`packages/jwt/proofs/JwtProofs.lean`)
@@ -67,10 +67,9 @@ sh packages/jwt/proofs/run_proofs.sh
 
 ### Proof Artifacts
 
-- `packages/jwt/proofs/JwtProofs.lean`: Full Lean 4 proof suite over `Jwt.Funs`.
-- `packages/jwt/proofs/CheckAxioms.lean`: `#print axioms` audit across all 37 main theorems (only `propext`, `Classical.choice`, `Quot.sound`).
-- `packages/jwt/proofs/EvalDiff.lean`: `#guard` + `#eval` suite over extracted `Jwt.Funs`, cross-checked byte-for-byte (`diff -u`) against Pion native execution by `run_proofs.sh`.
-- `packages/jwt/proofs/run_proofs.sh`: Self-contained verification script using `/private/tmp/pion-lean-jwt` (zero git worktree pollution).
+- `packages/jwt/proofs/JwtProofs.lean`: Full Lean 4 proof suite over `proofs/Models/Jwt.lean`.
+- `packages/jwt/proofs/EvalDiff.lean`: `#guard` + `#eval` suite over `proofs/Models/Jwt.lean`, compared with what `native.pion` prints.
+- `bash proofs/run_proofs.sh jwt`: builds and checks them ([`proofs/README.md`](../../proofs/README.md)).
 
 ## Head-to-Head Benchmarks (Pion Native vs Rust `jsonwebtoken 12.0.0` vs Go `golang-jwt/jwt/v5 v5.3.1`)
 

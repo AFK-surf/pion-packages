@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Zip.Types
-import Zip.Funs
+import Models.Zip
 import ZipProofs.Security
 
 open Aeneas Aeneas.Std Result Pion zip
@@ -171,7 +170,7 @@ theorem dos_datetime_new_idempotent_on_valid (dt : DosDateTime)
     have hi32 : i < 32 := hi
     simp only [i32_band_bv, BitVec.getElem_and]
     by_cases h0 : i = 0
-    · subst h0; rw [hseven]; simp
+    · subst h0; rw [hseven]
     · by_cases h8 : i < 8
       · have h254t : (254#i32).bv[i] = true := by
           rw [BitVec.getElem_eq_testBit_toNat]

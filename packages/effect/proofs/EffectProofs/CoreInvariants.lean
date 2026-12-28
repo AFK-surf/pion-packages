@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Effect.Types
-import Effect.Funs
+import Models.Effect
 
 open Aeneas Aeneas.Std Result Error Pion
 open effect
@@ -511,7 +510,7 @@ private lemma rng_step_u32_spec_bv (s : Std.I64)
     rng_step_u32 s = ok ⟨(xorshift32Bv (s.bv.setWidth 32)).setWidth 64⟩ := by
   unfold rng_step_u32
   have hshl13 : Pion.I64.shl_i32 s 13#i32 = ok ⟨s.bv <<< 13⟩ := by
-    simp [Pion.I64.shl_i32]
+    simp [Pion.I64.shl_i32_if]
   rw [hshl13, result_bind_ok_ci]
   dsimp only
   set x1 : Std.I64 :=
@@ -522,7 +521,7 @@ private lemma rng_step_u32_spec_bv (s : Std.I64)
         bv32_setWidth64_setWidth32, bv64_shl_setWidth32]
     rfl
   have hshr17 : Pion.I64.shr_i32 x1 17#i32 = ok ⟨x1.bv.sshiftRight 17⟩ := by
-    simp [Pion.I64.shr_i32]
+    simp [Pion.I64.shr_i32_if]
   rw [hshr17, result_bind_ok_ci]
   set x2 : Std.I64 :=
     Pion.I64.band (Pion.I64.bxor x1 (Pion.I64.band ⟨x1.bv.sshiftRight 17⟩ 4294967295#i64)) 4294967295#i64
@@ -533,7 +532,7 @@ private lemma rng_step_u32_spec_bv (s : Std.I64)
         bv32_setWidth64_setWidth32, bv64_zext_sshiftRight_setWidth32]
     rfl
   have hshl5 : Pion.I64.shl_i32 x2 5#i32 = ok ⟨x2.bv <<< 5⟩ := by
-    simp [Pion.I64.shl_i32]
+    simp [Pion.I64.shl_i32_if]
   rw [hshl5, result_bind_ok_ci]
   congr 1
   apply i64_eq_of_bv_ci

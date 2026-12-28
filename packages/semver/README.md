@@ -59,19 +59,19 @@ node "$HOME/.pion/share/pion/pion_wasm_rt.mjs" /tmp/semver_smoke.wasm
 
 ## Formal Verification (Lean 4)
 
-The pure comparison and Cargo `Comparator` matching kernels in `packages/semver/src/{types,compare,eval}.pion` are marked `#verify` and extracted directly into Lean 4 (`Semver.Types`, `Semver.Funs`) via `pionc extract-lean` (on top of `Aeneas.Std` and `PionLean`, Lean `v4.36.0-rc2`, Aeneas `1dc8ad31b1`, with `0` external axioms).
+The pure comparison and Cargo `Comparator` matching kernels in `packages/semver/src/{types,compare,eval}.pion` have pure models in `proofs/Models/Semver.lean`, which the program that `pionc extract-lean` gives refines.
 
 ### Reproducing the Proofs
 
 ```sh
-sh packages/semver/proofs/run_proofs.sh
+bash proofs/run_proofs.sh semver
 ```
 
-The script builds an isolated Lake project under `/private/tmp/pion-lean-semver` (zero git worktree pollution), runs `pionc extract-lean --json`, builds `PionLean Semver SemverProofs`, rejects any `sorry`/`admit`/`bv_decide`/`native_decide`, audits `#print axioms` across all 32 theorems, and runs `#guard` + `#eval` differential checks against native Pion execution (including `UInt64::MAX = 18446744073709551615`).
+[`proofs/README.md`](../../proofs/README.md) says what the script needs and checks.
 
 ### Verified Theorems (`packages/semver/proofs/SemverProofs.lean`)
 
-All **32** theorems are kernel-checked with **0 `sorry` / `admit` / `native_decide` / `bv_decide`** and depend strictly on the three standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`), verified by `packages/semver/proofs/CheckAxioms.lean`:
+All **32** theorems are kernel-checked with **0 `sorry` / `admit` / `native_decide` / `bv_decide`** and depend strictly on the three standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`):
 
 1. **Core `(major, minor, patch : UInt64)` Lexicographic Strict Total Order (`semver.cmp_core`)**:
    - `cmp_core_total`: panic/trap-free totality across the full `0 .. 2^64 - 1` domain, returning `r ∈ {-1, 0, 1}`.

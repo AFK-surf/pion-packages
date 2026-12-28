@@ -1,5 +1,4 @@
-import Http1.Types
-import Http1.Funs
+import Models.Http1
 
 open Aeneas Aeneas.Std Result Pion http1
 

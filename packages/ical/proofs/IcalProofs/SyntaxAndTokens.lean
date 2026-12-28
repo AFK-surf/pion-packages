@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Ical.Types
-import Ical.Funs
+import Models.Ical
 
 open Aeneas Aeneas.Std Result Pion ical
 

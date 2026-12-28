@@ -80,8 +80,8 @@ Notes on benchmark results:
 
 ## Formal Verification (Lean 4)
 
-The RFC 9535 lexical/I-JSON/slice-bound kernels and RFC 6901 JSON Pointer escape kernels (`JsonPathLimits`, `is_rfc9535_ws`, `is_name_first`, `is_name_char`, `rfc9535_ijson_step_overflow`, `norm_name_byte_len`, `rfc9535_normalize_index`, `rfc9535_default_slice_start`, `rfc9535_default_slice_end`, `rfc9535_clamp_pos_slice`, `rfc9535_clamp_neg_slice`, `pointer_needs_escape`, `pointer_unescape_tilde`) are annotated with `#verify` and formally verified in Lean 4 under `proofs/` (24 `0-sorry` theorems, standard axioms only, 44-case native-vs-Lean differential cross-check):
+The RFC 9535 lexical/I-JSON/slice-bound kernels and RFC 6901 JSON Pointer escape kernels (`JsonPathLimits`, `is_rfc9535_ws`, `is_name_first`, `is_name_char`, `rfc9535_ijson_step_overflow`, `norm_name_byte_len`, `rfc9535_normalize_index`, `rfc9535_default_slice_start`, `rfc9535_default_slice_end`, `rfc9535_clamp_pos_slice`, `rfc9535_clamp_neg_slice`, `pointer_needs_escape`, `pointer_unescape_tilde`) are formally verified in Lean 4 under `proofs/` (24 `0-sorry` theorems, standard axioms only, 44-case native-vs-Lean differential cross-check):
 
 ```bash
-bash packages/jsonpath/proofs/run_proofs.sh
+bash proofs/run_proofs.sh jsonpath
 ```

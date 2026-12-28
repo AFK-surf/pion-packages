@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import HttpCache.Types
-import HttpCache.Funs
+import Models.HttpCache
 
 open Aeneas Aeneas.Std Result Pion http_cache
 

@@ -6,7 +6,7 @@ namespace GraphProofs
 
 private lemma i32_shl_1 (x : Std.I32) :
     Pion.I32.shl x 1#i32 = ok (⟨x.bv <<< 1⟩ : Std.I32) := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   have h1 : (1#i32).val = 1 := by norm_num
   have h1n : (1#i32).val.toNat = 1 := by norm_num
   have hc : 0 ≤ (1#i32).val ∧ (1#i32).val < 32 := by omega
@@ -14,7 +14,7 @@ private lemma i32_shl_1 (x : Std.I32) :
 
 private lemma i32_shr_1 (x : Std.I32) :
     Pion.I32.shr x 1#i32 = ok (⟨x.bv.sshiftRight 1⟩ : Std.I32) := by
-  unfold Pion.I32.shr
+  rw [Pion.I32.shr_if]
   have h1 : (1#i32).val = 1 := by norm_num
   have h1n : (1#i32).val.toNat = 1 := by norm_num
   have hc : 0 ≤ (1#i32).val ∧ (1#i32).val < 32 := by omega

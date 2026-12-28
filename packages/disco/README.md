@@ -58,9 +58,8 @@ endpoints than `max_in_flight()` every endpoint is reached in turn.
 
 `PeerPathState` is a thin wrapper: the verified state machine is
 `PeerPathCore`, whose `step` also takes the fresh transaction IDs, for callers
-that bring their own randomness. All codec and `PeerPathCore` functions are
-`#verify` and extract to Lean 4 with
-`pionc extract-lean packages/disco` (no axioms). The tests pin these
+that bring their own randomness. The Lean proofs about
+the codec and `PeerPathCore` are in [`proofs/`](../../proofs/README.md). The tests pin these
 invariants:
 
 1. `looks_like_disco` / `parse_message` are total on arbitrary bytes.

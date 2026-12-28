@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Crypto.Types
-import Crypto.Funs
+import Models.Crypto
 
 open Aeneas Aeneas.Std Result ControlFlow Error Pion crypto
 
@@ -47,7 +46,7 @@ private lemma i32_div_pos (x y : Std.I32) (hy : 0 < y.val) :
 
 private lemma u32_rotl_eval (x : Std.U32) (n : Std.U32) (hn0 : 0 < n.val) (hn32 : n.val < 32) :
     cc_rotl32 x n = ok ⟨(x.bv <<< n.val) ||| (x.bv >>> (32 - n.val))⟩ := by
-  unfold cc_rotl32 Pion.U32.shl Pion.U32.shr
+  unfold cc_rotl32; rw [Pion.U32.shl_if, Pion.U32.shr_if]
   have hsub : (Pion.U32.sub 32#u32 n).val = 32 - n.val := by
     unfold Pion.U32.sub
     change ((32#32 : BitVec 32) - n.bv).toNat = 32 - n.bv.toNat

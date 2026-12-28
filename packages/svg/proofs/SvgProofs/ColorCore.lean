@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Svg.Types
-import Svg.Funs
+import Models.Svg
 
 open Aeneas Aeneas.Std Result ControlFlow Error Pion svg
 
@@ -52,7 +51,7 @@ private lemma i32_mul_val (x y : Std.I32)
 
 private lemma i32_shl4 (x : Std.I32) :
     Pion.I32.shl x 4#i32 = ok ⟨x.bv <<< 4⟩ := by
-  unfold Pion.I32.shl; rfl
+  rw [Pion.I32.shl_if]; rfl
 
 private lemma fin16_shl4_or :
     ∀ a b : Fin 16, (a.val <<< 4 ||| b.val) = a.val * 16 + b.val := by

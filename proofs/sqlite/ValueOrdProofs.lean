@@ -131,13 +131,13 @@ private theorem significand_val (a : U64) :
 
 private theorem shr_exact (x : U64) (n : I32) (s : Nat) (hn : n.val = s) (hs : s < 64) :
     Spec (Pion.U64.shr_i32 x n) (fun y => y.val = x.val / 2^s) := by
-  refine ⟨⟨x.bv >>> s⟩, by simp [Pion.U64.shr_i32, hn, hs], ?_⟩
+  refine ⟨⟨x.bv >>> s⟩, by simp [Pion.U64.shr_i32_if, hn, hs], ?_⟩
   change (x.bv >>> s).toNat = x.bv.toNat / 2^s
   rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
 
 private theorem shl_exact (x : U64) (n : I32) (s : Nat) (hn : n.val = s) (hs : s < 64)
     (hx : x.val * 2^s < 2^64) : Spec (Pion.U64.shl_i32 x n) (fun y => y.val = x.val * 2^s) := by
-  refine ⟨⟨x.bv <<< s⟩, by simp [Pion.U64.shl_i32, hn, hs], ?_⟩
+  refine ⟨⟨x.bv <<< s⟩, by simp [Pion.U64.shl_i32_if, hn, hs], ?_⟩
   change (x.bv <<< s).toNat = x.bv.toNat * 2^s
   rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
   exact Nat.mod_eq_of_lt hx

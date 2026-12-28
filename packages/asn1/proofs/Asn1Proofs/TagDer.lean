@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Asn1.Types
-import Asn1.Funs
+import Models.Asn1
 
 open Aeneas Aeneas.Std Result Pion asn1
 
@@ -29,12 +28,12 @@ lemma i32_bor_bv (a b : I32) : (Pion.I32.bor a b).bv = a.bv ||| b.bv := rfl
 
 lemma i32_shl_ok (x : I32) (s : I32) (hs0 : 0 ≤ s.val) (hs1 : s.val < 32) :
     Pion.I32.shl x s = ok (⟨x.bv <<< s.val.toNat⟩ : I32) := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   simp [hs0, hs1]
 
 lemma i32_shr_ok (x : I32) (s : I32) (hs0 : 0 ≤ s.val) (hs1 : s.val < 32) :
     Pion.I32.shr x s = ok (⟨x.bv.sshiftRight s.val.toNat⟩ : I32) := by
-  unfold Pion.I32.shr
+  rw [Pion.I32.shr_if]
   simp [hs0, hs1]
 
 lemma i32_val_nonneg_toNat (x : I32) (hx : 0 ≤ x.val) :
@@ -248,7 +247,7 @@ theorem short_tag_byte_roundtrip (cls : TagClass) (constructed : Bool) (num : I3
         rw [this]
         exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by omega) (Nat.pow_le_pow_right (by omega) (by omega : 5 ≤ i)))
       have hn := bv32_getElem_high_false num hlo (by omega : num.val < ((2 ^ 5 : Nat) : Int)) i hi32 (by omega)
-      rw [h31f, hn]; simp
+      rw [h31f, hn]
   rcases byte_tag_decode_components cls constructed num hlo (by omega) with ⟨b, henc, hcls, hcon, hlow⟩
   refine ⟨b, ?_, hcls, hcon, hlow⟩
   unfold encode_tag_first_byte
@@ -287,7 +286,7 @@ private lemma byte_bit7_nonzero (b1 : I32) (hlo : 128 ≤ b1.val) (hhi : b1.val 
       have hdiv : b1.val.toNat / 2 ^ 7 = 1 := by omega
       rw [hdiv]; decide
     have h128t : (128#i32).bv[7]'(by decide) = true := by decide
-    rw [hb, h128t]; simp
+    rw [hb, h128t]
   · have h128f : (128#i32).bv[i] = false := by
       rw [BitVec.getElem_eq_testBit_toNat]
       have : (128#i32).bv.toNat = 2 ^ 7 := by decide

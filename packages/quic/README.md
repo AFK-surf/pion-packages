@@ -234,9 +234,8 @@ the congestion window, smoothed RTT and the current path MTU.
 
 ## Verification
 
-The wire and recovery arithmetic marked `#verify` is extracted with
-`pionc extract-lean --pkg quic`, and `proofs/QuicProofs` proves properties of the
-extracted definitions without extra axioms (`sh proofs/run_proofs.sh`): varint
+`proofs/QuicProofs` proves properties of the wire and recovery arithmetic
+without extra axioms (`bash proofs/run_proofs.sh quic`): varint
 round trip, minimal width and injectivity; packet-number reconstruction inside the
 RFC 9000 Appendix A window and the encode/decode round trip; the RFC 9000 Table 3
 frame allowlist for each packet level and its enforcement by

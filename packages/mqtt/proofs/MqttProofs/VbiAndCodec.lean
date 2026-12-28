@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Mqtt.Types
-import Mqtt.Funs
+import Models.Mqtt
 
 open Aeneas Aeneas.Std Result Pion mqtt
 
@@ -46,7 +45,7 @@ private lemma i32_shl_nonneg (x : Std.I32) (k : Std.I32)
   have hk_nat : (k.bv.toNat : Int) = k.val := i32_bv_toNat_of_nonneg k hk0
   have hknat_eq : k.val.toNat = k.bv.toNat := by omega
   have hshl : Pion.I32.shl x k = ok ⟨x.bv <<< k.bv.toNat⟩ := by
-    unfold Pion.I32.shl
+    rw [Pion.I32.shl_if]
     simp only [hk0, hk31, and_self, ↓reduceIte, hknat_eq]
   refine ⟨⟨x.bv <<< k.bv.toNat⟩, hshl, ?_⟩
   rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]

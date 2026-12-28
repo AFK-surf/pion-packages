@@ -159,7 +159,7 @@ theorem decode_core (lp : Option U64) (t : U64) (nb : I32) (k Wn Hn : Nat) (W H 
 
 theorem shl_window (n : I32) (W : U64) (hn : 0 ≤ n.val ∧ n.val < 64) (hW : W.bv = 1#64 <<< n.val.toNat) :
     Pion.U64.shl_i32 1#u64 n = ok W := by
-  unfold Pion.U64.shl_i32
+  rw [Pion.U64.shl_i32_if]
   rw [ite_eq_left hn]
   apply congrArg ok
   apply U64.bv_eq_imp_eq
@@ -168,7 +168,7 @@ theorem shl_window (n : I32) (W : U64) (hn : 0 ≤ n.val ∧ n.val < 64) (hW : W
   rfl
 
 theorem shr_half (W H : U64) (hH : H.bv = W.bv >>> 1) : Pion.U64.shr W 1#u64 = ok H := by
-  unfold Pion.U64.shr
+  rw [Pion.U64.shr_if]
   rw [ite_eq_left (by decide)]
   apply congrArg ok
   apply U64.bv_eq_imp_eq

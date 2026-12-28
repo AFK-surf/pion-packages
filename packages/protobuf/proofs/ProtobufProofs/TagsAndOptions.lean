@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Protobuf.Types
-import Protobuf.Funs
+import Models.Protobuf
 import ProtobufProofs.ZigZagAndVarint
 
 open Aeneas Aeneas.Std Result Pion protobuf
@@ -53,14 +52,14 @@ private lemma u64_to_i32_val (x : Std.U64) (hlt : x.val < 2 ^ 31) :
 
 private lemma u64_shl3_ok (x : Std.U64) :
     Pion.U64.shl x 3#u64 = ok ⟨x.bv <<< 3⟩ := by
-  unfold Pion.U64.shl
+  rw [Pion.U64.shl_if]
   have h3 : (3#u64 : Std.U64).val < 64 := by decide
   simp only [h3, ↓reduceIte]
   rfl
 
 private lemma u64_shr3_ok (x : Std.U64) :
     Pion.U64.shr x 3#u64 = ok ⟨x.bv >>> 3⟩ := by
-  unfold Pion.U64.shr
+  rw [Pion.U64.shr_if]
   have h3 : (3#u64 : Std.U64).val < 64 := by decide
   simp only [h3, ↓reduceIte]
   rfl

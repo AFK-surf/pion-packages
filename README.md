@@ -69,13 +69,11 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 
 ## 形式化验证
 
-部分包在 `packages/<name>/proofs/` 中附带 Lean 4 证明，定理范围见各包说明。用下面的命令逐包串行验证，省略包名则验证全部：
+部分包附带 Lean 4 证明，定理范围见各包说明，做法、环境要求和跨包的协议证明见 [`proofs/`](proofs/README.md)。用下面的命令验证，省略包名则验证全部：
 
 ```sh
-sh scripts/verify-lean.sh <package-name>
+bash proofs/run_proofs.sh <package-name>
 ```
-
-网络与密码学协议的跨包安全证明见 [`proofs/`](proofs/README.md)。
 
 ## 贡献
 

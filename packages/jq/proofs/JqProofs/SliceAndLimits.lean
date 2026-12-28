@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Jq.Types
-import Jq.Funs
+import Models.Jq
 
 open Aeneas Aeneas.Std Result Pion jq
 

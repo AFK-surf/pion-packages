@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Dns.Types
-import Dns.Funs
+import Models.Dns
 
 open Aeneas Aeneas.Std Result Pion dns
 

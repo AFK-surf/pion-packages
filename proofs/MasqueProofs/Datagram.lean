@@ -105,8 +105,8 @@ private theorem write_loop_prefix_spec (v : U64) (len : I32) (n : Nat) (hn : len
     have ai := i32_add 0#i32 i (by rw [zero]; omega) (by rw [zero]; omega)
     rw [zero, zero_add] at ai
     generalize Pion.I32.mul (Pion.I32.sub (Pion.I32.sub len 1#i32) i) 8#i32 = s at sh ⊢
-    unfold Pion.U64.shr_i32
     dsimp only
+    rw [Pion.U64.shr_i32_if]
     rw [ite_eq_left ⟨by rw [sh]; omega, by rw [sh]; omega⟩]
     simp only [bind_ok]
     refine spec_bind (bytes_set_spec o _ _ (by rw [ai]; omega) (by rw [ai, olen]; omega)) (fun o' ho' => ?_)
@@ -208,7 +208,7 @@ private theorem read_loop_prefix_spec (v : U64) (data : Pion.Bytes) (n : Nat) (w
   · rename_i hi
     change i.val < width.val at hi
     rw [hw] at hi
-    unfold Pion.U64.shl
+    rw [Pion.U64.shl_if]
     rw [ite_eq_left (by decide)]
     simp only [bind_ok]
     have ai := i32_add 0#i32 i (by rw [zero]; omega) (by rw [zero]; omega)
@@ -290,7 +290,7 @@ private theorem read_varint_prefix_spec (v : U64) (data : Pion.Bytes) (endI : I3
   generalize hBdef : Pion.I32.band (Pion.U8.to_int b0) 255#i32 = B at hB ⊢
   have hBmsb : B.bv.msb = false := by
     rw [BitVec.msb_eq_false_iff_two_mul_lt]; rw [hB]; simp only [Nat.reducePow]; omega
-  unfold Pion.I32.shr
+  rw [Pion.I32.shr_if]
   rw [ite_eq_left (by decide)]
   simp only [bind_ok]
   have six : (6#i32 : I32).val.toNat = 6 := rfl
@@ -304,7 +304,7 @@ private theorem read_varint_prefix_spec (v : U64) (data : Pion.Bytes) (endI : I3
     rw [← hRdef, i32_val_of_small _ (by show (B.bv.sshiftRight _).toNat < _; rw [hR]; omega)]
     show ((B.bv.sshiftRight (6#i32 : I32).val.toNat).toNat : Int) = j
     rw [hR]
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   rw [ite_eq_left ⟨by omega, by omega⟩]
   simp only [bind_ok]
   have hW : ((1#i32 : I32).bv <<< R.val.toNat).toNat = n := by
@@ -525,7 +525,6 @@ private theorem context0_cap_false (d : masque.Datagram) (plen : I32)
         apply hc
         exact eq_of_beq h0
     rw [hbeq]
-    rfl
 
 private theorem datagram_wire_size_udp_ok (d : masque.Datagram) (len plen : I32)
     (hlenspec : quic.varint_len d.context = ok (.Ok len))

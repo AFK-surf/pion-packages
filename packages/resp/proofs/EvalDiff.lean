@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Resp.Types
-import Resp.Funs
+import Models.Resp
 
 open Aeneas Aeneas.Std Result Pion resp
 

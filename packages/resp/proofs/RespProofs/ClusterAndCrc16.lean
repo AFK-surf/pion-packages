@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Resp.Types
-import Resp.Funs
+import Models.Resp
 
 open Aeneas Aeneas.Std Result Pion resp
 
@@ -13,7 +12,7 @@ private lemma result_bind_ok {α β : Type} (x : α) (f : α → Result β) :
 private lemma i32_le_iff' (x y : Std.I32) : (x ≤ y) ↔ (x.val ≤ y.val) := Iff.rfl
 
 private lemma i32_shl1_ok (x : Std.I32) : Pion.I32.shl x 1#i32 = ok ⟨x.bv <<< 1⟩ := by
-  unfold Pion.I32.shl; rfl
+  rw [Pion.I32.shl_if]; rfl
 
 private lemma i32_band_mask_bounds (x : Std.I32) (k : Nat) (hk : k ≤ 16) :
     0 ≤ (x.bv &&& BitVec.ofNat 32 (2 ^ k - 1)).toInt ∧

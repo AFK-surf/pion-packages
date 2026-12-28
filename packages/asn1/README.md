@@ -68,7 +68,7 @@ let der = seq.to_bytes()
 
 ## Formal Verification (Lean 4)
 
-Run `sh packages/asn1/proofs/run_proofs.sh` (or `sh scripts/verify-lean.sh asn1`) to extract `packages/asn1/src/*.pion` via `pionc extract-lean` and machine-check **8 production theorems** (`0 sorry`, `0 admit`, `0 native_decide`, `0 bv_decide`, only `{propext, Classical.choice, Quot.sound}`):
+Run `bash proofs/run_proofs.sh asn1` to machine-check **8 production theorems** (`0 sorry`, `0 admit`, `0 native_decide`, `0 bv_decide`, only `{propext, Classical.choice, Quot.sound}`):
 
 - **X.690 DER Tag, Length, Integer & BitString (`Asn1Proofs/TagDer.lean`, 5 theorems)**: X.690 §8.1.2 identifier octet byte bounds (`[0, 255]`), full short-form tag bijection (`0 ≤ num ≤ 30`), §8.3.2 minimal two's-complement INTEGER pair rejecting redundant leading `0x00`, §8.6/§11.2.2 empty BIT STRING zero unused-bits invariant, and §8.1.3/§10.1 canonical length byte count bounds (`[1, 5]`) & monotonicity.
 - **RFC 5280 Time (`Asn1Proofs/TimePem.lean`, 3 theorems)**: Gregorian 4/100/400 `is_leap_year` spec, `days_in_month` bounds (`28..31` / `0`), and Feb 29 ↔ leap year.

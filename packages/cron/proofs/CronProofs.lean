@@ -1,6 +1,5 @@
 /-
-Formal verification of `packages/cron` (`Cron.Funs`, extracted via
-`pionc extract-lean` from `packages/cron/src/*.pion`).
+Formal verification of `packages/cron` (its model, `Models/Cron.lean`).
 
 Modularized into 5 Lean modules for fast, bounded-memory builds:
 - `CronProofs.Core`: scalar & bitwise bridge lemmas

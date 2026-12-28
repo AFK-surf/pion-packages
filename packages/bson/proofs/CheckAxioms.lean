@@ -1,8 +1,0 @@
-import BsonProofs
-
-#print axioms BsonProofs.binary_subtype_to_from_byte_roundtrip
-#print axioms BsonProofs.binary_subtype_from_to_byte_canonical
-#print axioms BsonProofs.oid_hex_val_bounds
-#print axioms BsonProofs.u128_gt_iff_nat
-#print axioms BsonProofs.ascii_lower_idempotent
-#print axioms BsonProofs.dec128_noncanonical_comb3_is_zero

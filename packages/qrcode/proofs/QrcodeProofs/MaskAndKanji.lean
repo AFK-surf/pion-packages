@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Qrcode.Types
-import Qrcode.Funs
+import Models.Qrcode
 
 open Aeneas Aeneas.Std Result Pion qrcode
 
@@ -124,7 +123,7 @@ private lemma i32_shl8_or_byte (b0 b1 : Std.I32)
   have hb0n : (b0.bv.toNat : Int) = b0.val := i32_bv_toNat_of_nonneg b0 h0.1
   have hb1n : (b1.bv.toNat : Int) = b1.val := i32_bv_toNat_of_nonneg b1 h1.1
   have hshl : Pion.I32.shl b0 8#i32 = ok ⟨b0.bv <<< 8⟩ := by
-    unfold Pion.I32.shl
+    rw [Pion.I32.shl_if]
     have hc0 : (0 : Int) ≤ (8#i32 : Std.I32).val := by decide
     have hc32 : (8#i32 : Std.I32).val < 32 := by decide
     have hc8 : ((8#i32 : Std.I32).val).toNat = 8 := by decide
@@ -184,7 +183,7 @@ private lemma i32_shr8_nonneg (x : Std.I32) (h0 : 0 ≤ x.val) (_hhi : x.val ≤
     ∃ r : Std.I32, Pion.I32.shr x 8#i32 = ok r ∧ r.val = x.val / 256 := by
   have hxnat : (x.bv.toNat : Int) = x.val := i32_bv_toNat_of_nonneg x h0
   have hshr : Pion.I32.shr x 8#i32 = ok ⟨BitVec.sshiftRight x.bv 8⟩ := by
-    unfold Pion.I32.shr
+    rw [Pion.I32.shr_if]
     have hc0 : (0 : Int) ≤ (8#i32 : Std.I32).val := by decide
     have hc32 : (8#i32 : Std.I32).val < 32 := by decide
     have hc8 : ((8#i32 : Std.I32).val).toNat = 8 := by decide

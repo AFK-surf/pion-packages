@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Regex.Types
-import Regex.Funs
+import Models.Regex
 
 open Aeneas Aeneas.Std Result Error Pion
 open regex
@@ -45,7 +44,7 @@ theorem onepass_mask_add_slot_idempotent
         IScalar.le_equiv, IScalar.lt_equiv, h0, h63] at hcond
       omega
     have hshl : Pion.I64.shl_i32 1#i64 slot = ok ⟨(1#i64).bv <<< slot.val.toNat⟩ := by
-      simp [Pion.I64.shl_i32, hbounds]
+      simp [Pion.I64.shl_i32_if, hbounds]
     refine ⟨Pion.I64.bor mask ⟨(1#i64).bv <<< slot.val.toNat⟩, ?_, ?_⟩
     · simp only [hcond, ↓reduceIte, hshl]
       rw [result_bind_ok]

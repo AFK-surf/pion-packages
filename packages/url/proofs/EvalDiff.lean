@@ -1,5 +1,4 @@
-import Url.Types
-import Url.Funs
+import Models.Url
 
 open Aeneas Aeneas.Std Result Pion url
 

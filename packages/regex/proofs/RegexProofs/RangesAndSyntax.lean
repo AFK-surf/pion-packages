@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Regex.Types
-import Regex.Funs
+import Models.Regex
 
 open Aeneas Aeneas.Std Result Error Pion
 open regex

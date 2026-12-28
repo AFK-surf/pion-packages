@@ -8,7 +8,7 @@ Zero regex backtracking, zero JavaScript, zero C glue, zero `World` dependency, 
 
 | Language | Canonical & Aliases | Highlights & Incremental State |
 | --- | --- | --- |
-| `Pion` | `pion`, `mbt`, `moonbit` | Nested `/* /* */ */` comments, `#|` multiline raw strings, `\{expr}` interpolation, `#verify` attributes, `pub val struct` |
+| `Pion` | `pion`, `mbt`, `moonbit` | Nested `/* /* */ */` comments, `#|` multiline raw strings, `\{expr}` interpolation, `#into` attributes, `pub val struct` |
 | `Rust` | `rust`, `rs` | Nested `/* /* */ */` comments, `r#"..."#` / `r##"..."##` raw strings, `b'x'` / `c"..."` literals, lifetimes `'a` vs chars `'x'`, `#[derive]` / `#![no_std]`, `println!` macros, `fn parse<T>`, `std::` namespaces |
 | `Go` | `go`, `golang` | Backtick `` `...` `` multiline raw strings, runes, `:=` / `<-` channel ops, `/* */` comments |
 | `TypeScript` | `typescript`, `ts`, `tsx`, `mts`, `cts` | Regex literals `/pat/flags`, multi-level nested template literals `` `a ${`b ${1}`}` ``, JSX/TSX tags & text, `@Decorator`, generic `function comp<T>`, CR line terminators |

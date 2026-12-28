@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Csp.Types
-import Csp.Funs
+import Models.Csp
 
 open Aeneas Aeneas.Std Result Pion csp
 

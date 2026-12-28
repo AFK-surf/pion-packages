@@ -1,5 +1,5 @@
-import Noise.Funs
-import Wireguard.Funs
+import Models.Noise
+import Models.Wireguard
 
 open Aeneas Aeneas.Std Result
 open noise wireguard

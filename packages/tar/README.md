@@ -68,12 +68,12 @@ pub fn example() -> Result[Array[tar::Entry], tar::TarError] {
 
 ## Formal Verification (Lean 4)
 
-The core security and numeric kernels of `packages/tar` (`packages/tar/src/{path,format,types}.pion`) are annotated with `#verify` and formally verified end-to-end in Lean 4 (`v4.36.0-rc2` + Aeneas + `PionLean`) directly over the extracted `Tar.Funs` definitions (**0 `sorry`**, **0 `admit`**, **0 `native_decide`**, **0 `bv_decide`**, strictly standard axioms `propext`, `Classical.choice`, `Quot.sound` only).
+The core security and numeric kernels of `packages/tar` (`packages/tar/src/{path,format,types}.pion`) are formally verified end-to-end in Lean 4 (`v4.36.0-rc2` + Aeneas + `PionLean`) over the models in `proofs/Models/Tar.lean` (**0 `sorry`**, **0 `admit`**, **0 `native_decide`**, **0 `bv_decide`**, strictly standard axioms `propext`, `Classical.choice`, `Quot.sound` only).
 
 Reproduce all proofs, axiom audits, and Lean-vs-Native differential checks (38 cases, `diff -u` exit 0) with zero worktree pollution:
 
 ```sh
-sh packages/tar/proofs/run_proofs.sh
+bash proofs/run_proofs.sh tar
 ```
 
 ### Verified Theorem Suite (`packages/tar/proofs/TarProofs.lean`, 34 audited theorems)
@@ -102,10 +102,9 @@ sh packages/tar/proofs/run_proofs.sh
 
 ### Proof Artifacts
 
-- `packages/tar/proofs/TarProofs.lean`: Full Lean 4 proof suite over `Tar.Funs`.
-- `packages/tar/proofs/CheckAxioms.lean`: `#print axioms` audit across all 34 main theorems (verified: only `propext`, `Classical.choice`, `Quot.sound`).
-- `packages/tar/proofs/EvalDiff.lean`: `#guard` + `#eval` test suite over extracted `Tar.Funs`, cross-checked byte-for-byte (`diff -u`) against Pion native execution by `run_proofs.sh`.
-- `packages/tar/proofs/run_proofs.sh`: Self-contained verification script using `/private/tmp/pion-lean-tar` (zero git worktree pollution).
+- `packages/tar/proofs/TarProofs.lean`: Full Lean 4 proof suite over `proofs/Models/Tar.lean`.
+- `packages/tar/proofs/EvalDiff.lean`: `#guard` + `#eval` test suite over `proofs/Models/Tar.lean`, compared with what `native.pion` prints.
+- `bash proofs/run_proofs.sh tar`: builds and checks them ([`proofs/README.md`](../../proofs/README.md)).
 
 ## Head-to-Head Benchmarks
 

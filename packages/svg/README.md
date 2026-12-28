@@ -102,8 +102,8 @@ Input: `1,742,279 B` (`2,000` icons, `1,720,290 B` icon payload)
 
 ## Formal Verification (Lean 4)
 
-The SVG resource limits, RGBA/hex color encoding & clamping kernels, and W3C SVG/XML lexical & path command kernels (`SvgLimits`, `SvgColor`, `hex_nibble_code`, `clamp_u8_int`, `is_valid_hex_color_len`, `hex3_channel_expand`, `hex_pair_to_byte`, `is_svg_ws`, `is_xml_ws`, `is_ascii_digit`, `hex_val`, `is_number_start`, `is_path_moveto`, `is_path_closepath`, `is_ident_char`) are annotated with `#verify` and formally verified in Lean 4 under `proofs/` (24 `0-sorry` theorems, standard axioms only, 44-case native-vs-Lean differential cross-check):
+The SVG resource limits, RGBA/hex color encoding & clamping kernels, and W3C SVG/XML lexical & path command kernels (`SvgLimits`, `SvgColor`, `hex_nibble_code`, `clamp_u8_int`, `is_valid_hex_color_len`, `hex3_channel_expand`, `hex_pair_to_byte`, `is_svg_ws`, `is_xml_ws`, `is_ascii_digit`, `hex_val`, `is_number_start`, `is_path_moveto`, `is_path_closepath`, `is_ident_char`) are formally verified in Lean 4 under `proofs/` (24 `0-sorry` theorems, standard axioms only, 44-case native-vs-Lean differential cross-check):
 
 ```bash
-bash packages/svg/proofs/run_proofs.sh
+bash proofs/run_proofs.sh svg
 ```
