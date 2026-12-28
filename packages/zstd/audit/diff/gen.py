@@ -864,5 +864,139 @@ for i in range(FUZZ_N):
         d = mutate(d)
     fz.add("fuzz_%05d" % i, d)
 
-counts = {g.name: g.write() for g in (raw, valid, cr, fz)}
-print("%(raw)d raw %(valid)d valid %(crafted)d crafted %(fuzz)d fuzz" % counts)
+# ------------------------------------------------------------------ ring_fuzz: block-granular ring-wrap streaming fuzz
+rfz = Group("ring_fuzz")
+RFR = random.Random(887807)
+
+
+def ring_seed_frame(wlog, rep_off, ml, lit_n, num_seq=3, with_fcs=False, checksum=False):
+    """Build a small-window multi-lap frame (3 full blocks = 3*block_max so block 3 wraps in ZstdStreamDecoder)
+    followed by a compressed block whose sequences cross the d=0 ring seam."""
+    w = 1 << wlog
+    bmax = min(w, 1 << 17)
+    b0 = bytes((i * 17 + wlog) & 255 for i in range(bmax))
+    b1_byte = (0x5A + wlog) & 255
+    b2 = bytes((i * 29 + 3) & 255 for i in range(bmax))
+    lits = bytes((0xA0 + i) & 255 for i in range(lit_n * num_seq))
+    sw = Z.SeqWriter()
+    seqs = [(lit_n, rep_off + 3, ml) for _ in range(num_seq)]
+    blk3 = Z.cmp_block(Z.lits_raw(lits) + sw.section(seqs, modes=("rle", "rle", "rle")), last=True)
+    blocks = [Z.raw_block(b0, last=False), Z.rle_block(b1_byte, bmax, last=False), Z.raw_block(b2, last=False), blk3]
+    out = bytearray(b0) + bytearray([b1_byte] * bmax) + bytearray(b2)
+    lp = 0
+    for _ in range(num_seq):
+        out += lits[lp:lp + lit_n]
+        lp += lit_n
+        for _ in range(ml):
+            out.append(out[-rep_off])
+    content = bytes(out)
+    fcs = len(content) if with_fcs else None
+    return Z.frame(blocks, content=content if checksum else None, checksum=checksum, window_log=wlog, fcs=fcs), content
+
+
+ring_seeds = []
+# Small windows wlog=10..14 (1 KiB..16 KiB) with zstd CLI streamed multi-lap frames (no FCS -> ring wrap)
+for wlog, raw_key in ((10, "text_131071"), (11, "text_131071"), (12, "text_131071"),
+                      (13, "html_262144"), (14, "binlog_262144")):
+    # Use a prefix of 5..6 laps so each frame wraps multiple times while staying fast to fuzz.
+    laps_len = min(len(RAW[raw_key]), (1 << wlog) * 6 + 333)
+    p = os.path.join(TMP, "ring_w%d.bin" % wlog)
+    with open(p, "wb") as f:
+        f.write(RAW[raw_key][:laps_len])
+    for lv in ("-1", "-3", "-9"):
+        with open(p, "rb") as src:
+            z = subprocess.run(["zstd", "-q", "-c", lv, "--zstd=wlog=%d" % wlog], stdin=src,
+                               capture_output=True, check=True).stdout
+        ring_seeds.append(z)
+        rfz.add("ring_valid_w%d%s" % (wlog, lv), z, "ok", RAW[raw_key][:laps_len])
+# Synthetic seam frames (wlog=10..12) covering lit in {0, 1, 2} and off in {1, 2, 7, 8, window}
+for wlog in (10, 11, 12):
+    w = 1 << wlog
+    for off, lit_n, chk in ((1, 0, False), (2, 0, True), (7, 1, False), (8, 0, False), (w, 2, True)):
+        fr, cont = ring_seed_frame(wlog, off, 19, lit_n, num_seq=3, with_fcs=False, checksum=chk)
+        ring_seeds.append(fr)
+        rfz.add("ring_seam_w%d_o%d_l%d" % (wlog, off, lit_n), fr, "ok", cont)
+# Two-frame wrap + wrap concatenation
+rfz.add("ring_multi_wrap_wrap", ring_seeds[-1] + ring_seeds[-2])
+# Targeted malformed ring-seam cases: illegal offset > window, oversized block_size, contradictory FCS, cross-frame leak
+for wlog in (10, 11):
+    w = 1 << wlog
+    bmax = w
+    pre = [Z.rle_block(0x11, bmax, last=False), Z.rle_block(0x22, bmax, last=False), Z.rle_block(0x33, bmax, last=False)]
+    # 1) offset = window + 1 right at wrap seam
+    sw = Z.SeqWriter()
+    bad_off_blk = Z.cmp_block(Z.lits_raw(b"") + sw.section([(0, (w + 1) + 3, 5)], modes=("rle", "rle", "rle")), last=True)
+    rfz.add("ring_bad_off_w%d" % wlog, Z.frame(pre + [bad_off_blk], window_log=wlog))
+    # 2) oversized block_size = block_max + 1 on wrapped block 3
+    rfz.add("ring_bad_blksize_w%d" % wlog, Z.frame(pre + [Z.rle_block(0x44, bmax + 1, last=True)], window_log=wlog))
+    # 3) reserved block type 3 on wrapped block 3
+    rfz.add("ring_bad_blktype3_w%d" % wlog, Z.frame(pre + [Z.block(3, b"abcd", last=True)], window_log=wlog))
+    # 4) contradictory FCS (too small / too large) on wrapped multi-block frame
+    rfz.add("ring_bad_fcs_small_w%d" % wlog, Z.frame(pre + [Z.rle_block(0x44, 100, last=True)], window_log=wlog, fcs=bmax * 2))
+    rfz.add("ring_bad_fcs_big_w%d" % wlog, Z.frame(pre + [Z.rle_block(0x44, 100, last=True)], window_log=wlog, fcs=bmax * 4))
+    # 5) cross-frame offset leak right after a wrapped frame
+    sw2 = Z.SeqWriter()
+    leak_f2 = Z.frame([Z.cmp_block(Z.lits_raw(b"A") + sw2.section([(1, 5 + 3, 3)], modes=("rle", "rle", "rle")), last=True)],
+                      window_log=wlog)
+    rfz.add("ring_bad_crossframe_leak_w%d" % wlog, ring_seeds[-1] + leak_f2)
+
+
+def mutate_ring(d):
+    d = bytearray(d)
+    n = len(d)
+    op = RFR.randrange(8)
+    if op == 0 and n > 16:
+        # Bit flips focused near the wrapped tail (last 96 bytes)
+        tail = min(n, 96)
+        for _ in range(RFR.randrange(1, 4)):
+            i = n - tail + RFR.randrange(tail)
+            d[i] ^= 1 << RFR.randrange(8)
+    elif op == 1 and n > 16:
+        # Truncate right near the wrap seam / tail
+        tail = min(n - 1, 128)
+        d = d[:n - 1 - RFR.randrange(tail)]
+    elif op == 2 and n > 12:
+        # Corrupt frame header / window descriptor / FCS bytes
+        i = RFR.randrange(4, min(n, 16))
+        d[i] = RFR.randrange(256)
+    elif op == 3 and n > 24:
+        # Overwrite a 3-byte block header or sequence header near the tail
+        tail = min(n - 3, 96)
+        i = n - 3 - RFR.randrange(tail)
+        v = RFR.choice([0, 1, 0xFFFFFF, (2048 << 3) | (1 << 1) | 1, (16 << 3) | (3 << 1) | 1, RFR.randrange(1 << 24)])
+        d[i:i + 3] = v.to_bytes(3, "little")
+    elif op == 4 and n > 8:
+        # Random byte flips anywhere in the multi-lap stream
+        for _ in range(RFR.randrange(1, 5)):
+            d[RFR.randrange(n)] = RFR.choice([0, 1, 0x7F, 0x80, 0xFF, RFR.randrange(256)])
+    elif op == 5:
+        # Splice two wrapped frames with corruption in the second frame
+        o = bytearray(RFR.choice(ring_seeds))
+        if len(o) > 8:
+            o[RFR.randrange(len(o))] ^= 1 << RFR.randrange(8)
+        d = d + o
+    elif op == 6 and n > 8:
+        # Insert / delete bytes near the tail
+        tail = min(n, 64)
+        i = n - tail + RFR.randrange(tail)
+        if RFR.random() < 0.5:
+            d[i:i] = bytes(RFR.randrange(256) for _ in range(RFR.randrange(1, 6)))
+        else:
+            del d[i:i + RFR.randrange(1, 6)]
+    else:
+        # Append trailing garbage or partial magic after a wrapped frame
+        d += bytes(RFR.randrange(256) for _ in range(RFR.randrange(1, 12)))
+    return bytes(d)
+
+
+RING_FUZZ_N = max(FUZZ_N // 5, 1000)
+for i in range(RING_FUZZ_N):
+    d = RFR.choice(ring_seeds)
+    for _ in range(RFR.randrange(1, 3)):
+        d = mutate_ring(d)
+    # Pure-Python zmodel is slow on large multi-lap streams; skip zmodel when >4096 B compressed
+    # (libzstd, ruzstd, and Pion one-shot vs streaming all cross-check every record).
+    rfz.add("rfuzz_%05d" % i, d, model=(len(d) <= 4096))
+
+counts = {g.name: g.write() for g in (raw, valid, cr, fz, rfz)}
+print("%(raw)d raw %(valid)d valid %(crafted)d crafted %(fuzz)d fuzz %(ring_fuzz)d ring_fuzz" % counts)

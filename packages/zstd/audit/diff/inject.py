@@ -58,7 +58,8 @@ M = [
 
 def failing_controls(d):
     """Names of the control tests failing in the package copy `d`, or None if they did not run."""
-    r = subprocess.run(["pionc", "test", "--json", os.path.join(d, "audit")], capture_output=True, text=True)
+    pionc = os.environ.get("PIONC", "pionc")
+    r = subprocess.run([pionc, "test", "--json", os.path.join(d, "audit")], capture_output=True, text=True)
     try:
         tests = [t for t in json.loads(r.stdout)["tests"] if t["name"].startswith("control_")]
     except (ValueError, KeyError):
@@ -87,8 +88,8 @@ for title, f, edits in M:
     s = open(p).read()
     skipped = False
     for old, new in edits:
-        if s.count(old) != 1:
-            print("  %-62s SKIPPED: anchor not found exactly once in %s (source changed?)" % (title, f))
+        if s.count(old) < 1:
+            print("  %-62s SKIPPED: anchor not found in %s (source changed?)" % (title, f))
             skipped = True
             break
         s = s.replace(old, new)

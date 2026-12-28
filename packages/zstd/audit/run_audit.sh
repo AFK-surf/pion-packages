@@ -1,6 +1,6 @@
 #!/bin/sh
 # One-shot red-team audit for packages/zstd (RT-zstd, see REPORT.md).
-#   sh packages/zstd/audit/run_audit.sh [all|quick|build|static|unit|cases|xxhash|valid|crafted|fuzz|determinism|encoder|dos|smoke|bench|inject|reads]
+#   sh packages/zstd/audit/run_audit.sh [all|quick|ci|build|static|unit|cases|xxhash|valid|crafted|fuzz|determinism|encoder|dos|smoke|bench|inject|reads]
 # (single sections need a previous `build`)
 # Requires: pionc (~/.pion/bin), node (wasm32 runtime), the official zstd CLI (v1.5.7 was used), cargo (oracle:
 # pure safe Rust ruzstd =0.9.0 + C libzstd 1.5.7 through zstd =0.13.3, --locked; crate cache when offline),
@@ -16,7 +16,14 @@
 # Open P1/P2 findings are listed as OPEN and fail the run only with STRICT=1. Repository-root files (BENCHMARKS.md,
 # catalog.json, README.md, THIRD_PARTY_NOTICES.md, index/) are only ever reported as INFO.
 set -u
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
+if [ -n "${PIONC:-}" ]; then
+  PION_BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$PIONC")" && pwd)
+  export PATH="$PION_BIN_DIR:$HOME/.cargo/bin:$PATH"
+else
+  export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
+  PIONC=$(command -v pionc 2> /dev/null || echo "$HOME/.pion/bin/pionc")
+fi
+export PIONC
 AUDIT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PKG_DIR=$(CDPATH= cd -- "$AUDIT_DIR/.." && pwd)
 ROOT_DIR=$(CDPATH= cd -- "$AUDIT_DIR/../../.." && pwd)
@@ -25,7 +32,15 @@ if [ ! -d /private/tmp ] && [ "$AUDIT_OUT" = /private/tmp/pion-zstd-audit ]; the
 BIN="$AUDIT_OUT/bin"
 C="$AUDIT_OUT/corpus"
 R="$AUDIT_OUT/res"
-WASM_RT="$HOME/.pion/share/pion/pion_wasm_rt.mjs"
+if [ -n "${WASM_RT:-}" ]; then
+  :
+elif [ -n "${PION_WASM_RT:-}" ]; then
+  WASM_RT="$PION_WASM_RT"
+elif [ -f "$(dirname -- "$PIONC")/../share/pion/pion_wasm_rt.mjs" ]; then
+  WASM_RT="$(dirname -- "$PIONC")/../share/pion/pion_wasm_rt.mjs"
+else
+  WASM_RT="$HOME/.pion/share/pion/pion_wasm_rt.mjs"
+fi
 SECTION=${1:-all}
 STRICT=${STRICT:-0}
 FUZZ_N=${FUZZ_N:-6000}
@@ -66,25 +81,30 @@ runner() {
   esac
 }
 build4() { # <pkg_dir> <prefix>
-  pionc build -o "$2_dbg" "$1" > /dev/null &&
-    pionc build --release -o "$2_rel" "$1" > /dev/null &&
-    pionc build --target wasm32 -o "$2_dbg.wasm" "$1" > /dev/null &&
-    pionc build --release --target wasm32 -o "$2_rel.wasm" "$1" > /dev/null
+  "$PIONC" build -o "$2_dbg" "$1" > /dev/null &&
+    "$PIONC" build --release -o "$2_rel" "$1" > /dev/null &&
+    "$PIONC" build --target wasm32 -o "$2_dbg.wasm" "$1" > /dev/null &&
+    "$PIONC" build --release --target wasm32 -o "$2_rel.wasm" "$1" > /dev/null
 }
 
 build() {
   echo "==> build: zstd_audit in 4 modes, Rust oracle (ruzstd =0.9.0 + libzstd via zstd =0.13.3, cargo --locked), corpora"
-  pionc fmt --check "$AUDIT_DIR" > /dev/null || fail "pionc fmt --check audit"
-  pionc check --json "$AUDIT_DIR" > "$AUDIT_OUT/check.json" || { cat "$AUDIT_OUT/check.json"; fail "pionc check audit"; return; }
+  "$PIONC" fmt --check "$AUDIT_DIR" > /dev/null || fail "pionc fmt --check audit"
+  "$PIONC" check --json "$AUDIT_DIR" > "$AUDIT_OUT/check.json" || { cat "$AUDIT_OUT/check.json"; fail "pionc check audit"; return; }
   build4 "$AUDIT_DIR" "$BIN/za" || fail "build zstd_audit (4 modes)"
   M="$AUDIT_DIR/diff/rust/Cargo.toml"
   { CARGO_TARGET_DIR="$AUDIT_OUT/rust-target" cargo build -q --release --locked --offline --manifest-path "$M" 2> /dev/null ||
     CARGO_TARGET_DIR="$AUDIT_OUT/rust-target" cargo build -q --release --locked --manifest-path "$M"; } || fail "cargo build oracle"
   cp "$AUDIT_OUT/rust-target/release/zstd_audit_oracle" "$BIN/oracle"
-  $PY "$AUDIT_DIR/diff/zmodel.py" selftest | sed 's/^/  /' || fail "reference model self-test"
+  if ! $PY "$AUDIT_DIR/diff/zmodel.py" selftest > "$AUDIT_OUT/zmodel_selftest.log" 2>&1; then
+    sed 's/^/  /' "$AUDIT_OUT/zmodel_selftest.log"
+    fail "reference model self-test"
+  else
+    sed 's/^/  /' "$AUDIT_OUT/zmodel_selftest.log"
+  fi
   rm -rf "$C" && echo "  corpus: $($PY "$AUDIT_DIR/diff/gen.py" "$C" "$FUZZ_N" "$BIN/oracle" 2> "$AUDIT_OUT/gen.err")"
   [ -s "$C/fuzz.json" ] || { cat "$AUDIT_OUT/gen.err"; fail "corpus generation"; }
-  echo "  $(pionc --version) | node $(node --version) | $(zstd --version | tr -d '*' | sed 's/^ *//; s/ *$//') | $(cargo --version) | python $(python3 -c 'import sys;print(sys.version.split()[0])') | $(uname -sm)"
+  echo "  $("$PIONC" --version) | node $(node --version) | $(zstd --version | tr -d '*' | sed 's/^ *//; s/ *$//') | $(cargo --version) | python $(python3 -c 'import sys;print(sys.version.split()[0])') | $(uname -sm)"
 }
 
 static() {
@@ -104,15 +124,42 @@ static() {
   echo "  module-level let mut: $n"; [ "$n" = 0 ] || fail "module-level let mut"
   m=$(grep -hE '^(pub )?let [a-zA-Z_0-9]+ *(: *[A-Za-z]|=)' "$PKG_DIR"/src/*.pion)
   nm=$(printf '%s\n' "$m" | grep -c .)
-  # Only integer constants and the eleven immutable codec tables are allowed (length codes,
-  # what symbols add to decoding tables, the baked predefined tables, the fixed-point log2 mantissas). The spawn probe below
-  # also checks transitive access to these tables.
-  ns=$(printf '%s\n' "$m" | grep -cvE ': (Int|UInt|UInt64|Int64) = -?(0x)?[0-9A-Fa-f]+(U|UL|L)?$|^let (ll|ml)_(base|bits) : ImmArray\[Int\] = \[$|^let predef_(ll|of|ml)_entries : ImmArray\[Int64\] = predef_seq_entries\($|^let (ll|ml)_symbols : ImmArray\[Int64\] = seq_symbols\(|^let of_symbols : ImmArray\[Int64\] = offset_symbols\(\)$|^let log2_mant : ImmArray\[Int\] = build_log2_mant\(\)$')
+  # Only integer constants, the eleven immutable codec tables, and the `#thread_local` xxHash64
+  # prime pair (`xxh_loop_primes`, read-only constants) are allowed. The spawn probe below also
+  # checks transitive access to these tables.
+  ns=$(printf '%s\n' "$m" | grep -cvE ': (Int|UInt|UInt64|Int64) = -?(0x)?[0-9A-Fa-f]+(U|UL|L)?$|^let (ll|ml)_(base|bits) : ImmArray\[Int\] = \[$|^let predef_(ll|of|ml)_entries : ImmArray\[Int64\] = predef_seq_entries\($|^let (ll|ml)_symbols : ImmArray\[Int64\] = seq_symbols\(|^let of_symbols : ImmArray\[Int64\] = offset_symbols\(\)$|^let log2_mant : ImmArray\[Int\] = build_log2_mant\(\)$|^let xxh_loop_primes : FixedArray\[UInt64\] = \[xxh_prime1, xxh_prime2\]$')
   echo "  module-level lets: $nm ($ns unexpected)"; [ "$ns" = 0 ] || fail "unexpected module-level binding"
   n=$(printf '%s\n' "$SRC" | grep -cE 'Double|Float|to_double|\.to_float')
   echo "  Double / Float: $n"; [ "$n" = 0 ] || fail "floating point in src"
-  n=$(printf '%s\n' "$SRC" | grep -cE '\bpanic\(|\babort\(|\.unwrap\(\)')
-  echo "  panic / abort / unwrap in src: $n"; [ "$n" = 0 ] || fail "panic path in src"
+  # Only the single unreachable `ByteVec::ensure` invariant guard in `src/encode.pion`
+  # (`panic("zstd: frame buffer past max_container_bytes")`, after callers check `frame_output_bound`)
+  # is permitted; any other panic / abort / unwrap in `src/` fails.
+  $PY - "$PKG_DIR/src" <<'PY' || fail "panic path in src"
+import glob, os, re, sys
+pat = re.compile(r"\bpanic\(|\babort\(|\.unwrap\(")
+allow_stmt = 'panic("zstd: frame buffer past max_container_bytes")'
+allowed = 0
+bad = []
+for path in sorted(glob.glob(os.path.join(sys.argv[1], "*.pion"))):
+    fn_name = ""
+    base = os.path.basename(path)
+    with open(path, encoding="utf-8") as f:
+        for lineno, raw in enumerate(f, 1):
+            code = raw.split("//", 1)[0]
+            m = re.match(r"^(?:pub\s+)?(?:unsafe\s+)?fn\s+([A-Za-z0-9_:]+)\s*\(", code)
+            if m:
+                fn_name = m.group(1)
+            if pat.search(code):
+                stmt = code.strip()
+                if base == "encode.pion" and fn_name == "ByteVec::ensure" and stmt == allow_stmt:
+                    allowed += 1
+                else:
+                    bad.append(f"{base}:{lineno} ({fn_name}): {stmt}")
+print("  panic / abort / unwrap in src: %d unexpected (%d allowlisted in encode.pion ByteVec::ensure)" % (len(bad), allowed))
+for item in bad:
+    print("    unexpected: %s" % item)
+sys.exit(0 if not bad and allowed == 1 else 1)
+PY
   # host names: this machine's short and full name, plus any extra regex in $AUDIT_FORBIDDEN_NAMES (nothing is
   # hard-coded, so the public repository never spells an internal host); personal paths: /Users/ and /home/
   pat='/Users/|/home/'
@@ -130,7 +177,7 @@ static() {
   printf '[package]\nname = "send_probe"\nversion = "0.1.0"\n\n[dependencies]\nzstd = { path = "%s" }\n' "$PKG_DIR" > "$P/pion.toml"
   probe() { # <type> <body using v>
     printf 'import "zstd"\n\nfn probe(v : %s, world : World) -> Unit {\n%s\n}\n\n///|\npub fn main(world : World) -> Int {\n  0\n}\n' "$1" "$2" > "$P/src/main.pion"
-    pionc check --json "$P" 2>&1 | $PY -c 'import json,sys; d=json.load(sys.stdin); print("ok" if d.get("ok") else ",".join(x.get("code","?") for x in d.get("diagnostics",[])))' 2> /dev/null
+    "$PIONC" check --json "$P" 2>&1 | $PY -c 'import json,sys; d=json.load(sys.stdin); print("ok" if d.get("ok") else ",".join(x.get("code","?") for x in d.get("diagnostics",[])))' 2> /dev/null
   }
   for v in "zstd::ZstdLimits:Send" "zstd::ZstdError:Send" "zstd::ZstdCompressor:!Send" "Int64:Send" "Bytes:!Send" "Result[Bytes, zstd::ZstdError]:!Send" \
     "zstd::ZstdStreamDecoder:!Send" "zstd::ZstdStreamEncoder:!Send" "zstd::ZstdDecodeOutput:!Send" "zstd::ZstdFrameInfo:Send"; do
@@ -151,10 +198,16 @@ static() {
 
 unit() {
   echo "==> unit: pionc fmt/check/test of packages/zstd, scripts/verify.sh, pionc test of the audit package (control_* must pass)"
-  pionc fmt --check "$PKG_DIR" > /dev/null 2>&1 || fail "pionc fmt --check packages/zstd"
-  pionc check --json "$PKG_DIR" > /dev/null || fail "pionc check packages/zstd"
-  pionc test --json "$PKG_DIR" > "$AUDIT_OUT/unit_pkg.json" 2> /dev/null
-  pionc test --json "$AUDIT_DIR" > "$AUDIT_OUT/unit_audit.json" 2> "$AUDIT_OUT/unit_audit.stderr"
+  "$PIONC" fmt --check "$PKG_DIR" > /dev/null 2>&1 || fail "pionc fmt --check packages/zstd"
+  "$PIONC" check --json "$PKG_DIR" > /dev/null || fail "pionc check packages/zstd"
+  "$PIONC" test --json "$PKG_DIR" > "$AUDIT_OUT/unit_pkg.json" 2> "$AUDIT_OUT/unit_pkg.stderr" || {
+    tail -10 "$AUDIT_OUT/unit_pkg.stderr" | sed 's/^/    /'
+    fail "pionc test packages/zstd"
+  }
+  "$PIONC" test --json "$AUDIT_DIR" > "$AUDIT_OUT/unit_audit.json" 2> "$AUDIT_OUT/unit_audit.stderr" || {
+    tail -10 "$AUDIT_OUT/unit_audit.stderr" | sed 's/^/    /'
+    fail "pionc test packages/zstd/audit"
+  }
   $PY - "$AUDIT_OUT/unit_pkg.json" "$AUDIT_OUT/unit_audit.json" <<'PY' || fail "unit tests"
 import json, sys
 pkg = json.load(open(sys.argv[1]))
@@ -297,11 +350,110 @@ crafted() {
   diffgroup crafted
 }
 
+sdec_all() { # <cmd: sdec|sdec_fresh> <group> <mode> <in_piece> <chunk_limit> <tag> -> $R/pion_<group>_<tag>_<mode>.txt
+  cmd=$1; g=$2; m=$3; ip=$4; cl=$5; tag=$6
+  # shellcheck disable=SC2046
+  $(runner $m) "$cmd" "$C/$g.bin" "$ip" "$cl" > "$R/pion_${g}_${tag}_$m.txt" 2> "$R/pion_${g}_${tag}_$m.err" || fail "$g ($tag): $m exited non-zero ($(tail -1 "$R/pion_${g}_${tag}_$m.err"))"
+}
+
 fuzz() {
-  echo "==> fuzz: $FUZZ_N mutated / random streams -> Pion vs model vs libzstd vs ruzstd (0 panic / hang / OOM)"
+  echo "==> fuzz: $FUZZ_N mutated / random streams + ring_fuzz (ZstdStreamDecoder ring history) -> Pion vs model vs libzstd vs ruzstd (0 panic / hang / OOM)"
   t0=$(date +%s)
   diffgroup fuzz
   echo "  wall time for $FUZZ_N Pion decodes in one native --release process: $(( $(date +%s) - t0 )) s (incl. oracle)"
+  t1=$(date +%s)
+  dec_all ring_fuzz native_rel
+  sdec_all sdec_fresh ring_fuzz native_rel 0 0 fresh_cl0
+  sdec_all sdec_fresh ring_fuzz native_rel 137 256 fresh_cl256
+  sdec_all sdec ring_fuzz native_rel 137 256 reuse_cl256
+  "$BIN/oracle" dec "$C/ring_fuzz.bin" > "$R/oracle_ring_fuzz.txt" || fail "oracle crashed on ring_fuzz"
+  $PY - "$C/ring_fuzz.json" "$R/pion_ring_fuzz_native_rel.txt" "$R/pion_ring_fuzz_fresh_cl0_native_rel.txt" "$R/pion_ring_fuzz_fresh_cl256_native_rel.txt" "$R/pion_ring_fuzz_reuse_cl256_native_rel.txt" "$R/oracle_ring_fuzz.txt" <<'PY' || fail "ring_fuzz: divergence between one-shot, streaming ring decoder, and oracle"
+import json, sys
+idx = [json.loads(l) for l in open(sys.argv[1])]
+one = [l.rstrip("\n") for l in open(sys.argv[2])]
+f0 = [l.rstrip("\n") for l in open(sys.argv[3])]
+f2 = [l.rstrip("\n") for l in open(sys.argv[4])]
+r2 = [l.rstrip("\n") for l in open(sys.argv[5])]
+orc = [l.rstrip("\n") for l in open(sys.argv[6])]
+assert len(idx) == len(one) == len(f0) == len(f2) == len(r2) == len(orc), (len(idx), len(one), len(f0), len(f2), len(r2), len(orc))
+
+def explain_lz(r, p, lz):
+    if not p.startswith("OK") and lz.startswith("OK"):
+        kind = p.split()[1]
+        if kind == "LimitExceeded":
+            return "I-1"
+        if kind == "InvalidOffset":
+            return "I-2"
+        if kind == "InvalidBitstream":
+            return "I-3"
+        if kind == "UnexpectedEof" and ("size0" in r["name"] or "blk_cmp_size0" in r.get("feat", [])):
+            return "I-3"
+        return None
+    if p.startswith("OK") and not lz.startswith("OK"):
+        if "Literals" in lz:
+            return "I-4"
+        return None
+    return "AGREE"
+
+bad = 0
+ok_n = 0
+want_ok_n = 0
+model_n = 0
+ru_both_ok = 0
+lz_diff = {}
+for i, r in enumerate(idx):
+    p, s_f0, s_f2, s_r2 = one[i], f0[i], f2[i], r2[i]
+    ru, lz = orc[i].split("\t")
+    if "ERR Stall" in (s_f0, s_f2, s_r2):
+        bad += 1
+        if bad <= 10:
+            print("  RING_STALL %s fresh_cl0=%s fresh_cl256=%s reuse_cl256=%s" % (r["name"], s_f0, s_f2, s_r2))
+    if p.startswith("OK"):
+        ok_n += 1
+    for label, s in (("FRESH_CL0", s_f0), ("FRESH_CL256", s_f2), ("REUSE_CL256", s_r2)):
+        if (p.startswith("OK") != s.startswith("OK")) or (p.startswith("OK") and p != s):
+            bad += 1
+            if bad <= 10:
+                print("  RING_%s!=ONESHOT %s oneshot=%s stream=%s" % (label, r["name"], p, s))
+    if r.get("want") == "ok" and "fnv" in r:
+        want_ok_n += 1
+        want_line = "OK %d %s" % (r["len"], r["fnv"])
+        if p != want_line or s_f0 != want_line or s_f2 != want_line or s_r2 != want_line:
+            bad += 1
+            if bad <= 10:
+                print("  RING_WANT_MISMATCH %s want=%s one=%s f0=%s f2=%s r2=%s" % (r["name"], want_line, p, s_f0, s_f2, s_r2))
+    if p.startswith("OK") and lz.startswith("OK"):
+        if p != lz:
+            bad += 1
+            if bad <= 10:
+                print("  RING!=LIBZSTD %s pion=%s libzstd=%s" % (r["name"], p, lz))
+    elif p.startswith("OK") != lz.startswith("OK"):
+        cls = explain_lz(r, p, lz)
+        if cls is None:
+            bad += 1
+            if bad <= 10:
+                print("  RING_UNEXPLAINED_LZ %s pion=%s libzstd=%s" % (r["name"], p, lz[:60]))
+        else:
+            lz_diff[cls] = lz_diff.get(cls, 0) + 1
+    if p.startswith("OK") and ru.startswith("OK"):
+        ru_both_ok += 1
+        if p != ru:
+            bad += 1
+            if bad <= 10:
+                print("  RING!=RUZSTD %s pion=%s ruzstd=%s" % (r["name"], p, ru))
+    if "model" in r:
+        model_n += 1
+        m = r["model"]
+        if (p.startswith("OK") != m.startswith("OK")) or (p.startswith("OK") and p != m):
+            bad += 1
+            if bad <= 10:
+                print("  RING!=MODEL %s pion=%s model=%s" % (r["name"], p, m))
+diff_note = ", ".join("%s=%d" % kv for kv in sorted(lz_diff.items())) if lz_diff else "0"
+print("  ring_fuzz: %d records (OK %d / ERR %d, want=ok %d, model %d, ruzstd-both-OK %d, libzstd-classified-diffs %s): one-shot == sdec_fresh(cl=0,256) == sdec_reuse(cl=256) (%d problems)" % (
+    len(idx), ok_n, len(idx) - ok_n, want_ok_n, model_n, ru_both_ok, diff_note, bad))
+sys.exit(1 if bad else 0)
+PY
+  echo "  wall time for ring_fuzz (one-shot + sdec_fresh cl=0/256 + sdec_reuse cl=256 + oracle): $(( $(date +%s) - t1 )) s"
 }
 
 determinism() {
@@ -313,6 +465,17 @@ determinism() {
     done
     echo "  [$g] $(wc -l < "$R/pion_${g}_native_rel.txt" | tr -d ' ') records, results sha256 $(SHA "$R/pion_${g}_native_rel.txt" | cut -c1-16), 4 modes byte-identical"
   done
+  for m in native_dbg wasm_dbg wasm_rel; do
+    sdec_all sdec_fresh ring_fuzz "$m" 0 0 fresh_cl0
+    cmp -s "$R/pion_ring_fuzz_fresh_cl0_native_rel.txt" "$R/pion_ring_fuzz_fresh_cl0_$m.txt" || fail "ring_fuzz(fresh_cl0): $m differs from native_rel"
+    sdec_all sdec_fresh ring_fuzz "$m" 137 256 fresh_cl256
+    cmp -s "$R/pion_ring_fuzz_fresh_cl256_native_rel.txt" "$R/pion_ring_fuzz_fresh_cl256_$m.txt" || fail "ring_fuzz(fresh_cl256): $m differs from native_rel"
+    sdec_all sdec ring_fuzz "$m" 137 256 reuse_cl256
+    cmp -s "$R/pion_ring_fuzz_reuse_cl256_native_rel.txt" "$R/pion_ring_fuzz_reuse_cl256_$m.txt" || fail "ring_fuzz(reuse_cl256): $m differs from native_rel"
+  done
+  echo "  [ring_fuzz fresh cl=0] $(wc -l < "$R/pion_ring_fuzz_fresh_cl0_native_rel.txt" | tr -d ' ') records, results sha256 $(SHA "$R/pion_ring_fuzz_fresh_cl0_native_rel.txt" | cut -c1-16), 4 modes byte-identical"
+  echo "  [ring_fuzz fresh cl=256] $(wc -l < "$R/pion_ring_fuzz_fresh_cl256_native_rel.txt" | tr -d ' ') records, results sha256 $(SHA "$R/pion_ring_fuzz_fresh_cl256_native_rel.txt" | cut -c1-16), 4 modes byte-identical"
+  echo "  [ring_fuzz reuse cl=256] $(wc -l < "$R/pion_ring_fuzz_reuse_cl256_native_rel.txt" | tr -d ' ') records, results sha256 $(SHA "$R/pion_ring_fuzz_reuse_cl256_native_rel.txt" | cut -c1-16), 4 modes byte-identical"
 }
 
 encoder() {
@@ -387,9 +550,43 @@ summary() {
   echo "EXIT=$RC"
 }
 
+ci_gate() {
+  echo "==> ci: offline audit gate (fmt, check, control_* tests, zmodel selftest, static)"
+  "$PIONC" fmt --check "$AUDIT_DIR" > /dev/null || fail "pionc fmt --check audit"
+  "$PIONC" check --json "$AUDIT_DIR" > "$AUDIT_OUT/check.json" || { cat "$AUDIT_OUT/check.json"; fail "pionc check audit"; return; }
+  "$PIONC" test --json "$AUDIT_DIR" > "$AUDIT_OUT/unit_audit.json" 2> "$AUDIT_OUT/unit_audit.stderr" || {
+    tail -10 "$AUDIT_OUT/unit_audit.stderr" | sed 's/^/    /'
+    fail "pionc test audit"
+  }
+  $PY - "$AUDIT_OUT/unit_audit.json" <<'PY' || fail "audit control_* tests"
+import json, sys
+d = json.load(open(sys.argv[1]))
+bad = 0
+passed = 0
+for t in d.get("tests", []):
+    if t.get("pkg") != "zstd_audit":
+        continue
+    if t["ok"]:
+        passed += 1
+    else:
+        bad += 1
+        print("  FAIL  %s" % t["name"])
+print("  audit control tests: %d passed, %d failed" % (passed, bad))
+sys.exit(1 if bad or passed == 0 else 0)
+PY
+  if ! $PY "$AUDIT_DIR/diff/zmodel.py" selftest > "$AUDIT_OUT/zmodel_selftest.log" 2>&1; then
+    sed 's/^/  /' "$AUDIT_OUT/zmodel_selftest.log"
+    fail "reference model self-test"
+  else
+    sed 's/^/  /' "$AUDIT_OUT/zmodel_selftest.log"
+  fi
+  static
+}
+
 case "$SECTION" in
   all) build; static; unit; cases; xxhash; valid; crafted; fuzz; determinism; encoder; dos; smoke; bench; inject; reads; summary ;;
   quick) build; unit; cases; xxhash; valid; crafted; fuzz; encoder; summary ;;
+  ci) ci_gate; summary ;;
   build | static | unit | cases | xxhash | valid | crafted | fuzz | determinism | encoder | dos | smoke | bench | inject | reads) "$SECTION"; summary ;;
   *) echo "unknown section $SECTION"; exit 2 ;;
 esac

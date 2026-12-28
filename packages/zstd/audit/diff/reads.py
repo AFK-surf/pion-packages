@@ -38,7 +38,8 @@ def run(name, guard):
     if not guard:
         s = s.replace(GUARD, "  if true {\n")
     open(p, "w").write(s)
-    r = subprocess.run(["pionc", "test", "--json", "--release", d], capture_output=True, text=True)
+    pionc = os.environ.get("PIONC", "pionc")
+    r = subprocess.run([pionc, "test", "--json", "--release", d], capture_output=True, text=True)
     shutil.rmtree(d, ignore_errors=True)
     try:
         tests = json.loads(r.stdout)["tests"]
