@@ -959,7 +959,154 @@ pub enum CellColLength {
   ColMissing
   ColNull
   ColBlobLen(Int64)
+  ColTextLen(Int64)
   ColFallback(SqlValue)
+}
+
+fn count_utf8_slice(data : Bytes, start : Int, end : Int, count0 : Int64, prev_high0 : Bool) -> (Int64, Bool, Bool) {
+  let mut count = count0
+  let mut prev_high = prev_high0
+  let mut i = start
+  while i < end {
+    if end - i >= 16 {
+      let found = simd_find_ascii_special2_bytes(data, i, end, 0, 0)
+      if found < 0 { return (count + (end - i).to_int64(), false, false) }
+      if found > i {
+        count = count + (found - i).to_int64()
+        prev_high = false
+        i = found
+      }
+    }
+    let b = data[i].to_int()
+    if b == 0 { return (count, prev_high, true) }
+    if b < 0x80 {
+      count = count + 1L
+      prev_high = false
+      i = i + 1
+      continue
+    }
+    while i + 8 <= end {
+      let w = data.read_u64_le(i)
+      let inv = w ^ 0xFFFFFFFFFFFFFFFFUL
+      if (((w - 0x0101010101010101UL) & inv) & 0x8080808080808080UL) != 0UL { break }
+      let hi = w & 0x8080808080808080UL
+      if hi == 0UL {
+        count = count + 8L
+        prev_high = false
+        i = i + 8
+        break
+      }
+      let cont = hi & (inv << 1)
+      let prev_hi_mask = (hi << 8) | (if prev_high { 0x80UL } else { 0UL })
+      let skipped = (cont & prev_hi_mask).count_ones()
+      count = count + (8 - skipped).to_int64()
+      prev_high = (w >> 63) != 0UL
+      i = i + 8
+    }
+    if i < end {
+      let b2 = data[i].to_int()
+      if b2 == 0 { return (count, prev_high, true) }
+      if b2 < 0x80 {
+        count = count + 1L
+        prev_high = false
+      } else {
+        if !prev_high || (b2 & 0xC0) != 0x80 { count = count + 1L }
+        prev_high = true
+      }
+      i = i + 1
+    }
+  }
+  (count, prev_high, false)
+}
+
+fn count_utf8_overflow(
+  pager : Pager, page : BtreePage, start : Int, local : Int, size : Int, first_page : UInt,
+  body_rel : Int, needed_end : Int,
+) -> Result[Int64, StorageError] {
+  let mut count = 0L
+  let mut prev_high = false
+  let mut hit_nul = false
+  if body_rel < local {
+    let (c, ph, nul) = count_utf8_slice(page.bytes, start + body_rel, start + local, 0L, false)
+    count = c
+    prev_high = ph
+    hit_nul = nul
+  }
+  let capacity = pager.header.usable - 4
+  let mut cur_page = first_page
+  let mut loaded = local
+  let mut steps = 0U
+  if needed_end - local <= capacity {
+    steps = 1U
+    if steps > pager.page_count { return Err(Corrupt) }
+    let pg = cur_page
+    let remaining = size - loaded
+    let chunk_len = if remaining < capacity { remaining } else { capacity }
+    let chunk = if remaining < capacity {
+      pager.read_chain_end(pg, remaining + 4)?.bytes
+    } else {
+      pager.read_btree_page(pg)?
+    }
+    let chunk_end_off = loaded + chunk_len
+    if !hit_nul && chunk_end_off > body_rel {
+      let slice_lo = if body_rel > loaded { body_rel - loaded } else { 0 }
+      let slice_hi = if needed_end < chunk_end_off { needed_end - loaded } else { chunk_len }
+      if slice_lo < slice_hi {
+        let (c, _, _) = count_utf8_slice(chunk, 4 + slice_lo, 4 + slice_hi, count, prev_high)
+        count = c
+      }
+    }
+    loaded = chunk_end_off
+    cur_page = be32(chunk, 0)
+    if loaded < size {
+      check_overflow_link(pager, page.number, cur_page)?
+      if cur_page == pg { return Err(Corrupt) }
+    } else if cur_page != 0U {
+      return Err(Corrupt)
+    }
+    return Ok(count)
+  }
+  let seen_large : Option[Map[UInt, Bool]] = if size - local > 8 * capacity { Some(Map::new()) } else { None }
+  let seen_small : Array[UInt] = []
+  while loaded < needed_end {
+    steps = steps + 1U
+    if steps > pager.page_count { return Err(Corrupt) }
+    let pg = cur_page
+    let remaining = size - loaded
+    let chunk_len = if remaining < capacity { remaining } else { capacity }
+    let chunk = if remaining < capacity {
+      pager.read_chain_end(pg, remaining + 4)?.bytes
+    } else {
+      pager.read_btree_page(pg)?
+    }
+    match seen_large {
+      Some(seen) => seen.set(pg, true)
+      None => seen_small.push(pg)
+    }
+    let chunk_end_off = loaded + chunk_len
+    if !hit_nul && chunk_end_off > body_rel {
+      let slice_lo = if body_rel > loaded { body_rel - loaded } else { 0 }
+      let slice_hi = if needed_end < chunk_end_off { needed_end - loaded } else { chunk_len }
+      if slice_lo < slice_hi {
+        let (c, ph, nul) = count_utf8_slice(chunk, 4 + slice_lo, 4 + slice_hi, count, prev_high)
+        count = c
+        prev_high = ph
+        hit_nul = nul
+      }
+    }
+    loaded = chunk_end_off
+    cur_page = be32(chunk, 0)
+    if loaded < size {
+      check_overflow_link(pager, page.number, cur_page)?
+      match seen_large {
+        Some(seen) => if seen.contains(cur_page) { return Err(Corrupt) }
+        None => { for p in seen_small { if p == cur_page { return Err(Corrupt) } } }
+      }
+    } else if cur_page != 0U {
+      return Err(Corrupt)
+    }
+  }
+  Ok(count)
 }
 
 fn decode_single_value(
@@ -1007,6 +1154,19 @@ fn scan_header_for_col(
   Ok(target)
 }
 
+fn count_cell_utf8(
+  pager : Pager, page : BtreePage, start : Int, local : Int, size : Int, first_page : UInt,
+  body_rel : Int, width : Int,
+) -> Result[Int64, StorageError] {
+  let needed_end = body_rel + width
+  if needed_end <= local {
+    if width == 0 { return Ok(0L) }
+    let (count, _, _) = count_utf8_slice(page.bytes, start + body_rel, start + needed_end, 0L, false)
+    return Ok(count)
+  }
+  count_utf8_overflow(pager, page, start, local, size, first_page, body_rel, needed_end)
+}
+
 fn decode_cell_col_length(
   pager : Pager, page : BtreePage, start : Int, length : UInt64, phys_col : Int,
 ) -> Result[CellColLength, StorageError] {
@@ -1035,7 +1195,12 @@ fn decode_cell_col_length(
   let (found, serial, body_rel, width) = scan_header_for_col(header_buf, h_start, h_start + (ft - start), header_len, size, encoding, phys_col)?
   if !found { return Ok(ColMissing) }
   if serial == 0UL { return Ok(ColNull) }
-  if serial >= 12UL && (serial & 1UL) == 0UL { return Ok(ColBlobLen(width.to_int64())) }
+  if serial >= 12UL {
+    if (serial & 1UL) == 0UL { return Ok(ColBlobLen(width.to_int64())) }
+    if overflow is None && encoding is Some(Utf8) {
+      return Ok(ColTextLen(count_cell_utf8(pager, page, start, local, size, first_page, body_rel, width)?))
+    }
+  }
   let needed_end = body_rel + width
   if overflow is None && needed_end <= local {
     return Ok(ColFallback(decode_single_value(page.bytes, start + body_rel, width, serial, encoding, None)?))
