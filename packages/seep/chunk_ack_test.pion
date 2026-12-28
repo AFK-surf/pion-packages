@@ -665,3 +665,198 @@ test "a relay passes batched chunks on" {
   if nodes[1].engine.has_missing_chunks() || nodes[2].engine.has_missing_chunks() || nodes[2].chunks.length() != 16 ||
   network.payload != 2L * data.length().to_int64() || network.faults != 0 { panic("the relay stalled or repeated data") }
 }
+
+test "partial frame BytesReceived short-circuits without stalling request timeout" {
+  let lab = ack_lab(2, 1, 0)
+  let receiver = lab.engines[0]
+  let seeder = lab.engines[1]
+  let blob_size = 5000
+  let blob_data = Bytes::new(blob_size)
+  for i in 0..<blob_size { blob_data[i] = ((i * 31 + 7) % 256).to_byte() }
+  let manifest = fixed_chunks_manifest(blob_data, blob_size)
+  guard manifest.blob_ref() is Ok(reference) else { panic("blob_ref") }
+  let queue : Array[(Int, SeepEvent)] = [
+    (0, SeepEvent::RegisterBlob(manifest, Bytes::new(1), false)),
+    (0, SeepEvent::WantBlob(reference)),
+    (1, SeepEvent::RegisterBlob(manifest, full_bits(1), true)),
+  ]
+  let mut held_reads = 0
+  while queue.length() > 0 {
+    let cur = queue[0]
+    let rest : Array[(Int, SeepEvent)] = []
+    for i in 1..<queue.length() { rest.push(queue[i]) }
+    while queue.length() > 0 { let _ = queue.pop() }
+    for item in rest { queue.push(item) }
+    let (node, event) = cur
+    let effects = if node == 0 { receiver.step(event, 0L) } else { seeder.step(event, 0L) }
+    for effect in effects {
+      match effect {
+        Write(id, bytes) => {
+          queue.push((node, SeepEvent::BytesWritten(id, bytes.length())))
+          queue.push((1 - node, SeepEvent::BytesReceived(id, bytes)))
+        }
+        ResolveLocalChunks(token, _) => {
+          queue.push((node, SeepEvent::LocalChunksResolved(token, Bytes::new(0))))
+        }
+        ReadChunk(_, _, _, _, _) => held_reads = held_reads + 1
+        Fault(_, _) => panic("unexpected fault during setup")
+        _ => ()
+      }
+    }
+  }
+  if held_reads != 1 { panic("expected 1 held chunk read, got " + held_reads.to_string()) }
+  let mut found_lease : Option[(Int, ChunkRequest)] = None
+  for id in receiver.leases.keys() {
+    if receiver.leases.get(id) is Some(lease) && lease.conn == 1 && lease.body is WantBody::Chunk(chunk) {
+      found_lease = Some((id, chunk))
+    }
+  }
+  guard found_lease is Some((lease_id, chunk)) else { panic("missing active chunk lease") }
+  let frames = must(WireMessage::Data(lease_id, DataBody::BlobPiece(chunk, blob_data)).frames())
+  let mut wire = Bytes::new(0)
+  for f in frames { wire = wire.concat(f) }
+  let seg_size = 100
+  let total_segs = (wire.length() + seg_size - 1) / seg_size
+  if total_segs < 50 { panic("expected at least 50 segments") }
+  let mut now = 0L
+  let mut timer_checked = false
+  for seg_idx in 0..<(total_segs - 1) {
+    now = now + 500L
+    let start = seg_idx * seg_size
+    let end = if start + seg_size < wire.length() { start + seg_size } else { wire.length() }
+    let piece = wire.slice(start, end)
+    let effects = receiver.step(SeepEvent::BytesReceived(1, piece), now)
+    if effects.length() != 0 {
+      panic("partial frame emitted unexpected effects at segment " + seg_idx.to_string())
+    }
+    guard receiver.connections.get(1) is Some(conn) else { panic("connection dropped") }
+    let mut refreshed = false
+    for want in conn.inflight_wants {
+      if want.id == lease_id && want.wait_since == now { refreshed = true }
+    }
+    if !refreshed { panic("inflight_wants.wait_since was not refreshed") }
+    if !timer_checked && now > request_timeout_ms {
+      timer_checked = true
+      let timer_effects = receiver.step(SeepEvent::Timer, now)
+      if timer_effects.length() != 0 || receiver.connections.get(1).is_none() {
+        panic("active partial transfer timed out prematurely")
+      }
+    }
+  }
+  if !timer_checked { panic("test did not advance past request_timeout_ms") }
+  let empty_effects = receiver.step(SeepEvent::BytesReceived(1, Bytes::new(0)), now)
+  if empty_effects.length() != 0 { panic("empty BytesReceived emitted effects") }
+  now = now + 500L
+  let last_start = (total_segs - 1) * seg_size
+  let final_effects = receiver.step(SeepEvent::BytesReceived(1, wire.slice(last_start, wire.length())), now)
+  let mut persist_token : Option[Int] = None
+  for effect in final_effects {
+    if effect is SeepEffect::PersistChunk(token, got_chunk, offset, got_bytes) {
+      if got_chunk.digest != chunk.digest || got_chunk.index != chunk.index || offset != 0L || got_bytes != blob_data {
+        panic("PersistChunk payload mismatch")
+      }
+      persist_token = Some(token)
+    }
+  }
+  guard persist_token is Some(token) else { panic("final segment did not trigger PersistChunk") }
+  let _ = receiver.step(SeepEvent::DurableAck(token, true), now + 1L)
+  if receiver.has_missing_chunks() { panic("blob still missing chunks after DurableAck") }
+}
+
+test "schedule_chunks exits early at full window and resumes when window frees" {
+  let lab = ack_lab(2, 1, 0)
+  let receiver = lab.engines[0]
+  let seeder = lab.engines[1]
+  let total_chunks = 70
+  let small_chunk = 65536
+  let blob_data = Bytes::new(total_chunks * small_chunk)
+  for i in 0..<total_chunks {
+    blob_data[i * small_chunk] = (i + 1).to_byte()
+    blob_data[i * small_chunk + 1] = ((i * 7) % 256).to_byte()
+  }
+  let manifest = fixed_chunks_manifest(blob_data, small_chunk)
+  guard manifest.blob_ref() is Ok(reference) else { panic("blob_ref") }
+  let queue : Array[(Int, SeepEvent)] = [
+    (0, SeepEvent::RegisterBlob(manifest, Bytes::new((total_chunks + 7) / 8), false)),
+    (0, SeepEvent::WantBlob(reference)),
+    (1, SeepEvent::RegisterBlob(manifest, full_bits(total_chunks), true)),
+  ]
+  let held_reads : Array[(Int, Int64, Int)] = []
+  let mut total_reads_requested = 0
+  let mut persisted = 0
+  let pump = fn() -> Unit {
+    while queue.length() > 0 {
+      let batch = queue.copy()
+      while queue.length() > 0 { let _ = queue.pop() }
+      for item in batch {
+        let (node, event) = item
+        let effects = if node == 0 { receiver.step(event, 0L) } else { seeder.step(event, 0L) }
+        for effect in effects {
+          match effect {
+            Write(id, bytes) => {
+              queue.push((node, SeepEvent::BytesWritten(id, bytes.length())))
+              queue.push((1 - node, SeepEvent::BytesReceived(id, bytes)))
+            }
+            ResolveLocalChunks(token, _) => {
+              queue.push((node, SeepEvent::LocalChunksResolved(token, Bytes::new(0))))
+            }
+            ReadChunk(token, _, offset, size, _) => {
+              total_reads_requested = total_reads_requested + 1
+              held_reads.push((token, offset, size))
+            }
+            PersistChunk(token, _, _, _) => {
+              persisted = persisted + 1
+              queue.push((node, SeepEvent::DurableAck(token, true)))
+            }
+            Fault(_, _) => panic("unexpected fault during window test")
+            _ => ()
+          }
+        }
+      }
+    }
+  }
+  pump()
+  let win = receiver.limits.window
+  if chunk_leases_on(receiver, 1) != win || held_reads.length() != win {
+    panic("expected full window of " + win.to_string() + " leases, got " + chunk_leases_on(receiver, 1).to_string())
+  }
+  guard receiver.connections.get(1) is Some(conn) else { panic("missing stream 1") }
+  let extra : Array[SeepEffect] = []
+  must(receiver.schedule_chunks(conn, extra))
+  if extra.length() != 0 || chunk_leases_on(receiver, 1) != win {
+    panic("schedule_chunks emitted effects while window was full")
+  }
+  // Free 3 slots and verify immediate refill from the remaining chunks.
+  let release_n = 3
+  for i in 0..<release_n {
+    let (token, offset, size) = held_reads[i]
+    let start = offset.to_int()
+    queue.push((1, SeepEvent::ChunkRead(token, blob_data.slice(start, start + size))))
+  }
+  let remaining_reads : Array[(Int, Int64, Int)] = []
+  for i in release_n..<held_reads.length() { remaining_reads.push(held_reads[i]) }
+  while held_reads.length() > 0 { let _ = held_reads.pop() }
+  for item in remaining_reads { held_reads.push(item) }
+  pump()
+  if persisted != release_n || total_reads_requested != win + release_n || chunk_leases_on(receiver, 1) != win {
+    panic(
+      "window did not refill immediately: persisted=" + persisted.to_string() +
+      " requested=" + total_reads_requested.to_string() +
+      " leases=" + chunk_leases_on(receiver, 1).to_string(),
+    )
+  }
+  // Drain all remaining chunks.
+  while held_reads.length() > 0 {
+    let batch = held_reads.copy()
+    while held_reads.length() > 0 { let _ = held_reads.pop() }
+    for item in batch {
+      let (token, offset, size) = item
+      let start = offset.to_int()
+      queue.push((1, SeepEvent::ChunkRead(token, blob_data.slice(start, start + size))))
+    }
+    pump()
+  }
+  if persisted != total_chunks || receiver.has_missing_chunks() || chunk_leases_on(receiver, 1) != 0 {
+    panic("blob did not complete after draining window")
+  }
+}
