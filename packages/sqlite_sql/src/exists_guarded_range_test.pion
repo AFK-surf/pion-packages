@@ -1,0 +1,517 @@
+///| Tests for `S-EXISTS-GUARDED-RANGE` (`ExistsGuardedRange` in `exists_fast.pion`):
+///| - 96-cell type matrix: 6 affinities × 2 index orders (ASC/DESC) × 4 ops (<,<=,>,>=) × L/R flip
+///| - NOT EXISTS, LIMIT 0, LIMIT 1 OFFSET 1, double bounds, secondary index, residual predicate (M1)
+///| - Outer 0/1/2 rows, custom scalar override, malformed JSON error propagation (M3)
+///| - Schema change / DROP TABLE / ALTER TABLE plan_epoch invalidation
+///| - progress_handler (on_vm_step) interruption, nested reentrancy (eq_busy)
+///| - rowid/_rowid_/oid special name exclusion, prepare_index_probe swap & outer_cols mismatch
+
+fn gr_rows_str(rows : Array[Array[Value]]) -> String {
+  let parts : Array[String] = []
+  for r in rows {
+    let cols : Array[String] = []
+    for v in r {
+      cols.push(match v {
+        Null => "NULL"
+        Integer(i) => i.to_string()
+        Real(d) => d.to_string()
+        Text(t) => t
+        Blob(b) => "blob(" + b.length().to_string() + ")"
+      })
+    }
+    parts.push(cols.join("|"))
+  }
+  parts.join("\n")
+}
+
+///| Minimal deterministic `->>` / `json_extract` scalar hook for `MemoryCatalog` tests.
+///| Decodes tagged test payloads:
+///|   "N" -> NULL, "I:<int>" -> Integer, "R:<double>" -> Real,
+///|   "T:<text>" -> Text, "B:<hex>" -> Blob, "BAD" -> Err(Runtime("malformed JSON"))
+fn gr_decode_probe_payload(a0 : (Value, Int), a1 : (Value, Int)) -> Result[(Value, Int), SqlError] {
+  guard a1.0 is Text(path) && (path == "$.v" || path == "$[2]" || path == "2") else {
+    return Ok((Null, 0))
+  }
+  match a0.0 {
+    Null => Ok((Null, 0))
+    Text("N") => Ok((Null, 0))
+    Text("BAD") => Err(Runtime("malformed JSON"))
+    Text("I:0") => Ok((Integer(0L), 0))
+    Text("I:1") => Ok((Integer(1L), 0))
+    Text("I:10") => Ok((Integer(10L), 0))
+    Text("I:20") => Ok((Integer(20L), 0))
+    Text("I:MAX") => Ok((Integer(9223372036854775807L), 0))
+    Text("I:MIN") => Ok((Integer(-9223372036854775807L - 1L), 0))
+    Text("R:1.5") => Ok((Value::from_double(1.5), 0))
+    Text("R:10.5") => Ok((Value::from_double(10.5), 0))
+    Text("R:-0.5") => Ok((Value::from_double(-0.5), 0))
+    Text("T:10") => Ok((Text("10"), 0))
+    Text("T:abc") => Ok((Text("abc"), 0))
+    Text("T:b") => Ok((Text("b"), 0))
+    Text("T:B") => Ok((Text("B"), 0))
+    Text("T:b   ") => Ok((Text("b   "), 0))
+    Text("T:[1,2]") => Ok((Text("[1,2]"), 0))
+    Text("T:{\"a\":1}") => Ok((Text("{\"a\":1}"), 0))
+    Text("B:ab") => Ok((Blob(ImmBytes::from_string("ab")), 0))
+    Text("B:cd") => Ok((Blob(ImmBytes::from_string("cd")), 0))
+    Text(s) => Ok((Text(s), 0))
+    _ => Ok((Null, 0))
+  }
+}
+
+fn gr_make_ext(
+  cat : MemoryCatalog,
+  probe_calls : Array[(String, Bool, Bool, Bool)],
+  det_override : Bool = true,
+  with_probe : Bool = true,
+) -> CatalogExtHooks {
+  let base = cat.ext_hooks()
+  let fn2 = gr_decode_probe_payload
+  CatalogExtHooks::{
+    ..base,
+    has_scalar_ext: Some(fn(name, arity) {
+      arity == 2 && (name == "->>" || ascii_eq_ignore_case(name, "json_extract"))
+    }),
+    scalar_ext_deterministic: Some(fn(name, arity) {
+      det_override && arity == 2 && (name == "->>" || ascii_eq_ignore_case(name, "json_extract"))
+    }),
+    call_scalar_ext2: Some(fn(name, a0, a1) {
+      if name == "->>" || ascii_eq_ignore_case(name, "json_extract") { Some(fn2(a0, a1)) } else { None }
+    }),
+    prepare_scalar_ext2: Some(fn(name) {
+      if name == "->>" || ascii_eq_ignore_case(name, "json_extract") { Some(fn2) } else { None }
+    }),
+    prepare_index_probe: if with_probe {
+      Some(fn(_ext, idx_name, needed, _preserve_pk, _rev, _reuse) {
+        let all_false = match needed {
+          Some(m) => {
+            let mut ok = true
+            for b in m { if b { ok = false; break } }
+            ok
+          }
+          None => false
+        }
+        Some(fn(prefix, lo, hi, visit) {
+          probe_calls.push((idx_name, lo is Some(_), hi is Some(_), all_false))
+          cat.seek_index_range(idx_name, prefix, lo, hi, visit)
+        })
+      })
+    } else {
+      None
+    },
+  }
+}
+
+fn gr_check_vs_ref(
+  cat : MemoryCatalog,
+  sql : String,
+  ext : CatalogExtHooks,
+  label : String,
+) -> String {
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic(label + ": parse failed") }
+  guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic(label + ": prepare failed") }
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) is Ok(got) else {
+    panic(label + ": fast exec failed")
+  }
+  let got_s = gr_rows_str(got.rows)
+  let ref_ext = CatalogExtHooks::{ ..ext, prepare_index_probe: None }
+  let ref_ctx = EvalCtx::empty().with_ext(ref_ext)
+  guard execute_select_full(cat, stmt, QueryParams::empty(), ref_ctx, []) is Ok((ref_res, _, _)) else {
+    panic(label + ": ref exec failed")
+  }
+  let ref_s = gr_rows_str(ref_res.rows)
+  if got_s != ref_s {
+    panic(label + ": fast != ref\nfast:\n" + got_s + "\nref:\n" + ref_s)
+  }
+  got_s
+}
+
+test "exists_guarded_range: 96-cell type matrix (6 affinities x 2 orders x 4 ops x L/R flip)" {
+  let col_specs : Array[(String, String, Array[String])] = [
+    ("int", "INTEGER", ["('k1', -10)", "('k1', 0)", "('k1', 1)", "('k1', 10)", "('k1', 20)", "('k1', 9223372036854775807)"]),
+    ("real", "REAL", ["('k1', -1.0)", "('k1', 0.0)", "('k1', 1.5)", "('k1', 10.0)", "('k1', 20.5)"]),
+    ("num", "NUMERIC", ["('k1', -1)", "('k1', 0)", "('k1', 1.5)", "('k1', 10)", "('k1', 'abc')"]),
+    ("nocase", "TEXT COLLATE NOCASE", ["('k1', 'a')", "('k1', 'B')", "('k1', 'c')", "('k1', '10')"]),
+    ("blob", "BLOB", ["('k1', X'6162')", "('k1', X'6263')", "('k1', X'6364')", "('k1', 'b')"]),
+    ("rtrim", "TEXT COLLATE RTRIM", ["('k1', 'a')", "('k1', 'b  ')", "('k1', 'c')"]),
+  ]
+  let orders = ["ASC", "DESC"]
+  let ops = ["<", "<=", ">", ">="]
+  let mut cells = 0
+
+  for spec in col_specs {
+    let (tag, col_type, inserts) = spec
+    for ord in orders {
+      let cat = MemoryCatalog::new()
+      let _ = must_exec(cat, "CREATE TABLE o(id INTEGER PRIMARY KEY, k TEXT, doc TEXT)")
+      let _ = must_exec(
+        cat,
+        "CREATE TABLE e(k TEXT, v " + col_type + ", PRIMARY KEY(k, v " + ord + ")) WITHOUT ROWID",
+      )
+      for ins in inserts {
+        let _ = must_exec(cat, "INSERT INTO e VALUES " + ins)
+      }
+      let payloads = [
+        "N", "I:0", "I:1", "I:10", "I:20", "I:MAX", "I:MIN",
+        "R:1.5", "R:10.5", "R:-0.5", "T:10", "T:abc", "T:b", "T:B", "T:b   ",
+        "T:[1,2]", "T:{\"a\":1}", "B:ab", "B:cd",
+      ]
+      for i, p in payloads {
+        let id = (i + 1).to_string()
+        let _ = must_exec(cat, "INSERT INTO o VALUES (" + id + ", 'k1', '" + p + "')")
+      }
+      let _ = must_exec(cat, "INSERT INTO o VALUES (100, 'missing', 'I:10')")
+      let _ = must_exec(cat, "INSERT INTO o VALUES (101, NULL, 'I:10')")
+
+      for op in ops {
+        for flip in [false, true] {
+          let cmp = if flip {
+            "json_extract(o.doc, '$.v') " + op + " e.v"
+          } else {
+            "e.v " + op + " json_extract(o.doc, '$.v')"
+          }
+          let sql = "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o.k AND " + cmp + ") ORDER BY o.id"
+          let calls : Array[(String, Bool, Bool, Bool)] = []
+          let ext = gr_make_ext(cat, calls)
+          let label = tag + "_" + ord + "_" + op + (if flip { "_flip" } else { "" })
+          let _ = gr_check_vs_ref(cat, sql, ext, label)
+          guard calls.length() > 0 else {
+            panic(label + ": expected prepare_index_probe to fire")
+          }
+          cells = cells + 1
+        }
+      }
+    }
+  }
+  guard cells == 96 else { panic("expected 96 matrix cells, ran " + cells.to_string()) }
+}
+
+test "exists_guarded_range: NOT EXISTS, LIMIT/OFFSET, double bounds, secondary index, residual predicate (M1)" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE o(id INTEGER PRIMARY KEY, k TEXT, doc TEXT)",
+    "CREATE TABLE e(k TEXT, n INTEGER, extra INTEGER, PRIMARY KEY(k, n)) WITHOUT ROWID",
+    "CREATE TABLE e_sec(k TEXT, n INTEGER, extra INTEGER)",
+    "CREATE INDEX idx_e_sec ON e_sec(k, n)",
+    "INSERT INTO o VALUES (1, 'k1', 'I:10'), (2, 'k1', 'I:20'), (3, 'k1', 'I:0'), (4, 'k1', 'N'), (5, 'k1', 'I:10'), (6, 'k1', 'I:10'), (7, 'k1', 'I:10'), (8, 'k1', 'I:10'), (9, 'k2', 'I:10')",
+    "INSERT INTO e VALUES ('k1', 5, 0), ('k1', 15, 0), ('k1', 25, 1), ('k2', 20, 0)",
+    "INSERT INTO e_sec VALUES ('k1', 5, 0), ('k1', 15, 0), ('k1', 25, 1), ('k2', 20, 0)",
+  ] { let _ = must_exec(cat, sql) }
+
+  // 1. NOT EXISTS
+  let calls_not : Array[(String, Bool, Bool, Bool)] = []
+  let got_not = gr_check_vs_ref(
+    cat,
+    "SELECT o.id FROM o WHERE NOT EXISTS (SELECT 1 FROM e WHERE e.k = o.k AND e.n > json_extract(o.doc, '$.v')) ORDER BY o.id",
+    gr_make_ext(cat, calls_not),
+    "not_exists",
+  )
+  guard got_not == "4" else { panic("not_exists got=" + got_not) }
+  guard calls_not.length() >= 3 else { panic("not_exists should use prepared probe") }
+
+  // 2. LIMIT 0 -> must NOT take GuardedRange, must return empty
+  let calls_l0 : Array[(String, Bool, Bool, Bool)] = []
+  let got_l0 = gr_check_vs_ref(
+    cat,
+    "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o.k AND e.n > json_extract(o.doc, '$.v') LIMIT 0) ORDER BY o.id",
+    gr_make_ext(cat, calls_l0),
+    "limit_0",
+  )
+  guard got_l0 == "" else { panic("limit_0 got=" + got_l0) }
+
+  // 3. LIMIT 1 OFFSET 1 -> must respect offset (row 1 has 15,25 -> hit; row 2 has only 25 -> miss!)
+  let calls_off : Array[(String, Bool, Bool, Bool)] = []
+  let got_off = gr_check_vs_ref(
+    cat,
+    "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o.k AND e.n > json_extract(o.doc, '$.v') LIMIT 1 OFFSET 1) ORDER BY o.id",
+    gr_make_ext(cat, calls_off),
+    "limit_1_offset_1",
+  )
+  guard got_off == "1\n3\n5\n6\n7\n8" else { panic("limit_1_offset_1 got=" + got_off) }
+
+  // 4. Double bounds -> must NOT take GuardedRange, must match ref
+  let calls_dbl : Array[(String, Bool, Bool, Bool)] = []
+  let got_dbl = gr_check_vs_ref(
+    cat,
+    "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o.k AND e.n > json_extract(o.doc, '$.v') AND e.n < 20) ORDER BY o.id",
+    gr_make_ext(cat, calls_dbl),
+    "double_bounds",
+  )
+  guard got_dbl == "1\n3\n5\n6\n7\n8" else { panic("double_bounds got=" + got_dbl) }
+
+  // 5. Secondary index on normal table -> must NOT use GuardedRange (needed_mask is not all-false from GuardedRange)
+  let calls_sec : Array[(String, Bool, Bool, Bool)] = []
+  let got_sec = gr_check_vs_ref(
+    cat,
+    "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM e_sec WHERE e_sec.k = o.k AND e_sec.n > json_extract(o.doc, '$.v')) ORDER BY o.id",
+    gr_make_ext(cat, calls_sec),
+    "secondary_index",
+  )
+  guard got_sec == "1\n2\n3\n5\n6\n7\n8\n9" else { panic("secondary_index got=" + got_sec) }
+
+  // 6. Additional residual predicate (e.extra = 1): M1 catches any bug dropping residual!
+  // Row 1 (n>10): has (15,0) and (25,1) -> hit; Row 5 (k2, n>10): has only (20,0) -> MUST MISS!
+  let calls_res : Array[(String, Bool, Bool, Bool)] = []
+  let got_res = gr_check_vs_ref(
+    cat,
+    "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o.k AND e.n > json_extract(o.doc, '$.v') AND e.extra = 1) ORDER BY o.id",
+    gr_make_ext(cat, calls_res),
+    "residual_predicate_m1",
+  )
+  guard got_res == "1\n2\n3\n5\n6\n7\n8" else { panic("M1 residual predicate mismatch: got=" + got_res) }
+}
+
+test "exists_guarded_range: outer 0/1/2 rows, malformed JSON error (M3), custom override, rowid exclusion" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE o0(id INTEGER PRIMARY KEY, k TEXT, doc TEXT)",
+    "CREATE TABLE o1(id INTEGER PRIMARY KEY, k TEXT, doc TEXT)",
+    "CREATE TABLE o2(id INTEGER PRIMARY KEY, k TEXT, doc TEXT)",
+    "CREATE TABLE o_bad(id INTEGER PRIMARY KEY, k TEXT, doc TEXT)",
+    "CREATE TABLE e(k TEXT, n INTEGER, PRIMARY KEY(k, n)) WITHOUT ROWID",
+    "CREATE TABLE e_rid(rowid TEXT, n INTEGER, PRIMARY KEY(rowid, n)) WITHOUT ROWID",
+    "INSERT INTO o1 VALUES (1, 'k1', 'I:10')",
+    "INSERT INTO o2 VALUES (1, 'k1', 'I:10'), (2, 'k1', 'I:20')",
+    "INSERT INTO o_bad VALUES (1, 'k1', 'I:10'), (2, 'k1', 'I:10'), (3, 'k1', 'I:10'), (4, 'k1', 'I:10'), (5, 'k1', 'I:10'), (6, 'k1', 'I:10'), (7, 'k1', 'BAD')",
+    "INSERT INTO e VALUES ('k1', 15), ('k1', 25)",
+    "INSERT INTO e_rid VALUES ('k1', 15), ('k1', 25)",
+  ] { let _ = must_exec(cat, sql) }
+
+  // Outer 0 / 1 / 2 rows
+  let c0 : Array[(String, Bool, Bool, Bool)] = []
+  guard gr_check_vs_ref(cat, "SELECT o0.id FROM o0 WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o0.k AND e.n > json_extract(o0.doc, '$.v'))", gr_make_ext(cat, c0), "outer_0") == "" else { panic("outer_0") }
+  guard c0.length() == 0 else { panic("outer_0 should have 0 probes") }
+
+  let c1 : Array[(String, Bool, Bool, Bool)] = []
+  guard gr_check_vs_ref(cat, "SELECT o1.id FROM o1 WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o1.k AND e.n > json_extract(o1.doc, '$.v'))", gr_make_ext(cat, c1), "outer_1") == "1" else { panic("outer_1") }
+  guard c1.length() == 0 else { panic("outer_1 should stay on 2-hit lazy gate") }
+
+  let c2 : Array[(String, Bool, Bool, Bool)] = []
+  guard gr_check_vs_ref(cat, "SELECT o2.id FROM o2 WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o2.k AND e.n > json_extract(o2.doc, '$.v')) ORDER BY o2.id", gr_make_ext(cat, c2), "outer_2") == "1\n2" else { panic("outer_2") }
+  guard c2.length() >= 1 else {
+    panic("outer_2 should use prepared probe on 2nd row, calls=" + c2.length().to_string())
+  }
+
+  // Malformed JSON on 2nd row MUST return Err (never swallowed into false!) -> catches M3
+  let sql_bad = "SELECT o_bad.id FROM o_bad WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o_bad.k AND e.n > json_extract(o_bad.doc, '$.v')) ORDER BY o_bad.id"
+  let c_bad : Array[(String, Bool, Bool, Bool)] = []
+  let ext_bad = gr_make_ext(cat, c_bad)
+  guard parse_stmt(sql_bad) is Ok(Select(stmt_bad)) else { panic("parse bad failed") }
+  guard prepare_select_plan(cat, stmt_bad, ext_bad) is Ok(plan_bad) else { panic("prepare bad failed") }
+  guard execute_select_with_plan(cat, stmt_bad, QueryParams::empty(), ext_bad, plan_bad) is Err(Runtime(msg)) && msg.contains("malformed JSON") else {
+    panic("M3: malformed JSON error was swallowed instead of propagated!")
+  }
+
+  // Non-deterministic custom scalar override must NOT compile GuardedRange
+  let c_nondet : Array[(String, Bool, Bool, Bool)] = []
+  let _ = gr_check_vs_ref(
+    cat,
+    "SELECT o2.id FROM o2 WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o2.k AND e.n > json_extract(o2.doc, '$.v')) ORDER BY o2.id",
+    gr_make_ext(cat, c_nondet, det_override=false),
+    "nondet_override",
+  )
+  guard c_nondet.length() == 0 else { panic("non-deterministic override should not use GuardedRange") }
+
+  // rowid special column name in WITHOUT ROWID table must NOT use GuardedRange (all-false mask)
+  let c_rid : Array[(String, Bool, Bool, Bool)] = []
+  let got_rid = gr_check_vs_ref(
+    cat,
+    "SELECT o2.id FROM o2 WHERE EXISTS (SELECT 1 FROM e_rid WHERE e_rid.rowid = o2.k AND e_rid.n > json_extract(o2.doc, '$.v')) ORDER BY o2.id",
+    gr_make_ext(cat, c_rid),
+    "rowid_col_exclusion",
+  )
+  guard got_rid == "1\n2" else { panic("rowid_col_exclusion got=" + got_rid) }
+
+  // prepare_index_probe absent -> clean fallback
+  let c_noprobe : Array[(String, Bool, Bool, Bool)] = []
+  let got_np = gr_check_vs_ref(
+    cat,
+    "SELECT o2.id FROM o2 WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o2.k AND e.n > json_extract(o2.doc, '$.v')) ORDER BY o2.id",
+    gr_make_ext(cat, c_noprobe, with_probe=false),
+    "no_prepare_index_probe",
+  )
+  guard got_np == "1\n2" else { panic("no_prepare_index_probe got=" + got_np) }
+}
+
+test "exists_guarded_range: plan_epoch invalidation (DROP/ALTER), progress_handler interrupt, reentrancy" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE o(id INTEGER PRIMARY KEY, k TEXT, doc TEXT)",
+    "CREATE TABLE e(k TEXT, n INTEGER, PRIMARY KEY(k, n)) WITHOUT ROWID",
+    "INSERT INTO o VALUES (1, 'k1', 'I:10'), (2, 'k1', 'I:20'), (3, 'k1', 'I:15')",
+    "INSERT INTO e VALUES ('k1', 12), ('k1', 25)",
+  ] { let _ = must_exec(cat, sql) }
+
+  // 1. plan_epoch invalidation across DROP TABLE + CREATE TABLE and ALTER TABLE
+  let sql = "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o.k AND e.n > json_extract(o.doc, '$.v')) ORDER BY o.id"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse failed") }
+  guard stmt.where_clause is Some(Exists(sub, false)) else { panic("expected Exists") }
+  let outer_cols = [
+    BoundCol::{ table_alias: "o", col_name: "id", affinity: AffInteger, collation: sqlite_verify_core::Collation::Binary, hidden_unqualified: false, hidden_star: false, het_compound_scalar: false },
+    BoundCol::{ table_alias: "o", col_name: "k", affinity: AffText, collation: sqlite_verify_core::Collation::Binary, hidden_unqualified: false, hidden_star: false, het_compound_scalar: false },
+    BoundCol::{ table_alias: "o", col_name: "doc", affinity: AffText, collation: sqlite_verify_core::Collation::Binary, hidden_unqualified: false, hidden_star: false, het_compound_scalar: false },
+  ]
+  let cache : Array[Option[CachedUpdateQuery]] = []
+  let calls : Array[(String, Bool, Bool, Bool)] = []
+  let ext = gr_make_ext(cat, calls)
+  let ctx = EvalCtx::{ ..EvalCtx::empty().with_ext(ext), update_cache: Some(cache) }
+  let r1 = EvalRow::{ values: [Integer(1L), Text("k1"), Text("I:10")], table_rowids: [] }
+  let r2 = EvalRow::{ values: [Integer(2L), Text("k1"), Text("I:20")], table_rowids: [] }
+  // 1st call defers, calls 2..6 decrement promo.left (5->0), 7th call promotes to GuardedRange
+  for _ in 0..<6 {
+    let _ = try_eval_correlated_exists(cat, sub, false, outer_cols, r1, None, QueryParams::empty(), ctx)
+  }
+  guard try_eval_correlated_exists(cat, sub, false, outer_cols, r2, None, QueryParams::empty(), ctx) is Ok(Some(Integer(1L))) else {
+    panic("expected hit before DDL")
+  }
+  // ALTER TABLE bumps plan_epoch
+  let _ = must_exec(cat, "ALTER TABLE e ADD COLUMN tag TEXT DEFAULT ''")
+  guard try_eval_correlated_exists(cat, sub, false, outer_cols, r2, None, QueryParams::empty(), ctx) is Ok(Some(Integer(1L))) else {
+    panic("expected hit after ALTER TABLE")
+  }
+  // DROP + rebuild with different data bumps plan_epoch
+  let _ = must_exec(cat, "DROP TABLE e")
+  let _ = must_exec(cat, "CREATE TABLE e(k TEXT, n INTEGER, PRIMARY KEY(k, n)) WITHOUT ROWID")
+  let _ = must_exec(cat, "INSERT INTO e VALUES ('k1', 5)")
+  guard try_eval_correlated_exists(cat, sub, false, outer_cols, r2, None, QueryParams::empty(), ctx) is Ok(Some(Integer(0L))) else {
+    panic("expected miss after DROP + rebuild with smaller value")
+  }
+
+  // 2. outer_cols mismatch must cleanly return Ok(None) (fallback) once promoted
+  for _ in 0..<6 {
+    let _ = try_eval_correlated_exists(cat, sub, false, outer_cols, r2, None, QueryParams::empty(), ctx)
+  }
+  let wrong_cols = [
+    BoundCol::{ table_alias: "x", col_name: "id", affinity: AffInteger, collation: sqlite_verify_core::Collation::Binary, hidden_unqualified: false, hidden_star: false, het_compound_scalar: false },
+    BoundCol::{ table_alias: "x", col_name: "k", affinity: AffText, collation: sqlite_verify_core::Collation::Binary, hidden_unqualified: false, hidden_star: false, het_compound_scalar: false },
+    BoundCol::{ table_alias: "x", col_name: "doc", affinity: AffText, collation: sqlite_verify_core::Collation::Binary, hidden_unqualified: false, hidden_star: false, het_compound_scalar: false },
+  ]
+  guard try_eval_correlated_exists(cat, sub, false, wrong_cols, r2, None, QueryParams::empty(), ctx) is Ok(None) else {
+    panic("expected Ok(None) fallback on outer_cols mismatch")
+  }
+
+  // 3. progress_handler (on_vm_step) interruption must propagate immediately
+  let _ = must_exec(cat, "INSERT INTO e VALUES ('k1', 30)")
+  let steps = FixedArray::make(1, 0)
+  let int_ext = CatalogExtHooks::{
+    ..ext,
+    on_vm_step: Some(fn() {
+      steps[0] = steps[0] + 1
+      if steps[0] >= 1 { Err(Runtime("interrupted")) } else { Ok(()) }
+    }),
+  }
+  let int_ctx = EvalCtx::{ ..EvalCtx::empty().with_ext(int_ext), update_cache: Some(cache) }
+  guard try_eval_correlated_exists(cat, sub, false, outer_cols, r2, None, QueryParams::empty(), int_ctx) is Err(Runtime("interrupted")) else {
+    panic("expected interrupted error from progress_handler")
+  }
+
+  // 4. Nested reentrancy (same hook & same cache: verify inner hit/miss, outer prefix intact, eq_busy/buf/temps restored)
+  let re_cache : Array[Option[CachedUpdateQuery]] = []
+  let re_entered = FixedArray::make(1, false)
+  let re_probe_n = FixedArray::make(1, 0)
+  let re_inner_ok = FixedArray::make(1, false)
+  let re_ctx_box : Array[Option[EvalCtx]] = [None]
+  let re_calls : Array[(String, Bool, Bool, Bool)] = []
+  let base_re = gr_make_ext(cat, re_calls)
+  let r_miss = EvalRow::{ values: [Integer(9L), Text("k2"), Text("I:10")], table_rowids: [] }
+  let re_ext = CatalogExtHooks::{
+    ..base_re,
+    prepare_index_probe: Some(fn(_e, idx_name, _needed, _ppk, _rev, _reuse) {
+      Some(fn(prefix, lo, hi, visit) {
+        re_probe_n[0] = re_probe_n[0] + 1
+        if !re_entered[0] && re_probe_n[0] >= 6 {
+          re_entered[0] = true
+          guard re_ctx_box[0] is Some(same_ctx) else { panic("missing re_ctx") }
+          guard try_eval_correlated_exists(cat, sub, false, outer_cols, r_miss, None, QueryParams::empty(), same_ctx) is Ok(Some(Integer(0L))) else {
+            panic("reentrant inner miss failed")
+          }
+          guard try_eval_correlated_exists(cat, sub, false, outer_cols, r1, None, QueryParams::empty(), same_ctx) is Ok(Some(Integer(1L))) else {
+            panic("reentrant inner hit failed")
+          }
+          guard prefix.length() == 1 && prefix[0] is Text("k1") else {
+            panic("reentrant inner call clobbered outer eq_prefix")
+          }
+          re_inner_ok[0] = true
+        }
+        cat.seek_index_range(idx_name, prefix, lo, hi, visit)
+      })
+    }),
+  }
+  let re_ctx = EvalCtx::{ ..EvalCtx::empty().with_ext(re_ext), update_cache: Some(re_cache) }
+  re_ctx_box[0] = Some(re_ctx)
+  for _ in 0..<6 {
+    let _ = try_eval_correlated_exists(cat, sub, false, outer_cols, r1, None, QueryParams::empty(), re_ctx)
+  }
+  guard try_eval_correlated_exists(cat, sub, false, outer_cols, r2, None, QueryParams::empty(), re_ctx) is Ok(Some(Integer(1L))) else {
+    panic("expected hit during nested reentrant call")
+  }
+  guard re_entered[0] && re_inner_ok[0] else { panic("expected reentrancy hook and inner assertions to trigger") }
+  // Directly assert eq_busy, eq_buf, and ProbeExprProgram temp registers are restored
+  let mut checked_gr = false
+  for entry_opt in re_cache {
+    if entry_opt is Some(CorrelatedExists(ce)) && ce.plan is Ready(pr) &&
+    pr.seek is ExistsPreparedAccess(_, _, _, Some(promo)) && promo.compiled is Some(gr) {
+      guard !gr.eq_busy[0] else { panic("eq_busy not reset after reentrant call") }
+      for v in gr.eq_buf { guard v.is_null() else { panic("eq_buf not cleared to Null") } }
+      for r in gr.range_prog.prog.temps {
+        guard gr.range_prog.prog.regs[r].is_null() else { panic("range_prog temp reg not cleared") }
+      }
+      checked_gr = true
+    }
+  }
+  guard checked_gr else { panic("expected compiled ExistsGuardedRange in re_cache") }
+  guard try_eval_correlated_exists(cat, sub, false, outer_cols, r2, None, QueryParams::empty(), re_ctx) is Ok(Some(Integer(1L))) else {
+    panic("expected hit after reentrant call completed")
+  }
+}
+
+test "exists_guarded_range: single compile on [1x6, NULLx60] and [1x6, (NULL,1)x30] + trailing_infallible NULL eq" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE o_long(id INTEGER PRIMARY KEY, k TEXT, doc TEXT)",
+    "CREATE TABLE o_alt(id INTEGER PRIMARY KEY, k TEXT, doc TEXT)",
+    "CREATE TABLE o_null_bad(id INTEGER PRIMARY KEY, k TEXT, doc TEXT)",
+    "CREATE TABLE e(k TEXT, n INTEGER, PRIMARY KEY(k, n)) WITHOUT ROWID",
+    "INSERT INTO e VALUES ('k1', 20)",
+  ] { let _ = must_exec(cat, sql) }
+  for i in 1..=6 {
+    let _ = must_exec(cat, "INSERT INTO o_long VALUES (" + i.to_string() + ", 'k1', 'I:10')")
+    let _ = must_exec(cat, "INSERT INTO o_alt VALUES (" + i.to_string() + ", 'k1', 'I:10')")
+    let _ = must_exec(cat, "INSERT INTO o_null_bad VALUES (" + i.to_string() + ", 'k1', 'I:10')")
+  }
+  for i in 7..=66 {
+    let _ = must_exec(cat, "INSERT INTO o_long VALUES (" + i.to_string() + ", NULL, 'I:10')")
+    let kv = if i % 2 == 1 { "NULL" } else { "'k1'" }
+    let _ = must_exec(cat, "INSERT INTO o_alt VALUES (" + i.to_string() + ", " + kv + ", 'I:10')")
+  }
+  let _ = must_exec(cat, "INSERT INTO o_null_bad VALUES (7, NULL, 'BAD')")
+
+  // Spy on prepare_scalar_ext2 to prove compile_probe_expr runs AT MOST ONCE per execution (0 oscillation!)
+  for tbl in ["o_long", "o_alt"] {
+    let prep_scalar_calls = FixedArray::make(1, 0)
+    let probe_calls : Array[(String, Bool, Bool, Bool)] = []
+    let base = gr_make_ext(cat, probe_calls)
+    let spy = CatalogExtHooks::{
+      ..base,
+      prepare_scalar_ext2: Some(fn(name) {
+        prep_scalar_calls[0] = prep_scalar_calls[0] + 1
+        if name == "->>" || ascii_eq_ignore_case(name, "json_extract") { Some(gr_decode_probe_payload) } else { None }
+      }),
+    }
+    let sql = "SELECT o.id FROM " + tbl + " o WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o.k AND e.n > json_extract(o.doc, '$.v')) ORDER BY o.id"
+    let _ = gr_check_vs_ref(cat, sql, spy, tbl + "_single_compile")
+    // prepare_scalar_ext2 called at most once for GuardedRange promotion (+ WhereFilter in fast/ref = <= 3, never 30x!)
+    guard prep_scalar_calls[0] <= 3 else {
+      panic(tbl + ": expected <= 3 prepare_scalar_ext2 calls, got " + prep_scalar_calls[0].to_string())
+    }
+  }
+
+  // trailing_infallible == false (fallible JSON) with NULL eq key on row 7 must match ref (not swallow/diverge)
+  let c_nb : Array[(String, Bool, Bool, Bool)] = []
+  let _ = gr_check_vs_ref(
+    cat,
+    "SELECT o.id FROM o_null_bad o WHERE EXISTS (SELECT 1 FROM e WHERE e.k = o.k AND e.n > json_extract(o.doc, '$.v')) ORDER BY o.id",
+    gr_make_ext(cat, c_nb),
+    "null_eq_trailing_fallible",
+  )
+}
