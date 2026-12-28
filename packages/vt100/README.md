@@ -4,6 +4,7 @@ Pure-Pion VT100/xterm/ANSI streaming terminal emulator (`Terminal`, `Cell`, `Sty
 
 - **100% Pure Pion**, zero `World` dependency, zero C sources, Wasm32 compatible.
 - **Paul Williams VT streaming state machine**: handles CSI, OSC, DCS/APC/PM/SOS, SGR (16-color, 256-color, TrueColor RGB with `;` and `:` subparameters), cursor movement, DECSTBM scroll regions, primary/alternate screens (`?47`/`?1049`), scrollback ring buffer, DEC Special Graphics, UTF-8 streaming across arbitrary byte boundaries, and dirty-row bitset tracking.
+- **Rows as text (`row`, `scrollback_row`)**: a row of the screen or of the scrollback as text, with a mark when its line was too long for it and goes on in the next row, so that a reader can put the lines a program wrote back together.
 - **Terminal Input Decoder (`InputParser`)**: decodes legacy keys, xterm modifiers, Kitty keyboard protocol (`CSI u`), SGR mouse (`CSI < ... M/m`), focus events, Bracketed Paste (`CSI 200~ ... 201~`, at most 4 MiB per paste; `paste_truncated` counts the pastes cut short), and XTGETTCAP/DA1/OSC 11 capability probes. Replies to a probe are decoded by code that only `probe()` installs, so a program that only reads keys does not link it (about 3.3 KB of `.text`); they count between `probe()` and `finish_probe()` and are consumed without effect before and after.
 - **Query responses (`take_responses`)**: answers DSR `CSI 5 n` (`CSI 0 n`), DSR `CSI 6 n` (1-based `CSI row ; col R`, relative to the scroll region under DECOM), DA1 `CSI c` / `CSI 0 c` (`CSI ? 1 ; 2 c`) and OSC `10;?` / `11;?` color queries (also chained `10;?;?`), queued in order for the host to write back. Private (`CSI ?`), DA2 (`CSI >`), multi-parameter and OSC set forms make no reply.
 - **Unicode 16.0 aware**: uses `unicode_width` and `unicode_segment` for wide CJK/emoji cells, combining marks, and wide-cell overwrite protection. A cell holds one grapheme cluster (UAX #29) and is as wide as `ansi::width` measures that cluster, zero-width clusters (e.g. U+3164 alone) included.
@@ -27,6 +28,36 @@ let parser = vt100::InputParser::new()
 let events : Array[vt100::InputEvent] = []
 parser.feed("\x1b[A\x1b[<0;10;5M".to_bytes(), events)
 ```
+
+## Lines longer than a row
+
+A line that is too long for the terminal goes on in the next row. `row(i)` (the screen) and `scrollback_row(i)` (0 is the oldest row kept) give a row as a `Row`, its `text` and whether it is `wrapped`: then its line goes on in the row after it, and the newest row of the scrollback in the first row of the primary screen. Joining the rows gives the lines as they were written, however narrow the terminal is:
+
+```pion
+fn lines(term : vt100::Terminal) -> Array[String] {
+  let kept = term.scrollback_len()
+  let (rows, _) = term.dimensions()
+  let out : Array[String] = []
+  let line = StringBuilder::new()
+  for i in 0..<(kept + rows) {
+    if (if i < kept { term.scrollback_row(i) } else { term.row(i - kept) }) is Some(row) {
+      line.write_string(row.text)
+      if !row.wrapped {
+        out.push(line.to_string())
+        line.reset()
+      }
+    }
+  }
+  out
+}
+```
+
+- Only the terminal's own wrapping counts: a line feed or a cursor movement never makes a row `wrapped`, however full it is.
+- The `text` of a `wrapped` row has every blank up to the break; that of any other row ends with its last glyph, as `row_text(i)` does. The column that a wide glyph did not fit in is left out. A tab has only moved the cursor, so it reads as blanks.
+- Scrolling keeps the two rows together, also into the scrollback. They stop being one line when the glyph on either side of the break is erased, written over or shifted, when a row comes between them, or when a resize cuts off the end of the first. A program that comes back to the start of the second row and writes there, such as a status line that is longer than the terminal is wide, begins a new line.
+- While a long command is typed, shells make the terminal wrap: at the right edge they write a blank or the next glyph, return the carriage, and only then write the row. So while the second row has only that one glyph, clearing it or writing it again does not end the line. Clearing the screen (`CSI J`), as zsh does before its prompt, does.
+- Whether a row is `wrapped` also depends on the row after it, so a reader that follows `take_dirty_rows()` reads the row above a changed one again.
+- `scrolled_rows()` counts the rows that have gone from the top of the primary screen to the scrollback so far, also those it had no room for. It only grows, so `scrolled_rows() - scrollback_len() + i` numbers the row `scrollback_row(i)` for good: a reader that remembers the count knows which rows are new, and how many it has missed, when a full scrollback stays the same length.
 
 ## Query responses
 
