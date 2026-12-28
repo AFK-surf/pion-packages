@@ -114,6 +114,7 @@ test "decode alloc: forged huge FCS small payload does not OOM and is rejected" 
     Err(e) => panic("unexpected f1 err: " + zstd_error_to_string(e))
   }
   // Case 2: 64 MiB forged FCS with 600 fake 1-byte compressed blocks (ratio > 32x, invalid data).
+  // Prescan clamps to frame-local safe_bound (600 * 32 = 19200 B) rather than 64 MiB, and decode rejects.
   let blocks = Bytes::new(600 * 4)
   let mut i = 0
   while i < 600 {
@@ -126,21 +127,106 @@ test "decode alloc: forged huge FCS small payload does not OOM and is rejected" 
     i = i + 1
   }
   let f2 = forged_fcs_frame(67108864U, blocks)
-  must(prescan_initial_cap(f2, f2.length(), ZstdLimits::default(), 67108864, h) == -1, "forged f2 prescan")
+  let cap2 = prescan_initial_cap(f2, f2.length(), ZstdLimits::default(), 67108864, h)
+  must(cap2 == 600 * 32, "forged f2 prescan must clamp to safe_bound, got " + cap2.to_string())
   match decompress(f2) {
     Err(_) => ()
     Ok(_) => panic("forged f2 should fail")
   }
-  // Case 3: Multi-frame where a large valid frame 2 follows a tiny forged-FCS frame 1.
-  // Frame 2's length must NEVER back frame 1's preallocation.
+  // Case 3: Multi-frame where max_output > f1_fcs + f2_raw so global sum passes,
+  // while frame-local check independently rejects forged frame 1 without letting frame 2 back it.
+  let f1_10m = forged_fcs_frame(10485760U, tiny_raw)
   let big_valid = expect_ok(compress_with_level(varied_text(200000, 55U), 1), "big_valid")
-  let f3 = concat_all([f1, big_valid])
-  must(prescan_initial_cap(f3, f3.length(), ZstdLimits::default(), 67108864, h) == -1, "forged multi-frame prescan")
-  match decompress(f3) {
+  let f3 = concat_all([f1_10m, big_valid])
+  let lim_20m = ZstdLimits::new(67108864, 20971520, 16777216, 16)
+  must(prescan_initial_cap(f3, f3.length(), lim_20m, 20971520, h) == -1, "forged multi-frame prescan")
+  match decompress_with_limits(f3, lim_20m) {
     Err(ContentSizeMismatch(_)) => ()
     Ok(_) => panic("forged multi-frame should fail")
     Err(e) => panic("unexpected f3 err: " + zstd_error_to_string(e))
   }
+}
+
+test "decode alloc: unknown FCS raw/RLE exceeding max_output skips prealloc" {
+  // Build an unknown-FCS frame with a 64 KiB RLE block (65536 bytes of 0x42).
+  // Magic (4) + FHD (0x00: no FCS, single_segment=0) + WD (0x38: exp=7 -> 128 KiB)
+  // + block header: last=1, type=1 (RLE), size=65536 => (65536 << 3) | (1 << 1) | 1 = 0x080003
+  let frame = Bytes::new(10)
+  frame[0] = 0x28.to_byte()
+  frame[1] = 0xB5.to_byte()
+  frame[2] = 0x2F.to_byte()
+  frame[3] = 0xFD.to_byte()
+  frame[4] = 0x00.to_byte()
+  frame[5] = 0x38.to_byte()
+  frame[6] = 0x03.to_byte()
+  frame[7] = 0x00.to_byte()
+  frame[8] = 0x08.to_byte()
+  frame[9] = 0x42.to_byte()
+  let h = FrameHeader::new()
+  let lim = ZstdLimits::new(1024, 16384, 131072, 16)
+  must(prescan_initial_cap(frame, frame.length(), lim, 16384, h) == -1, "unknown FCS raw/RLE > max_output must return -1")
+  match decompress_with_limits(frame, lim) {
+    Err(LimitExceeded(_)) => ()
+    Ok(_) => panic("unknown FCS oversized RLE should fail")
+    Err(e) => panic("expected LimitExceeded, got " + zstd_error_to_string(e))
+  }
+}
+
+test "decode alloc: shared 64 KiB small-frame exemption and >32x high-ratio clamping" {
+  let h = FrameHeader::new()
+  // 200 tiny forged frames each claiming fcs=65536 with a 1-byte compressed block (safe_bound=32).
+  // Shared exemption allows only the first frame (65536), remaining 199 clamp to 32 B each.
+  let one_block = from_hex("0d0000ff")
+  let forged_64k = forged_fcs_frame(65536U, one_block)
+  let parts : Array[Bytes] = []
+  for _ in 0..<200 {
+    parts.push(forged_64k)
+  }
+  let flood = concat_all(parts)
+  let lim = ZstdLimits::new(67108864, 67108864, 16777216, 1024)
+  let flood_cap = prescan_initial_cap(flood, flood.length(), lim, 67108864, h)
+  must(flood_cap == 65536 + 199 * 32, "shared exemption must cap multi-frame flood, got " + flood_cap.to_string())
+
+  // Legitimate >32x high-ratio frame (256 KiB of zeros) should clamp to safe_bound (> 0), not -1.
+  let zeros = Bytes::new(262144)
+  let zframe = expect_ok(compress_with_checksum(zeros, 3), "compress zeros")
+  let zcap = prescan_initial_cap(zframe, zframe.length(), ZstdLimits::default(), 67108864, h)
+  must(zcap > 0 && zcap <= zeros.length(), "high-ratio zeros frame must preallocate > 0, got " + zcap.to_string())
+  let zdec = expect_ok(decompress(zframe), "decompress zeros")
+  must(bytes_eq(zdec, zeros), "zeros roundtrip mismatch")
+}
+
+test "decode alloc: decompress_into headroom, tiny (<32B) buffers, and reuse after error" {
+  // Generous headroom (> n + 64)
+  let raw = varied_text(10000, 88U)
+  let frame = expect_ok(compress_with_checksum(raw, 3), "compress 10k")
+  let big_dst = Bytes::new(raw.length() + 128)
+  let n = expect_int(decompress_into(frame, big_dst), "into headroom")
+  must(n == raw.length() && bytes_eq(big_dst.slice(0, n), raw), "headroom mismatch")
+
+  // Tiny outputs (< 32 bytes) with exact-size dst buffers
+  for sz in [1, 7, 15, 31] {
+    let tiny = varied_text(sz, (90 + sz).to_uint())
+    let tf = expect_ok(compress_with_checksum(tiny, 3), "compress tiny " + sz.to_string())
+    let tdst = Bytes::new(sz)
+    let tn = expect_int(decompress_into(tf, tdst), "into tiny " + sz.to_string())
+    must(tn == sz && bytes_eq(tdst, tiny), "tiny mismatch " + sz.to_string())
+  }
+
+  // Reuse the same dst buffer after an error (LimitExceeded and corrupt input)
+  let reuse_dst = Bytes::new(raw.length())
+  let small_lim = ZstdLimits::new(65536, 100, 1048576, 16)
+  match decompress_into_with_limits(frame, reuse_dst, small_lim) {
+    Err(LimitExceeded(_)) => ()
+    _ => panic("expected LimitExceeded on reuse_dst")
+  }
+  let bad = from_hex("28b52ffd000000ff")
+  match decompress_into(bad, reuse_dst) {
+    Err(_) => ()
+    Ok(_) => panic("expected error on corrupt input")
+  }
+  let n2 = expect_int(decompress_into(frame, reuse_dst), "reuse_dst after error")
+  must(n2 == raw.length() && bytes_eq(reuse_dst, raw), "reuse_dst valid decode mismatch")
 }
 
 test "decode alloc: max_output limits and zero-length frames" {
