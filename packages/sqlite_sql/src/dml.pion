@@ -1951,6 +1951,8 @@ struct CompiledTrigger {
   has_new : Bool
   use_named : Bool
   slots : Array[TriggerSlot]
+  when_slot_count : Int
+  needs_trigger_rows : Bool
   when_clause : Option[Expr]
   body : Array[Stmt]
   catalog_dependent : Bool
@@ -2622,8 +2624,11 @@ fn compile_trigger_pass[C : ReadCatalog](
     Some(w) => Some(compile_trigger_expr(catalog, ext, w, state, no_sh, no_sh, []))
     None => None
   }
+  let when_slot_count = state.slots.length()
   let nbody : Array[Stmt] = []
+  let mut needs_trigger_rows = false
   for bstmt in tr.body {
+    if bstmt is Insert(ins) && ins.on_conflict.length() > 0 { needs_trigger_rows = true }
     nbody.push(compile_trigger_stmt(catalog, ext, bstmt, state))
   }
   (
@@ -2636,6 +2641,8 @@ fn compile_trigger_pass[C : ReadCatalog](
       has_new,
       use_named,
       slots: state.slots,
+      when_slot_count,
+      needs_trigger_rows,
       when_clause,
       body: nbody,
       catalog_dependent: state.catalog_dependent,
@@ -2793,6 +2800,7 @@ fn fire_triggers[C : ReadCatalog + WriteCatalog](
   params : QueryParams,
   ctx : ExecCtx,
   prelisted : Option[Array[TriggerSchema]] = None,
+  frame : Option[TriggerExecFrame] = None,
 ) -> Result[Bool, SqlError] {
   if ctx.trigger_depth > 64 {
     return Err(Runtime("too many levels of trigger recursion"))
@@ -2800,6 +2808,13 @@ fn fire_triggers[C : ReadCatalog + WriteCatalog](
   let triggers = match prelisted { Some(ts) => ts; None => catalog.list_triggers(schema.name) }
   if triggers.length() == 0 {
     return Ok(true)
+  }
+  if frame is Some(fr) && fr.cache_entries && ctx.trigger_depth == 0 && (timing_want == 0 || timing_want == 1) &&
+  catalog.plan_epoch() == fr.plan_epoch && fr.ext_sig.same(ctx.ext) {
+    return fire_triggers_framed(
+      catalog, schema, timing_want, event_kind, updated_cols,
+      old_row, new_row, stmt_or, params, ctx, triggers, fr,
+    )
   }
   let mut any_match = false
   let mut mi = triggers.length() - 1
@@ -2821,87 +2836,20 @@ fn fire_triggers[C : ReadCatalog + WriteCatalog](
   let has_old = old_row is Some(_)
   let has_new = new_row is Some(_)
   let base_params = match ctx.root_params { Some(rp) => rp; None => params }
-  let empty_named : Array[(String, Value)] = []
-  let mut empty_bcols_opt : Option[Array[BoundCol]] = None
-  let mut empty_erow_opt : Option[EvalRow] = None
-  let mut when_eval_ctx_opt : Option[EvalCtx] = None
+  let active_fr = match frame { Some(fr) if fr.ext_sig.same(ctx.ext) => Some(fr); _ => None }
+  let empty_named : Array[(String, Value)] = match active_fr { Some(fr) => fr.empty_named; None => [] }
   let mut i = mi
   while i >= 0 {
     let tr = triggers[i]
-    let timing_ok =
-    match tr.timing {
-      Before => timing_want == 0
-      After => timing_want == 1
-      InsteadOf => timing_want == 2
-    }
+    let timing_ok = match tr.timing { Before => timing_want == 0; After => timing_want == 1; InsteadOf => timing_want == 2 }
     if timing_ok && trigger_matches_event(tr.event, event_kind, updated_cols) {
       // When PRAGMA recursive_triggers = OFF (default), skip re-entering an already active trigger!
-      if !recursive_on && ctx.is_trigger_active(tr.name) {
-        i = i - 1
-        continue
-      }
+      if !recursive_on && ctx.is_trigger_active(tr.name) { i = i - 1; continue }
       let compiled = get_or_compile_trigger(catalog, ctx.ext, tr, schema, has_old, has_new, ctx.constraint_cache)
-      let borrow_scratch = !compiled.use_named && ctx.trigger_depth == 0 && !compiled.scratch_in_use
-      let trig_params = if borrow_scratch {
-        compiled.scratch_in_use = true
-        fill_trigger_positional(compiled.scratch_positional, compiled.slots, old_row, new_row)
-        QueryParams::{ positional: compiled.scratch_positional, named: empty_named }
-      } else {
-        build_trigger_params(compiled.slots, old_row, new_row, base_params, compiled.use_named, empty_named)
-      }
-      let mut should_fire = true
-      let mut fire_err : Option[SqlError] = None
-      match compiled.when_clause {
-        Some(w) => {
-          let empty_bcols = match empty_bcols_opt { Some(v) => v; None => { let v : Array[BoundCol] = []; empty_bcols_opt = Some(v); v } }
-          let empty_erow = match empty_erow_opt { Some(v) => v; None => { let v = EvalRow::empty(); empty_erow_opt = Some(v); v } }
-          let when_eval_ctx = match when_eval_ctx_opt { Some(v) => v; None => { let v = EvalCtx::empty().with_ext(ctx.ext); when_eval_ctx_opt = Some(v); v } }
-          match eval_trigger_when(catalog, compiled, w, trig_params, ctx, empty_bcols, empty_erow, when_eval_ctx) {
-            Ok(b) => if !b { should_fire = false }
-            Err(e) => { fire_err = Some(e); should_fire = false }
-          }
-        }
-        None => ()
-      }
-      let mut raised_ignore = false
-      if should_fire && fire_err is None {
-        let next_ctx = if borrow_scratch {
-          ExecCtx::{
-            trigger_depth: 1,
-            active_triggers: compiled.scratch_active,
-            inherited_or: stmt_or,
-            trigger_rows: Some(TriggerRows::{ schema, old_row, new_row }),
-            root_params: Some(base_params),
-            ext: ctx.ext,
-            constraint_cache: ctx.constraint_cache,
-            locked_tables: ctx.locked_tables,
-          }
-        } else {
-          ctx.with_trigger(tr.name, stmt_or, TriggerRows::{ schema, old_row, new_row }, base_params)
-        }
-        let mut bsi = 0
-        while bsi < compiled.body.length() {
-          match execute_trigger_body_stmt(catalog, compiled, bsi, compiled.body[bsi], trig_params, next_ctx) {
-            Ok(_) => ()
-            Err(TriggerRaise(RaiseIgnore, _)) => { raised_ignore = true; break }
-            Err(e) => { fire_err = Some(e); break }
-          }
-          bsi = bsi + 1
-        }
-      }
-      if borrow_scratch {
-        clear_trigger_positional(compiled.scratch_positional)
-        compiled.scratch_in_use = false
-      }
-      if raised_ignore {
-        catalog.set_last_insert_rowid(saved_last_rowid)
-        catalog.set_changes(saved_changes)
-        return Ok(false)
-      }
-      if fire_err is Some(e) {
-        catalog.set_last_insert_rowid(saved_last_rowid)
-        catalog.set_changes(saved_changes)
-        return Err(e)
+      match run_trigger_compiled(catalog, schema, compiled, None, old_row, new_row, stmt_or, base_params, empty_named, ctx, active_fr) {
+        Ok(true) => ()
+        Ok(false) => { catalog.set_last_insert_rowid(saved_last_rowid); catalog.set_changes(saved_changes); return Ok(false) }
+        Err(e) => { catalog.set_last_insert_rowid(saved_last_rowid); catalog.set_changes(saved_changes); return Err(e) }
       }
     }
     i = i - 1
@@ -4064,6 +4012,7 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
   pre_upsert_ctx : Option[EvalCtx] = None,
   fk_validated : Bool = false,
   entry_ticked : Bool = true,
+  frame : Option[TriggerExecFrame] = None,
 ) -> Result[ExecResult, SqlError] {
   let schema = p.schema
   let trig_depth = match ctx_opt { Some(c) => c.trigger_depth; None => 0 }
@@ -4089,12 +4038,12 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
       let (ec, l) = make_dml_eval_ctx(catalog, p.with_clause, p.subquery_plan, params, ext, [])?
       (Some(ec), l)
     } else if p.precompiled.needs_eval_ctx {
-      (Some(EvalCtx::empty().with_ext(ext)), None)
+      (Some(eval_ctx_for_ext(ext)), None)
     } else { (None, None) }
   }
   let res = exec_insert_rows_body(
     catalog, ins, p, params, ext, ctx_opt, constraint_cache, pre_row_source,
-    ins_eval_ctx_opt, pre_upsert_ctx, trig_depth, eff_or, fk_on, is_multi_write, entry_ticked,
+    ins_eval_ctx_opt, pre_upsert_ctx, trig_depth, eff_or, fk_on, is_multi_write, entry_ticked, frame,
   )
   release_dml_eval_cache(lease)
   res
@@ -4105,6 +4054,7 @@ fn exec_insert_rows_body[C : ReadCatalog + WriteCatalog](
   ctx_opt : Option[ExecCtx], constraint_cache : Option[ConstraintCache], pre_row_source : Option[InsertRowSource],
   ins_eval_ctx_opt : Option[EvalCtx], pre_upsert_ctx : Option[EvalCtx],
   trig_depth : Int, eff_or : Option[ConflictAction], fk_on : Bool, is_multi_write : Bool, entry_ticked : Bool,
+  frame : Option[TriggerExecFrame],
 ) -> Result[ExecResult, SqlError] {
   let schema = p.schema
   let upsert_ctx_opt = match pre_upsert_ctx { Some(_) => pre_upsert_ctx; None => ins_eval_ctx_opt }
@@ -4112,7 +4062,7 @@ fn exec_insert_rows_body[C : ReadCatalog + WriteCatalog](
     Some(rs) => rs
     None => match p.precompiled.static_row_source {
       Some(rs) => rs
-      None => match resolve_insert_row_source(catalog, ins, p, params, ext, ins_eval_ctx_opt)? {
+      None => match resolve_insert_row_source(catalog, ins, p, params, ext, ins_eval_ctx_opt, frame=frame)? {
         Some(rs) => rs
         None => return execute_stmt_internal(catalog, Insert(ins), params, ensure_exec_ctx(ctx_opt, ext, constraint_cache))
       }
@@ -4122,7 +4072,7 @@ fn exec_insert_rows_body[C : ReadCatalog + WriteCatalog](
     catalog.set_stmt_fk_count(0L)
   }
   if row_source is MaterializedRows(mrows) && mrows.length() == 0 {
-    return Ok(empty_dml_result(catalog, p.ret_cols, p.precompiled.empty_ret_rows, trig_depth))
+    return Ok(empty_dml_result_framed(catalog, p.ret_cols, trig_depth, frame))
   }
   if trig_depth > 0 && p.reuse_sp_state == 0 {
     p.reuse_sp_state = check_reuse_outer_sp(catalog, p.schema, p.table_triggers, ext, ins.or_action is Some(Fail), fn() { insert_contains_raise_ignore(ins) })
@@ -4151,6 +4101,7 @@ fn exec_insert_rows_body[C : ReadCatalog + WriteCatalog](
     CompiledValues(crows) => crows.length()
     MaterializedRows(mrows) => mrows.length()
   }
+  let outer_trig_frame = if trig_depth == 0 && (p.has_before_ins || p.has_after_ins) { let m = trigger_frame_mode(row_count, p.table_triggers); if m > 0 { Some(TriggerExecFrame::new(catalog, ext, cache_entries=m == 2)) } else { None } } else { frame }
   let mut stmt_changes = 0L
   let mut row_err : Option[SqlError] = None
   let mut ri = 0
@@ -4184,7 +4135,7 @@ fn exec_insert_rows_body[C : ReadCatalog + WriteCatalog](
         for k, slot in p.target_col_idxs {
           let v = match crow[k] {
             ValConst(cv) => cv
-            ValPosParam(idx) => params.get_positional(idx)
+            ValPosParam(idx) => if idx >= 1 && idx <= params.positional.length() { params.positional[idx - 1] } else { Null }
             ValNamedParam(name) => params.get_named(name)
             ValGeneral(e) => match eval_expr_ctx(catalog, e, [], EvalRow::empty(), None, params, match ins_eval_ctx_opt { Some(c) => c; None => EvalCtx::empty().with_ext(ext) }) {
               Ok(ev) => ev
@@ -4252,7 +4203,7 @@ fn exec_insert_rows_body[C : ReadCatalog + WriteCatalog](
       let before_row = Row::{ rowid: match cand_rowid { Some(id) => Some(id); None => Some(-1L) }, values: before_vals }
       let eff_ctx = ensure_exec_ctx(lazy_ctx, ext, constraint_cache)
       lazy_ctx = Some(eff_ctx)
-      match fire_triggers(catalog, schema, 0, 0, [], None, Some(before_row), eff_or, params, eff_ctx, prelisted=Some(p.table_triggers)) {
+      match fire_triggers(catalog, schema, 0, 0, [], None, Some(before_row), eff_or, params, eff_ctx, prelisted=Some(p.table_triggers), frame=outer_trig_frame) {
         Ok(false) => continue
         Ok(true) => ()
         Err(e) => { row_err = Some(e); break }
@@ -4468,7 +4419,7 @@ fn exec_insert_rows_body[C : ReadCatalog + WriteCatalog](
     if p.has_after_ins {
       let eff_ctx = ensure_exec_ctx(lazy_ctx, ext, constraint_cache)
       lazy_ctx = Some(eff_ctx)
-      if fire_triggers(catalog, schema, 1, 0, [], None, Some(inserted), eff_or, params, eff_ctx, prelisted=Some(p.table_triggers)) is Err(e) {
+      if fire_triggers(catalog, schema, 1, 0, [], None, Some(inserted), eff_or, params, eff_ctx, prelisted=Some(p.table_triggers), frame=outer_trig_frame) is Err(e) {
         row_err = Some(e)
         break
       }
@@ -4499,6 +4450,9 @@ fn exec_insert_rows_body[C : ReadCatalog + WriteCatalog](
     catalog.set_changes(stmt_changes)
   }
   catalog.add_total_changes(stmt_changes)
+  if frame is Some(fr) && trig_depth > 0 && p.ret_cols.length() == 0 {
+    return Ok(fr.get_empty_trig_result())
+  }
   Ok(ExecResult::{ columns: p.ret_cols, rows: ret_rows, changes: stmt_changes, last_insert_rowid: catalog.get_last_insert_rowid() })
 }
 
@@ -4523,13 +4477,14 @@ fn update_single_row[C : ReadCatalog + WriteCatalog](
   reusable_eval_ctx : Option[EvalCtx] = None,
   precomputed_fk_cols : Option[Array[String]] = None,
   row_constraints : Option[RowConstraintPlan] = None,
+  frame : Option[TriggerExecFrame] = None,
 ) -> Result[Option[Row], SqlError] {
   let mut eff_old = old_row
   let mut eff_vals = new_vals
   let cand_row = Row::{ rowid: new_rowid, values: eff_vals }
   // 1. BEFORE UPDATE triggers.
   if has_before {
-    let keep = fire_triggers(catalog, schema, 0, 2, updated_cols, Some(eff_old), Some(cand_row), stmt_or, params, ctx, prelisted=prelisted_triggers)?
+    let keep = fire_triggers(catalog, schema, 0, 2, updated_cols, Some(eff_old), Some(cand_row), stmt_or, params, ctx, prelisted=prelisted_triggers, frame=frame)?
     if !keep {
       return Ok(None)
     }
@@ -4624,7 +4579,7 @@ fn update_single_row[C : ReadCatalog + WriteCatalog](
   apply_parent_fk_update(catalog, schema, eff_old, updated, params, ctx)?
   // 6. AFTER UPDATE triggers.
   if has_after {
-    let _ = fire_triggers(catalog, schema, 1, 2, updated_cols, Some(eff_old), Some(updated), stmt_or, params, ctx, prelisted=prelisted_triggers)?
+    let _ = fire_triggers(catalog, schema, 1, 2, updated_cols, Some(eff_old), Some(updated), stmt_or, params, ctx, prelisted=prelisted_triggers, frame=frame)?
   }
   Ok(Some(updated))
 }
@@ -5436,6 +5391,7 @@ fn exec_update_rows[C : ReadCatalog + WriteCatalog](
   stmt_changes_box : Array[Int64],
   ret_rows : Array[Array[Value]],
   prepared_update : Option[PreparedUpdatePlan] = None,
+  frame : Option[TriggerExecFrame] = None,
 ) -> Result[Unit, SqlError] {
   // Each uncorrelated subquery runs once, on first use. Correlated SET expressions
   // continue to see rows already updated by this statement.
@@ -5461,11 +5417,11 @@ fn exec_update_rows[C : ReadCatalog + WriteCatalog](
       (asgns, lmasks, tslots, unames, bret, EvalCtx::{ ..upd_eval_ctx, update_cache: Some(cache) }, trigs, hbu, hau, uprobe, rc)
     }
   }
-  let row_eval_ctx = EvalCtx::empty().with_ext(ctx.ext)
+  let row_eval_ctx = match frame { Some(fr) => fr.get_eval_ctx(); None => eval_ctx_for_ext(ctx.ext) }
   let fk_cols = resolve_fk_updated_cols(schema, upd_col_names)
   let skip_reread = can_skip_update_row_reread(schema, upd, eff_or, target_slots, has_before_upd, has_after_upd, catalog.get_foreign_keys(), unique_probe)
   let apply = fn(old_row : Row, new_rid : Option[Int64], new_vals : Array[Value]) -> Result[Unit, SqlError] {
-    if update_single_row(catalog, schema, old_row, new_rid, new_vals, upd_col_names, eff_or, params, ctx, prelisted_triggers=Some(table_triggers), has_before=has_before_upd, has_after=has_after_upd, probe_plan=Some(unique_probe), reusable_eval_ctx=Some(row_eval_ctx), precomputed_fk_cols=Some(fk_cols), row_constraints=Some(row_constraints))? is Some(updated) {
+    if update_single_row(catalog, schema, old_row, new_rid, new_vals, upd_col_names, eff_or, params, ctx, prelisted_triggers=Some(table_triggers), has_before=has_before_upd, has_after=has_after_upd, probe_plan=Some(unique_probe), reusable_eval_ctx=Some(row_eval_ctx), precomputed_fk_cols=Some(fk_cols), row_constraints=Some(row_constraints), frame=frame)? is Some(updated) {
       stmt_changes_box[0] = stmt_changes_box[0] + 1L
       if bound_ret is Some(br) {
         ret_rows.push(eval_bound_returning_row(catalog, br, updated, params, EvalCtx::{ ..upd_eval_ctx, update_cache: None })?)
@@ -5798,6 +5754,7 @@ fn exec_delete_rows[C : ReadCatalog + WriteCatalog](
   ret_rows : Array[Array[Value]],
   prepared_ret : Option[BoundReturning] = None,
   prepared_delete : Option[PreparedDeletePlan] = None,
+  frame : Option[TriggerExecFrame] = None,
 ) -> Result[Unit, SqlError] {
   let (bound_ret, table_triggers, has_before_del, has_after_del) = match prepared_delete {
     Some(p) => (p.bound_ret, p.table_triggers, p.has_before_del, p.has_after_del)
@@ -5815,7 +5772,7 @@ fn exec_delete_rows[C : ReadCatalog + WriteCatalog](
   let del_indexes = if schema.without_rowid && may_mutate_peers { Some(catalog.list_indexes(schema.name)) } else { None }
   for idx, pair in final_targets {
     let (old_row, _) = pair
-    if delete_single_row(catalog, schema, old_row, params, ctx, true, prelisted_triggers=Some(table_triggers), has_before=has_before_del, has_after=has_after_del, check_live_before=idx > 0 && may_mutate_peers, prelisted_indexes=del_indexes)? is Some(deleted_row) {
+    if delete_single_row(catalog, schema, old_row, params, ctx, true, prelisted_triggers=Some(table_triggers), has_before=has_before_del, has_after=has_after_del, check_live_before=idx > 0 && may_mutate_peers, prelisted_indexes=del_indexes, frame=frame)? is Some(deleted_row) {
       stmt_changes_box[0] = stmt_changes_box[0] + 1L
       if bound_ret is Some(br) {
         ret_rows.push(eval_bound_returning_row(catalog, br, deleted_row, params, EvalCtx::{ ..del_eval_ctx, update_cache: None })?)

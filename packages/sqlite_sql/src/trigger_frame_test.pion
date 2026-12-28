@@ -1,0 +1,330 @@
+///| Semantic and edge-case tests for W1 `TriggerExecFrame`, `EvalCtx`/`eval_fast_nofrom_row_into`
+///| reuse, and zero-closure `seek_dml_point_rows`.
+
+fn tf_ok[T](res : Result[T, SqlError], msg : String) -> T {
+  match res {
+    Ok(v) => v
+    Err(e) => panic(msg + ": " + e.to_string())
+  }
+}
+
+fn tf_assert(cond : Bool, msg : String) -> Unit {
+  if !cond { panic(msg) }
+}
+
+fn tf_exec(
+  cat : MemoryCatalog,
+  sql : String,
+  params : QueryParams = QueryParams::empty(),
+  ext : CatalogExtHooks = CatalogExtHooks::none(),
+) -> Result[ExecResult, SqlError] {
+  let stmt = parse_stmt(sql)?
+  execute_stmt_with_ext(cat, stmt, params, ext)
+}
+
+fn tf_exec_plan(
+  cat : MemoryCatalog,
+  sql : String,
+  params : QueryParams = QueryParams::empty(),
+  ext : CatalogExtHooks = CatalogExtHooks::none(),
+  cc : Option[ConstraintCache] = None,
+) -> Result[ExecResult, SqlError] {
+  let stmt = parse_stmt(sql)?
+  match prepare_dml_plan(cat, stmt, ext)? {
+    Some(plan) => execute_dml_with_plan(cat, stmt, params, ext, plan, constraint_cache=cc)
+    None => execute_stmt_with_ext(cat, stmt, params, ext)
+  }
+}
+
+test "W1 trigger_frame: RAISE(IGNORE/ABORT/FAIL/ROLLBACK) and post-error reuse across multi-row INSERT/UPDATE/DELETE" {
+  let cat = MemoryCatalog::new()
+  let cc = Some(ConstraintCache::new())
+  let _ = tf_ok(tf_exec(cat, "CREATE TABLE main_t (id INTEGER PRIMARY KEY, v INT, tag TEXT)"), "create main_t")
+  let _ = tf_ok(tf_exec(cat, "CREATE TABLE side_t (k INT PRIMARY KEY, v INT) WITHOUT ROWID"), "create side_t")
+  let _ = tf_ok(tf_exec(cat, "CREATE TABLE log_t (op TEXT, k INT, v INT)"), "create log_t")
+  let _ = tf_ok(
+    tf_exec(
+      cat,
+      "CREATE TRIGGER bi_main BEFORE INSERT ON main_t BEGIN SELECT CASE WHEN NEW.v < 0 THEN RAISE(IGNORE) WHEN NEW.v = 99 THEN RAISE(ABORT, 'abort99') WHEN NEW.v = 98 THEN RAISE(FAIL, 'fail98') WHEN NEW.v = 97 THEN RAISE(ROLLBACK, 'rb97') END; END",
+    ),
+    "bi_main",
+  )
+  let _ = tf_ok(
+    tf_exec(
+      cat,
+      "CREATE TRIGGER ai_main AFTER INSERT ON main_t WHEN NEW.v > 0 BEGIN DELETE FROM side_t WHERE k = NEW.id; INSERT INTO side_t SELECT NEW.id, NEW.v * 10 WHERE NEW.v >= 2; INSERT INTO log_t VALUES ('ins', NEW.id, NEW.v); END",
+    ),
+    "ai_main",
+  )
+  // Multi-row INSERT with IGNORE + WHEN false (v=0) + WHEN true + nofrom WHERE false (v=1) + nofrom WHERE true (v=2,3)
+  let _ = tf_ok(
+    tf_exec_plan(cat, "INSERT INTO main_t VALUES (1, -5, 'skip'), (2, 0, 'when0'), (3, 1, 'nf0'), (4, 2, 'ok2'), (5, 3, 'ok3')", cc=cc),
+    "batch insert",
+  )
+  let r_main = tf_ok(tf_exec(cat, "SELECT id, v FROM main_t ORDER BY id"), "sel main")
+  tf_assert(r_main.rows.length() == 4, "4 rows inserted (id=1 ignored)")
+  let r_side = tf_ok(tf_exec(cat, "SELECT k, v FROM side_t ORDER BY k"), "sel side")
+  tf_assert(r_side.rows.length() == 2, "2 rows in side_t")
+  tf_assert(r_side.rows[0][0] is Integer(4L) && r_side.rows[0][1] is Integer(20L), "side 4")
+  tf_assert(r_side.rows[1][0] is Integer(5L) && r_side.rows[1][1] is Integer(30L), "side 5")
+  let r_log = tf_ok(tf_exec(cat, "SELECT k FROM log_t ORDER BY k"), "sel log")
+  tf_assert(r_log.rows.length() == 3, "3 log rows (v=0 skipped by WHEN)")
+
+  // RAISE(ABORT) rolls back current statement, then subsequent statement reuses scratch cleanly
+  let err_abort = tf_exec_plan(cat, "INSERT INTO main_t VALUES (6, 4, 'pre'), (7, 99, 'boom')", cc=cc)
+  tf_assert(err_abort is Err(_), "expected RAISE(ABORT)")
+  let r_after_abort = tf_ok(tf_exec(cat, "SELECT id FROM main_t WHERE id = 6"), "check abort rollback")
+  tf_assert(r_after_abort.rows.length() == 0, "id=6 rolled back on ABORT")
+
+  // RAISE(FAIL) keeps prior rows in the same statement
+  let err_fail = tf_exec_plan(cat, "INSERT INTO main_t VALUES (8, 5, 'kept'), (9, 98, 'fail')", cc=cc)
+  tf_assert(err_fail is Err(_), "expected RAISE(FAIL)")
+  let r_after_fail = tf_ok(tf_exec(cat, "SELECT id FROM main_t WHERE id = 8"), "check fail kept")
+  tf_assert(r_after_fail.rows.length() == 1, "id=8 kept on FAIL")
+
+  // RAISE(ROLLBACK) rolls back outer transaction
+  let _ = tf_ok(tf_exec(cat, "BEGIN"), "begin")
+  let _ = tf_ok(tf_exec_plan(cat, "INSERT INTO main_t VALUES (10, 6, 'tx')", cc=cc), "tx insert")
+  let err_rb = tf_exec_plan(cat, "INSERT INTO main_t VALUES (11, 97, 'rb')", cc=cc)
+  tf_assert(err_rb is Err(_), "expected RAISE(ROLLBACK)")
+  let r_after_rb = tf_ok(tf_exec(cat, "SELECT id FROM main_t WHERE id = 10"), "check rb")
+  tf_assert(r_after_rb.rows.length() == 0, "id=10 rolled back on ROLLBACK")
+
+  // Subsequent statement after all errors still works cleanly (scratch_in_use/eq_buf_in_use reset)
+  let _ = tf_ok(tf_exec_plan(cat, "INSERT INTO main_t VALUES (12, 7, 'after_err')", cc=cc), "post-error insert")
+  let r_post = tf_ok(tf_exec(cat, "SELECT k, v FROM side_t WHERE k = 12"), "post-error side")
+  tf_assert(r_post.rows.length() == 1 && r_post.rows[0][1] is Integer(70L), "side 12 populated")
+}
+
+test "W1 trigger_frame: recursive_triggers ON/OFF, depth > 64, and seek_dml_point_rows reentrancy + multi-hit" {
+  let cat = MemoryCatalog::new()
+  let cc = Some(ConstraintCache::new())
+  let _ = tf_ok(tf_exec(cat, "CREATE TABLE rec (id INTEGER PRIMARY KEY, n INT)"), "create rec")
+  let _ = tf_ok(
+    tf_exec(cat, "CREATE TRIGGER tr_rec AFTER INSERT ON rec WHEN NEW.n > 0 BEGIN INSERT INTO rec(n) VALUES (NEW.n - 1); END"),
+    "tr_rec",
+  )
+  // Default recursive_triggers = OFF -> outer row (3) + 1 trigger insert (2), then tr_rec does not re-enter
+  let _ = tf_ok(tf_exec_plan(cat, "INSERT INTO rec(n) VALUES (3)", cc=cc), "rec off")
+  let c_off = tf_ok(tf_exec(cat, "SELECT count(*) FROM rec"), "cnt off")
+  tf_assert(c_off.rows[0][0] is Integer(2L), "recursive OFF inserts 2 rows (3, 2)")
+
+  // recursive_triggers = ON -> inserts 4 rows (3, 2, 1, 0)
+  let _ = tf_ok(tf_exec(cat, "DELETE FROM rec"), "clear rec")
+  let _ = tf_ok(tf_exec(cat, "PRAGMA recursive_triggers = ON"), "rec on")
+  let _ = tf_ok(tf_exec_plan(cat, "INSERT INTO rec(n) VALUES (3)", cc=cc), "rec on insert")
+  let c_on = tf_ok(tf_exec(cat, "SELECT count(*) FROM rec"), "cnt on")
+  tf_assert(c_on.rows[0][0] is Integer(4L), "recursive ON inserts 4 rows")
+
+  // Depth > 64 -> must return Runtime error
+  let err_deep = tf_exec_plan(cat, "INSERT INTO rec(n) VALUES (70)", cc=cc)
+  tf_assert(err_deep is Err(_), "depth > 64 must error")
+
+  // seek_dml_point_rows reentrancy + multi-hit on non-unique index
+  let _ = tf_ok(tf_exec(cat, "CREATE TABLE grp (id INTEGER PRIMARY KEY, g INT, peer INT)"), "create grp")
+  let _ = tf_ok(tf_exec(cat, "CREATE INDEX idx_grp_g ON grp(g)"), "idx_grp_g")
+  let _ = tf_ok(tf_exec(cat, "CREATE TABLE dlog (id INT)"), "dlog")
+  let _ = tf_ok(
+    tf_exec(
+      cat,
+      "CREATE TRIGGER bd_grp BEFORE DELETE ON grp BEGIN INSERT INTO dlog VALUES (OLD.id); DELETE FROM grp WHERE g = OLD.peer; END",
+    ),
+    "bd_grp",
+  )
+  let _ = tf_ok(tf_exec(cat, "INSERT INTO grp VALUES (1, 10, 20), (2, 10, -1), (3, 20, -1), (4, 20, -1)"), "seed grp")
+  let _ = tf_ok(tf_exec_plan(cat, "DELETE FROM grp WHERE g = 10", cc=cc), "reentrant delete")
+  let rem = tf_ok(tf_exec(cat, "SELECT count(*) FROM grp"), "rem grp")
+  tf_assert(rem.rows[0][0] is Integer(0L), "all 4 rows deleted across reentrant point seeks")
+  let dlog = tf_ok(tf_exec(cat, "SELECT id FROM dlog ORDER BY id"), "dlog")
+  tf_assert(dlog.rows.length() == 4, "all 4 deletions logged")
+}
+
+test "W1 trigger_frame: outer named+positional params, OLD/NEW rowid, UPSERT, FK, RETURNING, CTE" {
+  let cat = MemoryCatalog::new()
+  let cc = Some(ConstraintCache::new())
+  let _ = tf_ok(tf_exec(cat, "PRAGMA foreign_keys = ON"), "fk on")
+  let _ = tf_ok(tf_exec(cat, "CREATE TABLE parent (id INTEGER PRIMARY KEY, name TEXT)"), "parent")
+  let _ = tf_ok(tf_exec(cat, "CREATE TABLE child (id INTEGER PRIMARY KEY, pid INT REFERENCES parent(id) ON DELETE CASCADE, val TEXT)"), "child")
+  let _ = tf_ok(tf_exec(cat, "CREATE TABLE kv (k INT PRIMARY KEY, v INT) WITHOUT ROWID"), "kv")
+  let _ = tf_ok(tf_exec(cat, "CREATE TABLE audit (tag TEXT, rid INT, v TEXT)"), "audit")
+  let _ = tf_ok(
+    tf_exec(
+      cat,
+      "CREATE TRIGGER bi_parent BEFORE INSERT ON parent BEGIN INSERT INTO audit VALUES ('bi', NEW.rowid, NEW.name); END",
+    ),
+    "bi_parent",
+  )
+  let _ = tf_ok(
+    tf_exec(
+      cat,
+      "CREATE TRIGGER ai_parent AFTER INSERT ON parent BEGIN INSERT INTO kv VALUES (NEW.id, 1) ON CONFLICT(k) DO UPDATE SET v = kv.v + 1; INSERT INTO audit VALUES ('ai', NEW.rowid, NEW.name); END",
+    ),
+    "ai_parent",
+  )
+  let _ = tf_ok(
+    tf_exec(
+      cat,
+      "CREATE TRIGGER ad_child AFTER DELETE ON child BEGIN INSERT INTO audit VALUES ('ad_c', OLD.rowid, OLD.val); END",
+    ),
+    "ad_child",
+  )
+  // Outer CTE + named & positional params + RETURNING + unallocated rowid (-1 in BEFORE INSERT, real in AFTER INSERT)
+  let params = QueryParams::{ positional: [Text("alice")], named: [(":second", Text("bob"))] }
+  let ret = tf_ok(
+    tf_exec_plan(
+      cat,
+      "WITH src(n) AS (SELECT ?1 UNION ALL SELECT :second) INSERT INTO parent(name) SELECT n FROM src RETURNING id, name",
+      params=params,
+      cc=cc,
+    ),
+    "cte insert returning",
+  )
+  tf_assert(ret.rows.length() == 2, "2 returning rows")
+  tf_assert(ret.rows[0][0] is Integer(1L) && ret.rows[0][1] is Text("alice"), "ret 0")
+  tf_assert(ret.rows[1][0] is Integer(2L) && ret.rows[1][1] is Text("bob"), "ret 1")
+  let aud = tf_ok(tf_exec(cat, "SELECT tag, rid, v FROM audit ORDER BY rowid"), "audit")
+  tf_assert(aud.rows.length() == 4, "4 audit rows")
+  tf_assert(aud.rows[0][0] is Text("bi") && aud.rows[0][1] is Integer(-1L), "bi sees rowid=-1")
+  tf_assert(aud.rows[1][0] is Text("ai") && aud.rows[1][1] is Integer(1L), "ai sees rowid=1")
+  tf_assert(aud.rows[2][0] is Text("bi") && aud.rows[2][1] is Integer(-1L), "bi2 sees rowid=-1")
+  tf_assert(aud.rows[3][0] is Text("ai") && aud.rows[3][1] is Integer(2L), "ai2 sees rowid=2")
+
+  // UPSERT inside trigger body + FK cascade DELETE firing trigger on child
+  let _ = tf_ok(tf_exec(cat, "INSERT INTO child VALUES (10, 1, 'c1'), (11, 1, 'c2')"), "seed child")
+  let _ = tf_ok(tf_exec_plan(cat, "DELETE FROM parent WHERE id = 1", cc=cc), "delete parent cascade")
+  let aud_c = tf_ok(tf_exec(cat, "SELECT rid, v FROM audit WHERE tag = 'ad_c' ORDER BY rid"), "audit child")
+  tf_assert(aud_c.rows.length() == 2, "FK cascade fired AFTER DELETE trigger on both children")
+}
+
+test "W1 trigger_frame: volatile ext, DDL plan_epoch invalidation mid-stmt, ext reentrancy, and tick_vm_step interrupt" {
+  let cat = MemoryCatalog::new()
+  let cc = Some(ConstraintCache::new())
+  let _ = tf_ok(tf_exec(cat, "CREATE TABLE t (id INTEGER PRIMARY KEY, x INT)"), "create t")
+  let _ = tf_ok(tf_exec(cat, "CREATE TABLE out_t (id INT, seq INT)"), "create out_t")
+  let seq : Array[Int64] = [0L]
+  let ticks : Array[Int] = [0]
+  let fail_at : Array[Int] = [0]
+  let do_ddl_at : Array[Int64] = [0L]
+  let ext = CatalogExtHooks::{
+    ..CatalogExtHooks::none(),
+    has_scalar_ext: Some(fn(name : String, arity : Int) -> Bool { name == "next_seq" && arity == 0 }),
+    scalar_ext_deterministic: Some(fn(_name : String, _arity : Int) -> Bool { false }),
+    call_scalar_ext: Some(fn(_name : String, _args : Array[(Value, Int)]) -> Option[Result[(Value, Int), SqlError]] {
+      seq[0] = seq[0] + 1L
+      if do_ddl_at[0] > 0L && seq[0] == do_ddl_at[0] {
+        // Reentrant DDL changing plan_epoch mid-statement!
+        match tf_exec(cat, "CREATE TABLE IF NOT EXISTS epoch_bump (z INT)") {
+          Ok(_) => ()
+          Err(e) => return Some(Err(e))
+        }
+      }
+      Some(Ok((Integer(seq[0]), 0)))
+    }),
+    on_vm_step: Some(fn() -> Result[Unit, SqlError] {
+      ticks[0] = ticks[0] + 1
+      if fail_at[0] > 0 && ticks[0] >= fail_at[0] {
+        return Err(Runtime("interrupted"))
+      }
+      Ok(())
+    }),
+  }
+  let _ = tf_ok(
+    tf_exec(
+      cat,
+      "CREATE TRIGGER ai_t AFTER INSERT ON t WHEN next_seq() > 0 BEGIN INSERT INTO out_t SELECT NEW.id, next_seq(); END",
+      ext=ext,
+    ),
+    "create ai_t",
+  )
+  // Volatile function must NOT be cached across rows; DDL at seq=3 bumps plan_epoch mid-batch
+  do_ddl_at[0] = 3L
+  let _ = tf_ok(tf_exec_plan(cat, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)", ext=ext, cc=cc), "batch with volatile+ddl")
+  let out = tf_ok(tf_exec(cat, "SELECT id, seq FROM out_t ORDER BY id"), "sel out_t")
+  tf_assert(out.rows.length() == 3, "3 rows in out_t")
+  // Each row calls next_seq() once in WHEN and once in SELECT -> 2, 4, 6
+  tf_assert(out.rows[0][1] is Integer(2L), "row 0 seq=2")
+  tf_assert(out.rows[1][1] is Integer(4L), "row 1 seq=4")
+  tf_assert(out.rows[2][1] is Integer(6L), "row 2 seq=6")
+  tf_assert(ticks[0] > 6, "tick_vm_step called across trigger body and nofrom select")
+
+  // Interrupt error priority via on_vm_step
+  do_ddl_at[0] = 0L
+  ticks[0] = 0
+  fail_at[0] = 3
+  let intr = tf_exec_plan(cat, "INSERT INTO t VALUES (4, 40), (5, 50)", ext=ext, cc=cc)
+  tf_assert(intr is Err(Runtime("interrupted")), "expected interrupted from tick_vm_step")
+}
+
+///|
+test "trigger_frame_r2_empty_ret_rows_isolation_and_body_ext_sig" {
+  // Regression 1: mutating ExecResult.rows from an earlier 0-row INSERT SELECT
+  // must never leak into subsequent executions of the same prepared DML plan.
+  let cat1 = MemoryCatalog::new()
+  let _ = tf_ok(tf_exec(cat1, "CREATE TABLE t (x INT)"), "create t")
+  let stmt1 = tf_ok(parse_stmt("INSERT INTO t SELECT 7 WHERE 0"), "parse stmt1")
+  let plan1 = match tf_ok(prepare_dml_plan(cat1, stmt1, CatalogExtHooks::none()), "prepare stmt1") {
+    Some(p) => p
+    None => panic("expected Some(plan)")
+  }
+  let r1 = tf_ok(
+    execute_dml_with_plan(cat1, stmt1, QueryParams::empty(), CatalogExtHooks::none(), plan1),
+    "first empty insert",
+  )
+  tf_assert(r1.changes == 0L, "first changes == 0")
+  r1.rows.push([Integer(991L)])
+  let r2 = tf_ok(
+    execute_dml_with_plan(cat1, stmt1, QueryParams::empty(), CatalogExtHooks::none(), plan1),
+    "second empty insert after caller mutated r1.rows",
+  )
+  tf_assert(r2.changes == 0L, "second changes == 0")
+  tf_assert(r2.rows.length() == 0, "second rows must remain empty")
+  let check1 = tf_ok(tf_exec(cat1, "SELECT x FROM t"), "select t")
+  tf_assert(check1.rows.length() == 0, "t must remain empty")
+
+  // Same isolation check with RETURNING x
+  let stmt_ret = tf_ok(parse_stmt("INSERT INTO t SELECT 7 WHERE 0 RETURNING x"), "parse stmt_ret")
+  let plan_ret = match tf_ok(prepare_dml_plan(cat1, stmt_ret, CatalogExtHooks::none()), "prepare stmt_ret") {
+    Some(p) => p
+    None => panic("expected Some(plan_ret)")
+  }
+  let rr1 = tf_ok(
+    execute_dml_with_plan(cat1, stmt_ret, QueryParams::empty(), CatalogExtHooks::none(), plan_ret),
+    "first empty returning insert",
+  )
+  tf_assert(rr1.changes == 0L && rr1.rows.length() == 0, "first returning empty")
+  rr1.rows.push([Integer(992L)])
+  let rr2 = tf_ok(
+    execute_dml_with_plan(cat1, stmt_ret, QueryParams::empty(), CatalogExtHooks::none(), plan_ret),
+    "second empty returning insert",
+  )
+  tf_assert(rr2.changes == 0L && rr2.rows.length() == 0, "second returning rows must remain empty")
+  let check1b = tf_ok(tf_exec(cat1, "SELECT x FROM t"), "select t after returning")
+  tf_assert(check1b.rows.length() == 0, "t must remain empty after returning")
+
+  // Regression 2: cached trigger body plans in ConstraintCache must check ext_sig
+  // even when plan_epoch is unchanged (e.g. switching is_virtual_table hooks).
+  let cat2 = MemoryCatalog::new()
+  let cc2 = Some(ConstraintCache::new())
+  let _ = tf_ok(tf_exec(cat2, "CREATE TABLE a (x INT)"), "create a")
+  let _ = tf_ok(tf_exec(cat2, "CREATE TABLE b (x INT PRIMARY KEY)"), "create b")
+  let _ = tf_ok(
+    tf_exec(cat2, "CREATE TRIGGER ai_a AFTER INSERT ON a BEGIN INSERT INTO b VALUES (NEW.x) ON CONFLICT(x) DO NOTHING; END"),
+    "create ai_a",
+  )
+  // Warm up trigger body plan cache with normal hooks
+  let _ = tf_ok(tf_exec_plan(cat2, "INSERT INTO a VALUES (1)", cc=cc2), "warmup insert a(1)")
+  let epoch_before = cat2.plan_epoch()
+  // Switch hooks so b is reported as a virtual table (plan_epoch unchanged)
+  let vtab_ext = CatalogExtHooks::{
+    ..CatalogExtHooks::none(),
+    is_virtual_table: Some(fn(name : String) -> Bool { name == "b" }),
+  }
+  tf_assert(cat2.plan_epoch() == epoch_before, "plan_epoch unchanged")
+  let res_vtab = tf_exec_plan(cat2, "INSERT INTO a VALUES (2), (3)", ext=vtab_ext, cc=cc2)
+  match res_vtab {
+    Err(e) => tf_assert(e.to_string().contains("UPSERT"), "expected UPSERT error, got: " + e.to_string())
+    Ok(_) => panic("expected error when b is virtual table under ON CONFLICT, got Ok")
+  }
+  let check_b = tf_ok(tf_exec(cat2, "SELECT x FROM b ORDER BY x"), "select b")
+  tf_assert(check_b.rows.length() == 1, "b must still contain only warmup row (1)")
+}
