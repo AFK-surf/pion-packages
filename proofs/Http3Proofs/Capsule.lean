@@ -158,7 +158,7 @@ private theorem spec_loop (body : α → Result (ControlFlow α β)) (inv : α �
       | .done out => post out))
     (x : α) (hx : inv x) : Spec (loop body x) post := by
   induction n : fuel x using Nat.strong_induction_on generalizing x with
-  | h n ih =>
+  | ind n ih =>
     rw [loop.eq_1]
     refine spec_bind (step x hx) ?_
     intro r hr

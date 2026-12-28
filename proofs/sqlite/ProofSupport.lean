@@ -29,7 +29,7 @@ theorem spec_loop (body : α → Result (ControlFlow α β)) (inv : α → Prop)
       | .done out => post out))
     (x : α) (hx : inv x) : Spec (loop body x) post := by
   induction n : fuel x using Nat.strong_induction_on generalizing x with
-  | h n ih =>
+  | ind n ih =>
     obtain ⟨r, hr, hp⟩ := step x hx
     rw [loop.eq_1, hr, bind_ok]
     cases r with

@@ -54,7 +54,7 @@ private theorem find_tx_absent (a : Pion.Array SentPing) (tx : TxId)
   have loopDone (cap i : I32) (capEq : cap.val = a.val.length) (lo : 0 ≤ i.val) :
       ∃ j, find_tx_loop0 cap a tx i = ok (.inr j) := by
     induction fuel : (cap.val - i.val).toNat using Nat.strong_induction_on generalizing i with
-    | h n ih =>
+    | ind n ih =>
       by_cases hi : i < cap
       · have hiVal : i.val < cap.val := hi
         have small : i.val < a.val.length := by omega
