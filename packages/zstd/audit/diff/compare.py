@@ -66,7 +66,7 @@ def explain(r, p, z):
             return "I-2 offset > Window_Size rejected (RFC 8878 3.1.1.1.2); libzstd and ruzstd do not check"
         if kind == "InvalidBitstream":
             return "I-3 Huffman / FSE stream not exactly consumed or missing its 1-bit; libzstd 1.5.7 fast decoder tolerates it"
-        if kind == "UnexpectedEof" and "size0" in r["name"]:
+        if kind == "UnexpectedEof" and ("size0" in r["name"] or "blk_cmp_size0" in r.get("feat", [])):
             return "I-3 Compressed_Block of size 0; libzstd treats it as empty"
         return None
     if ok_of(p) and not ok_of(z):

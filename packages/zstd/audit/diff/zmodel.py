@@ -585,6 +585,8 @@ def seq_table(kind, mode, data, pos, end, fr, feat):
 
 def compressed_block(data, pos, end, fr, out, fstart, window, bmax, feat):
     if pos >= end:
+        if feat is not None:
+            feat.add("blk_cmp_size0")
         raise ZErr("UnexpectedEof", "empty compressed block")
     bstart = len(out)
     lits, pos = lits_section(data, pos, end, fr, bmax, feat)
