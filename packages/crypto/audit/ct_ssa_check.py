@@ -5,7 +5,7 @@ and `wasm32` targets in separate throw-away PION_CACHE_DIRs, reads the generated
 
 1. Every helper that handles secret operands contains no `jnz` on data: the only conditional jumps
    allowed are the ones the compiler emits for loops (`wh_*`), array allocation (`amk_*`), bounds
-   checks (`arr_oob*`, `bytes_oob*`, `bytes_ro*`), reference counting (`_rcd_*`, `_rci_*`), and the
+   checks (`arr_oob*`, `bytes_oob*`, `bytes_ro*`), reference counting (`_rcd_*`, `_rci_*`, `adopt_fz_*`), and the
    inlined `to_fixed_limbs` clamp on a BigUint's public limb count (`if_t*` on a `len` field load).
 2. The signing and key-exchange entry points never call variable-time BigUint routines on secret values.
 3. All wipe primitives (`wipe_bytes`, `wipe_byte_arr`, `wipe_u32_arr`, `wipe_u64_arr`, `wipe_int_arr`
@@ -227,6 +227,13 @@ def data_branches(body, name=None):
         # Compiler value-struct sret ABI check (`qbe_sret_val.pion`): branches solely on whether caller passed `%__sret == 0`.
         if label.startswith(("sret_vs_alloc_", "sret_vs_pass_")) and cond == "ceql %__sret, 0":
             continue
+        # Object stored into a container (`qbe_p2.pion` `qbe_emit_adopt_calls`): branches solely on the owner word of the
+        # container's own RC header, 24 bytes before it (0 = frozen). The header holds no element.
+        if re.fullmatch(r"adopt_fz_\d+", label):
+            owner = re.fullmatch(r"ceqw (%\S+), 0", cond)
+            header = owner and re.fullmatch(r"loaduw (%\S+)", defs.get(owner.group(1), ""))
+            if header and re.fullmatch(r"sub %\S+, 24", defs.get(header.group(1), "")):
+                continue
         # Inlined `to_fixed_limbs`: `if a.len < k` compares the BigUint `len` field (offset 8).
         if label.startswith(("if_t", "pir_if_t")) and re.match(r"cs\w+w %\S+, %\S+", cond):
             lhs = cond.split()[1].rstrip(",")
