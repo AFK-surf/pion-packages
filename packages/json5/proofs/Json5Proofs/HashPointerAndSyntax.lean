@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Json5.Types
-import Json5.Funs
+import Models.Json5
 
 open Aeneas Aeneas.Std Result Error Pion
 open json5

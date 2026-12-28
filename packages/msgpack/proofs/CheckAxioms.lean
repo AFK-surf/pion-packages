@@ -1,7 +1,0 @@
-import MsgpackProofs
-
-#print axioms MsgpackProofs.double_bits_to_float32_rejects_excess_precision
-#print axioms MsgpackProofs.double_bits_to_float32_rejects_lossy_nan
-#print axioms MsgpackProofs.float32_to_double_bits_normal_exact
-#print axioms MsgpackProofs.uint_encoded_size_mono
-#print axioms MsgpackProofs.int_encoded_size_nonneg_agrees_uint

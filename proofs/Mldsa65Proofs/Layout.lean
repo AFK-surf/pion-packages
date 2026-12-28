@@ -1,4 +1,4 @@
-import Mldsa65.Funs
+import Models.Mldsa65
 
 open Aeneas Aeneas.Std Result Pion mldsa65
 

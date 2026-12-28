@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Ssh.Types
-import Ssh.Funs
+import Models.Ssh
 
 open Aeneas Aeneas.Std Result Pion ssh
 
@@ -107,7 +106,7 @@ private lemma cidr_rem_mask_eval (k : I32) (hk : 1 ≤ k.val) (hk7 : k.val ≤ 7
     exact Int.bmod_eq_of_le (by omega) (by omega)
   have hshl : Pion.I32.shl 255#i32 (Pion.I32.sub 8#i32 k) =
       ok (⟨(255#i32 : I32).bv <<< (Pion.I32.sub 8#i32 k).val.toNat⟩ : I32) := by
-    unfold Pion.I32.shl
+    rw [Pion.I32.shl_if]
     have hcond : 0 ≤ (Pion.I32.sub 8#i32 k).val ∧ (Pion.I32.sub 8#i32 k).val < 32 := by omega
     simp only [hcond, and_self, ↓reduceIte]
   rw [hshl, result_bind_ok]

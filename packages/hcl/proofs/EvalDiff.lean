@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Hcl.Types
-import Hcl.Funs
+import Models.Hcl
 
 open Aeneas Aeneas.Std Result Pion hcl
 

@@ -690,7 +690,7 @@ private theorem write_read_word {before after : Pion.Bytes} {i v : I32}
     rw [ha, List.getElem?_set_ne (show next.val.toNat ≠ i.val.toNat by omega),
       hm, List.getElem?_set_self (by omega)]
   have hshift : high.val = v.val / 256 := by
-    unfold Pion.I32.shr at hh
+    rw [Pion.I32.shr_if] at hh
     simp only [show (8#i32 : I32).val = 8 by rfl, Int.reduceLE, Int.reduceLT, and_self,
       ite_true, Result.ok.injEq] at hh
     rw [← hh]

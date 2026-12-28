@@ -1,4 +1,4 @@
-import Semver.Funs
+import Models.Semver
 
 open Aeneas Aeneas.Std Result Pion semver
 

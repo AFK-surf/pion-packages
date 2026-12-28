@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Bson.Types
-import Bson.Funs
+import Models.Bson
 
 open Aeneas Aeneas.Std Result Pion bson
 
@@ -29,13 +28,13 @@ private lemma u64_bne_iff (x y : Std.U64) : (x != y) = true ↔ x.val ≠ y.val 
   exact ⟨fun h hv => h (UScalar.eq_of_val_eq hv), fun h heq => h (congrArg UScalar.val heq)⟩
 
 private lemma u64_shr58 (x : Std.U64) : Pion.U64.shr x 58#u64 = ok ⟨x.bv >>> 58⟩ := by
-  unfold Pion.U64.shr; rfl
+  rw [Pion.U64.shr_if]; rfl
 
 private lemma u64_shr61 (x : Std.U64) : Pion.U64.shr x 61#u64 = ok ⟨x.bv >>> 61⟩ := by
-  unfold Pion.U64.shr; rfl
+  rw [Pion.U64.shr_if]; rfl
 
 private lemma u64_shr63 (x : Std.U64) : Pion.U64.shr x 63#u64 = ok ⟨x.bv >>> 63⟩ := by
-  unfold Pion.U64.shr; rfl
+  rw [Pion.U64.shr_if]; rfl
 
 private lemma i32_le_iff' (x y : Std.I32) : (x ≤ y) ↔ (x.val ≤ y.val) := Iff.rfl
 

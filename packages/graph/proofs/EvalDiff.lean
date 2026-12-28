@@ -1,5 +1,4 @@
-import Graph.Types
-import Graph.Funs
+import Models.Graph
 
 open Aeneas Aeneas.Std Result Pion graph
 

@@ -1,11 +1,10 @@
 /-
-Formal verification of `packages/semver` (`Semver.Funs`, extracted via
-`pionc extract-lean` from `packages/semver/src/*.pion`).
+Formal verification of `packages/semver` (its model, `Models/Semver.lean`).
 
 All proofs are complete and kernel-checked, depending only on the three
 standard Lean axioms: `propext`, `Classical.choice`, `Quot.sound`.
 -/
-import Semver.Funs
+import Models.Semver
 
 open Aeneas Aeneas.Std Result Pion
 

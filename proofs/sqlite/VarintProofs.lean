@@ -28,7 +28,7 @@ private theorem shr7 (v : U64) : Pion.U64.shr v 7#u64 = ok (upper v 7) := rfl
 
 private theorem shrIndex (v : U64) (i : I32) (s : Nat) (hi : i.val = s) (hs : s < 64) :
     Pion.U64.shr_i32 v i = ok (upper v s) := by
-  simp [Pion.U64.shr_i32, hi, hs, upper]
+  simp [Pion.U64.shr_i32_if, hi, hs, upper]
 
 private theorem pack_more (v : U64) (s : Nat) :
     Pion.I32.to_byte (Pion.I32.bor (Pion.I32.band (Pion.U64.to_int (upper v s)) 127#i32) 128#i32) =

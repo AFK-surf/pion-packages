@@ -1,5 +1,4 @@
-import Effect.Types
-import Effect.Funs
+import Models.Effect
 
 open Aeneas Aeneas.Std Result Pion effect
 

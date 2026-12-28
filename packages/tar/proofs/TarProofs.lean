@@ -1,13 +1,12 @@
 /-
-Formal verification of `packages/tar` (`Tar.Funs`, extracted via
-`pionc extract-lean` from `packages/tar/src/*.pion`).
+Formal verification of `packages/tar` (its model, `Models/Tar.lean`).
 
 All proofs are complete and kernel-checked, depending only on the three
 standard Lean axioms: `propext`, `Classical.choice`, `Quot.sound`.
 -/
-import Tar.Funs
+import Models.Tar
 
-open Aeneas Aeneas.Std Result ControlFlow Error Pion WP
+open Aeneas Aeneas.Std Result ControlFlow Error Pion «WP»
 
 set_option maxRecDepth 100000
 set_option maxHeartbeats 2000000
@@ -960,7 +959,7 @@ theorem is_windows_reserved_name_sound3 (b : Pion.Bytes) (s e : Std.I32)
 
 private theorem shl_1_i64_val (k : Std.I32) (hk0 : 0 ≤ k.val) (hk63 : k.val < 63) :
     ∃ r : Std.I64, Pion.I64.shl_i32 1#i64 k = ok r ∧ r.val = (2 ^ k.val.toNat : Int) := by
-  unfold Pion.I64.shl_i32
+  rw [Pion.I64.shl_i32_if]
   have hk64 : 0 ≤ k.val ∧ k.val < 64 := ⟨hk0, by omega⟩
   simp only [hk64, and_self, ↓reduceIte]
   refine ⟨_, rfl, ?_⟩
@@ -1174,7 +1173,7 @@ private theorem i64_shl3_bor_val (acc : Std.I64) (d : Std.I32)
     (hd0 : 0 ≤ d.val) (hd7 : d.val ≤ 7) :
     ∃ r : Std.I64, (do let t ← Pion.I64.shl_i32 acc 3#i32; ok (Pion.I64.bor t (Pion.I32.to_int64 d))) = ok r ∧
       r.val = acc.val * 8 + d.val := by
-  unfold Pion.I64.shl_i32
+  rw [Pion.I64.shl_i32_if]
   have h3 : (0 : Int) ≤ (3#i32 : Std.I32).val ∧ (3#i32 : Std.I32).val < 64 := by decide
   simp only [h3, and_self, ↓reduceIte, b_ok]
   refine ⟨_, rfl, ?_⟩
@@ -1324,7 +1323,7 @@ theorem parse_octal_slice_fast_nonneg (data : Pion.Bytes) (start «end» : Std.I
               obtain ⟨acc1, hacc1, hacc1_val⟩ :=
                 i64_shl3_bor_val acc (Pion.I32.sub (Pion.U8.to_int x) 48#i32)
                   hacc0 hacc_57 hd_bounds.1 hd_bounds.2
-              unfold Pion.I64.shl_i32 at hacc1 ⊢
+              rw [Pion.I64.shl_i32_if] at hacc1 ⊢
               have h3 : (0 : Int) ≤ (3#i32 : Std.I32).val ∧ (3#i32 : Std.I32).val < 64 := by decide
               simp only [h3, and_self, ↓reduceIte, b_ok] at hacc1 ⊢
               rw [Result.ok.injEq] at hacc1
@@ -1442,9 +1441,9 @@ theorem parse_numeric_slice_base256_sign (data : Pion.Bytes) (start «end» : St
         obtain ⟨bi, hbi, _⟩ := bytes_get_spec data i (by omega) (by omega)
         simp only [hlt, ↓reduceIte, hbi, b_ok]
         have hshr56 : Pion.U64.shr x 56#u64 = ok ⟨x.bv >>> (56#u64 : Std.U64).val⟩ := by
-          unfold Pion.U64.shr; simp [show (56#u64 : Std.U64).val < 64 by decide]
+          rw [Pion.U64.shr_if]; simp [show (56#u64 : Std.U64).val < 64 by decide]
         have hshl8 : Pion.U64.shl x 8#u64 = ok ⟨x.bv <<< (8#u64 : Std.U64).val⟩ := by
-          unfold Pion.U64.shl; simp [show (8#u64 : Std.U64).val < 64 by decide]
+          rw [Pion.U64.shl_if]; simp [show (8#u64 : Std.U64).val < 64 by decide]
         split_ifs <;> (
           rw [b_ok, hshr56, b_ok]
           by_cases hov : (⟨x.bv >>> (56#u64 : Std.U64).val⟩ : Std.U64) > 0#u64
@@ -1468,7 +1467,7 @@ theorem parse_numeric_slice_base256_sign (data : Pion.Bytes) (start «end» : St
     rcases p with ⟨i1, x1⟩
     dsimp only
     have hshr63 : Pion.U64.shr x1 63#u64 = ok ⟨x1.bv >>> (63#u64 : Std.U64).val⟩ := by
-      unfold Pion.U64.shr; simp [show (63#u64 : Std.U64).val < 64 by decide]
+      rw [Pion.U64.shr_if]; simp [show (63#u64 : Std.U64).val < 64 by decide]
     rw [hshr63, b_ok]
     by_cases hov : (⟨x1.bv >>> (63#u64 : Std.U64).val⟩ : Std.U64) > 0#u64
     · simp only [hov, ↓reduceIte]; rw [WP.spec_ok]; trivial
@@ -1572,7 +1571,7 @@ lemma format_octal_into_total (buf : Pion.Bytes) (off width : Std.I32) (x : Std.
             have hb : Pion.inBounds pos b.val.length := ⟨by omega, by omega⟩
             simp only [hb, ↓reduceIte, b_ok]
           have hshr : Pion.I64.shr_i32 v 3#i32 = ok ⟨v.bv.sshiftRight (3#i32 : Std.I32).val.toNat⟩ := by
-            unfold Pion.I64.shr_i32; simp [show (0 : Int) ≤ (3#i32 : Std.I32).val ∧ (3#i32 : Std.I32).val < 64 by decide]
+            rw [Pion.I64.shr_i32_if]; simp [show (0 : Int) ≤ (3#i32 : Std.I32).val ∧ (3#i32 : Std.I32).val < 64 by decide]
           simp only [hge, ↓reduceIte, hset, hshr, b_ok]; rw [WP.spec_ok]; dsimp only
           have hpos1 : (Pion.I32.sub pos 1#i32).val = pos.val - 1 := i32_sub_val (by simp; omega) (by simp; omega)
           exact ⟨⟨by omega, by omega, by simp [hblen]⟩, by omega⟩
@@ -1668,7 +1667,7 @@ theorem format_numeric_spec (width : Std.I32) (x : Std.I64) (hw1 : 1 ≤ width.v
               have hb : Pion.inBounds (Pion.I32.add 0#i32 i) b.val.length := ⟨by omega, by omega⟩
               simp only [hb, ↓reduceIte, b_ok]
             have hshr : Pion.I64.shr_i32 v 8#i32 = ok ⟨v.bv.sshiftRight (8#i32 : Std.I32).val.toNat⟩ := by
-              unfold Pion.I64.shr_i32; simp [show (0 : Int) ≤ (8#i32 : Std.I32).val ∧ (8#i32 : Std.I32).val < 64 by decide]
+              rw [Pion.I64.shr_i32_if]; simp [show (0 : Int) ≤ (8#i32 : Std.I32).val ∧ (8#i32 : Std.I32).val < 64 by decide]
             simp only [hge, ↓reduceIte, hset, hshr, b_ok]; rw [WP.spec_ok]; dsimp only
             have hi1 : (Pion.I32.sub i 1#i32).val = i.val - 1 := i32_sub_val (by simp; omega) (by simp; omega)
             exact ⟨⟨by omega, by omega, by simp [hblen]⟩, by omega⟩

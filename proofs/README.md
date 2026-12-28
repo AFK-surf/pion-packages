@@ -1,26 +1,68 @@
 # Package security proofs
 
-The proof runner extracts the Lean definitions directly from this checkout. It stages the Lake project in a temporary directory.
+A theorem here is about a **model** of a function: a pure Lean function of plain values.
+A second theorem says that the program refines the model. It is about the program as compiled code starts from it, which `pionc extract-lean` translates with its heap, threads and external calls.
 
-The runner uses Bash, Python 3 and elan. Build `pionc` from Pion commit
-`89eaafa8ee542011b61beef55a8df55652ace7f8` (the revision pinned by this repository's CI) and
-check out Aeneas at `1dc8ad31b1b062a77c50e29144a6c7bba955fa09`.
+| Where | What |
+|---|---|
+| `Models/<Pkg>.lean` | the models of a package's functions |
+| `Reps/<Pkg>.lean` | how a value of each of its types lies in a program's heap |
+| `Ref/<Pkg>.lean` | `Px.<pkg>.<fn>.ref`: started where the heap holds the arguments, `<fn>` does nothing undefined, and if it returns, it returns what its model says and leaves the heap as the model says |
+| `*Proofs/`, `packages/*/proofs/` | the theorems about the models |
+| `packages/*/proofs/EvalDiff.lean`, `native.pion` | the same calls, evaluated on the models and run natively |
+| `sqlite/` | the same for `sqlite_verify_core` ([README](sqlite/README.md)) |
+
+`ref` is partial correctness: a program that panics or does not end refines every model.
+A theorem that a model returns therefore does not say that the program does.
+Where a function changes one of its arguments, `ref` has the premise that this argument shares no memory with the others (`Locs.Disj`). A call that passes one buffer as both is not covered.
+Five have the premise `DivOk`: the divisor is not zero, and it is not the smallest number divided by -1. Without it the program has no meaning.
+They are `effect.ring_slot_add`, `effect.ring_slot_prev`, `ical.jump_grid_to`, `quic.reno_ack_window` and `sqlite_verify_core.pending_byte_page`.
+`ref` is about one function, not about who calls it: `crypto.blake3_g` has one, but the compression function of BLAKE3 has its own copy of those steps.
+
+## Running them
 
 ```sh
-PIONC=/path/to/pionc PION_SOURCE=/path/to/pion AENEAS_SOURCE=/path/to/aeneas \
-  sh proofs/run_proofs.sh
+export PIONC=/path/to/pionc PION_SOURCE=/path/to/pion AENEAS_SOURCE=/path/to/aeneas
+bash proofs/run_proofs.sh            # all packages but sqlite_verify_core
+bash proofs/run_proofs.sh tar time   # what rests on these
+python3 proofs/mutate.py regex       # do the proofs notice the faults in mutants.toml?
 ```
 
-You can set `LEAN_PACKAGES` to the absolute path of an existing Lake package
-cache matching Pion's Lean manifest. The runner prints timing and audits
-every exported theorem's transitive axiom dependencies.
+`pionc` and the Pion checkout are those of `PROOFS_PION_REV` in `.github/workflows/ci.yml`, Aeneas is the revision in `proofs.yml`, and Lean comes through elan.
+[`build.py`](build.py) names the other variables that it reads and what it checks.
+It works in a temporary directory; with `--work <directory>` a second run builds only what changed.
+
+## Changing a function that has a model
+
+Change the model in the same way. If `prefine` still walks through both, `ref` is proved again, and the theorems about the model show whether they still hold.
+A new function has no model until a theorem needs one: write the model, add the types it needs to `Reps` and its `ref` to `Ref`.
+`build.py` fails for a model without a `ref`, and for a `ref` that takes anything else for granted than what this page says.
+It cannot tell whether a model or an entry of `Reps` says what was meant: these are for people to read.
+
+## The compiled proofs CI starts from
+
+The jobs of `proofs.yml` unpack the build directory of an earlier tree, so that Lake builds only the modules that differ.
+Make a new one when a change makes the jobs slow, above all with a new `PROOFS_PION_REV` that changes `lean/PionLean`:
+
+```sh
+bash proofs/run_proofs.sh   # and proofs/sqlite/run.sh, both with build.py's --work <directory>, on Linux x86_64
+tar -C <directory>/proj/.lake/build -c . | zstd -T0 -19 > proofs-seed-linux-x86_64.tar.zst
+```
+
+Publish the file as the release `proofs-seed-v<n>` and put its name and SHA-256 into both jobs.
+
+A seed is trusted. Lake compares the hash of every source and import with what the module was built from, and then takes the compiled module as it is: nothing checks again that the proofs in it are the ones in the source.
+Whoever can publish a release and change the digest could make a wrong proof pass. A pull request that changes the digest therefore says which commit the seed was built from, and its reviewer runs both scripts of that commit without `LEAN_SEED`: then Lean checks every proof from its source.
+That takes much longer than the three minutes a job may take.
+
+## What is proved
 
 `Replay.lean` proves monotonic high-water acceptance, age and counter limits,
 rejection after any sequence of accept calls on a 128-block window, and
 acceptance of fresh counters and unmarked counters that are still in range.
 `Protocol.lean` proves counter bounds, ordered handshake transitions, and
 responder slot selection. Authentication precedes confirmation in the packet
-receive path. The extracted slot selector models the subsequent rotation.
+receive path. The slot selector models the subsequent rotation.
 
 `DiscoProofs` proves that a change caused by a Pong selects the target of its
 matching in-flight probe, that a DERP Pong preserves the best path, and that
@@ -46,7 +88,7 @@ characterize the first-byte check. The recovery theorems give the exact flow-con
 credit and bound RTT, loss-delay and PTO values for arbitrary host clock input;
 `pto_closed_form` gives the PTO as `min(base · 2^backoff, recovery_time_max)`, and
 `pto_backoff_monotone` shows that a larger backoff never shortens it.
-These are total-correctness results (`Spec`): the extracted function returns
+These are total-correctness results (`Spec`) about the models: a model returns
 normally, without overflow or bounds failures, and satisfies the postcondition.
 
 `Http3Proofs` covers the `http3` pure Sans-IO protocol core. `field_section_bounds`
@@ -93,11 +135,11 @@ The `Ensures` theorems establish partial correctness for successful returns,
 and `pong_consumes_tx` and `pong_replay` assume distinct in-flight transaction
 IDs (`Nodup`).
 
-`MlkemProofs` checks the extracted ML-KEM-768 and ML-KEM-1024 parameter sets,
+`MlkemProofs` checks the ML-KEM-768 and ML-KEM-1024 parameter sets,
 the bounds and coverage of the key and ciphertext slices, and both outcomes of
 the arithmetic word selection used for implicit rejection.
 
-`TlsProofs` extracts the predicates used by the shared TLS handshake. It proves
+`TlsProofs` covers the predicates used by the shared TLS handshake. It proves
 the conjunction of the applicable pin checks and trust-anchor verdict, that
 signing requires all three server-authentication checks, and that a signature
 result requires a pending request with the same generation, credential,

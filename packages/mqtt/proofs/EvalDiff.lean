@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Mqtt.Types
-import Mqtt.Funs
+import Models.Mqtt
 
 open Aeneas Aeneas.Std Result Pion mqtt
 

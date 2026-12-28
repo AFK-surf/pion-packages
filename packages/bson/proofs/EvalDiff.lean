@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Bson.Types
-import Bson.Funs
+import Models.Bson
 
 open Aeneas Aeneas.Std Result Pion bson
 

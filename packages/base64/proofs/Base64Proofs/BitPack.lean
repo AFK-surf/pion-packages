@@ -6,7 +6,7 @@ namespace Base64Proofs
 
 private lemma i32_shl_const (x : Std.I32) (k : Std.I32) (h0 : 0 ≤ k.val) (h32 : k.val < 32) :
     Pion.I32.shl x k = ok (⟨x.bv <<< k.val.toNat⟩ : Std.I32) := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   have hc : 0 ≤ k.val ∧ k.val < 32 := ⟨h0, h32⟩
   simp only [hc, and_self, ↓reduceIte]
 
@@ -261,7 +261,7 @@ theorem hex_len_roundtrip_full (n : Std.I32) (h0 : 0 ≤ n.val) :
       have h0v : (0#i32).val = 0 := by norm_num
       omega
     simp only [heven, ne_eq, not_true_eq_false, ↓reduceIte]
-    unfold Pion.I32.shr
+    rw [Pion.I32.shr_if]
     have hc : 0 ≤ (1#i32).val ∧ (1#i32).val < 32 := by norm_num
     have h1n : (1#i32).val.toNat = 1 := by norm_num
     simp only [hc, and_self, ↓reduceIte, h1n]

@@ -365,7 +365,7 @@ the 16-bit length field fails with `InvalidState`, including during HelloRetryRe
 
 ## Formal-verification surface
 
-The framing kernels are `#verify` and extract with `pionc extract-lean --pkg tls13` (zero errors): `record_header_alert`, `record_total_len`, `u24_value`, `handshake_frame_len`, `seq_next`, `inner_type_index`, `send_fragment_limit`, `quic_crypto_error_code`, the ECHConfigList layout (`ech_config_list_ok`, `ech_layout`), the ECH transitions (`ech_after_hello`, `ech_outcome`) and `ech_padding_len`. `proofs/TlsProofs` proves the parser bounds, that only an authenticated rejection reports retry configurations, that a rejected handshake never reaches application data, and that the padded length does not depend on the server name.
+The framing kernels have a pure form that theorems can speak about: `record_header_alert`, `record_total_len`, `u24_value`, `handshake_frame_len`, `seq_next`, `inner_type_index`, `send_fragment_limit`, `quic_crypto_error_code`, the ECHConfigList layout (`ech_config_list_ok`, `ech_layout`), the ECH transitions (`ech_after_hello`, `ech_outcome`) and `ech_padding_len`. `proofs/TlsProofs` proves the parser bounds, that only an authenticated rejection reports retry configurations, that a rejected handshake never reaches application data, and that the padded length does not depend on the server name.
 
 ## Verification
 

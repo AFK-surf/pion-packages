@@ -1,5 +1,4 @@
-import Crdt.Types
-import Crdt.Funs
+import Models.Crdt
 
 open Aeneas Aeneas.Std Result Pion crdt
 

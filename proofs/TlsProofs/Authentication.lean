@@ -1,4 +1,4 @@
-import Tls13.Funs
+import Models.Tls13
 import PionLean.Lemmas
 
 open Aeneas Aeneas.Std Result tls13
@@ -67,19 +67,19 @@ private def tls13RealCodePoints : List I32 :=
 
 private theorem shl4_ok (x : I32) :
     Pion.I32.shl x 4#i32 = ok ⟨x.bv <<< 4⟩ := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   simp only [show (4#i32 : I32).val = 4 by rfl, Int.reduceLE, Int.reduceLT, and_self, ite_true]
   rfl
 
 private theorem shl8_ok (x : I32) :
     Pion.I32.shl x 8#i32 = ok ⟨x.bv <<< 8⟩ := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   simp only [show (8#i32 : I32).val = 8 by rfl, Int.reduceLE, Int.reduceLT, and_self, ite_true]
   rfl
 
 private theorem shr8_ok (x : I32) :
     Pion.I32.shr x 8#i32 = ok ⟨x.bv.sshiftRight 8⟩ := by
-  unfold Pion.I32.shr
+  rw [Pion.I32.shr_if]
   simp only [show (8#i32 : I32).val = 8 by rfl, Int.reduceLE, Int.reduceLT, and_self, ite_true]
   rfl
 

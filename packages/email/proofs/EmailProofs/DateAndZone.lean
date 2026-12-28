@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Email.Types
-import Email.Funs
+import Models.Email
 
 open Aeneas Aeneas.Std Result ControlFlow Error Pion email
 

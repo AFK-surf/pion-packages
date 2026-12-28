@@ -1,13 +1,12 @@
 /-
-Formal verification of `packages/decimal` (`Decimal.Funs`, extracted via
-`pionc extract-lean` from `packages/decimal/src/*.pion`).
+Formal verification of `packages/decimal` (its model, `Models/Decimal.lean`).
 
 All proofs are complete and kernel-checked, depending only on the three
 standard Lean axioms: `propext`, `Classical.choice`, `Quot.sound`.
 -/
-import Decimal.Funs
+import Models.Decimal
 
-open Aeneas Aeneas.Std Result ControlFlow Error Pion WP
+open Aeneas Aeneas.Std Result ControlFlow Error Pion «WP»
 
 set_option maxRecDepth 100000
 set_option maxHeartbeats 2000000
@@ -201,7 +200,7 @@ lemma u64_band_mask32 (x : Std.U64) :
 
 lemma u64_shr32_ok (x : Std.U64) :
     ∃ y, Pion.U64.shr x 32#u64 = ok y ∧ y.val = x.val / 2 ^ 32 := by
-  unfold Pion.U64.shr
+  rw [Pion.U64.shr_if]
   have hlt : (32#u64 : Std.U64).val < 64 := by decide
   simp only [hlt, ↓reduceIte]
   refine ⟨_, rfl, ?_⟩
@@ -211,7 +210,7 @@ lemma u64_shr32_ok (x : Std.U64) :
 
 lemma u64_shl32_ok (x : Std.U64) :
     ∃ y, Pion.U64.shl x 32#u64 = ok y ∧ y.val = (x.val % 2 ^ 32) * 2 ^ 32 := by
-  unfold Pion.U64.shl
+  rw [Pion.U64.shl_if]
   have hlt : (32#u64 : Std.U64).val < 64 := by decide
   simp only [hlt, ↓reduceIte]
   refine ⟨_, rfl, ?_⟩
@@ -273,27 +272,27 @@ lemma u64_div_ok (a : Std.U64) {b : Std.U64} (hb : b.val ≠ 0) :
 
 lemma u32_shr16_ok (x : Std.U32) :
     ∃ y, Pion.U32.shr x 16#u32 = ok y ∧ y.bv = x.bv >>> 16 := by
-  unfold Pion.U32.shr
+  rw [Pion.U32.shr_if]
   have hlt : (16#u32 : Std.U32).val < 32 := by decide
   simp only [hlt, ↓reduceIte]
   exact ⟨_, rfl, rfl⟩
 
 lemma u32_shl16_ok (x : Std.U32) :
     ∃ y, Pion.U32.shl x 16#u32 = ok y ∧ y.bv = x.bv <<< 16 := by
-  unfold Pion.U32.shl
+  rw [Pion.U32.shl_if]
   have hlt : (16#u32 : Std.U32).val < 32 := by decide
   simp only [hlt, ↓reduceIte]
   exact ⟨_, rfl, rfl⟩
 
 lemma u32_shr_ok (x : Std.U32) (n : Std.U32) (hn : n.val < 32) :
     ∃ y, Pion.U32.shr x n = ok y ∧ y.bv = x.bv >>> n.val := by
-  unfold Pion.U32.shr
+  rw [Pion.U32.shr_if]
   simp only [hn, ↓reduceIte]
   exact ⟨_, rfl, rfl⟩
 
 lemma u32_shl_ok (x : Std.U32) (n : Std.U32) (hn : n.val < 32) :
     ∃ y, Pion.U32.shl x n = ok y ∧ y.bv = x.bv <<< n.val := by
-  unfold Pion.U32.shl
+  rw [Pion.U32.shl_if]
   simp only [hn, ↓reduceIte]
   exact ⟨_, rfl, rfl⟩
 

@@ -1,6 +1,6 @@
 import Http3Proofs.Common
 
-open Aeneas Aeneas.Std Result ControlFlow WP Pion http3
+open Aeneas Aeneas.Std Result ControlFlow «WP» Pion http3
 
 namespace Http3Proofs
 
@@ -58,7 +58,7 @@ theorem request_quarter_id_roundtrip (sid : Std.U64)
   have hqmax : quarter_stream_id_max.val = 1152921504606846975 := by decide
   have hmod : sid.bv.toNat % 4 = 0 := mod4_zero_of_band3 sid hbidi
   have hshr : Pion.U64.shr sid 2#u64 = ok ⟨sid.bv >>> 2⟩ := by
-    unfold Pion.U64.shr
+    rw [Pion.U64.shr_if]
     simp
   have hc1 : decide (sid > quic.varint_max) = false := by
     simp only [decide_eq_false_iff_not, not_lt]; exact hle
@@ -73,7 +73,7 @@ theorem request_quarter_id_roundtrip (sid : Std.U64)
   have hsval : sid.val = sid.bv.toNat := rfl
   have hqb : qid.bv.toNat ≤ 1152921504606846975 := by omega
   have hsl : Pion.U64.shl qid 2#u64 = ok ⟨qid.bv <<< 2⟩ := by
-    unfold Pion.U64.shl
+    rw [Pion.U64.shl_if]
     simp
   have hrt_val : (⟨qid.bv <<< 2⟩ : Std.U64).val = sid.val := by
     rw [shl2_val qid hqb]
@@ -103,7 +103,7 @@ theorem quarter_id_stream_roundtrip (qid : Std.U64)
   have hvmax : quic.varint_max.val = 4611686018427387903 := by decide
   have hqb : qid.bv.toNat ≤ 1152921504606846975 := hle
   have hsl : Pion.U64.shl qid 2#u64 = ok ⟨qid.bv <<< 2⟩ := by
-    unfold Pion.U64.shl
+    rw [Pion.U64.shl_if]
     simp
   let sid : Std.U64 := ⟨qid.bv <<< 2⟩
   have hsid_val : sid.val = qid.bv.toNat * 4 := shl2_val qid hqb
@@ -250,7 +250,7 @@ private theorem array_set_spec {α : Type u} (a : Pion.Array α) (i : I32) (x : 
 
 private theorem u8_shr6_bounds (b : U8) :
     ∃ s : I32, Pion.I32.shr (Pion.U8.to_int b) 6#i32 = ok s ∧ 0 ≤ s.val ∧ s.val ≤ 3 := by
-  unfold Pion.I32.shr
+  rw [Pion.I32.shr_if]
   rw [ite_eq_left (by decide)]
   refine ⟨⟨(Pion.U8.to_int b).bv.sshiftRight (6#i32 : I32).val.toNat⟩, rfl, ?_⟩
   have hb : b.bv.toNat < 256 := b.bv.isLt
@@ -292,7 +292,7 @@ private theorem i32_band255_shr6_bounds (b : U8) :
 
 private theorem shl1_width_bounds (s : I32) (hs0 : 0 ≤ s.val) (hs3 : s.val ≤ 3) :
     ∃ w : I32, Pion.I32.shl 1#i32 s = ok w ∧ 1 ≤ w.val ∧ w.val ≤ 8 := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   rw [ite_eq_left ⟨hs0, by omega⟩]
   refine ⟨⟨(1#i32 : I32).bv <<< s.val.toNat⟩, rfl, ?_⟩
   have hpow : 1 ≤ 2 ^ s.val.toNat ∧ 2 ^ s.val.toNat ≤ 8 := by
@@ -503,7 +503,7 @@ private theorem read_varint_spec (data : Pion.Bytes) (offset end_ : I32)
         · rename_i hilt
           change i.val < w.val at hilt
           have hshl : Pion.U64.shl val 8#u64 = ok ⟨val.bv <<< (8#u64 : U64).val⟩ := by
-            unfold Pion.U64.shl
+            rw [Pion.U64.shl_if]
             rw [ite_eq_left (by decide)]
           rw [hshl, bind_ok]
           dsimp only

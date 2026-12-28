@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Jsonpath.Types
-import Jsonpath.Funs
+import Models.Jsonpath
 
 open Aeneas Aeneas.Std Result ControlFlow Error Pion jsonpath
 

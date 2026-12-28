@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Cbor.Types
-import Cbor.Funs
+import Models.Cbor
 
 open Aeneas Aeneas.Std Result Pion cbor
 

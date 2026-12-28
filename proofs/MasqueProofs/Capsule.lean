@@ -1,7 +1,7 @@
 import MasqueProofs.Common
 import Http3Proofs.Capsule
 
-open Aeneas Aeneas.Std Result ControlFlow WP Pion masque Http3Proofs
+open Aeneas Aeneas.Std Result ControlFlow «WP» Pion masque Http3Proofs
 
 namespace MasqueProofs
 

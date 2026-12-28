@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Crypto.Types
-import Crypto.Funs
+import Models.Crypto
 
 open Aeneas Aeneas.Std Result ControlFlow Error Pion crypto
 
@@ -94,25 +93,25 @@ private lemma i64_mul_val (x y : Std.I64)
 
 private lemma i64_shr_26_eval (x : Std.I64) :
     Pion.I64.shr_i32 x 26#i32 = ok ⟨x.bv.sshiftRight 26⟩ := by
-  unfold Pion.I64.shr_i32
+  rw [Pion.I64.shr_i32_if]
   have h : (0 : Int) ≤ (26#i32).val ∧ (26#i32).val < 64 := by decide
   simp only [h, and_self, ↓reduceIte]; rfl
 
 private lemma i64_shr_25_eval (x : Std.I64) :
     Pion.I64.shr_i32 x 25#i32 = ok ⟨x.bv.sshiftRight 25⟩ := by
-  unfold Pion.I64.shr_i32
+  rw [Pion.I64.shr_i32_if]
   have h : (0 : Int) ≤ (25#i32).val ∧ (25#i32).val < 64 := by decide
   simp only [h, and_self, ↓reduceIte]; rfl
 
 private lemma i64_shl_26_eval (x : Std.I64) :
     Pion.I64.shl_i32 x 26#i32 = ok ⟨x.bv <<< 26⟩ := by
-  unfold Pion.I64.shl_i32
+  rw [Pion.I64.shl_i32_if]
   have h : (0 : Int) ≤ (26#i32).val ∧ (26#i32).val < 64 := by decide
   simp only [h, and_self, ↓reduceIte]; rfl
 
 private lemma i64_shl_25_eval (x : Std.I64) :
     Pion.I64.shl_i32 x 25#i32 = ok ⟨x.bv <<< 25⟩ := by
-  unfold Pion.I64.shl_i32
+  rw [Pion.I64.shl_i32_if]
   have h : (0 : Int) ≤ (25#i32).val ∧ (25#i32).val < 64 := by decide
   simp only [h, and_self, ↓reduceIte]; rfl
 
@@ -895,25 +894,25 @@ private lemma uscalar_eq_of_bv_fp {ty} {x y : UScalar ty} (h : x.bv = y.bv) : x 
 
 private lemma u64_shr26_eval (x : Std.U64) :
     Pion.U64.shr x 26#u64 = ok ⟨x.bv >>> 26⟩ := by
-  unfold Pion.U64.shr
+  rw [Pion.U64.shr_if]
   have h : (26#u64).val < 64 := by decide
   simp only [h, ↓reduceIte]; rfl
 
 private lemma u64_shl26_eval (x : Std.U64) :
     Pion.U64.shl x 26#u64 = ok ⟨x.bv <<< 26⟩ := by
-  unfold Pion.U64.shl
+  rw [Pion.U64.shl_if]
   have h : (26#u64).val < 64 := by decide
   simp only [h, ↓reduceIte]; rfl
 
 private lemma u64_shr63_eval (x : Std.U64) :
     Pion.U64.shr x 63#u64 = ok ⟨x.bv >>> 63⟩ := by
-  unfold Pion.U64.shr
+  rw [Pion.U64.shr_if]
   have h : (63#u64).val < 64 := by decide
   simp only [h, ↓reduceIte]; rfl
 
 private lemma u64_shr_eval (x : Std.U64) (k : Std.U64) (hk : k.val < 64) :
     Pion.U64.shr x k = ok ⟨x.bv >>> k.val⟩ := by
-  unfold Pion.U64.shr
+  rw [Pion.U64.shr_if]
   simp only [hk, ↓reduceIte]
 
 private lemma u64_band_mask26 (x : Std.U64) :
@@ -1181,7 +1180,7 @@ theorem poly1305_final_reduce_canonical (h0 h1 h2 h3 h4 : Std.U64)
     otherwise for all non-negative 32-bit inputs (strictly covering all `[0, 15]` nibbles). -/
 theorem ct_eq_nibble_spec (a b : Std.I32) (ha : 0 ≤ a.val) (hb : 0 ≤ b.val) :
     ct_eq_nibble a b = ok (if a = b then 1#i64 else 0#i64) := by
-  unfold ct_eq_nibble Pion.I32.shr
+  unfold ct_eq_nibble; rw [Pion.I32.shr_if]
   have hsh : (0 : Int) ≤ (31#i32).val ∧ (31#i32).val < 32 := by decide
   simp only [hsh, and_self, ↓reduceIte, result_bind_ok_fp]
   apply congrArg ok

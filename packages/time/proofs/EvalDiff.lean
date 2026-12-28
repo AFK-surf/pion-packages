@@ -1,5 +1,4 @@
-import Time.Types
-import Time.Funs
+import Models.Time
 
 open Aeneas Aeneas.Std Result Pion time
 

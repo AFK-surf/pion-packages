@@ -40,6 +40,7 @@ BLOB_B = "b" * 40
 BLOB_C = "c" * 40
 BLOB_D = "d" * 40
 BLOB_E = "e" * 40
+TOOLCHAIN_BYTES = b"leanprover/lean4:v4.36.0\n"
 LAKE_MANIFEST_BYTES = b'{"version":"1.1.0","packages":[]}\n'
 OTHER_LAKE_MANIFEST_BYTES = b'{"version":"1.1.0","packages":[{"name":"other"}]}\n'
 PR_NUMBER = 99
@@ -49,20 +50,10 @@ FALLBACK_RUN_ID = 7002
 PUSH_WARM_RUN_ID = 6001
 CUR_RUN_ID = 8001
 
-EXPECTED_PROOF_PACKAGES = (
-    "packages/wireguard",
-    "packages/noise",
-    "packages/disco",
-    "packages/huffman",
-    "packages/masque",
-    "packages/http3",
-    "packages/quic",
-    "packages/tls13",
-    "packages/hpke",
-    "packages/dns",
-    "packages/netstack",
-    "packages/mlkem_core",
-    "packages/mldsa65",
+# One module of proofs/Models for each package, `HttpCache.lean` for `http_cache`.
+EXPECTED_PROOF_PACKAGES = tuple(
+    "packages/" + re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", path.stem).lower()
+    for path in sorted((REPO_ROOT / "proofs" / "Models").glob("*.lean"))
 )
 EXPECTED_PROOF_PKG_MEMBERS: dict[str, list[str]] = {
     posixpath.basename(d): [d] for d in sorted(EXPECTED_PROOF_PACKAGES)
@@ -75,24 +66,21 @@ CI_WF_TEXT = CI_WF_PATH.read_text(encoding="utf-8")
 PION_REV = pgr.parse_pion_rev(CI_WF_TEXT)
 PROOFS_AENEAS = pgr.parse_job_aeneas_env(PROOFS_WF_TEXT, "proofs")
 SQLITE_AENEAS = pgr.parse_job_aeneas_env(PROOFS_WF_TEXT, "sqlite-proofs")
-PROOFS_TC_BYTES = (REPO_ROOT / "proofs" / "lean-toolchain").read_bytes()
-SQLITE_TC_BYTES = (REPO_ROOT / "proofs" / "sqlite" / "lean-toolchain").read_bytes()
-PROOFS_TC = PROOFS_TC_BYTES.decode("utf-8")
-SQLITE_TC = SQLITE_TC_BYTES.decode("utf-8")
 
 PROOFS_LEAN_KEY = (
-    f"proofs-packages-v4-Linux-X64-{PROOFS_AENEAS['AENEAS_REV']}-"
-    f"{pgr.compute_lean_cache_hash(PROOFS_TC_BYTES, LAKE_MANIFEST_BYTES)}"
+    f"proofs-packages-v5-Linux-X64-{PROOFS_AENEAS['AENEAS_REV']}-"
+    f"{pgr.compute_lean_cache_hash(TOOLCHAIN_BYTES, LAKE_MANIFEST_BYTES)}"
 )
 SQLITE_LEAN_KEY = (
-    f"proofs-packages-v4-Linux-X64-{SQLITE_AENEAS['AENEAS_REV']}-"
-    f"{pgr.compute_lean_cache_hash(SQLITE_TC_BYTES, LAKE_MANIFEST_BYTES)}"
+    f"proofs-packages-v5-Linux-X64-{SQLITE_AENEAS['AENEAS_REV']}-"
+    f"{pgr.compute_lean_cache_hash(TOOLCHAIN_BYTES, LAKE_MANIFEST_BYTES)}"
 )
 OTHER_PROOFS_LEAN_KEY = (
-    f"proofs-packages-v4-Linux-X64-{PROOFS_AENEAS['AENEAS_REV']}-"
-    f"{pgr.compute_lean_cache_hash(PROOFS_TC_BYTES, OTHER_LAKE_MANIFEST_BYTES)}"
+    f"proofs-packages-v5-Linux-X64-{PROOFS_AENEAS['AENEAS_REV']}-"
+    f"{pgr.compute_lean_cache_hash(TOOLCHAIN_BYTES, OTHER_LAKE_MANIFEST_BYTES)}"
 )
 ART_QUERY_PATH = f"artifacts?name={pgr.ARTIFACT_NAME}&per_page=100"
+TOOLCHAIN_API_PREFIX = f"repos/{pgr.PION_REPO}/contents/{pgr.PION_LEAN_TOOLCHAIN_PATH}?"
 LAKE_MANIFEST_API_PREFIX = f"repos/{pgr.PION_REPO}/contents/{pgr.PION_LAKE_MANIFEST_PATH}?"
 
 CANONICAL_MANIFEST = """[workspace]
@@ -128,8 +116,6 @@ BASE_TREE: list[tuple[str, str, str, str]] = [
     ("100644", "blob", BLOB_A, ".github/workflows/proofs.yml"),
     ("100644", "blob", BLOB_B, "packages/crypto/src/lib.pion"),
     ("100644", "blob", BLOB_C, "packages/sqlite_verify_core/src/lib.pion"),
-    ("100644", "blob", BLOB_D, "proofs/lean-toolchain"),
-    ("100644", "blob", BLOB_D, "proofs/sqlite/lean-toolchain"),
     ("100644", "blob", BLOB_E, "packages/seep/src/main.pion"),
 ]
 
@@ -284,8 +270,6 @@ def _make_file_map(
     base_wf: str = PROOFS_WF_TEXT,
     head_toml: str = CANONICAL_MANIFEST,
     base_toml: str = CANONICAL_MANIFEST,
-    head_proofs_tc: str = PROOFS_TC,
-    head_sqlite_tc: str = SQLITE_TC,
 ):
     files = {
         ("HEAD", pgr.CI_WORKFLOW_PATH): head_ci,
@@ -294,8 +278,6 @@ def _make_file_map(
         ("HEAD^1", pgr.WORKFLOW_PATH): base_wf,
         ("HEAD", ci_path_gate.ROOT_MANIFEST_PATH): head_toml,
         ("HEAD^1", ci_path_gate.ROOT_MANIFEST_PATH): base_toml,
-        ("HEAD", "proofs/lean-toolchain"): head_proofs_tc,
-        ("HEAD", "proofs/sqlite/lean-toolchain"): head_sqlite_tc,
     }
 
     def getter(_root: pathlib.Path, rev: str, path: str) -> str:
@@ -448,7 +430,7 @@ class ProofsGateReuseTest(unittest.TestCase):
         )
         closures = pgr.compute_job_closures(REPO_ROOT)
         all_closure_dirs = sorted(closures["proofs"] | closures["sqlite-proofs"])
-        self.assertEqual(len(all_closure_dirs), 27)
+        self.assertEqual(len(all_closure_dirs), 67)
         required_exact_entries = (
             [f"{d}/**" for d in all_closure_dirs]
             + sorted(pgr.SHARED_INFRA_FILES)
@@ -590,7 +572,7 @@ class ProofsGateReuseTest(unittest.TestCase):
 
     def test_pion_rev_change_and_non_canonical_pion_toml_trigger_both(self) -> None:
         new_rev = "9" * 40
-        ci_bumped = CI_WF_TEXT.replace(f"  PION_REV: {PION_REV}", f"  PION_REV: {new_rev}", 1)
+        ci_bumped = CI_WF_TEXT.replace(f"  PROOFS_PION_REV: {PION_REV}", f"  PROOFS_PION_REV: {new_rev}", 1)
         with tempfile.TemporaryDirectory() as tmp:
             proof_file = pathlib.Path(tmp) / "proof.txt"
             out_rev, _ = pgr.evaluate_gate_and_reuse(
@@ -911,6 +893,8 @@ class ProofsGateReuseTest(unittest.TestCase):
 
         def fake_get(path: str):
             nonlocal lake_fetches
+            if path.startswith(TOOLCHAIN_API_PREFIX):
+                return _b64(TOOLCHAIN_BYTES)
             if path.startswith(LAKE_MANIFEST_API_PREFIX):
                 lake_fetches += 1
                 self.assertIn(f"ref={PION_REV}", path)
@@ -942,8 +926,6 @@ class ProofsGateReuseTest(unittest.TestCase):
                 return {"total_count": 1, "jobs": [_make_job(pgr.JOB_NAMES["proofs"], PREV_PUSH_SHA)]}
             if path.startswith(f"repos/{REPO}/contents/{pgr.CI_WORKFLOW_PATH}?"):
                 return _b64(CI_WF_TEXT)
-            if path.startswith(f"repos/{REPO}/contents/proofs/lean-toolchain?"):
-                return _b64(PROOFS_TC)
             if path.startswith(f"repos/{REPO}/contents/{pgr.WORKFLOW_PATH}?"):
                 return _b64(PROOFS_WF_TEXT)
             if path == f"repos/{REPO}/commits/{MAIN_SHA}/pulls":
@@ -1005,6 +987,8 @@ class ProofsGateReuseTest(unittest.TestCase):
                     "total_commits": 2,
                     "files": [{"filename": "packages/crypto/src/lib.pion"}],
                 }
+            if path.startswith(TOOLCHAIN_API_PREFIX):
+                return _b64(TOOLCHAIN_BYTES)
             if path.startswith(LAKE_MANIFEST_API_PREFIX):
                 lake_fetches += 1
                 return _b64(LAKE_MANIFEST_BYTES)
@@ -1047,10 +1031,6 @@ class ProofsGateReuseTest(unittest.TestCase):
                 }
             if path.startswith(f"repos/{REPO}/contents/{pgr.CI_WORKFLOW_PATH}?"):
                 return _b64(CI_WF_TEXT)
-            if path.startswith(f"repos/{REPO}/contents/proofs/lean-toolchain?"):
-                return _b64(PROOFS_TC)
-            if path.startswith(f"repos/{REPO}/contents/proofs/sqlite/lean-toolchain?"):
-                return _b64(SQLITE_TC)
             if path.startswith(f"repos/{REPO}/contents/{pgr.WORKFLOW_PATH}?"):
                 return _b64(PROOFS_WF_TEXT)
             if path == f"repos/{REPO}/commits/{MAIN_SHA}/pulls":
@@ -1108,12 +1088,14 @@ class ProofsGateReuseTest(unittest.TestCase):
 
     def test_exact_lean_cache_hash_and_lake_manifest_failure_refuse_skip(self) -> None:
         # Order matters: hash(tc) || hash(lake_manifest), not reversed.
-        fwd = pgr.compute_lean_cache_hash(PROOFS_TC_BYTES, LAKE_MANIFEST_BYTES)
-        rev = pgr.compute_lean_cache_hash(LAKE_MANIFEST_BYTES, PROOFS_TC_BYTES)
+        fwd = pgr.compute_lean_cache_hash(TOOLCHAIN_BYTES, LAKE_MANIFEST_BYTES)
+        rev = pgr.compute_lean_cache_hash(LAKE_MANIFEST_BYTES, TOOLCHAIN_BYTES)
         self.assertNotEqual(fwd, rev)
 
         # Only a cache with a different lake-manifest hash exists under the same prefix -> must stay cold.
         def fake_get_wrong_lm(path: str):
+            if path.startswith(TOOLCHAIN_API_PREFIX):
+                return _b64(TOOLCHAIN_BYTES)
             if path.startswith(LAKE_MANIFEST_API_PREFIX):
                 return _b64(LAKE_MANIFEST_BYTES)
             if path.startswith(f"repos/{REPO}/actions/caches?"):
@@ -1144,6 +1126,8 @@ class ProofsGateReuseTest(unittest.TestCase):
 
         # lake-manifest.json fetch failure -> fail-closed cold.
         def fake_get_lm_fail(path: str):
+            if path.startswith(TOOLCHAIN_API_PREFIX):
+                return _b64(TOOLCHAIN_BYTES)
             if path.startswith(LAKE_MANIFEST_API_PREFIX):
                 raise urllib.error.URLError("boom")
             if path.startswith(f"repos/{REPO}/actions/caches?"):
@@ -1169,6 +1153,8 @@ class ProofsGateReuseTest(unittest.TestCase):
     def test_push_main_cold_cache_or_missing_warmer_refuses_skip(self) -> None:
         # Case 1: lean cache cold.
         def fake_get_cold(path: str):
+            if path.startswith(TOOLCHAIN_API_PREFIX):
+                return _b64(TOOLCHAIN_BYTES)
             if path.startswith(LAKE_MANIFEST_API_PREFIX):
                 return _b64(LAKE_MANIFEST_BYTES)
             if path.startswith(f"repos/{REPO}/actions/caches?"):
@@ -1194,8 +1180,10 @@ class ProofsGateReuseTest(unittest.TestCase):
         self.assertEqual(out["run_sqlite_proofs"], "false")
         self.assertIn("cache cold", reasons["proofs"])
 
-        # Case 2: caches exist, but prior push:main run had different lean-toolchain.
-        def fake_get_tc_mismatch(path: str):
+        # Case 2: caches exist, but prior push:main run had another PION_REV.
+        def fake_get_rev_mismatch(path: str):
+            if path.startswith(TOOLCHAIN_API_PREFIX):
+                return _b64(TOOLCHAIN_BYTES)
             if path.startswith(LAKE_MANIFEST_API_PREFIX):
                 return _b64(LAKE_MANIFEST_BYTES)
             if path.startswith(f"repos/{REPO}/actions/caches?"):
@@ -1218,15 +1206,13 @@ class ProofsGateReuseTest(unittest.TestCase):
             if path == f"repos/{REPO}/actions/runs/{PUSH_WARM_RUN_ID}/jobs?per_page=100":
                 return {"total_count": 1, "jobs": [_make_job(pgr.JOB_NAMES["proofs"], PREV_PUSH_SHA)]}
             if path.startswith(f"repos/{REPO}/contents/{pgr.CI_WORKFLOW_PATH}?"):
-                return _b64(CI_WF_TEXT)
-            if path.startswith(f"repos/{REPO}/contents/proofs/lean-toolchain?"):
-                return _b64("leanprover/lean4:v4.0.0\n")
+                return _b64(CI_WF_TEXT.replace(PION_REV, "d" * 40))
             raise AssertionError(f"unexpected GET: {path}")
 
         out2, reasons2 = pgr.evaluate_gate_and_reuse(
             _make_main_env(),
             REPO_ROOT,
-            get_json=fake_get_tc_mismatch,
+            get_json=fake_get_rev_mismatch,
             download_bytes=lambda _u, _m: (_ for _ in ()).throw(AssertionError("no downloads")),
             get_changed_files=lambda _r: ["packages/crypto/src/lib.pion"],
             get_file_at_rev=_make_file_map(),
@@ -1291,6 +1277,8 @@ class ProofsGateReuseTest(unittest.TestCase):
         for label, art_payload in cases:
             with self.subTest(label=label):
                 def fake_get(path: str, payload=art_payload):
+                    if path.startswith(TOOLCHAIN_API_PREFIX):
+                        return _b64(TOOLCHAIN_BYTES)
                     if path.startswith(LAKE_MANIFEST_API_PREFIX):
                         return _b64(LAKE_MANIFEST_BYTES)
                     if path.startswith(f"repos/{REPO}/actions/caches?"):
@@ -1305,8 +1293,6 @@ class ProofsGateReuseTest(unittest.TestCase):
                         return {"total_count": 1, "jobs": [_make_job(pgr.JOB_NAMES["proofs"], PREV_PUSH_SHA)]}
                     if path.startswith(f"repos/{REPO}/contents/{pgr.CI_WORKFLOW_PATH}?"):
                         return _b64(CI_WF_TEXT)
-                    if path.startswith(f"repos/{REPO}/contents/proofs/lean-toolchain?"):
-                        return _b64(PROOFS_TC)
                     if path.startswith(f"repos/{REPO}/contents/{pgr.WORKFLOW_PATH}?"):
                         return _b64(PROOFS_WF_TEXT)
                     if path == f"repos/{REPO}/commits/{MAIN_SHA}/pulls":
@@ -1337,6 +1323,8 @@ class ProofsGateReuseTest(unittest.TestCase):
         )
 
         def fake_get(path: str):
+            if path.startswith(TOOLCHAIN_API_PREFIX):
+                return _b64(TOOLCHAIN_BYTES)
             if path.startswith(LAKE_MANIFEST_API_PREFIX):
                 return _b64(LAKE_MANIFEST_BYTES)
             if path.startswith(f"repos/{REPO}/actions/caches?"):
@@ -1368,8 +1356,6 @@ class ProofsGateReuseTest(unittest.TestCase):
                 return {"total_count": 1, "jobs": [_make_job(pgr.JOB_NAMES["proofs"], PREV_PUSH_SHA)]}
             if path.startswith(f"repos/{REPO}/contents/{pgr.CI_WORKFLOW_PATH}?"):
                 return _b64(CI_WF_TEXT)
-            if path.startswith(f"repos/{REPO}/contents/proofs/lean-toolchain?"):
-                return _b64(PROOFS_TC)
             if path.startswith(f"repos/{REPO}/contents/{pgr.WORKFLOW_PATH}?"):
                 return _b64(PROOFS_WF_TEXT)
             if path == f"repos/{REPO}/commits/{MAIN_SHA}/pulls":
@@ -1411,6 +1397,8 @@ class ProofsGateReuseTest(unittest.TestCase):
         dl_count = 0
 
         def fake_get(path: str):
+            if path.startswith(TOOLCHAIN_API_PREFIX):
+                return _b64(TOOLCHAIN_BYTES)
             if path.startswith(LAKE_MANIFEST_API_PREFIX):
                 return _b64(LAKE_MANIFEST_BYTES)
             if path.startswith(f"repos/{REPO}/actions/caches?"):
@@ -1436,8 +1424,6 @@ class ProofsGateReuseTest(unittest.TestCase):
                 return {"total_count": 1, "jobs": [_make_job(pgr.JOB_NAMES["proofs"], PREV_PUSH_SHA)]}
             if path.startswith(f"repos/{REPO}/contents/{pgr.CI_WORKFLOW_PATH}?"):
                 return _b64(CI_WF_TEXT)
-            if path.startswith(f"repos/{REPO}/contents/proofs/lean-toolchain?"):
-                return _b64(PROOFS_TC)
             if path.startswith(f"repos/{REPO}/contents/{pgr.WORKFLOW_PATH}?"):
                 return _b64(PROOFS_WF_TEXT)
             if path == f"repos/{REPO}/commits/{MAIN_SHA}/pulls":

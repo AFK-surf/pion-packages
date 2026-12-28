@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Svg.Types
-import Svg.Funs
+import Models.Svg
 
 open Aeneas Aeneas.Std Result ControlFlow Error Pion svg
 

@@ -72,6 +72,9 @@
 - **浮点常量写位模式**：Folio 包组中的浮点常量一律写成 IEEE 754 位模式（`Double::from_bits(0x3FF0000000000000L)`，注释写出数值），不写十进制字面量；测试比较用 `to_bits()`。
 - **依赖只向外流**：Folio 包组及其 `red/`、`wasm_smoke/` 只允许依赖本仓 `packages/` 内的包，严禁依赖 `AFK-surf/invar` 或任何仓外来源；包间方向以 `scripts/check_folio_deps.py` 的白名单为准（如 `folio_syntax` 仅依赖 `flate` + `crypto`，`folio_text` 的依赖闭包不含图像解码、光栅与 ICC 包）。改依赖方向须同步改该脚本。
 
+### 1.8 Lean 证明
+- 有证明的函数在 `proofs/Models/<Pkg>.lean` 有一份手写模型。改这类函数时同一提交内同步改模型，`proofs/Ref/<Pkg>.lean` 证明两者一致，`proofs.yml` 会检查。不得为了证明在 Pion 源码里加标注或改写程序。细则见 `proofs/README.md`。
+
 ## 2. 仓库结构
 
 ```text
@@ -101,6 +104,7 @@ scripts/check_folio_red.sh      # Folio red 测试门禁（判定逻辑 scripts/
 ```sh
 sh scripts/verify.sh                     # 全仓快检（fmt / check / test / clean worktree）
 sh scripts/verify.sh packages/<name>     # 单包快检
+bash proofs/run_proofs.sh <name>         # Lean 证明（环境见 proofs/README.md）
 python3 scripts/bench_compare.py --help  # 查看头对头基准框架参数
 python3 scripts/gen_catalog.py           # 重新生成 catalog.json（--check 校验一致，--skill-md 输出分组速查表）
 python3 scripts/check_folio_deps.py      # Folio 包组依赖方向检查

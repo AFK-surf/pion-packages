@@ -144,7 +144,7 @@ lemma i64_shl4_bor_eq (size : Std.I64) (v : Std.I32)
       (do let t ← Pion.I64.shl_i32 size 4#i32; ok (Pion.I64.bor t (Pion.I32.to_int64 v))) = ok r ∧
       r.val = size.val * 16 + v.val := by
   have hshl : Pion.I64.shl_i32 size 4#i32 = ok (⟨size.bv <<< (4 : Nat)⟩ : Std.I64) := by
-    unfold Pion.I64.shl_i32
+    rw [Pion.I64.shl_i32_if]
     have h4v : (4#i32).val = 4 := by norm_num
     simp only [h4v]
     rfl
@@ -259,7 +259,7 @@ theorem chunk_size_hex_step_ok (size : Std.I64) (digits v : Std.I32)
   simp only [Bool.false_eq_true, ↓reduceIte]
   obtain ⟨r, hr, hrv⟩ := i64_shl4_bor_eq size v hsize (by omega) hv.1 hv.2
   have hshl : Pion.I64.shl_i32 size 4#i32 = ok (⟨size.bv <<< (4 : Nat)⟩ : Std.I64) := by
-    unfold Pion.I64.shl_i32
+    rw [Pion.I64.shl_i32_if]
     have h4v : (4#i32).val = 4 := by norm_num
     simp only [h4v]
     rfl

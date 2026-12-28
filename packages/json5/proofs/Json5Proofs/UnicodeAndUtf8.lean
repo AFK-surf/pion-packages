@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Json5.Types
-import Json5.Funs
+import Models.Json5
 
 open Aeneas Aeneas.Std Result Error Pion
 open json5
@@ -60,7 +59,7 @@ private lemma i32_shl_nonneg (x : Std.I32) (k : Std.I32)
       Pion.I32.shl x k = ok r ∧ r.val = x.val * (2 ^ k.val.toNat : Nat) := by
   have hk : 0 ≤ k.val ∧ k.val < 32 := ⟨hk0, hk32⟩
   have hs : Pion.I32.shl x k = ok ⟨x.bv <<< k.val.toNat⟩ := by
-    simp only [Pion.I32.shl, hk, and_self, ↓reduceIte]
+    simp only [Pion.I32.shl_if, hk, and_self, ↓reduceIte]
   refine ⟨⟨x.bv <<< k.val.toNat⟩, hs, ?_⟩
   have hxn := i32_toNat_of_nonneg x hx0
   have hnat : (x.bv <<< k.val.toNat).toNat = x.val.toNat * 2 ^ k.val.toNat := by

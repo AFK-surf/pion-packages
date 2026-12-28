@@ -94,8 +94,7 @@ node asks the host to bind the socket anew (`SocketAction::Rebind`: the old
 socket closed first so its port can be taken again, else another). What
 happens is kept in a bounded log (`said(keep)`: at most 64 lines between
 takes, the first three failures and then each power of two, lookups of
-named items), off unless taken. `read_backoff_ms`, `should_rebind` and
-`says_failure` are `#verify` and extract to Lean 4.
+named items), off unless taken.
 
 Deliberate differences from upstream, all hardening: mutable items are
 bound to their target (upstream accepts any key under any target), write

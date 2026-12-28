@@ -1,11 +1,10 @@
 /-
-Formal verification of `packages/time` (`Time.Funs`, extracted via
-`pionc extract-lean` from `packages/time/src/*.pion`).
+Formal verification of `packages/time` (its model, `Models/Time.lean`).
 
 All proofs are complete and kernel-checked, depending only on the three
 standard Lean axioms: `propext`, `Classical.choice`, `Quot.sound`.
 -/
-import Time.Funs
+import Models.Time
 
 open Aeneas Aeneas.Std Result Pion
 
@@ -206,7 +205,7 @@ lemma i64_band_u32max_val (x : Std.I64) :
 lemma i32_shl_2_val (x : Std.I32)
     (hlo : -2147483648 ≤ x.val * 4) (hhi : x.val * 4 ≤ 2147483647) :
     ∃ z : Std.I32, Pion.I32.shl x 2#i32 = ok z ∧ z.val = x.val * 4 := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   have h2v : (2#i32).val = 2 := by decide
   simp only [h2v, show (0 : Int) ≤ 2 by decide, show (2 : Int) < 32 by decide, and_self, ↓reduceIte]
   refine ⟨_, rfl, ?_⟩
@@ -222,7 +221,7 @@ lemma i32_shl_2_val (x : Std.I32)
 
 lemma i32_shr_val (x k : Std.I32) (hk0 : 0 ≤ k.val) (hk : k.val < 32) :
     ∃ z : Std.I32, Pion.I32.shr x k = ok z ∧ z.val = x.val / (2 ^ k.val.toNat : Int) := by
-  unfold Pion.I32.shr
+  rw [Pion.I32.shr_if]
   simp only [hk0, hk, and_self, ↓reduceIte]
   refine ⟨_, rfl, ?_⟩
   simp only [IScalar.val]
@@ -231,7 +230,7 @@ lemma i32_shr_val (x k : Std.I32) (hk0 : 0 ≤ k.val) (hk : k.val < 32) :
 
 lemma i64_shr_i32_val (x : Std.I64) (k : Std.I32) (hk0 : 0 ≤ k.val) (hk : k.val < 64) :
     ∃ z : Std.I64, Pion.I64.shr_i32 x k = ok z ∧ z.val = x.val / (2 ^ k.val.toNat : Int) := by
-  unfold Pion.I64.shr_i32
+  rw [Pion.I64.shr_i32_if]
   simp only [hk0, hk, and_self, ↓reduceIte]
   refine ⟨_, rfl, ?_⟩
   simp only [IScalar.val]

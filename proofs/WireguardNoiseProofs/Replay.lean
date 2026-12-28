@@ -1,4 +1,4 @@
-import Wireguard.Funs
+import Models.Wireguard
 
 open Aeneas Aeneas.Std Result ControlFlow
 open wireguard
@@ -72,7 +72,7 @@ private theorem wp_ok {α : Type} (r : Result α) (p : α → Prop) :
 
 private theorem shr_block (c : U64) :
     ∃ b, Pion.U64.shr c 6#u64 = ok b ∧ b.val = c.val / 64 := by
-  unfold Pion.U64.shr
+  rw [Pion.U64.shr_if]
   rw [ite_eq_left (show (6#u64 : U64).val < 64 by decide)]
   refine ⟨_, rfl, ?_⟩
   change (c.bv >>> 6).toNat = c.bv.toNat / 64
@@ -108,7 +108,7 @@ private theorem bit_mask (c : U64) :
   have h := band63 c
   have br : (Pion.U64.band c 63#u64).val < 64 := by omega
   refine ⟨⟨1#64 <<< (Pion.U64.band c 63#u64).val⟩, ?_, ?_⟩
-  · simp only [replay_bit, Pion.U64.shl, ite_eq_left br, bind_ok_result]
+  · simp only [replay_bit, Pion.U64.shl_if, ite_eq_left br, bind_ok_result]
     rfl
   · intro i
     change (1#64 <<< (Pion.U64.band c 63#u64).val).getLsbD i = _

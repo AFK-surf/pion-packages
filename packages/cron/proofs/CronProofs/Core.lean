@@ -19,8 +19,8 @@ only standard Lean axioms `propext`, `Classical.choice`, `Quot.sound`):
      - `matches_fixed_fields_valid_exact`
      - `matches_day_rejects_invalid`
 -/
-import Cron.Funs
-open Aeneas Aeneas.Std Result Pion WP
+import Models.Cron
+open Aeneas Aeneas.Std Result Pion «WP»
 
 set_option maxRecDepth 4000
 set_option maxHeartbeats 200000
@@ -44,15 +44,15 @@ lemma ok_inj {α : Type} {a b : α} (h : (ok a : Result α) = ok b) : a = b := b
 
 lemma u64_shr_lit (x k : Std.U64) (h : k.val < 64) :
     Pion.U64.shr x k = ok ⟨x.bv >>> k.val⟩ := by
-  simp [Pion.U64.shr, h]
+  simp [Pion.U64.shr_if, h]
 
 lemma u64_shr_i32_ok (x : Std.U64) (k : Std.I32) (h0 : 0 ≤ k.val) (h1 : k.val < 64) :
     Pion.U64.shr_i32 x k = ok ⟨x.bv >>> k.val.toNat⟩ := by
-  simp [Pion.U64.shr_i32, h0, h1]
+  simp [Pion.U64.shr_i32_if, h0, h1]
 
 lemma u64_shl_i32_ok (x : Std.U64) (k : Std.I32) (h0 : 0 ≤ k.val) (h1 : k.val < 64) :
     Pion.U64.shl_i32 x k = ok ⟨x.bv <<< k.val.toNat⟩ := by
-  simp [Pion.U64.shl_i32, h0, h1]
+  simp [Pion.U64.shl_i32_if, h0, h1]
 
 lemma u64_ne_zero_iff (x : Std.U64) :
     x ≠ 0#u64 ↔ ∃ i, i < 64 ∧ x.bv.getLsbD i = true := by

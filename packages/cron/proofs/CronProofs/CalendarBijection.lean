@@ -399,7 +399,7 @@ lemma from_unix_secs_in_range_spec (secs : Std.I64)
       change ¬ secs.val < MIN_UNIX_SECS.val; rw [min_unix_secs_val]; omega
     have h2 : ¬ secs > MAX_UNIX_SECS := by
       change ¬ MAX_UNIX_SECS.val < secs.val; rw [max_unix_secs_val]; omega
-    rw [decide_eq_false h1, decide_eq_false h2]; rfl
+    rw [decide_eq_false h1, decide_eq_false h2]
   rw [ite_eq_right (by rw [hcond]; decide)]
   -- Compute Euclidean `days = secs / 86400`
   have hdays_step : ∃ days : Std.I64,

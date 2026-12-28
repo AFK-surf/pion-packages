@@ -1,8 +1,0 @@
-import FlateProofs
-
-#print axioms FlateProofs.huff_direct_entry_roundtrip
-#print axioms FlateProofs.huff_subtable_entry_roundtrip
-#print axioms FlateProofs.huff_direct_subtable_disjoint
-#print axioms FlateProofs.adler32_pack_roundtrip
-#print axioms FlateProofs.zlib_compute_flg_fcheck
-#print axioms FlateProofs.zlib_encoder_decoder_duality

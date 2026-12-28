@@ -201,7 +201,7 @@ theorem days_in_month_spec (year month : Std.I32)
         (do let t ← Pion.I32.shr m 3#i32; ok (Pion.I32.add 30#i32 (Pion.I32.band (Pion.I32.add m t) 1#i32))) =
         ok (Pion.I32.add 30#i32 (Pion.I32.band (Pion.I32.add m ⟨m.bv.sshiftRight 3⟩) 1#i32)) := by
       intro m
-      unfold Pion.I32.shr
+      rw [Pion.I32.shr_if]
       have h03 : 0 ≤ (3#i32).val ∧ (3#i32).val < 32 := by simp
       rw [ite_eq_left h03, b_ok]; rfl
     rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl

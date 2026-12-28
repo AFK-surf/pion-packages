@@ -1,13 +1,12 @@
 /-
-Formal verification of `packages/jwt` (`Jwt.Funs`, extracted via
-`pionc extract-lean` from `packages/jwt/src/*.pion`).
+Formal verification of `packages/jwt` (its model, `Models/Jwt.lean`).
 
 All proofs are complete and kernel-checked, depending only on the three
 standard Lean axioms: `propext`, `Classical.choice`, `Quot.sound`.
 -/
-import Jwt.Funs
+import Models.Jwt
 
-open Aeneas Aeneas.Std Result ControlFlow Error Pion WP
+open Aeneas Aeneas.Std Result ControlFlow Error Pion «WP»
 
 set_option maxRecDepth 2048
 set_option maxHeartbeats 400000
@@ -932,7 +931,7 @@ theorem sha256_rotr_spec (x n : Std.U32) (hpos : 0 < n.val) (hlt : n.val < 32) :
     ∃ r : Std.U32, sha256_rotr x n = ok r ∧ r.bv = x.bv.rotateRight n.val := by
   unfold sha256_rotr
   have hshr : Pion.U32.shr x n = ok ⟨x.bv >>> n.val⟩ := by
-    unfold Pion.U32.shr; simp [hlt]
+    rw [Pion.U32.shr_if]; simp [hlt]
   have hsub_val : (Pion.U32.sub 32#u32 n).val = 32 - n.val := by
     cases n with | mk bn =>
     simp only [UScalar.val, UScalarTy.numBits] at hpos hlt ⊢
@@ -942,7 +941,7 @@ theorem sha256_rotr_spec (x n : Std.U32) (hpos : 0 < n.val) (hlt : n.val < 32) :
     rw [h32]
     omega
   have hshl : Pion.U32.shl x (Pion.U32.sub 32#u32 n) = ok ⟨x.bv <<< (32 - n.val)⟩ := by
-    unfold Pion.U32.shl
+    rw [Pion.U32.shl_if]
     rw [hsub_val]
     simp [show 32 - n.val < 32 by omega]
   rw [hshr, b_ok, hshl, b_ok]

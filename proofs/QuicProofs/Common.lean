@@ -1,7 +1,7 @@
-import Quic.Funs
+import Models.Quic
 import PionLean.Lemmas
 
-open Aeneas Aeneas.Std Result ControlFlow WP
+open Aeneas Aeneas.Std Result ControlFlow «WP»
 open quic
 
 namespace QuicProofs

@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Crdt.Types
-import Crdt.Funs
+import Models.Crdt
 
 open Aeneas Aeneas.Std Result Pion crdt
 
@@ -93,6 +92,6 @@ theorem opt_id_eq_iff (a b : Option Id) :
       rw [result_bind_ok]
       cases x with | mk c1 k1 =>
       cases y with | mk c2 k2 =>
-      simp only [ok.injEq, Option.some.injEq, Bool.and_eq_true, beq_iff_eq, Id.mk.injEq]
+      simp only [ok.injEq, Option.some.injEq, Bool.and_eq_true, beq_iff_eq, Pt.crdt.Id.mk.injEq]
 
 end CrdtProofs

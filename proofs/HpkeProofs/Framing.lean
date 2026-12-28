@@ -1,4 +1,4 @@
-import Hpke.Funs
+import Models.Hpke
 import QuicProofs.Common
 
 open Aeneas Aeneas.Std Result ControlFlow
@@ -51,7 +51,7 @@ private theorem xor_cancel (b x y : BitVec 8) (h : b ^^^ x = b ^^^ y) : x = y :=
 /-- A nonce byte is the base nonce byte XOR one byte of the sequence number. -/
 theorem nonce_byte_spec (b : U8) (s : U64) (k : I32) (h0 : 0 ≤ k.val) (h1 : k.val < 64) :
     Spec (nonce_byte b s k) (fun r => r.bv = b.bv ^^^ (s.bv >>> k.val.toNat).setWidth 8) := by
-  unfold nonce_byte Pion.U64.shr_i32
+  unfold nonce_byte; rw [Pion.U64.shr_i32_if]
   rw [ite_eq_left ⟨h0, h1⟩]
   simp only [bind_ok]
   refine spec_ok ?_

@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Effect.Types
-import Effect.Funs
+import Models.Effect
 
 open Aeneas Aeneas.Std Result Error Pion
 open effect

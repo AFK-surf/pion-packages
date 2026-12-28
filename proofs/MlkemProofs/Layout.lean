@@ -1,4 +1,4 @@
-import MlkemCore.Funs
+import Models.MlkemCore
 
 open Aeneas Aeneas.Std Result Pion mlkem_core
 

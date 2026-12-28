@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Protobuf.Types
-import Protobuf.Funs
+import Models.Protobuf
 
 open Aeneas Aeneas.Std Result Pion protobuf
 

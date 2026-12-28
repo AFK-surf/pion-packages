@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Qrcode.Types
-import Qrcode.Funs
+import Models.Qrcode
 
 open Aeneas Aeneas.Std Result Pion qrcode
 

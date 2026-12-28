@@ -126,8 +126,8 @@ Ed25519 dominates W3. The remaining time includes the full builder, DKIM process
 
 ## Formal Verification (Lean 4)
 
-The RFC 5322 / 6532 limits, header-injection/folding guards, address character classes (`atext`/`dtext`/`qtext`), and date/timezone/Euclidean-epoch arithmetic kernels (`EmailLimits`, `hdr_ascii_lower`, `email_is_ftext`, `email_is_injection_byte`, `email_effective_fold_limit`, `addr_is_atext`, `addr_is_dtext`, `addr_is_qtext_char`, `dt_is_digit`, `dt_lower`, `dt_normalize_year`, `dt_is_valid_offset_seconds`, `dt_numeric_offset_seconds`, `dt_clamp_leap_second`, `dt_epoch_floor_day`, `dt_epoch_rem_sec`) are annotated with `#verify` and formally verified in Lean 4 under `proofs/` (24 `0-sorry` theorems, standard axioms only, 44-case native-vs-Lean differential cross-check):
+The RFC 5322 / 6532 limits, header-injection/folding guards, address character classes (`atext`/`dtext`/`qtext`), and date/timezone/Euclidean-epoch arithmetic kernels (`EmailLimits`, `hdr_ascii_lower`, `email_is_ftext`, `email_is_injection_byte`, `email_effective_fold_limit`, `addr_is_atext`, `addr_is_dtext`, `addr_is_qtext_char`, `dt_is_digit`, `dt_lower`, `dt_normalize_year`, `dt_is_valid_offset_seconds`, `dt_numeric_offset_seconds`, `dt_clamp_leap_second`, `dt_epoch_floor_day`, `dt_epoch_rem_sec`) are formally verified in Lean 4 under `proofs/` (24 `0-sorry` theorems, standard axioms only, 44-case native-vs-Lean differential cross-check):
 
 ```bash
-bash packages/email/proofs/run_proofs.sh
+bash proofs/run_proofs.sh email
 ```

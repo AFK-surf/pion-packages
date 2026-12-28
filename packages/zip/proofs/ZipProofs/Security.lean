@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Zip.Types
-import Zip.Funs
+import Models.Zip
 
 open Aeneas Aeneas.Std Result Pion zip
 
@@ -33,17 +32,17 @@ lemma u32_band_bv (a b : U32) : (Pion.U32.band a b).bv = a.bv &&& b.bv := rfl
 
 lemma i32_shl_ok (x : I32) (s : I32) (hs0 : 0 ≤ s.val) (hs1 : s.val < 32) :
     Pion.I32.shl x s = ok (⟨x.bv <<< s.val.toNat⟩ : I32) := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   simp [hs0, hs1]
 
 lemma i32_shr_ok (x : I32) (s : I32) (hs0 : 0 ≤ s.val) (hs1 : s.val < 32) :
     Pion.I32.shr x s = ok (⟨x.bv.sshiftRight s.val.toNat⟩ : I32) := by
-  unfold Pion.I32.shr
+  rw [Pion.I32.shr_if]
   simp [hs0, hs1]
 
 lemma u32_shr_ok (x : U32) (s : U32) (hs : s.val < 32) :
     Pion.U32.shr x s = ok (⟨x.bv >>> s.val⟩ : U32) := by
-  unfold Pion.U32.shr
+  rw [Pion.U32.shr_if]
   simp [hs]
 
 lemma i32_val_nonneg_toNat (x : I32) (hx : 0 ≤ x.val) :

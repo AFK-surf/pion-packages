@@ -1,6 +1,5 @@
 /-
-Formal verification of `packages/time` (`Time.Funs`, extracted via
-`pionc extract-lean` from `packages/time/src/*.pion`).
+Formal verification of `packages/time` (its model, `Models/Time.lean`).
 
 Modularized into 4 independent Lean modules for fast, bounded-memory builds:
 - `TimeProofs.Core`: scalar & bitwise bridge lemmas

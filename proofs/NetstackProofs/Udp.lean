@@ -1,4 +1,4 @@
-import Netstack.Funs
+import Models.Netstack
 import PionLean.Lemmas
 
 open Aeneas Aeneas.Std Result
@@ -53,7 +53,7 @@ private theorem put16_list {packet out : Pion.Bytes} {offset value : I32}
         (offset.val.toNat + 1) (lowByte value) := by
   unfold put_u16 at h
   have shift : Pion.I32.shr value 8#i32 = ok ⟨value.bv.sshiftRight 8⟩ := by
-    simp [Pion.I32.shr]
+    simp [Pion.I32.shr_if]
   rw [shift, bind_ok] at h
   simp only [result_bind_ok, ok.injEq, exists_eq_right] at h
   obtain ⟨middle, h₁, h₂⟩ := h
@@ -167,7 +167,7 @@ private theorem put32_list {packet out : Pion.Bytes} {offset : I32} {value : U32
     out.val = writeBytes packet.val offset.val.toNat (wordBytes value) := by
   unfold put_u32 at h
   have shift : Pion.U32.shr value 16#u32 = ok (⟨value.bv >>> 16⟩ : U32) := by
-    simp [Pion.U32.shr]
+    simp [Pion.U32.shr_if]
   rw [shift, bind_ok] at h
   simp only [result_bind_ok, ok.injEq, exists_eq_right] at h
   obtain ⟨middle, h₁, h₂⟩ := h

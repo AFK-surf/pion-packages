@@ -44,7 +44,7 @@ theorem mask_key_byte_bounds (mask_key : Std.U32) (idx : Std.I32) :
     change (Pion.I32.mul (Pion.I32.sub 3#i32 lane) 8#i32).val = _
     rw [i32_mul_val (Pion.I32.sub 3#i32 lane) 8#i32 (by rw [hsub, h8v]; omega) (by rw [hsub, h8v]; omega), hsub, h8v]
   have hshr : Pion.U32.shr_i32 mask_key shift = ok (⟨mask_key.bv >>> shift.val.toNat⟩ : Std.U32) := by
-    unfold Pion.U32.shr_i32
+    rw [Pion.U32.shr_i32_if]
     have hc : 0 ≤ shift.val ∧ shift.val < 32 := by omega
     simp only [hc, and_self, ↓reduceIte]
   dsimp only

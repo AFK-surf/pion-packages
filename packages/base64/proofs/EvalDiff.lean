@@ -1,5 +1,4 @@
-import Base64.Types
-import Base64.Funs
+import Models.Base64
 
 open Aeneas Aeneas.Std Result Pion base64
 

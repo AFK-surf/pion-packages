@@ -154,7 +154,7 @@ All scenarios below verified 100% stdout byte-identical against Rust `regex =1.1
 
 ## Formal Verification (Lean 4)
 
-**15** machine-checked, `0-sorry` Lean 4 theorems (**6 A-grade** core invariant theorems + **9 B-grade** primitive theorems; strict standard-axiom whitelist `[propext, Classical.choice, Quot.sound]`, `FunsExternal.lean` 0 axioms, verified via `pionc extract-lean` + Aeneas) cover `CharRange`, `LookKind`, and 14 production `#verify` kernels in `packages/regex/src/`:
+**15** machine-checked, `0-sorry` Lean 4 theorems (**6 A-grade** core invariant theorems + **9 B-grade** primitive theorems; strict standard-axiom whitelist `[propext, Classical.choice, Quot.sound]`, verified via `pionc extract-lean` + Aeneas) cover `CharRange`, `LookKind`, and 14 production kernels in `packages/regex/src/`:
 
 ### Stage 2 A-Grade Core Theorems (`proofs/RegexProofs/LookAndOnePass.lean`)
 
@@ -169,9 +169,9 @@ All scenarios below verified 100% stdout byte-identical against Rust `regex =1.1
 
 - **Existing B-Grade Theorems (`AutomataAndCaptures.lean` & `RangesAndSyntax.lean`, 9 theorems)**: One-Pass mask idempotence, `Captures` slot bounds, `CharRange` total order & point-membership intersection, UTF-8 continuation byte mask, `hex_val` bounds, and `(?x)` whitespace vs `escape()` metacharacter disjointness.
 - **Differential Cross-Check**: `proofs/EvalDiff.lean` + native Pion value-comparing harness (**42** cases identical via `diff -u`, including `INT32_MIN`/`INT32_MAX` and all look-around / range-merge / One-Pass kernels).
-- **Semantic Mutation Kill Gate (`proofs/mutation_check.sh`)**: **10 / 10 killed (100% ≥ 90%)** across PikeVM & DFA look-around drift (including the `RT-lean-proofs` `\b` divergence, P1-2 `(?m)$`, and P0-2 UTF-8 char-boundary guard), `reverse_look_kind` flips, `CharRange` merge gap/bound faults, and `onepass_can_compile` 63-bit budget overflow.
+- **Faults the proofs notice (`proofs/mutants.toml`)**: 10, across PikeVM & DFA look-around drift (including the `RT-lean-proofs` `\b` divergence, P1-2 `(?m)$`, and P0-2 UTF-8 char-boundary guard), `reverse_look_kind` flips, `CharRange` merge gap/bound faults, and `onepass_can_compile` 63-bit budget overflow.
 
 ```sh
-LEAN_NUM_THREADS=2 LEAN_MEM_LIMIT=8192 bash packages/regex/proofs/run_proofs.sh
-LEAN_NUM_THREADS=2 LEAN_MEM_LIMIT=8192 bash packages/regex/proofs/mutation_check.sh
+bash proofs/run_proofs.sh regex
+python3 proofs/mutate.py regex
 ```

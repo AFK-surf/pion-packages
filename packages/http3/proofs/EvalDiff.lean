@@ -1,5 +1,4 @@
-import Http3.Types
-import Http3.Funs
+import Models.Http3
 
 open Aeneas Aeneas.Std Result Pion http3
 

@@ -97,11 +97,11 @@ shasum -a 256 "$W"/*.out
 
 ## Formal Verification (Lean 4)
 
-**12** machine-checked, `0-sorry` Lean 4 theorems (strict standard-axiom whitelist `[propext, Classical.choice, Quot.sound]`, verified via `pionc extract-lean` + Aeneas) cover 11 production `#verify` kernels in `packages/fts/src/`:
+**12** machine-checked, `0-sorry` Lean 4 theorems (strict standard-axiom whitelist `[propext, Classical.choice, Quot.sound]`, verified via `pionc extract-lean` + Aeneas) cover 11 production kernels in `packages/fts/src/`:
 - **UTF-8 & Tokenizer (`proofs/FtsProofs/Utf8AndTokenizer.lean`, 5 theorems)**: Unicode scalar sanitization validity, surrogate replacement to 3 UTF-8 bytes, ASCII & Cyrillic case-folding idempotence, and ASCII-word vs CJK disjointness.
 - **Snippet & Ranking (`proofs/FtsProofs/SnippetAndRanking.lean`, 7 theorems)**: whitespace normalization idempotence, leading context bounds, RT-3 overflow-proof window end (`snippet_win_end` safe even for `max_chars = Int::MAX`), highlight range strict partial order (irreflexive, transitive), and deterministic `hit_tiebreak_cmp` antisymmetry & zero-iff invariants.
 - **Differential Cross-Check**: `proofs/EvalDiff.lean` + native Pion value-comparing harness (`diff -u`, including `INT32_MIN`/`INT32_MAX`/`INT64_MIN`/`INT64_MAX` extremes and out-of-precondition cases).
 
 ```sh
-LEAN_NUM_THREADS=2 LEAN_MEM_LIMIT=8192 bash packages/fts/proofs/run_proofs.sh
+bash proofs/run_proofs.sh fts
 ```

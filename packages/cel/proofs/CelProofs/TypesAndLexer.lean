@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Cel.Types
-import Cel.Funs
+import Models.Cel
 
 open Aeneas Aeneas.Std Result Pion cel
 
@@ -170,7 +169,6 @@ theorem lexer_ident_digit_invariants (b : I32) :
   · intro hs
     unfold is_ident_cont
     rw [hs, result_bind_ok]
-    simp
   · intro hd
     unfold is_digit at hd
     have hd' := result_ok_inj hd

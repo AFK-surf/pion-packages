@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Mqtt.Types
-import Mqtt.Funs
+import Models.Mqtt
 
 open Aeneas Aeneas.Std Result Pion mqtt
 
@@ -28,7 +27,7 @@ private lemma i32_val_of_bv_toNat_lt' (x : Std.I32) (hlt : x.bv.toNat < 2 ^ 31) 
 private lemma i32_shr1_val (x : Std.I32) :
     ∃ r : Std.I32, Pion.I32.shr x 1#i32 = ok r ∧ r.val = x.val / 2 := by
   have hshr : Pion.I32.shr x 1#i32 = ok ⟨BitVec.sshiftRight x.bv 1⟩ := by
-    unfold Pion.I32.shr
+    rw [Pion.I32.shr_if]
     have hc0 : (0 : Int) ≤ (1#i32 : Std.I32).val := by decide
     have hc32 : (1#i32 : Std.I32).val < 32 := by decide
     have hc1 : ((1#i32 : Std.I32).val).toNat = 1 := by decide

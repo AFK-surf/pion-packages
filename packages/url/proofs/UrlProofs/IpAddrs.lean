@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Url.Types
-import Url.Funs
+import Models.Url
 
 open Aeneas Aeneas.Std Result Pion url
 
@@ -11,32 +10,32 @@ private lemma result_bind_ok' {α β : Type} (x : α) (f : α → Result β) :
     (do let y ← ok x; f y) = f x := by simp
 
 private lemma u32_shl24_ok (x : Std.U32) : Pion.U32.shl x 24#u32 = ok ⟨x.bv <<< 24⟩ := by
-  unfold Pion.U32.shl
+  rw [Pion.U32.shl_if]
   have h : (24#u32 : Std.U32).val < 32 := by decide
   simp only [h, ↓reduceIte]; rfl
 
 private lemma u32_shl16_ok (x : Std.U32) : Pion.U32.shl x 16#u32 = ok ⟨x.bv <<< 16⟩ := by
-  unfold Pion.U32.shl
+  rw [Pion.U32.shl_if]
   have h : (16#u32 : Std.U32).val < 32 := by decide
   simp only [h, ↓reduceIte]; rfl
 
 private lemma u32_shl8_ok (x : Std.U32) : Pion.U32.shl x 8#u32 = ok ⟨x.bv <<< 8⟩ := by
-  unfold Pion.U32.shl
+  rw [Pion.U32.shl_if]
   have h : (8#u32 : Std.U32).val < 32 := by decide
   simp only [h, ↓reduceIte]; rfl
 
 private lemma u32_shr24_ok (x : Std.U32) : Pion.U32.shr x 24#u32 = ok ⟨x.bv >>> 24⟩ := by
-  unfold Pion.U32.shr
+  rw [Pion.U32.shr_if]
   have h : (24#u32 : Std.U32).val < 32 := by decide
   simp only [h, ↓reduceIte]; rfl
 
 private lemma u32_shr16_ok (x : Std.U32) : Pion.U32.shr x 16#u32 = ok ⟨x.bv >>> 16⟩ := by
-  unfold Pion.U32.shr
+  rw [Pion.U32.shr_if]
   have h : (16#u32 : Std.U32).val < 32 := by decide
   simp only [h, ↓reduceIte]; rfl
 
 private lemma u32_shr8_ok (x : Std.U32) : Pion.U32.shr x 8#u32 = ok ⟨x.bv >>> 8⟩ := by
-  unfold Pion.U32.shr
+  rw [Pion.U32.shr_if]
   have h : (8#u32 : Std.U32).val < 32 := by decide
   simp only [h, ↓reduceIte]; rfl
 

@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Ssh.Types
-import Ssh.Funs
+import Models.Ssh
 
 open Aeneas Aeneas.Std Result Pion ssh
 

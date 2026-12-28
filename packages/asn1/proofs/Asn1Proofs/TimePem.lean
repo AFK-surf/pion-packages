@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Asn1.Types
-import Asn1.Funs
+import Models.Asn1
 import Asn1Proofs.TagDer
 
 open Aeneas Aeneas.Std Result Pion asn1

@@ -29,19 +29,19 @@ node "$HOME/.pion/share/pion/pion_wasm_rt.mjs" /tmp/uuid_wasm_smoke.wasm
 
 ## Formal Verification (Lean 4)
 
-The pure 128-bit ordering, RFC 9562 version/variant bitfield, ULID timestamp/random bijection & monotonic increment, and single-character hexadecimal / Crockford Base32 codec kernels in `packages/uuid/src/{types,uuid,ulid}.pion` are marked `#verify` and extracted directly into Lean 4 (`Uuid.Types`, `Uuid.Funs`) via `pionc extract-lean` (on top of `Aeneas.Std` and `PionLean`, Lean `v4.36.0-rc2`, Aeneas `1dc8ad31b1`, with `0` external axioms).
+The pure 128-bit ordering, RFC 9562 version/variant bitfield, ULID timestamp/random bijection & monotonic increment, and single-character hexadecimal / Crockford Base32 codec kernels in `packages/uuid/src/{types,uuid,ulid}.pion` have pure models in `proofs/Models/Uuid.lean`, which the program that `pionc extract-lean` gives refines.
 
 ### Reproducing the Proofs
 
 ```sh
-sh packages/uuid/proofs/run_proofs.sh
+bash proofs/run_proofs.sh uuid
 ```
 
-The script builds an isolated Lake project under `/private/tmp/pion-lean-uuid` (zero git worktree pollution), runs `pionc extract-lean --json`, builds `PionLean Uuid UuidProofs`, rejects any `sorry`/`admit`/`bv_decide`/`native_decide`, audits `#print axioms` across all main theorems, and runs `#guard` + `#eval` differential checks against native Pion execution (`diff -u` exit 0).
+[`proofs/README.md`](../../proofs/README.md) says what the script needs and checks.
 
 ### Verified Theorems (`packages/uuid/proofs/UuidProofs.lean`)
 
-All **55** theorems are kernel-checked with **0 `sorry` / `admit` / `native_decide` / `bv_decide`** and depend strictly on the three standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`), verified by `packages/uuid/proofs/CheckAxioms.lean`:
+All **55** theorems are kernel-checked with **0 `sorry` / `admit` / `native_decide` / `bv_decide`** and depend strictly on the three standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`):
 
 1. **128-bit Unsigned Strict Total Order & `Uuid` / `Ulid` Equivalence (`Uuid.compare`, `Ulid.compare`, `uuid_lt`, `ulid_lt`, `Uuid.eq`, `Ulid.eq`)**:
    - `uuid_compare_total`, `ulid_compare_total`: panic/trap-free totality across the full `2^128` domain, returning `r ∈ {-1, 0, 1}`.

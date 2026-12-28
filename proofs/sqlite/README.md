@@ -1,32 +1,16 @@
 # SQLite proofs
 
-Use the compiler revision pinned by the package repository and the matching
-Pion Lean runtime. Use the Aeneas revision and Lean toolchain pinned by the
-repository's proofs workflow. The runner builds extracted code and checks the
-axioms of the hand-written theorems.
+The theorems are about the models in `Models/SqliteVerifyCore.lean`, which the program refines.
+[`../README.md`](../README.md) explains that and says what the runner needs:
 
 ```sh
-export PIONC=/path/to/pionc
-export PION_SOURCE=/path/to/pinned/pion-checkout
-export AENEAS_SOURCE=/path/to/pinned/aeneas-checkout
-proofs/sqlite/run.sh "$(mktemp -d)"
+bash proofs/sqlite/run.sh                 # in a temporary directory
+bash proofs/sqlite/run.sh "$HOME/sqlite"  # in this one; a second run builds only what changed
 ```
-
-Set `LEAN_PACKAGES` to the pinned dependency checkout directory if it is
-already populated. Set `LEAN_USE_PINNED_ARCHIVE=true` to use Lake's
-modification-time check with the pinned precompiled Aeneas archive. Run again
-using the same scratch directory to measure an incremental build.
 
 The decoder theorem covers every buffer representable by Pion's signed
 32-bit length and every pair of input offsets. The record theorem applies to
-the extracted complete-record parser.
-
-The fixed-array slot take probe produced `E_TYPE_MISMATCH` on the pinned
-compiler. Reading the slot into a local before clearing it produced
-`E_VERIFY_MUT_ESCAPE`. Pattern matching the byte buffer and clearing its source
-slot produced `E_VERIFY_ALIASING` and `E_VERIFY_BORROW_ESCAPE`. The sibling
-prototype receives independently mutable buffers after the cache layer takes
-ownership of each frame.
+the complete-record parser.
 
 ## Tier 1 coverage
 
@@ -69,9 +53,6 @@ ownership of each frame.
   journal transitions through `sqlite_verify_core::next_tx_journal`.
 
 ## Tier 2 coverage
-
-The runner extracts the verified Pion functions and automatically audits
-every public theorem in the four proof modules.
 
 - **T5 — B-tree sibling balancing.** The fixed-slot, strictly increasing
   `Int64` key model treats a divider as one key held by the parent. Splitting
@@ -189,30 +170,3 @@ Counts verified against the Lean 4 elaborated environment via `proofs/sqlite/run
 | **Total** | **234** | **62** | **172** |
 
 - Explicit public (non-`private`) `theorem`/`lemma` count: **62** (**49** across the 9 proof modules + **13** shared lemmas in `ProofSupport.lean`).
-- Total declarations audited by `AxiomAudit.lean`: **94** (**62** explicit public `theorem`/`lemma` declarations + **32** Lean-generated `Prop`-field projections on `SlottedInput` and `SlottedInsertPost`).
-
-## M0 slot move probes
-
-The minimal slot-move cases use the same `[verify] enabled = true` manifest as
-the core. Each function below can be checked independently.
-
-```pion
-pub fn missing_slot_move(mut slots : FixedArray[Option[Bytes]]) -> Option[Bytes] {
-  slots.take_slot(0)
-}
-
-pub fn escaping_slot_move(mut slots : FixedArray[Option[Bytes]]) -> Option[Bytes] {
-  let slot = slots[0]
-  slots[0] = None
-  slot
-}
-
-pub fn aliased_slot_move(mut slots : FixedArray[Option[Bytes]]) -> Option[Bytes] {
-  if slots[0] is Some(page) {
-    slots[0] = None
-    Some(page)
-  } else {
-    None
-  }
-}
-```

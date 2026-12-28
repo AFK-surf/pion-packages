@@ -215,11 +215,11 @@ sh packages/json5/bench/run_bench.sh
 
 ## Formal Verification (Lean 4)
 
-**8** machine-checked, `0-sorry` Lean 4 theorems (strict standard-axiom whitelist `[propext, Classical.choice, Quot.sound]`, verified via `pionc extract-lean` + Aeneas) cover 10 production `#verify` kernels in `packages/json5/src/`:
+**8** machine-checked, `0-sorry` Lean 4 theorems (strict standard-axiom whitelist `[propext, Classical.choice, Quot.sound]`, verified via `pionc extract-lean` + Aeneas) cover 10 production kernels in `packages/json5/src/`:
 - **Unicode (`proofs/Json5Proofs/UnicodeAndUtf8.lean`, 4 theorems)**: `decode_surrogate_pair` exact formula, supplementary-plane bounds (`[0x10000, 0x10FFFF]`) & injectivity, `pack_hex2` byte-range bounds, and JSON5 Unicode whitespace ASCII disjointness.
 - **HashIndex, RFC 6901 Pointer & LUT (`proofs/Json5Proofs/HashPointerAndSyntax.lean`, 4 theorems)**: open-addressing 62.5% load-factor empty-slot termination guarantee, `hash_next_slot` memory-safe bounds `[0, mask]`, RFC 6901 `pointer_unescape_byte`/`pointer_escape_suffix` round-trip, and 7-bit `ascii_lut_flags` bounds.
 - **Differential Cross-Check**: `proofs/EvalDiff.lean` + native Pion value-comparing harness (`diff -u`, including `INT32_MIN`/`INT32_MAX` and out-of-precondition cases).
 
 ```sh
-LEAN_NUM_THREADS=2 LEAN_MEM_LIMIT=8192 bash packages/json5/proofs/run_proofs.sh
+bash proofs/run_proofs.sh json5
 ```

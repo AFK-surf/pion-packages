@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Mime.Types
-import Mime.Funs
+import Models.Mime
 
 open Aeneas Aeneas.Std Result Pion mime
 
@@ -29,12 +28,12 @@ lemma i32_bor_bv (a b : I32) : (Pion.I32.bor a b).bv = a.bv ||| b.bv := rfl
 
 lemma i32_shl_ok (x : I32) (s : I32) (hs0 : 0 ≤ s.val) (hs1 : s.val < 32) :
     Pion.I32.shl x s = ok (⟨x.bv <<< s.val.toNat⟩ : I32) := by
-  unfold Pion.I32.shl
+  rw [Pion.I32.shl_if]
   simp [hs0, hs1]
 
 lemma i32_shr_ok (x : I32) (s : I32) (hs0 : 0 ≤ s.val) (hs1 : s.val < 32) :
     Pion.I32.shr x s = ok (⟨x.bv.sshiftRight s.val.toNat⟩ : I32) := by
-  unfold Pion.I32.shr
+  rw [Pion.I32.shr_if]
   simp [hs0, hs1]
 
 lemma i32_val_nonneg_toNat (x : I32) (hx : 0 ≤ x.val) :

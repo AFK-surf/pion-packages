@@ -1,4 +1,4 @@
-import Mldsa65.Funs
+import Models.Mldsa65
 
 open Aeneas Aeneas.Std Result Pion mldsa65
 
@@ -193,7 +193,7 @@ theorem reduce_once_spec (x : Std.I32) (h0 : 0 ≤ x.val) (h1 : x.val < 2 * 8380
   unfold reduce_once
   have h31 : (0 : Int) ≤ (31#i32 : Std.I32).val ∧ (31#i32 : Std.I32).val < 32 := by decide
   have hq : q.val = 8380417 := by decide
-  simp only [Pion.I32.shr, h31, and_self, ite_true, bind_ok]
+  simp only [Pion.I32.shr_if, h31, and_self, ite_true, bind_ok]
   refine ⟨_, rfl, ?_⟩
   have hr : (Pion.I32.sub x q).val = x.val - 8380417 := by
     rw [i32_sub_exact x q (by omega) (by omega), hq]
@@ -221,7 +221,7 @@ theorem canonical_spec (x : Std.I32) (h0 : -8380417 < x.val) (h1 : x.val < 83804
   unfold canonical
   have h31 : (0 : Int) ≤ (31#i32 : Std.I32).val ∧ (31#i32 : Std.I32).val < 32 := by decide
   have hq : q.val = 8380417 := by decide
-  simp only [Pion.I32.shr, h31, and_self, ite_true, bind_ok]
+  simp only [Pion.I32.shr_if, h31, and_self, ite_true, bind_ok]
   refine ⟨_, rfl, ?_⟩
   have hm : (Pion.I32.band ⟨x.bv.sshiftRight (31#i32 : Std.I32).val.toNat⟩ q).val =
       if x.val < 0 then 8380417 else 0 := by
@@ -257,7 +257,7 @@ theorem centered_spec (x : Std.I32) (h0 : 0 ≤ x.val) (h1 : x.val < 8380417) :
   have h31 : (0 : Int) ≤ (31#i32 : Std.I32).val ∧ (31#i32 : Std.I32).val < 32 := by decide
   have hq : q.val = 8380417 := by decide
   have hhalf : (4190208#i32 : Std.I32).val = 4190208 := by decide
-  simp only [hdiv, bind_ok, Pion.I32.shr, h31, and_self, ite_true]
+  simp only [hdiv, bind_ok, Pion.I32.shr_if, h31, and_self, ite_true]
   refine ⟨_, rfl, ?_⟩
   have hdiff : (Pion.I32.sub 4190208#i32 x).val = 4190208 - x.val := by
     rw [i32_sub_exact 4190208#i32 x (by omega) (by omega), hhalf]
@@ -290,7 +290,7 @@ theorem barrett_i64_exact (x : Std.I64) (h0 : 0 ≤ x.val) (h1 : x.val ≤ 35115
   have h25n : (25#i32 : Std.I32).val.toNat = 25 := by decide
   have hm_val : (16793614#i64 : Std.I64).val = 16793614 := by decide
   have hq_val : (8380417#i64 : Std.I64).val = 8380417 := by decide
-  simp only [Pion.I64.shr_i32, h22, h25, and_self, ite_true, bind_ok, h22n, h25n]
+  simp only [Pion.I64.shr_i32_if, h22, h25, and_self, ite_true, bind_ok, h22n, h25n]
   set t : Std.I64 := ⟨x.bv.sshiftRight 22⟩
   have ht : t.val = x.val / 4194304 := by
     simpa [t] using i64_sshift_nonneg x 22 h0 (by omega)

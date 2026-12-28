@@ -1,6 +1,5 @@
 /-
-Formal verification of `packages/decimal` (`Decimal.Funs`, extracted via
-`pionc extract-lean` from `packages/decimal/src/*.pion`).
+Formal verification of `packages/decimal` (its model, `Models/Decimal.lean`).
 
 Modularized into 5 Lean modules for fast, bounded-memory builds:
 - `DecimalProofs.Core`: scalar, BitVec & mathematical model helpers

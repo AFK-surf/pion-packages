@@ -23,7 +23,7 @@ The API follows the final FIPS 203 text, not the Kyber round-3 drafts: `K-PKE.Ke
 
 `X25519MLKEM768` puts the ML-KEM component first on the wire: the client share is `ek || x25519_public` (1216 bytes), the server share is `ciphertext || x25519_public` (1120 bytes) and the shared secret is `mlkem_ss || x25519_ss` (64 bytes). `x25519_mlkem768_client_keygen`, `x25519_mlkem768_server_encapsulate` and `x25519_mlkem768_client_decapsulate` are Sans-IO: they take caller randomness and byte strings and return byte strings. The server refuses unreduced keys and all-zero X25519 results.
 
-The public `#verify` arithmetic functions delegate to `mlkem_core` and remain available to `pionc extract-lean`: Barrett and Montgomery reduction, field add / sub / mul, the 128-point NTT and its inverse, NTT-domain base multiplication, `Compress_d` / `Decompress_d` (division by `q` replaced by an exact multiply-and-shift), `ByteEncode_d` / `ByteDecode_d` / `ByteEncode_12`, the encapsulation-key modulus check, centered binomial sampling, rejection sampling and the constant-time compare / select helpers.
+The public arithmetic functions delegate to `mlkem_core` and remain available to `pionc extract-lean`: Barrett and Montgomery reduction, field add / sub / mul, the 128-point NTT and its inverse, NTT-domain base multiplication, `Compress_d` / `Decompress_d` (division by `q` replaced by an exact multiply-and-shift), `ByteEncode_d` / `ByteDecode_d` / `ByteEncode_12`, the encapsulation-key modulus check, centered binomial sampling, rejection sampling and the constant-time compare / select helpers.
 
 Tests:
 

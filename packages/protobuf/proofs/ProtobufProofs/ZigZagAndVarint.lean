@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Protobuf.Types
-import Protobuf.Funs
+import Models.Protobuf
 
 open Aeneas Aeneas.Std Result Pion protobuf
 
@@ -107,17 +106,17 @@ private lemma bv64_zigzag_decode_encode (u : BitVec 64) :
 
 private lemma i64_shl_i32_ok (x : Std.I64) (k : Std.I32) (h0 : 0 ≤ k.val) (h64 : k.val < 64) :
     Pion.I64.shl_i32 x k = ok ⟨x.bv <<< k.val.toNat⟩ := by
-  unfold Pion.I64.shl_i32
+  rw [Pion.I64.shl_i32_if]
   simp only [h0, h64, and_self, ↓reduceIte]
 
 private lemma i64_shr_i32_ok (x : Std.I64) (k : Std.I32) (h0 : 0 ≤ k.val) (h64 : k.val < 64) :
     Pion.I64.shr_i32 x k = ok ⟨x.bv.sshiftRight k.val.toNat⟩ := by
-  unfold Pion.I64.shr_i32
+  rw [Pion.I64.shr_i32_if]
   simp only [h0, h64, and_self, ↓reduceIte]
 
 private lemma u64_shr_ok (x : Std.U64) (k : Std.U64) (h64 : k.val < 64) :
     Pion.U64.shr x k = ok ⟨x.bv >>> k.val⟩ := by
-  unfold Pion.U64.shr
+  rw [Pion.U64.shr_if]
   simp only [h64, ↓reduceIte]
 
 private lemma i64_to_u64_bv (x : Std.I64) : (Pion.I64.to_uint64 x).bv = x.bv := by

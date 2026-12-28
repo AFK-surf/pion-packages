@@ -1,4 +1,4 @@
-import Disco.Funs
+import Models.Disco
 import PionLean.Lemmas
 
 open Aeneas Aeneas.Std Result ControlFlow

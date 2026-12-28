@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Git.Types
-import Git.Funs
+import Models.Git
 
 open Aeneas Aeneas.Std Result Pion git
 

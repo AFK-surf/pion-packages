@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Base64.Types
-import Base64.Funs
+import Models.Base64
 
 open Aeneas Aeneas.Std Result Pion base64
 
@@ -159,7 +158,7 @@ lemma i32_band_3_nonneg (x : Std.I32) (h0 : 0 ≤ x.val) :
 
 lemma i32_shr_2_nonneg (x : Std.I32) (h0 : 0 ≤ x.val) :
     ∃ q : Std.I32, Pion.I32.shr x 2#i32 = ok q ∧ q.val = x.val / 4 := by
-  unfold Pion.I32.shr
+  rw [Pion.I32.shr_if]
   have hc : 0 ≤ (2#i32).val ∧ (2#i32).val < 32 := by norm_num
   have h2 : (2#i32).val.toNat = 2 := by norm_num
   simp only [hc, and_self, ↓reduceIte, h2]

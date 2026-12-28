@@ -1,7 +1,6 @@
 import Aeneas
 import PionLean
-import Zip.Types
-import Zip.Funs
+import Models.Zip
 
 open Aeneas Aeneas.Std Result Pion zip
 

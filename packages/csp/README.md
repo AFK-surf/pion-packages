@@ -114,13 +114,12 @@ Every decision field (`allowed`, `violated_directive`, `effective_directive`, `m
 
 ## Formal Verification (Lean 4)
 
-The core W3C CSP3 header-injection / serialization / port-matching guards, `ParseLimits` DoS validator, and WHATWG Fetch CORS safety / `Access-Control-Max-Age` clamping kernels (`src/types.pion`, `src/csp.pion`, `src/cors.pion`) are annotated with `#verify`, extracted directly via `pionc extract-lean` (`2` types, `16` functions, `0` externals), and formally verified in Lean 4 with **24 theorems**, **0 `sorry`**, **0 `admit`**, **0 custom `axiom`**, **0 `bv_decide`**, **0 `native_decide`**, and **44/44** native-vs-Lean differential cross-checks:
+The core W3C CSP3 header-injection / serialization / port-matching guards, `ParseLimits` DoS validator, and WHATWG Fetch CORS safety / `Access-Control-Max-Age` clamping kernels (`src/types.pion`, `src/csp.pion`, `src/cors.pion`) are extracted directly via `pionc extract-lean` (`2` types, `16` functions, `0` externals), and formally verified in Lean 4 with **24 theorems**, **0 `sorry`**, **0 `admit`**, **0 custom `axiom`**, **0 `bv_decide`**, **0 `native_decide`**, and **44/44** native-vs-Lean differential cross-checks:
 
 - `proofs/CspProofs/HeaderAndPort.lean` (12 theorems): `ParseLimits::default` / zero-limit validity and 4-field `parse_limits_all_nonneg` iff; `csp_is_illegal_header_byte` injection rejection (NUL/LF/VT/CR/DEL) and CSP3 §2.2.1 legality of HTAB/FF/printable/non-ASCII; `csp_is_safe_serialized_byte` delimiter rejection (`;`, `,`, SP, controls) and implication of legal header byte; `csp_is_safe_directive_byte` ⊆ safe serialized byte; `csp_is_alpha` / `csp_is_digit` disjointness; overflow-free `[0, 65535]` `csp_port_step` accumulation; CSP3 §6.7.2.8 `csp_explicit_port_matches` 80→443 secure upgrade iff and no-downgrade (`443` never matches `80`).
 - `proofs/CspProofs/CorsAndSafety.lean` (12 theorems): `cors_is_include` iff; `cors_clamp_max_age` exact `[0, 86400]` formula, bounds, monotonicity, and idempotency across all `Int32`; Fetch §2.2.2 `cors_is_unsafe_request_header_byte` C0/DEL and 13-punctuation rejection + HTAB/alnum safety; `cors_is_language_byte` ⊆ CORS-safe printable ASCII `[32, 122]`; `cors_is_http_ws` & `csp_is_ws` exact characterizations and legality.
-- `proofs/CheckAxioms.lean`: verifies all 24 theorems depend only on Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
 - `proofs/EvalDiff.lean`: 44-case Lean vs native Pion differential cross-check (`diff -u` zero differences).
 
 ```sh
-LEAN_NUM_THREADS=2 LEAN_MEM_LIMIT=8192 bash packages/csp/proofs/run_proofs.sh
+bash proofs/run_proofs.sh csp
 ```

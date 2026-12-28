@@ -1,11 +1,10 @@
 /-
-Formal verification of `packages/uuid` (`Uuid.Funs`, extracted via
-`pionc extract-lean` from `packages/uuid/src/{uuid,ulid,types}.pion`).
+Formal verification of `packages/uuid` (its model, `Models/Uuid.lean`).
 
 All proofs are complete and kernel-checked, depending only on the three
 standard Lean axioms: `propext`, `Classical.choice`, `Quot.sound`.
 -/
-import Uuid.Funs
+import Models.Uuid
 
 open Aeneas Aeneas.Std Result Pion
 
@@ -314,12 +313,12 @@ theorem uuid_max_max (u : Uuid) :
 
 private theorem u64_shr_ok (x : Std.U64) (s : Std.U64) (n : Nat) (heq : s.val = n) (hn : n < 64) :
     Pion.U64.shr x s = ok ⟨x.bv >>> n⟩ := by
-  unfold Pion.U64.shr
+  rw [Pion.U64.shr_if]
   rw [heq, ite_eq_left hn]
 
 private theorem u64_shl_ok (x : Std.U64) (s : Std.U64) (n : Nat) (heq : s.val = n) (hn : n < 64) :
     Pion.U64.shl x s = ok ⟨x.bv <<< n⟩ := by
-  unfold Pion.U64.shl
+  rw [Pion.U64.shl_if]
   rw [heq, ite_eq_left hn]
 
 private theorem bv64_and_le_right (x y : BitVec 64) : (x &&& y).toNat ≤ y.toNat := by
@@ -678,7 +677,7 @@ theorem new_v7_from_parts_spec (ts_ms : Std.I64) (rand_a : Std.I32) (rand_b : St
   have hcond : ((decide (ts_ms < 0#i64)) || (decide (ts_ms > 281474976710655#i64))) = false := by
     have hlt : ¬ ts_ms < 0#i64 := by change ¬ ts_ms.val < 0; omega
     have hgt : ¬ ts_ms > 281474976710655#i64 := by change ¬ ts_ms.val > 281474976710655; omega
-    rw [decide_eq_false hlt, decide_eq_false hgt]; rfl
+    rw [decide_eq_false hlt, decide_eq_false hgt]
   set hi_u : Std.U64 :=
     Pion.U64.bor (Pion.U64.bor ⟨(Pion.I64.to_uint64 ts_ms).bv <<< 16⟩ 28672#u64)
       (Pion.U64.band (Pion.I64.to_uint64 (Pion.I32.to_int64 rand_a)) 4095#u64)
@@ -812,7 +811,7 @@ theorem ulid_from_parts_roundtrip (ts_ms rand_hi rand_lo : Std.I64)
   have hcond : ((decide (ts_ms < 0#i64)) || (decide (ts_ms > 281474976710655#i64))) = false := by
     have hlt : ¬ ts_ms < 0#i64 := by change ¬ ts_ms.val < 0; omega
     have hgt : ¬ ts_ms > 281474976710655#i64 := by change ¬ ts_ms.val > 281474976710655; omega
-    rw [decide_eq_false hlt, decide_eq_false hgt]; rfl
+    rw [decide_eq_false hlt, decide_eq_false hgt]
   set hi_u : Std.U64 :=
     Pion.U64.bor ⟨(Pion.I64.to_uint64 ts_ms).bv <<< 16⟩ (Pion.U64.band (Pion.I64.to_uint64 rand_hi) 65535#u64)
   set u : Ulid := Ulid.mk (Pion.U64.to_int64 hi_u) rand_lo
@@ -869,7 +868,7 @@ theorem ulid_parts_bijection (u : Ulid) :
   have hcond : ((decide (Pion.U64.to_int64 ts_u < 0#i64)) || (decide (Pion.U64.to_int64 ts_u > 281474976710655#i64))) = false := by
     have h1 : ¬ Pion.U64.to_int64 ts_u < 0#i64 := by change ¬ (Pion.U64.to_int64 ts_u).val < 0; omega
     have h2 : ¬ Pion.U64.to_int64 ts_u > 281474976710655#i64 := by change ¬ (Pion.U64.to_int64 ts_u).val > 281474976710655; omega
-    rw [decide_eq_false h1, decide_eq_false h2]; rfl
+    rw [decide_eq_false h1, decide_eq_false h2]
   change (if ((decide (Pion.U64.to_int64 ts_u < 0#i64)) || (decide (Pion.U64.to_int64 ts_u > 281474976710655#i64))) = true then
       ok (Pion.Res.Err (UlidError.InvalidTimestamp (Pion.U64.to_int64 ts_u)))
     else do
@@ -1118,7 +1117,7 @@ theorem hex_lower_roundtrip (d : Std.I32) (h0 : 0 ≤ d.val) (h1 : d.val < 16) :
     intro k hk
     match k with
     | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 =>
-      unfold hex_char_lower Pion.I32.shr
+      unfold hex_char_lower; rw [Pion.I32.shr_if]
       rw [ite_eq_left (by decide), b_ok, b_ok]
       rfl
     | _ + 16 => omega

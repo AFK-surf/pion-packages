@@ -1,9 +1,9 @@
 /-
-Executable `#eval` / `#guard` differential test suite for extracted `Cron.Funs`.
-Prints deterministic `name=value` lines that `run_proofs.sh` compares via `diff -u`
+Executable `#eval` / `#guard` differential test suite for `Models/Cron.lean`.
+Prints deterministic `name=value` lines that `proofs/build.py` compares
 against the native Pion binary running the exact same inputs.
 -/
-import Cron.Funs
+import Models.Cron
 open Aeneas Aeneas.Std Result Pion cron
 
 namespace CronEvalDiff

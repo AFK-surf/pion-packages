@@ -1,4 +1,4 @@
-import Decimal.Funs
+import Models.Decimal
 
 open Aeneas Aeneas.Std Result Pion decimal
 
