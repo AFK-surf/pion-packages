@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+No change of its own: released on the same commit as `vt100` 0.1.4 and the other terminal packages, so a project that takes them from the index gets one copy of each package they share.
+
 ## 0.3.1
 
 ### Changed
