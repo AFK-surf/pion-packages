@@ -1,6 +1,26 @@
 ///| Cached validation and static expression pre-binding for single-table prepared DML statements
 ///| (`INSERT`, `UPDATE`, `DELETE`), including `INSERT ... SELECT`, `UPSERT`, `WITH`, and subqueries.
 
+///| Lazy `ProgSlot` wrapper so one-shot cold statements skip `ExprProg` compilation on first execution.
+struct LazyProgSlot {
+  mut seen : Bool
+  mut slot : Option[ProgSlot]
+}
+
+fn LazyProgSlot::new() -> LazyProgSlot { LazyProgSlot::{ seen: false, slot: None } }
+
+fn LazyProgSlot::acquire(self : LazyProgSlot) -> Option[ProgSlot] {
+  if !self.seen { self.seen = true; return None }
+  match self.slot {
+    Some(_) => self.slot
+    None => { let s = ProgSlot::new(); self.slot = Some(s); Some(s) }
+  }
+}
+
+fn acquire_lazy_slot(ls : Option[LazyProgSlot]) -> Option[ProgSlot] {
+  match ls { Some(s) => s.acquire(); None => None }
+}
+
 enum InsertValExpr {
   ValConst(Value)
   ValPosParam(Int)
@@ -665,14 +685,18 @@ fn exec_upsert_conflicts[C : ReadCatalog + WriteCatalog](
     guard matched_cf is Some(primary_conflict) else { ui = ui + 1; continue }
     match p.bound_upsert_actions[ui] {
       BoundDoNothing => return Ok((true, 0L))
-      BoundDoUpdate(assigns, upd_where, live_masks, target_slots, upd_col_names, has_before, has_after) => {
+      BoundDoUpdate(assigns, upd_where, upd_where_slot, live_masks, target_slots, upd_col_names, has_before, has_after) => {
         let target_row = primary_conflict.conflicting_row
         let comb_vals : Array[Value] = Array::with_capacity(if alias_is_excluded { target_row.values.length() } else { target_row.values.length() + vals.length() })
         for v in target_row.values { comb_vals.push(v) }
         if !alias_is_excluded { for v in vals { comb_vals.push(v) } }
         let comb_erow = EvalRow::{ values: comb_vals, table_rowids: [(p.alias, !schema.without_rowid, target_row.rowid)] }
-        if upd_where is Some(we) && !eval_predicate(catalog, we, p.upsert_comb_cols, comb_erow, None, params, upsert_eval_ctx)? {
-          return Ok((true, 0L))
+        if upd_where is Some(we) {
+          let keep = match acquire_lazy_slot(upd_where_slot) {
+            Some(s) => WhereFilter::new(we, p.upsert_comb_cols, slot=Some(s)).test(catalog, comb_erow, params, upsert_eval_ctx)?
+            None => eval_predicate(catalog, we, p.upsert_comb_cols, comb_erow, None, params, upsert_eval_ctx)?
+          }
+          if !keep { return Ok((true, 0L)) }
         }
         let new_vals = clone_values(target_row.values)
         let mut new_rid = target_row.rowid
@@ -1015,6 +1039,7 @@ enum BoundUpsertAction {
   BoundDoUpdate(
     Array[(Array[String], Expr)],
     Option[Expr],
+    Option[LazyProgSlot],
     Array[Array[Bool]],
     Array[Array[Int]],
     Array[String],
@@ -1057,6 +1082,7 @@ pub struct PreparedUpdatePlan {
   source_aliases : Array[(String, String)]
   planned_where : Option[Expr]
   bound_where : Option[Expr]
+  where_slot : Option[LazyProgSlot]
   bound_assignments : Array[(Array[String], Expr)]
   live_masks : Array[Array[Bool]]
   target_slots : Array[Array[BoundUpdateTarget]]
@@ -1087,6 +1113,7 @@ pub struct PreparedDeletePlan {
   table_aliases : Array[(String, String)]
   planned_where : Option[Expr]
   bound_where : Option[Expr]
+  where_slot : Option[LazyProgSlot]
   planned_order_by : Array[OrderByItem]
   planned_limit : Option[Expr]
   planned_offset : Option[Expr]
@@ -1376,7 +1403,8 @@ fn compile_bound_upsert_update(
   }
   let live_masks = compute_live_assignment_mask(schema, bound_asgns)
   let (hbu, hau) = classify_table_triggers(table_triggers, 2, upd_col_names)
-  Ok(BoundDoUpdate(bound_asgns, bound_uw, live_masks, target_slots, upd_col_names, hbu, hau))
+  let where_slot = if bound_uw is Some(_) { Some(LazyProgSlot::new()) } else { None }
+  Ok(BoundDoUpdate(bound_asgns, bound_uw, where_slot, live_masks, target_slots, upd_col_names, hbu, hau))
 }
 
 fn plan_dml_order_limit[C : ReadCatalog](
@@ -1607,6 +1635,7 @@ fn prepare_update_plan[C : ReadCatalog + WriteCatalog](
   note_plan_build(ext)
   Ok(Some(DmlUpdate(PreparedUpdatePlan::{
     schema, alias, target_cols: eval_cols, source_aliases, planned_where, bound_where,
+    where_slot: if bound_where is Some(_) { Some(LazyProgSlot::new()) } else { None },
     bound_assignments, live_masks, target_slots, upd_col_names,
     planned_order_by, planned_limit, planned_offset, ret_cols, bound_ret,
     static_rowid, static_index,
@@ -1679,6 +1708,7 @@ fn prepare_delete_plan[C : ReadCatalog + WriteCatalog](
   note_plan_build(ext)
   Ok(Some(DmlDelete(PreparedDeletePlan::{
     schema, alias, bcols, table_aliases, planned_where, bound_where,
+    where_slot: if bound_where is Some(_) { Some(LazyProgSlot::new()) } else { None },
     planned_order_by, planned_limit, planned_offset, ret_cols, bound_ret,
     static_rowid, static_index,
     where_has_static_guard: match planned_where { Some(w) => where_needs_match_prep(w); None => false },
@@ -1820,46 +1850,45 @@ fn make_dml_eval_ctx[C : ReadCatalog](
 
 fn exec_prepared_update_body[C : ReadCatalog + WriteCatalog](
   catalog : C, upd : UpdateStmt, p : PreparedUpdatePlan, eff_or : Option[ConflictAction],
-  params : QueryParams, ctx : ExecCtx, upd_eval_ctx : EvalCtx, point_rows : Option[(Array[Row], Option[Expr])],
+  params : QueryParams, ctx : ExecCtx, upd_eval_ctx : EvalCtx, point_rows : Option[(Array[Row], Option[Expr], Option[LazyProgSlot])],
 ) -> Result[ExecResult, SqlError] {
-  let (target_rows, where_already_filtered, eval_where) = if point_rows is Some((rows, residual)) { (rows, residual is None, residual) } else { match p.static_rowid {
+  let (target_rows, where_already_filtered, eval_where, eval_slot) = if point_rows is Some((rows, residual, rslot)) { (rows, residual is None, residual, rslot) } else { match p.static_rowid {
     Some(srp) => match seek_static_rowid_rows(catalog, p.schema, srp, params)? {
-      Some(rows) => (rows, srp.bound_residual is None, srp.bound_residual)
+      Some(rows) => (rows, srp.bound_residual is None, srp.bound_residual, None)
       None => {
         let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, p.planned_where, p.target_cols, params, upd_eval_ctx)?
-        (rows, done, p.bound_where)
+        (rows, done, p.bound_where, p.where_slot)
       }
     }
     None => match p.static_index {
       Some(sip) if !sip.has_tuple => match materialize_static_index_plan(catalog, sip, params, upd_eval_ctx) {
-        StaticEmpty => ([], true, p.bound_where)
+        StaticEmpty => ([], true, p.bound_where, p.where_slot)
         StaticReady(eq_prefix, lower, upper, _, _) =>
-        (seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, upd_eval_ctx)?, sip.all_where_consumed, p.bound_where)
+        (seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, upd_eval_ctx)?, sip.all_where_consumed, p.bound_where, p.where_slot)
         StaticFallback => {
           let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, p.planned_where, p.target_cols, params, upd_eval_ctx)?
-          (rows, done, p.bound_where)
+          (rows, done, p.bound_where, p.where_slot)
         }
       }
       _ => {
         if upd.index_hint is NoIndexHint && p.where_has_static_guard && p.planned_where is Some(pw) &&
         prepare_match_predicate(catalog, pw, p.target_cols, params, upd_eval_ctx)? is BoolLit(false) {
-          ([], true, p.bound_where)
+          ([], true, p.bound_where, p.where_slot)
         } else {
           let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, p.planned_where, p.target_cols, params, upd_eval_ctx)?
-          (rows, done, p.bound_where)
+          (rows, done, p.bound_where, p.where_slot)
         }
       }
     }
   } }
   let matched : Array[(Row, EvalRow)] = []
   let has_rid = !p.schema.without_rowid
+  let wf_opt = if where_already_filtered { None } else { WhereFilter::from_opt(eval_where, p.target_cols, slot=acquire_lazy_slot(eval_slot)) }
   for r in target_rows {
     let erow = EvalRow::{ values: r.values, table_rowids: [(p.alias, has_rid, r.rowid)] }
-    let keep = if where_already_filtered { true } else {
-      match eval_where {
-        Some(w) => eval_predicate(catalog, w, p.target_cols, erow, None, params, upd_eval_ctx)?
-        None => true
-      }
+    let keep = match wf_opt {
+      Some(wf) => wf.test(catalog, erow, params, upd_eval_ctx)?
+      None => true
     }
     if keep { matched.push((r, erow)) }
   }
@@ -1889,46 +1918,45 @@ fn exec_prepared_update_body[C : ReadCatalog + WriteCatalog](
 
 fn exec_prepared_delete_body[C : ReadCatalog + WriteCatalog](
   catalog : C, del : DeleteStmt, p : PreparedDeletePlan, params : QueryParams, ctx : ExecCtx, del_eval_ctx : EvalCtx,
-  point_rows : Option[(Array[Row], Option[Expr])],
+  point_rows : Option[(Array[Row], Option[Expr], Option[LazyProgSlot])],
 ) -> Result[ExecResult, SqlError] {
-  let (all_rows, where_already_filtered, eval_where) = if point_rows is Some((rows, residual)) { (rows, residual is None, residual) } else { match p.static_rowid {
+  let (all_rows, where_already_filtered, eval_where, eval_slot) = if point_rows is Some((rows, residual, rslot)) { (rows, residual is None, residual, rslot) } else { match p.static_rowid {
     Some(srp) => match seek_static_rowid_rows(catalog, p.schema, srp, params)? {
-      Some(rows) => (rows, srp.bound_residual is None, srp.bound_residual)
+      Some(rows) => (rows, srp.bound_residual is None, srp.bound_residual, None)
       None => {
         let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, p.planned_where, p.bcols, params, del_eval_ctx)?
-        (rows, done, p.bound_where)
+        (rows, done, p.bound_where, p.where_slot)
       }
     }
     None => match p.static_index {
       Some(sip) if !sip.has_tuple => match materialize_static_index_plan(catalog, sip, params, del_eval_ctx) {
-        StaticEmpty => ([], true, p.bound_where)
+        StaticEmpty => ([], true, p.bound_where, p.where_slot)
         StaticReady(eq_prefix, lower, upper, _, _) =>
-        (seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, del_eval_ctx)?, sip.all_where_consumed, p.bound_where)
+        (seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, del_eval_ctx)?, sip.all_where_consumed, p.bound_where, p.where_slot)
         StaticFallback => {
           let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, p.planned_where, p.bcols, params, del_eval_ctx)?
-          (rows, done, p.bound_where)
+          (rows, done, p.bound_where, p.where_slot)
         }
       }
       _ => {
         if del.index_hint is NoIndexHint && p.where_has_static_guard && p.planned_where is Some(pw) &&
         prepare_match_predicate(catalog, pw, p.bcols, params, del_eval_ctx)? is BoolLit(false) {
-          ([], true, p.bound_where)
+          ([], true, p.bound_where, p.where_slot)
         } else {
           let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, p.planned_where, p.bcols, params, del_eval_ctx)?
-          (rows, done, p.bound_where)
+          (rows, done, p.bound_where, p.where_slot)
         }
       }
     }
   } }
   let matched : Array[(Row, EvalRow)] = []
   let has_rid = !p.schema.without_rowid
+  let wf_opt = if where_already_filtered { None } else { WhereFilter::from_opt(eval_where, p.bcols, slot=acquire_lazy_slot(eval_slot)) }
   for r in all_rows {
     let erow = EvalRow::{ values: r.values, table_rowids: [(p.alias, has_rid, r.rowid)] }
-    let keep = if where_already_filtered { true } else {
-      match eval_where {
-        Some(w) => eval_predicate(catalog, w, p.bcols, erow, None, params, del_eval_ctx)?
-        None => true
-      }
+    let keep = match wf_opt {
+      Some(wf) => wf.test(catalog, erow, params, del_eval_ctx)?
+      None => true
     }
     if keep { matched.push((r, erow)) }
   }
@@ -2026,15 +2054,30 @@ fn finish_fast_delete_hits[C : ReadCatalog + WriteCatalog](
   finish_prepared_dml(catalog, sp_opt, run_res, p.ret_cols, p.empty_ret_rows, stmt_changes, ctx)
 }
 
+struct DmlProbeOwner {
+  ext : CatalogExtHooks
+}
+
+fn DmlProbeOwner::same(self : DmlProbeOwner, ext : CatalogExtHooks) -> Bool {
+  physical_equal(self.ext.prepare_index_probe, ext.prepare_index_probe) &&
+  physical_equal(self.ext.seek_index_covering, ext.seek_index_covering) &&
+  physical_equal(self.ext.seek_index_range, ext.seek_index_range) &&
+  physical_equal(self.ext.seek_index_range_reverse, ext.seek_index_range_reverse)
+}
+
 /// How an UPDATE or DELETE finds its rows by a rowid or by leading index columns
 /// before anything else about it is set up. `residual` is the rest of the WHERE clause.
 struct DmlPointPlan {
   rowid_key : Option[Expr]
   index : Option[StaticIndexPlan]
   residual : Option[Expr]
+  residual_slot : Option[LazyProgSlot]
   no_rows : Array[Row]
   eq_buf : Array[Value]
   priv mut eq_buf_in_use : Bool
+  priv mut probe_warm : Bool
+  priv mut probe_handle : Option[IndexProbeHandle]
+  priv mut probe_owner : Option[DmlProbeOwner]
 }
 
 fn build_dml_point_plan[C : ReadCatalog](
@@ -2042,13 +2085,20 @@ fn build_dml_point_plan[C : ReadCatalog](
   static_rowid : Option[StaticRowidPlan], static_index : Option[StaticIndexPlan],
 ) -> Option[DmlPointPlan] {
   if static_rowid is Some(srp) {
-    return Some(DmlPointPlan::{ rowid_key: Some(srp.key_expr), index: None, residual: srp.bound_residual, no_rows: [], eq_buf: [], eq_buf_in_use: false })
+    let residual_slot = if srp.bound_residual is Some(_) { Some(LazyProgSlot::new()) } else { None }
+    return Some(DmlPointPlan::{
+      rowid_key: Some(srp.key_expr), index: None, residual: srp.bound_residual, residual_slot,
+      no_rows: [], eq_buf: [], eq_buf_in_use: false, probe_warm: false, probe_handle: None, probe_owner: None,
+    })
   }
   guard static_index is Some(sip) && !sip.is_range && !sip.has_tuple && sip.guard_exprs.length() == 0 && sip.eq_exprs.length() > 0 else { return None }
   let consumed = sip.all_where_consumed || static_index_eq_consumes_where(catalog, schema, alias, planned_where, cols, sip)
+  let residual = if consumed { None } else { bound_where }
+  let residual_slot = if residual is Some(_) { Some(LazyProgSlot::new()) } else { None }
   Some(DmlPointPlan::{
-    rowid_key: None, index: static_index, residual: if consumed { None } else { bound_where },
+    rowid_key: None, index: static_index, residual, residual_slot,
     no_rows: [], eq_buf: Array::make(sip.eq_exprs.length(), Null), eq_buf_in_use: false,
+    probe_warm: false, probe_handle: None, probe_owner: None,
   })
 }
 
@@ -2076,10 +2126,38 @@ fn seek_dml_point_rows[C : ReadCatalog](
   }
   let mut hits : Option[Array[Row]] = None
   let seek_res = if status != 0 { Ok(()) } else {
-    catalog.seek_index(sip.index_name, eq_prefix, fn(row : Row) -> Result[Bool, SqlError] {
+    let probe_opt = if !pt.probe_warm {
+      pt.probe_warm = true
+      None
+    } else {
+      match (pt.probe_handle, pt.probe_owner) {
+        (Some(h), Some(owner)) if owner.same(ext) => Some(h)
+        _ => {
+          pt.probe_handle = None
+          pt.probe_owner = None
+          match ext.prepare_index_probe {
+            Some(prep) => match prep(ext, sip.index_name, None, true, false, false) {
+              Some(run) => {
+                let h = IndexProbeHandle::{ run }
+                pt.probe_handle = Some(h)
+                pt.probe_owner = Some(DmlProbeOwner::{ ext })
+                Some(h)
+              }
+              None => None
+            }
+            None => None
+          }
+        }
+      }
+    }
+    let visit = fn(row : Row) -> Result[Bool, SqlError] {
       match hits { Some(a) => a.push(row); None => hits = Some([row]) }
       Ok(true)
-    })
+    }
+    match probe_opt {
+      Some(h) => (h.run)(eq_prefix, None, None, visit)
+      None => catalog.seek_index(sip.index_name, eq_prefix, visit)
+    }
   }
   if borrow { for k in 0..<n { pt.eq_buf[k] = Null }; pt.eq_buf_in_use = false }
   seek_res?
@@ -2102,10 +2180,10 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
     exec_insert_rows(catalog, ins, p, params, ext, Some(ctx), ctx.constraint_cache)
     (Update(upd), DmlUpdate(p)) => {
       let eff_or = match ctx.inherited_or { Some(a) => Some(a); None => upd.or_action }
-      let mut point_rows : Option[(Array[Row], Option[Expr])] = None
+      let mut point_rows : Option[(Array[Row], Option[Expr], Option[LazyProgSlot])] = None
       if p.point is Some(pt) && seek_dml_point_rows(catalog, p.schema, pt, params, ext)? is Some(rows) {
         if rows.length() == 0 { return Ok(empty_dml_result(catalog, p.ret_cols, [], ctx.trigger_depth)) }
-        point_rows = Some((rows, pt.residual))
+        point_rows = Some((rows, pt.residual, pt.residual_slot))
       }
       let (upd_eval_ctx, lease) = make_dml_eval_ctx(catalog, p.with_clause, p.subquery_plan, params, ext, p.source_aliases)?
       let res = exec_prepared_update_body(catalog, upd, p, eff_or, params, ctx, upd_eval_ctx, point_rows)
@@ -2123,11 +2201,11 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
           return Ok(res)
         }
       }
-      let mut point_rows : Option[(Array[Row], Option[Expr])] = None
+      let mut point_rows : Option[(Array[Row], Option[Expr], Option[LazyProgSlot])] = None
       if p.point is Some(pt) && seek_dml_point_rows(catalog, p.schema, pt, params, ext)? is Some(rows) {
         if rows.length() == 0 { return Ok(empty_dml_result(catalog, p.ret_cols, p.empty_ret_rows, ctx.trigger_depth)) }
         if pt.residual is None { return finish_fast_delete_hits(catalog, del, p, rows, params, ctx) }
-        point_rows = Some((rows, pt.residual))
+        point_rows = Some((rows, pt.residual, pt.residual_slot))
       }
       let (del_eval_ctx, lease) = make_dml_eval_ctx(catalog, p.with_clause, p.subquery_plan, params, ext, p.table_aliases)?
       let res = exec_prepared_delete_body(catalog, del, p, params, ctx, del_eval_ctx, point_rows)
@@ -2155,6 +2233,7 @@ fn ExtSignature::same(self : ExtSignature, ext : CatalogExtHooks) -> Bool {
 
 struct CachedTriggerWhen {
   expr : Expr
+  slot : LazyProgSlot
   subq_plan : Option[PreparedSelectPlan]
   plan_epoch : Int64
   ext_sig : ExtSignature
@@ -2189,7 +2268,7 @@ fn eval_trigger_when[C : ReadCatalog + WriteCatalog](
   catalog : C, compiled : CompiledTrigger, w : Expr, trig_params : QueryParams, ctx : ExecCtx,
   empty_bcols : Array[BoundCol], empty_erow : EvalRow, when_eval_ctx : EvalCtx,
 ) -> Result[Bool, SqlError] {
-  let (w_expr, w_ctx, w_lease) = if compiled.template_id > 0 && ctx.constraint_cache is Some(cc) {
+  let (w_expr, w_slot, w_ctx, w_lease) = if compiled.template_id > 0 && ctx.constraint_cache is Some(cc) {
     let epoch = catalog.plan_epoch()
     let cw = match cc.trigger_when_plans.get(compiled.template_id) {
       Some(c) if c.plan_epoch == epoch && c.ext_sig.same(ctx.ext) => c
@@ -2197,18 +2276,21 @@ fn eval_trigger_when[C : ReadCatalog + WriteCatalog](
         validate_expr_ctx(catalog, w, empty_bcols, [], [], [], [], [], ctx.ext)?
         let b = new_dml_plan_build()
         let planned_w = plan_dml_expr(catalog, w, OuterMeta::{ cols: [], rowid_flags: [] }, [], ctx.ext, b, true)?
-        let c = CachedTriggerWhen::{ expr: planned_w, subq_plan: finish_dml_subquery_plan(b), plan_epoch: epoch, ext_sig: ExtSignature::from_ext(ctx.ext) }
+        let c = CachedTriggerWhen::{ expr: planned_w, slot: LazyProgSlot::new(), subq_plan: finish_dml_subquery_plan(b), plan_epoch: epoch, ext_sig: ExtSignature::from_ext(ctx.ext) }
         if cc.trigger_when_plans.length() >= 256 { cc.trigger_when_plans.clear() }
         cc.trigger_when_plans.set(compiled.template_id, c)
         c
       }
     }
     match cw.subq_plan {
-      Some(sp) => { let (c, borrowed) = sp.acquire_update_cache(catalog); (cw.expr, EvalCtx::{ ..when_eval_ctx, prepared_plan: Some(sp), update_cache: Some(c) }, Some((sp, borrowed))) }
-      None => (cw.expr, when_eval_ctx, None)
+      Some(sp) => { let (c, borrowed) = sp.acquire_update_cache(catalog); (cw.expr, Some(cw.slot), EvalCtx::{ ..when_eval_ctx, prepared_plan: Some(sp), update_cache: Some(c) }, Some((sp, borrowed))) }
+      None => (cw.expr, Some(cw.slot), when_eval_ctx, None)
     }
-  } else { (w, when_eval_ctx, None) }
-  let pred_res = eval_predicate(catalog, w_expr, empty_bcols, empty_erow, None, trig_params, w_ctx)
+  } else { (w, None, when_eval_ctx, None) }
+  let pred_res = match acquire_lazy_slot(w_slot) {
+    Some(s) => WhereFilter::new(w_expr, empty_bcols, slot=Some(s)).test(catalog, empty_erow, trig_params, w_ctx)
+    None => eval_predicate(catalog, w_expr, empty_bcols, empty_erow, None, trig_params, w_ctx)
+  }
   release_dml_eval_cache(w_lease)
   pred_res
 }

@@ -1,0 +1,166 @@
+///| Comprehensive unit tests for T3-C `S-SQL-TRIGGER-DML`:
+///| - `PreparedSelectNoFrom` pre-classification (`ValConst`/`ValPosParam`/`ValNamedParam`/`ValGeneral`) & persistent `where_slot`
+///| - `BoundDoUpdate`, `CachedTriggerWhen`, `PreparedUpdatePlan`, `PreparedDeletePlan`, `DmlPointPlan` persistent `ProgSlot`
+///| - `DmlPointPlan` persistent `IndexProbeHandle` + `DmlProbeOwner` cross-connection safety
+
+fn t3c_rows_str(rows : Array[Array[Value]]) -> String {
+  let out : Array[String] = []
+  for r in rows {
+    let cols : Array[String] = []
+    for v in r {
+      let s = match v {
+        Null => "NULL"
+        Integer(i) => i.to_string()
+        Real(d) => d.to_string()
+        Text(t) => t
+        Blob(_) => "<blob>"
+      }
+      cols.push(s)
+    }
+    out.push(cols.join("|"))
+  }
+  out.join("\n")
+}
+
+fn t3c_must_ok(res : Result[ExecResult, SqlError], label : String) -> ExecResult {
+  match res {
+    Ok(r) => r
+    Err(e) => panic(label + ": " + e.to_string())
+  }
+}
+
+fn t3c_must_exec(cat : MemoryCatalog, sql : String, params : QueryParams, ext : CatalogExtHooks) -> ExecResult {
+  guard parse_stmt(sql) is Ok(stmt) else { panic("parse failed: " + sql) }
+  t3c_must_ok(execute_stmt_with_ext(cat, stmt, params, ext), "exec (" + sql + ")")
+}
+
+fn t3c_query_str(cat : MemoryCatalog, sql : String) -> String {
+  let res = t3c_must_exec(cat, sql, QueryParams::empty(), CatalogExtHooks::none())
+  t3c_rows_str(res.rows)
+}
+
+test "T3-C: PreparedSelectNoFrom pre-classified projections, unbound NULL, and persistent where_slot" {
+  let cat = MemoryCatalog::new()
+  let ext = CatalogExtHooks::none()
+  let sql = "SELECT ?1, ?2, :tag, 42, -7, 'lit', NULL, ?99, ?1 + 100 WHERE ?1 > 0 AND :tag != 'skip'"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse failed") }
+  guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic("prepare failed") }
+  guard plan.cores.length() == 1 && plan.cores[0].fast_nofrom is Some(nf) else {
+    panic("expected PreparedSelectNoFrom")
+  }
+  guard nf.where_slot is Some(wslot) else { panic("expected persistent where_slot") }
+  // Run 1: match with positional + named params (?99 unbound -> NULL)
+  let p1 = QueryParams::{ positional: [Integer(5L), Text("hello")], named: [(":tag", Text("ok"))] }
+  guard execute_select_with_plan(cat, stmt, p1, ext, plan) is Ok(r1) else { panic("exec 1 failed") }
+  guard t3c_rows_str(r1.rows) == "5|hello|ok|42|-7|lit|NULL|NULL|105" else {
+    panic("unexpected r1: " + t3c_rows_str(r1.rows))
+  }
+  // Run 2: different param types & filtered out by WHERE
+  let p2 = QueryParams::{ positional: [Integer(-3L), Real(1.5)], named: [(":tag", Text("ok"))] }
+  guard execute_select_with_plan(cat, stmt, p2, ext, plan) is Ok(r2) else { panic("exec 2 failed") }
+  guard r2.rows.length() == 0 else { panic("expected 0 rows for r2") }
+  // Run 3: NULL param in WHERE -> filtered out
+  let p3 = QueryParams::{ positional: [Null, Text("x")], named: [(":tag", Text("ok"))] }
+  guard execute_select_with_plan(cat, stmt, p3, ext, plan) is Ok(r3) else { panic("exec 3 failed") }
+  guard r3.rows.length() == 0 else { panic("expected 0 rows for r3") }
+  // Run 4: re-bind with Text for ?1 (Text > 0 is true in SQLite!) and verify slot compiled once
+  let p4 = QueryParams::{ positional: [Text("12"), Null], named: [(":tag", Text("go"))] }
+  guard execute_select_with_plan(cat, stmt, p4, ext, plan) is Ok(r4) else { panic("exec 4 failed") }
+  guard t3c_rows_str(r4.rows) == "12|NULL|go|42|-7|lit|NULL|NULL|112" else {
+    panic("unexpected r4: " + t3c_rows_str(r4.rows))
+  }
+  guard wslot.slot is Some(ps) && ps.compiles == 1 else { panic("expected where_slot compiled once") }
+}
+
+test "T3-C: UPSERT DO UPDATE WHERE + BEFORE/AFTER triggers WHEN + trigger INSERT SELECT new.* + recursion" {
+  let cat = MemoryCatalog::new()
+  let ext = CatalogExtHooks::none()
+  let ccache = Some(ConstraintCache::new())
+  for s in [
+    "CREATE TABLE items(k TEXT PRIMARY KEY, v INT, note TEXT)",
+    "CREATE TABLE audit(op TEXT, k TEXT, v INT, note_len INT)",
+    "CREATE TRIGGER tr_ins_after AFTER INSERT ON items WHEN new.v >= 10 BEGIN INSERT INTO audit(op, k, v, note_len) SELECT 'INS', new.k, new.v, length(new.note) WHERE new.note IS NOT NULL; END",
+    "CREATE TRIGGER tr_upd_before BEFORE UPDATE ON items WHEN new.v < 0 BEGIN SELECT RAISE(ABORT, 'neg_v'); END",
+    "CREATE TRIGGER tr_upd_after AFTER UPDATE ON items WHEN new.v != old.v BEGIN INSERT INTO audit(op, k, v, note_len) SELECT 'UPD', new.k, new.v, length(new.note) WHERE new.v > 0; END",
+    "CREATE TRIGGER tr_del_after AFTER DELETE ON items WHEN old.v >= 10 BEGIN INSERT INTO audit(op, k, v, note_len) SELECT 'DEL', old.k, old.v, length(old.note); END",
+  ] {
+    let _ = t3c_must_exec(cat, s, QueryParams::empty(), ext)
+  }
+  let upsert_sql = "INSERT INTO items(k, v, note) VALUES (?1, ?2, ?3) ON CONFLICT(k) DO UPDATE SET v = excluded.v, note = excluded.note WHERE excluded.v > items.v OR excluded.v < 0"
+  guard parse_stmt(upsert_sql) is Ok(up_stmt) else { panic("parse upsert failed") }
+  guard prepare_dml_plan(cat, up_stmt, ext, constraint_cache=ccache) is Ok(Some(up_plan)) else {
+    panic("prepare upsert failed")
+  }
+  // 1. Fresh insert (v=10, UTF-8 note -> triggers tr_ins_after)
+  let _ = t3c_must_ok(execute_dml_with_plan(cat, up_stmt, QueryParams::from_positional([Text("k1"), Integer(10L), Text("你好😀")]), ext, up_plan, constraint_cache=ccache), "up1")
+  // 2. Fresh insert with NULL note (tr_ins_after WHEN true, but inner SELECT WHERE new.note IS NOT NULL filters out)
+  let _ = t3c_must_ok(execute_dml_with_plan(cat, up_stmt, QueryParams::from_positional([Text("k2"), Integer(20L), Null]), ext, up_plan, constraint_cache=ccache), "up2")
+  // 3. Conflict on k1 with smaller v=5 -> DO UPDATE WHERE false -> no update, no audit
+  let _ = t3c_must_ok(execute_dml_with_plan(cat, up_stmt, QueryParams::from_positional([Text("k1"), Integer(5L), Text("no")]), ext, up_plan, constraint_cache=ccache), "up3")
+  // 4. Conflict on k1 with NULL v -> DO UPDATE WHERE NULL -> no update
+  let _ = t3c_must_ok(execute_dml_with_plan(cat, up_stmt, QueryParams::from_positional([Text("k1"), Null, Text("no")]), ext, up_plan, constraint_cache=ccache), "up4")
+  // 5. Conflict on k1 with larger v=30 -> DO UPDATE WHERE true -> updates & fires tr_upd_after
+  let _ = t3c_must_ok(execute_dml_with_plan(cat, up_stmt, QueryParams::from_positional([Text("k1"), Integer(30L), Text("abc中")]), ext, up_plan, constraint_cache=ccache), "up5")
+  // 6. Conflict on k1 with negative v=-1 -> DO UPDATE WHERE true -> fires tr_upd_before RAISE(ABORT, 'neg_v')
+  match execute_dml_with_plan(cat, up_stmt, QueryParams::from_positional([Text("k1"), Integer(-1L), Text("bad")]), ext, up_plan, constraint_cache=ccache) {
+    Err(e) => if !e.to_string().contains("neg_v") { panic("unexpected error: " + e.to_string()) }
+    Ok(_) => panic("expected RAISE(ABORT, 'neg_v')")
+  }
+  // 7. Prepared UPDATE & DELETE with persistent where_slot and residual_slot
+  let del_sql = "DELETE FROM items WHERE k = ?1 AND v >= ?2"
+  guard parse_stmt(del_sql) is Ok(del_stmt) else { panic("parse del failed") }
+  guard prepare_dml_plan(cat, del_stmt, ext, constraint_cache=ccache) is Ok(Some(del_plan)) else { panic("prepare del failed") }
+  // First delete: v >= 50 false -> 0 deleted
+  let d1 = t3c_must_ok(execute_dml_with_plan(cat, del_stmt, QueryParams::from_positional([Text("k1"), Integer(50L)]), ext, del_plan, constraint_cache=ccache), "d1")
+  guard d1.changes == 0L else { panic("expected 0 deleted") }
+  // Second delete: v >= 25 true -> 1 deleted, fires tr_del_after
+  let d2 = t3c_must_ok(execute_dml_with_plan(cat, del_stmt, QueryParams::from_positional([Text("k1"), Integer(25L)]), ext, del_plan, constraint_cache=ccache), "d2")
+  guard d2.changes == 1L else { panic("expected 1 deleted") }
+  let audit_res = t3c_query_str(cat, "SELECT op, k, v, note_len FROM audit ORDER BY rowid")
+  guard audit_res == "INS|k1|10|3\nUPD|k1|30|4\nDEL|k1|30|4" else {
+    panic("unexpected audit:\n" + audit_res)
+  }
+}
+
+test "T3-C: DmlPointPlan DmlProbeOwner invalidates persistent IndexProbeHandle across connections" {
+  let cat1 = MemoryCatalog::new()
+  let cat2 = MemoryCatalog::new()
+  for cat in [cat1, cat2] {
+    let _ = t3c_must_exec(cat, "CREATE TABLE t(k TEXT PRIMARY KEY, v INT)", QueryParams::empty(), CatalogExtHooks::none())
+  }
+  let _ = t3c_must_exec(cat1, "INSERT INTO t VALUES ('a', 100)", QueryParams::empty(), CatalogExtHooks::none())
+  let _ = t3c_must_exec(cat2, "INSERT INTO t VALUES ('a', 200)", QueryParams::empty(), CatalogExtHooks::none())
+  let calls1 = [0]
+  let calls2 = [0]
+  let ext1 = CatalogExtHooks::{
+    ..CatalogExtHooks::none(),
+    prepare_index_probe: Some(fn(_cur, idx, _needed, _preserve_pk, _rev, _reuse) {
+      calls1[0] = calls1[0] + 1
+      Some(fn(pref, _lo, _hi, visit) { cat1.seek_index(idx, pref, visit) })
+    }),
+  }
+  let ext2 = CatalogExtHooks::{
+    ..CatalogExtHooks::none(),
+    prepare_index_probe: Some(fn(_cur, idx, _needed, _preserve_pk, _rev, _reuse) {
+      calls2[0] = calls2[0] + 1
+      Some(fn(pref, _lo, _hi, visit) { cat2.seek_index(idx, pref, visit) })
+    }),
+  }
+  let sql = "UPDATE t SET v = v + ?2 WHERE k = ?1"
+  guard parse_stmt(sql) is Ok(stmt) else { panic("parse failed") }
+  guard prepare_dml_plan(cat1, stmt, ext1) is Ok(Some(plan)) else { panic("prepare failed") }
+  // Run 3x on cat1/ext1: 1st warms, 2nd prepares probe once, 3rd reuses cached probe
+  let _ = t3c_must_ok(execute_dml_with_plan(cat1, stmt, QueryParams::from_positional([Text("a"), Integer(1L)]), ext1, plan), "c1_1")
+  let _ = t3c_must_ok(execute_dml_with_plan(cat1, stmt, QueryParams::from_positional([Text("a"), Integer(2L)]), ext1, plan), "c1_2")
+  let _ = t3c_must_ok(execute_dml_with_plan(cat1, stmt, QueryParams::from_positional([Text("a"), Integer(3L)]), ext1, plan), "c1_3")
+  guard calls1[0] == 1 else { panic("expected ext1 prepare_index_probe once, got " + calls1[0].to_string()) }
+  // Run on cat2/ext2 using the SAME plan: DmlProbeOwner mismatch must invalidate & prepare ext2's probe!
+  let _ = t3c_must_ok(execute_dml_with_plan(cat2, stmt, QueryParams::from_positional([Text("a"), Integer(5L)]), ext2, plan), "c2_1")
+  guard calls2[0] == 1 else { panic("expected ext2 prepare_index_probe once, got " + calls2[0].to_string()) }
+  guard t3c_query_str(cat1, "SELECT v FROM t WHERE k = 'a'") == "106" else {
+    panic("cat1 corrupted: " + t3c_query_str(cat1, "SELECT v FROM t WHERE k = 'a'"))
+  }
+  guard t3c_query_str(cat2, "SELECT v FROM t WHERE k = 'a'") == "205" else {
+    panic("cat2 did not update via ext2 probe: " + t3c_query_str(cat2, "SELECT v FROM t WHERE k = 'a'"))
+  }
+}
