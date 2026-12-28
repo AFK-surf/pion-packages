@@ -1,6 +1,6 @@
 # `png`
 
-Pure-Pion RFC 2083 PNG codec built on `flate` (reusing its Slice-by-16 CRC-32 and RFC 1950 zlib codec with zero duplicated deflate code).
+Pure-Pion RFC 2083 PNG codec built on `flate`, with an opt-in fast RGBA encoder.
 
 - **100% pure Pion**, zero `World`, zero C sources, Wasm32-compatible.
 - **Full RFC 2083 Decoder**:
@@ -22,10 +22,12 @@ Pure-Pion RFC 2083 PNG codec built on `flate` (reusing its Slice-by-16 CRC-32 an
 - `decode_raw(data : Bytes, limits : DecodeLimits) -> Result[RawPng, PngError]`
 - `encode_rgba(width : Int, height : Int, rgba : Bytes) -> Result[Bytes, PngError]`
 - `encode_rgba_with_options(width : Int, height : Int, rgba : Bytes, opts : EncodeOptions) -> Result[Bytes, PngError]`
+- `encode_rgba_fast(width : Int, height : Int, rgba : Bytes) -> Result[Bytes, PngError]`
 - `encode_rgb(width : Int, height : Int, rgb : Bytes) -> Result[Bytes, PngError]`
 - `encode_grayscale(width : Int, height : Int, gray : Bytes) -> Result[Bytes, PngError]`
 - `encode_indexed(width : Int, height : Int, bit_depth : Int, palette : Bytes, trns : Bytes, indices : Bytes) -> Result[Bytes, PngError]`
 - `PngRowWriter::new(width : Int, height : Int, opts : EncodeOptions, max_output_bytes : Int) -> Result[PngRowWriter, PngError]`
+- `PngRowWriter::new_fast(width : Int, height : Int, max_output_bytes : Int) -> Result[PngRowWriter, PngError]`
 - `PngRowWriter::write_rows(self, rgba : Bytes) -> Result[Unit, PngError]`
 - `PngRowWriter::rows_written(self) -> Int`
 - `PngRowWriter::finish(self) -> Result[Bytes, PngError]`
@@ -50,6 +52,14 @@ holds two rows, the DEFLATE window and the compressed output, never the whole
 picture. The file does not depend on how the rows are batched. A batch that is
 not whole rows, or more rows than the height, is refused; `finish` needs every
 row. Passing `max_output_bytes` is `LimitExceeded`, and every later call fails.
+
+Use `PngRowWriter::new_fast` or `encode_rgba_fast` for lossless transcodes
+where encoding time matters more than file size. These APIs use the PNG Sub
+filter, a reusable 64 KiB staging buffer, a single-pass match finder, and
+one predefined Huffman tree. Incompressible blocks are stored directly.
+The standard writer still accepts a filter strategy and compression level.
+Both writers grow small outputs on demand and collect larger output in
+2 MiB blocks. `finish` returns a contiguous PNG.
 
 <!-- docs:begin:png -->
 A 4096×4096 picture made and encoded, whole or 64 rows at a time (`bench/run_bench.sh`, BENCH 7). AMD Ryzen 7 7745HX, Linux x86_64, one logical CPU; png 0.1.4 at `c4a94afd`, `pionc build --release` at `062d379d`; 1 warmup and 11 interleaved rounds.
