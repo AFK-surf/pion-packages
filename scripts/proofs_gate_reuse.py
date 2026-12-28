@@ -10,7 +10,7 @@ Design:
   `proofs/sqlite/**`.
 - Shared infrastructure triggers both jobs: `.github/workflows/proofs.yml`,
   `scripts/proofs_gate_reuse.py`, `scripts/ci_path_gate.py`, `pion.lock`,
-  `PROOFS_PION_REV` changes in `.github/workflows/ci.yml` (ignoring all other lines),
+  `PION_REV` changes in `.github/workflows/ci.yml` (ignoring all other lines),
   and canonical root `pion.toml` edits hitting a job's scope (non-canonical
   root `pion.toml` edits fail closed and trigger both jobs).
 - Workspace member integrity and bare `--pkg` name uniqueness are verified for
@@ -27,7 +27,7 @@ Design:
   edits and still allow per-job scope proof reuse. A job is skipped on `main`
   only when its exact `refs/heads/main` caches (`pionc` and full-hash
   `proofs-packages-v5-...`) are warm (backed by a prior successful `push: main`
-  run for the same `PROOFS_PION_REV` and `AENEAS_REV`) and a
+  run for the same `PION_REV` and `AENEAS_REV`) and a
   same-repo, `main`-targeted, first-attempt, green `pull_request` run carries a
   matching `proofs-scope-proof` entry.
 - Any error, ambiguity, or budget exhaustion fails closed (`run=true`, exit 0).
@@ -117,7 +117,7 @@ _REPO_RE = re.compile(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _SAFE_TOKEN_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 _PKG_NAME_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 _POS_INT_RE = re.compile(r"\A[1-9][0-9]*\Z")
-_PION_REV_RE = re.compile(r"^  PROOFS_PION_REV: ([0-9a-f]{40})$", re.M)
+_PION_REV_RE = re.compile(r"^  PION_REV: ([0-9a-f]{40})$", re.M)
 _PACKAGES_MUTATION_RE = re.compile(r"\bpackages(?:\[[^\n\]]*\])?\+?=")
 _PACKAGES_DECL_WRITE_RE = re.compile(
     r"\b(?:declare|typeset|local|readonly|export|unset|printf[ \t]+-v|mapfile|readarray)\b[^\n;|&]*\bpackages\b"
@@ -262,7 +262,7 @@ def parse_job_aeneas_env(workflow_text: str, job_id: str) -> dict[str, str]:
 def parse_pion_rev(ci_workflow_text: str) -> str:
     matches = _PION_REV_RE.findall(ci_workflow_text)
     if len(matches) != 1:
-        raise GateReuseError(f"expected exactly 1 PROOFS_PION_REV in {CI_WORKFLOW_PATH}, found {len(matches)}")
+        raise GateReuseError(f"expected exactly 1 PION_REV in {CI_WORKFLOW_PATH}, found {len(matches)}")
     return matches[0]
 
 
@@ -814,7 +814,7 @@ def evaluate_diff_relevance(
         closure = closures[job_id]
         if pion_rev_changed:
             needed[job_id] = True
-            reasons[job_id] = f"PROOFS_PION_REV changed in {CI_WORKFLOW_PATH}"
+            reasons[job_id] = f"PION_REV changed in {CI_WORKFLOW_PATH}"
             continue
         matched_path = next((p for p in non_special if _path_matches_job(job_id, p, closure)), None)
         if matched_path is not None:

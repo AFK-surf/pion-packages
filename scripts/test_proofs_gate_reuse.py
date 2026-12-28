@@ -572,7 +572,7 @@ class ProofsGateReuseTest(unittest.TestCase):
 
     def test_pion_rev_change_and_non_canonical_pion_toml_trigger_both(self) -> None:
         new_rev = "9" * 40
-        ci_bumped = CI_WF_TEXT.replace(f"  PROOFS_PION_REV: {PION_REV}", f"  PROOFS_PION_REV: {new_rev}", 1)
+        ci_bumped = CI_WF_TEXT.replace(f"  PION_REV: {PION_REV}", f"  PION_REV: {new_rev}", 1)
         with tempfile.TemporaryDirectory() as tmp:
             proof_file = pathlib.Path(tmp) / "proof.txt"
             out_rev, _ = pgr.evaluate_gate_and_reuse(

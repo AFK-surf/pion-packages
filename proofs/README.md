@@ -28,7 +28,7 @@ bash proofs/run_proofs.sh tar time   # what rests on these
 python3 proofs/mutate.py regex       # do the proofs notice the faults in mutants.toml?
 ```
 
-`pionc` and the Pion checkout are those of `PROOFS_PION_REV` in `.github/workflows/ci.yml`, Aeneas is the revision in `proofs.yml`, and Lean comes through elan.
+`pionc` and the Pion checkout are those of `PION_REV` in `.github/workflows/ci.yml`, Aeneas is the revision in `proofs.yml`, and Lean comes through elan.
 [`build.py`](build.py) names the other variables that it reads and what it checks.
 It works in a temporary directory; with `--work <directory>` a second run builds only what changed.
 
@@ -42,7 +42,7 @@ It cannot tell whether a model or an entry of `Reps` says what was meant: these 
 ## The compiled proofs CI starts from
 
 The jobs of `proofs.yml` unpack the build directory of an earlier tree, so that Lake builds only the modules that differ.
-Make a new one when a change makes the jobs slow, above all with a new `PROOFS_PION_REV` that changes `lean/PionLean`:
+Make a new one when a change makes the jobs slow, above all with a new `PION_REV` that changes `lean/PionLean`:
 
 ```sh
 bash proofs/run_proofs.sh   # and proofs/sqlite/run.sh, both with build.py's --work <directory>, on Linux x86_64

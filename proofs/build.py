@@ -142,7 +142,9 @@ def wrongRef (f px : Name) (type : Expr) : MetaM (Option MessageData) := Meta.fo
     else if p.isAppOf ``PionLean.Sem.Ctx.HasCode then
       unless ps[0]! == ctx && ps[1]!.isConst && ps[1]!.constName!.getRoot == `Px do return bad
     else unless p.isAppOf ``PionLean.Sem.Locs.Disj && free ps do return bad
+  -- A constant's cell and its value come together: one alone says something of a cell, or of a name, that is not there.
   if let some (c, _) := held.find? (!vals.contains ·) then return m!"the value of {c}"
+  if let some (c, _) := vals.find? (!held.contains ·) then return m!"the cell of {c}"
   if let some b := loose[0]? then return m!"{← Meta.ppExpr b} : {← Meta.ppExpr (← Meta.inferType b)}"
   for x in xs, y in ys do
     unless x == y || reps.any (·.2 == (x, y)) do return m!"{← Meta.ppExpr x} and {← Meta.ppExpr y} are not related"
@@ -160,6 +162,11 @@ run_cmd do
     if c matches .axiomInfo _ && (hand.contains mod || mod.getRoot == `Px || mod.getRoot == `Pt) then
       throwError "{n} is an axiom ({mod})"
     unless hand.contains mod && !n.isInternalDetail do continue
+    -- What represents what is read in one place.
+    if mod.getRoot != `Reps && (← liftTermElabM <| Meta.isInstance n) then
+      if let some cls ← liftTermElabM <| Meta.isClass? c.type then
+        if [``PionLean.Sem.Rep, ``PionLean.Sem.Plain, ``PionLean.Sem.Codec].contains cls then
+          logError m!"{n} is an instance of {cls} outside of `Reps` ({mod})"
     if c matches .thmInfo _ then thms := thms.push n
     -- `f_loop0` and `f_loop0.body` are parts of the model of `f`.
     if mod.getRoot == `Models && c matches .defnInfo _ && (← findDeclarationRanges? n).isSome then
