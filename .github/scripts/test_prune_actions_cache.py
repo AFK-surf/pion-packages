@@ -48,13 +48,21 @@ class PlanTests(unittest.TestCase):
             cache(4, cas(12), 150, accessed=25, ref=gone),
         ]), [4])
 
-    def test_stale_quic_and_hourly_families_expire(self):
+    def test_default_branch_keeps_latest_stale_static_generation(self):
         self.assertEqual(self.candidates([
-            cache(1, "quic-interop-go-Linux-X64-" + "a" * 64, 300),
-            cache(2, "quic-interop-go-v2-Linux-X64-" + "b" * 64, 34),
-            cache(3, cas(20), 98),
+            cache(1, "openssl-3.5.10-Linux-X64-static-v1", 110),
+            cache(2, "quic-interop-go-v2-Linux-X64-" + "a" * 64, 110),
+            cache(3, "quic-interop-go-v2-Linux-X64-" + "b" * 64, 100),
+            cache(4, "quic-interop-go-v2-Linux-X64-" + "c" * 64, 90),
+        ]), [2, 3])
+
+    def test_stale_cas_and_non_default_branch_entries_expire(self):
+        self.assertEqual(self.candidates([
+            cache(1, cas(20), 98),
+            cache(2, "pinyin-data-" + "a" * 64, 90, ref="refs/heads/live"),
+            cache(3, "quic-interop-go-Linux-X64-" + "a" * 64, 25, ref="refs/heads/gone"),
             cache(4, "unrecognised-key", 80, ref="refs/pull/1/merge"),
-        ]), [1, 3, 4])
+        ]), [1, 2, 4, 3])
 
     def test_existing_branch_is_not_orphaned(self):
         self.assertEqual(self.candidates([

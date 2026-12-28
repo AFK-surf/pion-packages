@@ -83,6 +83,9 @@ def plan(caches, branches, default_ref, now, min_age_hours, keep_per_family):
                 continue
             if orphan:
                 reason = "deleted branch"
+            # Keep one warm fallback for low-frequency default-branch jobs.
+            elif ref == default_ref and generation == 0 and not entry.key.startswith("pion-packages-cas-"):
+                continue
             elif generation < keep_per_family and active:
                 continue
             elif entry.last_activity < stale_cutoff:
@@ -157,7 +160,7 @@ def positive_int(value):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="list candidates without deleting")
-    parser.add_argument("--max-deletes", type=positive_int, default=200)
+    parser.add_argument("--max-deletes", type=positive_int, default=90)
     parser.add_argument("--min-age-hours", type=positive_int, default=24)
     parser.add_argument("--keep-per-family", type=positive_int, default=2)
     parser.add_argument("--default-branch", default="main")
