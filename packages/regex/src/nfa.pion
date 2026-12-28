@@ -20,18 +20,23 @@ pub struct NfaState {
   pub mut out2 : Int // -1 if none (only for Split)
 }
 
-///| Multi-literal 2-byte Packed-Pair prefilter (strictly leftmost-first & O(N)).
+///| Multi-literal prefilter (2..=64 fixed-offset ASCII literals).
+///| Uses `simd_find_byte`/`any{2,3,4}` for `1..=4` distinct first bytes or a
+///| 4 KB Wu-Manber B=2 shift table for `>4` first bytes with `min_len >= 3`,
+///| plus a 4 KB 2-byte `pair_ok` filter; the automaton verifies candidates in O(N).
 struct PackedPairPrefilter {
-  priv pair_bits : Array[Int] // 2048 32-bit words (65536 bits = 8 KB)
-  priv lits : Array[Array[Int]] // 2..=16 fixed-offset literals (each len 2..=8)
+  priv wm_shift : Bytes // 4096 bytes when first_n == 0 && min_len >= 3, else len 0
+  priv pair_ok : Bytes // 4096 bytes when min_len >= 2 (1 = some literal starts with this byte pair), else len 0
   priv min_off : Int
   priv max_off : Int
   priv min_len : Int
+  priv max_len : Int
   priv first_n : Int // 1..=4: every literal starts with one of first0..first3; 0: more
   priv first0 : Int
   priv first1 : Int
   priv first2 : Int
   priv first3 : Int
+  priv exact_alt : Bool
 }
 
 ///| Fast prefilter extracted from HIR for accelerating unanchored search.
@@ -40,7 +45,7 @@ pub enum Prefilter {
   ExactLiteral(Array[Int]) // entire regex is an unanchored literal
   PrefixBytes(Array[Int]) // required literal prefix (>= 1 byte), no leading look
   LeadingLookPrefix(Array[Int]) // required literal prefix after leading zero-width look (e.g. `\bword\b`)
-  PackedPair(PackedPairPrefilter) // 2..=16 fixed-offset ASCII literals with 16-bit pair bitmap
+  PackedPair(PackedPairPrefilter) // 2..=64 fixed-offset ASCII literals with SIMD / Wu-Manber B=2 prefilter
   FirstBytes(Array[Int]) // 256-entry lookup table (1 = possible first byte, 0 = skip)
 }
 
@@ -825,129 +830,185 @@ fn hay_find_lit(
 ///| in `pf` matches. Returns the hit position `scan >= start_scan`, or `-1` if no
 ///| literal can occur before `end_pos`. When every literal starts with one of
 ///| `1..=4` bytes, candidates come from `simd_find_byte_*` / `simd_find_any{2,3,4}_*`.
-unsafe fn hay_packed_pair_find(
+fn wm_hash2(b0 : Int, b1 : Int) -> Int {
+  ((b0 << 5) ^ b1) & 4095
+}
+
+fn build_packed_pair(
+  lits : Array[Array[Int]],
+  min_off : Int,
+  max_off : Int,
+  exact_alt : Bool,
+) -> PackedPairPrefilter {
+  let nlits = lits.length()
+  let mut min_len = lits[0].length()
+  let mut max_len = 0
+  let firsts : Array[Int] = Array::new()
+  let mut i = 0
+  while i < 256 {
+    firsts.push(0)
+    i = i + 1
+  }
+  i = 0
+  while i < nlits {
+    let lit = lits[i]
+    let m = lit.length()
+    if m < min_len {
+      min_len = m
+    }
+    if m > max_len {
+      max_len = m
+    }
+    firsts[lit[0]] = 1
+    i = i + 1
+  }
+  let (first_n, first0, first1, first2, first3) = small_byte_set(firsts)
+  // For >4 distinct first bytes and min_len >= 3, build a 4 KB Wu-Manber B=2 shift table
+  // that skips up to min(min_len - 1, 255) bytes per step.
+  let wm_shift = if first_n == 0 && min_len >= 3 {
+    let def_sh = if min_len - 1 > 255 { 255 } else { min_len - 1 }
+    let tbl = Bytes::new(4096)
+    let mut t = 0
+    while t < 4096 {
+      tbl[t] = def_sh.to_byte()
+      t = t + 1
+    }
+    i = 0
+    while i < nlits {
+      let lit = lits[i]
+      let mut j = 0
+      while j + 1 < min_len {
+        let h = wm_hash2(lit[j], lit[j + 1])
+        let raw_sh = (min_len - 2) - j
+        let sh = if raw_sh > 255 { 255 } else { raw_sh }
+        if sh < tbl[h].to_int() {
+          tbl[h] = sh.to_byte()
+        }
+        j = j + 1
+      }
+      i = i + 1
+    }
+    tbl
+  } else {
+    Bytes::new(0)
+  }
+  let pair_ok = if min_len >= 2 {
+    let tbl = Bytes::new(4096)
+    i = 0
+    while i < nlits {
+      tbl[wm_hash2(lits[i][0], lits[i][1])] = (1).to_byte()
+      i = i + 1
+    }
+    tbl
+  } else {
+    Bytes::new(0)
+  }
+  PackedPairPrefilter::{
+    wm_shift,
+    pair_ok,
+    min_off,
+    max_off,
+    min_len,
+    max_len,
+    first_n,
+    first0,
+    first1,
+    first2,
+    first3,
+    exact_alt,
+  }
+}
+
+///| Next position in `[from, end_pos - min_len]` where some literal may start (its first two
+///| bytes fit), or `-1`. The caller verifies with the automaton: one step per byte, however
+///| many literals share a prefix.
+unsafe fn hay_packed_pair_next(
   pf : PackedPairPrefilter,
   s : String,
   b : Bytes,
   p : Ptr,
-  start_scan : Int,
+  from : Int,
   end_pos : Int,
 ) -> Int {
   let limit = end_pos - pf.min_len
-  if start_scan > limit {
+  let has_pair = pf.pair_ok.length() > 0
+  let pok = bytes_data_ptr(pf.pair_ok)
+  let first_n = pf.first_n
+  if first_n > 0 {
+    let mut scan = from
+    while scan <= limit {
+      if first_n == 1 {
+        scan = hay_find_byte(s, b, scan, limit + 1, pf.first0)
+      } else if first_n == 2 {
+        scan = hay_find_any2(s, b, scan, limit + 1, pf.first0, pf.first1)
+      } else if first_n == 3 {
+        scan = hay_find_any3(s, b, scan, limit + 1, pf.first0, pf.first1, pf.first2)
+      } else {
+        scan = hay_find_any4(s, b, scan, limit + 1, pf.first0, pf.first1, pf.first2, pf.first3)
+      }
+      if scan < 0 {
+        return -1
+      }
+      if !has_pair ||
+      ptr_read_u8(
+        pok,
+        wm_hash2(ptr_read_u8(p, scan.to_int64()), ptr_read_u8(p, (scan + 1).to_int64())).to_int64(),
+      ) != 0 {
+        return scan
+      }
+      scan = scan + 1
+    }
     return -1
   }
-  let bits = pf.pair_bits
-  let lits = pf.lits
-  let nlits = lits.length()
-  let first_n = pf.first_n
-  let mut scan = start_scan
-  while scan <= limit {
-    if first_n == 1 {
-      scan = hay_find_byte(s, b, scan, limit + 1, pf.first0)
-      if scan < 0 {
-        return -1
-      }
-    } else if first_n == 2 {
-      scan = hay_find_any2(s, b, scan, limit + 1, pf.first0, pf.first1)
-      if scan < 0 {
-        return -1
-      }
-    } else if first_n == 3 {
-      scan = hay_find_any3(s, b, scan, limit + 1, pf.first0, pf.first1, pf.first2)
-      if scan < 0 {
-        return -1
-      }
-    } else if first_n == 4 {
-      scan = hay_find_any4(s, b, scan, limit + 1, pf.first0, pf.first1, pf.first2, pf.first3)
-      if scan < 0 {
-        return -1
-      }
+  let wp = bytes_data_ptr(pf.wm_shift)
+  let back = pf.min_len - 1
+  let mut end_idx = from + back
+  while end_idx < end_pos {
+    let h = wm_hash2(ptr_read_u8(p, (end_idx - 1).to_int64()), ptr_read_u8(p, end_idx.to_int64()))
+    let sh = ptr_read_u8(wp, h.to_int64())
+    if sh > 0 {
+      end_idx = end_idx + sh
+      continue
     }
-    let b0 = ptr_read_u8(p, scan.to_int64())
-    let b1 = ptr_read_u8(p, (scan + 1).to_int64())
-    let pair = (b0 << 8) | b1
-    if (bits[pair >> 5] & (1 << (pair & 31))) != 0 {
-      let mut i = 0
-      while i < nlits {
-        let lit = lits[i]
-        let m = lit.length()
-        if scan + m <= end_pos &&
-        lit[0] == b0 &&
-        lit[1] == b1 &&
-        ptr_read_u8(p, (scan + m - 1).to_int64()) == lit[m - 1] {
-          let mut k = 2
-          let mut ok = true
-          while k < m - 1 {
-            if ptr_read_u8(p, (scan + k).to_int64()) != lit[k] {
-              ok = false
-              break
-            }
-            k = k + 1
-          }
-          if ok {
-            return scan
-          }
-        }
-        i = i + 1
-      }
+    let cand = end_idx - back
+    if ptr_read_u8(
+      pok,
+      wm_hash2(ptr_read_u8(p, cand.to_int64()), ptr_read_u8(p, (cand + 1).to_int64())).to_int64(),
+    ) != 0 {
+      return cand
     }
-    scan = scan + 1
+    end_idx = end_idx + 1
   }
   -1
 }
 
-///| Return true iff `hir` contains only ASCII literals/classes and no lookarounds.
-fn hir_is_pure_ascii_no_look(hir : Hir) -> Bool {
+///| Return true iff `hir` contains any zero-width lookaround assertion.
+fn hir_has_look(hir : Hir) -> Bool {
   match hir {
-    Hir::Empty => true
-    Hir::Look(_) => false
-    Hir::Literal(bs) => {
-      let mut i = 0
-      while i < bs.length() {
-        let b = bs[i]
-        if b < 0 || b >= 128 {
-          return false
-        }
-        i = i + 1
-      }
-      true
-    }
-    Hir::Class(ranges, _) => {
-      if ranges.length() == 0 {
-        return false
-      }
-      let mut i = 0
-      while i < ranges.length() {
-        if ranges[i].lo < 0 || ranges[i].hi >= 128 {
-          return false
-        }
-        i = i + 1
-      }
-      true
-    }
-    Hir::Capture(_, inner) => hir_is_pure_ascii_no_look(inner)
-    Hir::Repeat(inner, _, _, _) => hir_is_pure_ascii_no_look(inner)
+    Hir::Look(_) => true
+    Hir::Capture(_, inner) => hir_has_look(inner)
+    Hir::Repeat(inner, _, _, _) => hir_has_look(inner)
     Hir::Concat(items) => {
       let mut i = 0
       while i < items.length() {
-        if !hir_is_pure_ascii_no_look(items[i]) {
-          return false
+        if hir_has_look(items[i]) {
+          return true
         }
         i = i + 1
       }
-      true
+      false
     }
     Hir::Alt(branches) => {
       let mut i = 0
       while i < branches.length() {
-        if !hir_is_pure_ascii_no_look(branches[i]) {
-          return false
+        if hir_has_look(branches[i]) {
+          return true
         }
         i = i + 1
       }
-      true
+      false
     }
+    _ => false
   }
 }
 
@@ -978,6 +1039,18 @@ fn flatten_concat_items(hir : Hir, out : Array[Hir]) -> Unit {
     }
     _ => out.push(hir)
   }
+}
+
+fn class_is_ascii_only(ranges : Array[CharRange]) -> Bool {
+  let mut i = 0
+  while i < ranges.length() {
+    let r = ranges[i]
+    if r.lo < 0 || r.hi >= 128 || r.hi < r.lo {
+      return false
+    }
+    i = i + 1
+  }
+  ranges.length() > 0
 }
 
 fn class_small_ascii_bytes(ranges : Array[CharRange], max_count : Int) -> Option[Array[Int]] {
@@ -1038,7 +1111,7 @@ fn extract_branch_fixed_lits(
   // If the first item at base_off is an Alt (e.g. `(?:ERROR|WARN) ...`), expand its sub-branches.
   match items[0] {
     Hir::Alt(sub_branches) => {
-      if sub_branches.length() == 0 || sub_branches.length() > 8 {
+      if sub_branches.length() == 0 || sub_branches.length() > 64 {
         return false
       }
       let mut i = 0
@@ -1046,7 +1119,7 @@ fn extract_branch_fixed_lits(
         if !extract_branch_fixed_lits(sub_branches[i], base_off, out_lits, out_offs) {
           return false
         }
-        if out_lits.length() > 16 {
+        if out_lits.length() > 64 {
           return false
         }
         i = i + 1
@@ -1132,6 +1205,10 @@ fn extract_branch_fixed_lits(
           }
         }
         prev_was_one_lit = false
+        if !class_is_ascii_only(ranges) {
+          // A class that may match codepoints >= 128 has variable UTF-8 byte width (1..4 bytes).
+          break
+        }
         cur_off = cur_off + 1
       }
       Hir::Repeat(inner, min, max, _) => {
@@ -1144,7 +1221,12 @@ fn extract_branch_fixed_lits(
         prev_was_one_lit = false
         if min == max && min > 0 {
           match inner {
-            Hir::Class(_, _) => cur_off = cur_off + min
+            Hir::Class(ranges, _) =>
+            if class_is_ascii_only(ranges) {
+              cur_off = cur_off + min
+            } else {
+              break
+            }
             Hir::Literal(bs) => cur_off = cur_off + min * bs.length()
             _ => break
           }
@@ -1164,14 +1246,14 @@ fn extract_branch_fixed_lits(
     best_off = cur_lit_off
   }
   if best_lit.length() >= 2 && best_off <= 16 {
-    if out_lits.length() + 1 > 16 {
+    if out_lits.length() + 1 > 64 {
       return false
     }
     out_lits.push(slice_bytes_cap(best_lit, 8))
     out_offs.push(best_off)
     return true
   }
-  if has_pair_expand && expand_off <= 16 && out_lits.length() + expand_class.length() <= 16 {
+  if has_pair_expand && expand_off <= 16 && out_lits.length() + expand_class.length() <= 64 {
     let mut k = 0
     while k < expand_class.length() {
       let pair = if expand_lit_first {
@@ -1188,6 +1270,68 @@ fn extract_branch_fixed_lits(
   false
 }
 
+fn extract_pure_ascii_literal(hir : Hir, out : Array[Int]) -> Bool {
+  match hir {
+    Hir::Literal(bs) => {
+      let mut i = 0
+      while i < bs.length() {
+        let b = bs[i]
+        if b < 0 || b >= 128 {
+          return false
+        }
+        out.push(b)
+        i = i + 1
+      }
+      true
+    }
+    Hir::Concat(items) => {
+      let mut i = 0
+      while i < items.length() {
+        if !extract_pure_ascii_literal(items[i], out) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn extract_exact_alt_packed_pair(
+  hir : Hir,
+  anchored_start : Bool,
+  has_line : Bool,
+  has_wb : Bool,
+  has_ci : Bool,
+) -> Option[PackedPairPrefilter] {
+  if anchored_start || has_line || has_wb || has_ci || hir_has_look(hir) {
+    return Option::None
+  }
+  let branches : Array[Hir] = Array::new()
+  collect_top_alt_branches(hir, branches)
+  if branches.length() < 2 || branches.length() > 64 {
+    return Option::None
+  }
+  let lits : Array[Array[Int]] = Array::new()
+  let mut i = 0
+  while i < branches.length() {
+    let bs : Array[Int] = Array::new()
+    if !extract_pure_ascii_literal(branches[i], bs) || bs.length() == 0 {
+      return Option::None
+    }
+    lits.push(bs)
+    i = i + 1
+  }
+  let pp = build_packed_pair(lits, 0, 0, true)
+  if pp.first_n == 0 && pp.min_len < 3 {
+    // For min_len <= 2 with >4 distinct first bytes, LazyDfa's 2-load-per-byte transition
+    // table outperforms byte-by-byte multi-literal scanning.
+    return Option::None
+  }
+  Option::Some(pp)
+}
+
 fn extract_packed_pair(
   hir : Hir,
   anchored_start : Bool,
@@ -1195,15 +1339,16 @@ fn extract_packed_pair(
   has_wb : Bool,
   has_ci : Bool,
 ) -> Option[PackedPairPrefilter] {
-  if anchored_start || has_line || has_wb || has_ci {
+  if anchored_start || has_line || has_wb || has_ci || hir_has_look(hir) {
     return Option::None
   }
-  if !hir_is_pure_ascii_no_look(hir) {
-    return Option::None
+  match extract_exact_alt_packed_pair(hir, anchored_start, has_line, has_wb, has_ci) {
+    Some(pp) => return Option::Some(pp)
+    None => ()
   }
   let branches : Array[Hir] = Array::new()
   collect_top_alt_branches(hir, branches)
-  if branches.length() < 2 || branches.length() > 16 {
+  if branches.length() == 0 || branches.length() > 64 {
     return Option::None
   }
   let lits : Array[Array[Int]] = Array::new()
@@ -1215,21 +1360,26 @@ fn extract_packed_pair(
     }
     i = i + 1
   }
-  if lits.length() < 2 || lits.length() > 16 {
+  if lits.length() < 2 || lits.length() > 64 {
     return Option::None
   }
-  let pair_bits : Array[Int] = Array::new()
+  // Ensure every extracted anchor literal is pure ASCII (rejects e.g. Unicode literals).
   i = 0
-  while i < 2048 {
-    pair_bits.push(0)
+  while i < lits.length() {
+    let lit = lits[i]
+    let mut k = 0
+    while k < lit.length() {
+      if lit[k] < 0 || lit[k] >= 128 {
+        return Option::None
+      }
+      k = k + 1
+    }
     i = i + 1
   }
   let mut min_off = offs[0]
   let mut max_off = offs[0]
-  let mut min_len = lits[0].length()
-  i = 0
-  while i < lits.length() {
-    let lit = lits[i]
+  i = 1
+  while i < offs.length() {
     let off = offs[i]
     if off < min_off {
       min_off = off
@@ -1237,40 +1387,19 @@ fn extract_packed_pair(
     if off > max_off {
       max_off = off
     }
-    if lit.length() < min_len {
-      min_len = lit.length()
-    }
-    let pair = (lit[0] << 8) | lit[1]
-    let widx = pair >> 5
-    pair_bits[widx] = pair_bits[widx] | (1 << (pair & 31))
     i = i + 1
   }
-  // A hit is a position where some literal starts, so when every literal starts
-  // with one of `1..=4` bytes the candidates come from `simd_find_byte_*` / `simd_find_any{2,3,4}_*`.
-  let firsts : Array[Int] = Array::new()
-  i = 0
-  while i < 256 {
-    firsts.push(0)
-    i = i + 1
+  let pp = build_packed_pair(lits, min_off, max_off, false)
+  // Avoid overriding FirstBytes(1..=4) for single-branch patterns like `(?:fa|fb)c`.
+  if branches.length() == 1 && pp.first_n > 0 {
+    return Option::None
   }
-  i = 0
-  while i < lits.length() {
-    firsts[lits[i][0]] = 1
-    i = i + 1
+  if pp.first_n == 0 && pp.min_len < 8 {
+    // Non-exact-alt patterns still invoke the LazyDfa; require >= 8-byte anchors for
+    // Wu-Manber (>4 distinct first bytes) so short keyword+suffix patterns do not regress.
+    return Option::None
   }
-  let (first_n, first0, first1, first2, first3) = small_byte_set(firsts)
-  Option::Some(PackedPairPrefilter::{
-    pair_bits,
-    lits,
-    min_off,
-    max_off,
-    min_len,
-    first_n,
-    first0,
-    first1,
-    first2,
-    first3,
-  })
+  Option::Some(pp)
 }
 
 ///| Extract a fast prefilter from HIR (exact literal, literal prefix, packed-pair, or first-byte set).
@@ -1295,6 +1424,14 @@ fn extract_prefilter(
   // Required literal prefix extraction (without leading look)
   let prefix : Array[Int] = Array::new()
   collect_literal_prefix(hir, prefix)
+  if prefix.length() >= 2 {
+    return Prefilter::PrefixBytes(prefix)
+  }
+  // Exact pure-ASCII literal alternation (bypasses LazyDfa directly for 2..=64 literals)
+  match extract_exact_alt_packed_pair(hir, anchored_start, has_line, has_wb, has_ci) {
+    Some(pp) => return Prefilter::PackedPair(pp)
+    None => ()
+  }
   if prefix.length() >= 1 {
     return Prefilter::PrefixBytes(prefix)
   }
