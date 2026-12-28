@@ -312,4 +312,4 @@ When a project depends on several of `cli`, `ansi`, `table`, `progress`, `prompt
 
 ## Releases
 
-- **0.2.1** (no API change): released on the same commit as the other terminal packages that share `unicode_width` / `unicode_segment` (`ansi`, `vt100`, `prompt`, `table`, `progress`, `cellbuf`, `cli`), so a project that takes them from the index gets one copy of each shared package.
+- **0.2.2**, **0.2.1** (no API change): released on the same commit as the other terminal packages that share `unicode_width` / `unicode_segment` (`ansi`, `vt100`, `prompt`, `table`, `progress`, `cellbuf`, `cli`), so a project that takes them from the index gets one copy of each.

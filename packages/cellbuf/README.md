@@ -21,4 +21,5 @@ let ansi_frame = buf.diff(true, 3)
 
 ## Releases
 
+- **0.1.3** (no API change): released on the same commit as the other terminal packages that share `unicode_width` / `unicode_segment` (`ansi`, `vt100`, `prompt`, `table`, `progress`, `cellbuf`, `cli`), so a project that takes them from the index gets one copy of each.
 - **0.1.2** (no API change): released against ansi 0.2.0, the versions the index serves (the previous release was built against older ones and no longer resolves together with them).

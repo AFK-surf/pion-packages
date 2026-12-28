@@ -265,4 +265,4 @@ When a project depends on several of `cli`, `ansi`, `table`, `progress`, `prompt
 
 ## Releases
 
-- **0.2.0** (exposes the dependency's types in its own API, so a minor release): released against ansi 0.2.0, the versions the index serves (the previous release was built against older ones and no longer resolves together with them).
+- **0.2.1** (no API change): released on the same commit as the other terminal packages that share `unicode_width` / `unicode_segment` (`ansi`, `vt100`, `prompt`, `table`, `progress`, `cellbuf`, `cli`), so a project that takes them from the index gets one copy of each. **0.2.0** (a minor release, as it exposes the dependency's types in its own API): released against ansi 0.2.0.

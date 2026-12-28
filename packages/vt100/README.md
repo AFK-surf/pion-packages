@@ -81,4 +81,5 @@ fn lines(term : vt100::Terminal) -> Array[String] {
 
 ## Releases
 
+- **0.1.4**: new `row`, `scrollback_row` and `scrolled_rows` (see "Lines longer than a row"). Fixed: after a glyph is written in the last column the cursor waits past it to wrap, but HT, CHT, EL 0, ED 0, ECH, ICH and DCH still took that glyph for the one under the cursor and erased or overwrote it, so output coloured by `grep --color`, which sends EL after every change of colour, lost a letter at the right edge. Released on the same commit as the other terminal packages, as 0.1.3 was.
 - **0.1.3** (no API change): released on the same commit as the other terminal packages that share `unicode_width` / `unicode_segment` (`ansi`, `vt100`, `prompt`, `table`, `progress`, `cellbuf`, `cli`), so a project that takes them from the index gets one copy of each shared package.
