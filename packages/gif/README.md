@@ -60,7 +60,12 @@ fn play(data : ImmBytes, show : (Bytes, Int) -> Unit) -> Result[Unit, String] {
   is not acceptable. A frame with corrupt pixel data has an intact container and surfaces as
   `GifFrameError::Decode(k, cause)`. Frames before `k` remain available, later ones do not.
 - **Limits.** `scan_frames_with_limits` applies `max_total_bytes` to the RGBA size of a single
-  canvas or frame rectangle. `decode_with_limits` applies it to the sum over all frames.
+  canvas or frame rectangle. `decode_with_limits` applies it to the sum of RGBA bytes over all
+  frames. `validate` / `validate_with_limits` validate headers, limits, palettes, extensions, and
+  every frame's LZW stream without allocating RGBA canvases (reusing one `<= max_frame_pixels`
+  index buffer): they charge `max_total_bytes` by cumulative decoded palette-indexed bytes
+  (`fw * fh`, matching `decode_indexed_with_limits`) after the header canvas check, and strictly
+  reject streams missing the `0x3B` trailer or containing zero image frames.
 
 ## Encoding
 
