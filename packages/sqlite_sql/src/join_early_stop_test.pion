@@ -1,0 +1,249 @@
+///| Tests for streaming `early_stop_limit` right-table index probe pushdown in `RefJoin`.
+///| Covers:
+///| - Dense multi-key `EXISTS (SELECT 1 FROM json_each(?1) s CROSS JOIN items c INDEXED BY idx_items_grp WHERE c.grp = s.value AND c.archived = 0 LIMIT 1 OFFSET ?2)` at 3k vs 30k rows (1-group and 6-group), asserting O(offset + limit) bounded index visits across cold + prepared runs
+///| - `LIMIT 0` (0 index visits)
+///| - `OFFSET > total_matches`
+///| - `LEFT JOIN` NULL-padding + outer `WHERE` rejection (matched-then-rejected must not NULL-pad)
+///| - High-selectivity outer `WHERE` residual (90% rejected) must not stop prematurely
+///| - Duplicate keys in `left` driver
+///| - `ORDER BY` / `GROUP BY` / `DISTINCT` guards (never prematurely stop)
+///| - `PreparedSelectPlan` reuse across changing `?1` and `?2` parameters
+
+fn jes_rows_str(rows : Array[Array[Value]]) -> String {
+  let parts : Array[String] = []
+  for r in rows {
+    let cols : Array[String] = []
+    for v in r {
+      cols.push(match v {
+        Null => "NULL"
+        Integer(i) => i.to_string()
+        Real(d) => d.to_string()
+        Text(t) => t
+        Blob(_) => "<blob>"
+      })
+    }
+    parts.push(cols.join("|"))
+  }
+  parts.join("\n")
+}
+
+fn jes_make_hooks(cat : MemoryCatalog, steps : Array[Int], index_visits : Array[Int]) -> CatalogExtHooks {
+  let base = cat.ext_hooks()
+  CatalogExtHooks::{
+    ..base,
+    on_vm_step: Some(fn() { steps[0] = steps[0] + 1; Ok(()) }),
+    seek_index_covering: Some(fn(ix_name, prefix, lo, hi, _needed, visitor) {
+      let _ = (lo, hi)
+      cat.seek_index(ix_name, prefix, fn(row) {
+        index_visits[0] = index_visits[0] + 1
+        visitor(row)
+      })
+    }),
+    is_table_valued_ext: Some(fn(name) { ascii_eq_ignore_case(name, "json_each") }),
+    query_table_valued_ext: Some(fn(name, args) {
+      if ascii_eq_ignore_case(name, "json_each") && args.length() == 1 {
+        match args[0].0 {
+          Text(s) => {
+            let trimmed = s.trim()
+            if trimmed.starts_with("[") && trimmed.ends_with("]") {
+              let inner = trimmed.slice(1, trimmed.length() - 1)
+              let rows : Array[Array[(Value, Int)]] = []
+              if inner.length() > 0 {
+                let mut idx = 0L
+                for part in inner.split(",") {
+                  let p = part.trim()
+                  let v = if p.starts_with("\"") && p.ends_with("\"") && p.length() >= 2 {
+                    p.slice(1, p.length() - 1)
+                  } else { p }
+                  rows.push([(Integer(idx), 0), (Text(v), 0)])
+                  idx = idx + 1L
+                }
+              }
+              return Ok((["key", "value"], rows))
+            }
+          }
+          _ => ()
+        }
+        return Ok((["key", "value"], []))
+      }
+      Err(Runtime("no such table: " + name))
+    }),
+  }
+}
+
+fn jes_populate_items(n_rows : Int) -> MemoryCatalog {
+  let mut cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE items (grp TEXT, id TEXT, tag TEXT, ord INTEGER, archived INTEGER, flag INTEGER)")
+  let _ = must_exec(cat, "CREATE INDEX idx_items_grp ON items (grp, id, tag, ord) WHERE archived = 0")
+  let mut i = 0
+  while i < n_rows {
+    let grp = "g" + (i % 6).to_string()
+    let id = "r" + i.to_string()
+    let arch = if i % 20 == 19 { 1 } else { 0 }
+    let flag = if i % 10 == 0 { 1 } else { 0 }
+    let _ = cat.insert_row("items", None, [Text(grp), Text(id), Text(id), Integer(i.to_int64()), Integer(arch.to_int64()), Integer(flag.to_int64())])
+    i = i + 1
+  }
+  cat
+}
+
+fn jes_run_prepared(
+  cat : MemoryCatalog,
+  stmt : SelectStmt,
+  plan : PreparedSelectPlan,
+  params : QueryParams,
+  hooks : CatalogExtHooks,
+  steps : Array[Int],
+  visits : Array[Int],
+) -> (String, Int, Int) {
+  steps[0] = 0
+  visits[0] = 0
+  guard execute_select_with_plan(cat, stmt, params, hooks, plan) is Ok(res) else { panic("jes_run_prepared failed") }
+  (jes_rows_str(res.rows), steps[0], visits[0])
+}
+
+test "join_early_stop: dense multi-key EXISTS join 3k vs 30k stays O(offset + limit) for 1-group and 6-group" {
+  let sql = "SELECT EXISTS (SELECT 1 FROM json_each(?1) AS s CROSS JOIN items AS c INDEXED BY idx_items_grp WHERE c.grp = s.value AND c.archived = 0 LIMIT 1 OFFSET ?2)"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse failed") }
+
+  let cat3k = jes_populate_items(3000)
+  let cat30k = jes_populate_items(30000)
+  let s3k = [0]; let v3k = [0]
+  let s30k = [0]; let v30k = [0]
+  let h3k = jes_make_hooks(cat3k, s3k, v3k)
+  let h30k = jes_make_hooks(cat30k, s30k, v30k)
+
+  guard prepare_select_plan(cat3k, stmt, h3k) is Ok(p3k) else { panic("prepare 3k failed") }
+  guard prepare_select_plan(cat30k, stmt, h30k) is Ok(p30k) else { panic("prepare 30k failed") }
+
+  let cases = [
+    ("1grp", "[\"g0\"]", 200L),
+    ("6grp", "[\"g0\",\"g1\",\"g2\",\"g3\",\"g4\",\"g5\"]", 200L),
+  ]
+  for tc in cases {
+    let (label, groups, off) = tc
+    let params = QueryParams::from_positional([Text(groups), Integer(off)])
+    // Run 4 times each to exercise cold (unprepared), 2nd (RightBySize->RightDriverIndex), and warm (3rd/4th)
+    for run in 0..<4 {
+      let (r3, _, vis3) = jes_run_prepared(cat3k, stmt, p3k, params, h3k, s3k, v3k)
+      let (r30, _, vis30) = jes_run_prepared(cat30k, stmt, p30k, params, h30k, s30k, v30k)
+      if r3 != "1" || r30 != "1" {
+        panic(label + " run=" + run.to_string() + ": expected 1, got r3=" + r3 + " r30=" + r30)
+      }
+      // Must visit exactly offset + 1 = 201 index entries (bounded, independent of 3k vs 30k!)
+      if vis3 != 201 || vis30 != 201 {
+        panic(label + " run=" + run.to_string() + ": expected 201 index visits, got 3k=" + vis3.to_string() + " 30k=" + vis30.to_string())
+      }
+    }
+  }
+
+  // Reuse same PreparedSelectPlan with different ?2 offsets (0, 50, 50000 > total)
+  let p_zero = QueryParams::from_positional([Text("[\"g0\"]"), Integer(0L)])
+  let (rz, _, vz) = jes_run_prepared(cat30k, stmt, p30k, p_zero, h30k, s30k, v30k)
+  if rz != "1" || vz != 1 { panic("offset 0: expected 1 with 1 visit, got " + rz + " visits=" + vz.to_string()) }
+
+  let p_mid = QueryParams::from_positional([Text("[\"g0\"]"), Integer(50L)])
+  let (rm, _, vm) = jes_run_prepared(cat30k, stmt, p30k, p_mid, h30k, s30k, v30k)
+  if rm != "1" || vm != 51 { panic("offset 50: expected 1 with 51 visits, got " + rm + " visits=" + vm.to_string()) }
+
+  let p_past = QueryParams::from_positional([Text("[\"g0\"]"), Integer(50000L)])
+  let (rp, _, _) = jes_run_prepared(cat30k, stmt, p30k, p_past, h30k, s30k, v30k)
+  if rp != "0" { panic("offset 50000: expected 0, got " + rp) }
+}
+
+test "join_early_stop: LIMIT 0 does zero index visits and WHERE residual 90% reject never stops early" {
+  let cat = jes_populate_items(3000)
+  let steps = [0]; let visits = [0]
+  let hooks = jes_make_hooks(cat, steps, visits)
+
+  // LIMIT 0 -> 0 index visits across cold + prepared runs
+  let sql0 = "SELECT c.id FROM json_each(?1) AS s CROSS JOIN items AS c INDEXED BY idx_items_grp WHERE c.grp = s.value AND c.archived = 0 LIMIT 0"
+  guard parse_stmt(sql0) is Ok(Select(st0)) else { panic("parse limit 0") }
+  guard prepare_select_plan(cat, st0, hooks) is Ok(pl0) else { panic("prepare limit 0") }
+  let p1 = QueryParams::from_positional([Text("[\"g0\"]")])
+  for run in 0..<3 {
+    let (r, _, v) = jes_run_prepared(cat, st0, pl0, p1, hooks, steps, visits)
+    if r != "" || v != 0 { panic("limit 0 run=" + run.to_string() + ": r=" + r + " visits=" + v.to_string()) }
+  }
+
+  // WHERE residual c.flag = 1 rejects 90% of rows; LIMIT 5 OFFSET 10 must emit 5 rows (scan ~150+ rows, not stop at 15!)
+  let sql90 = "SELECT c.id FROM json_each(?1) AS s CROSS JOIN items AS c INDEXED BY idx_items_grp WHERE c.grp = s.value AND c.archived = 0 AND c.flag = 1 LIMIT 5 OFFSET 10"
+  guard parse_stmt(sql90) is Ok(Select(st90)) else { panic("parse 90%") }
+  guard prepare_select_plan(cat, st90, hooks) is Ok(pl90) else { panic("prepare 90%") }
+  let p6 = QueryParams::from_positional([Text("[\"g0\",\"g1\",\"g2\",\"g3\",\"g4\",\"g5\"]")])
+  for run in 0..<3 {
+    let (r, _, v) = jes_run_prepared(cat, st90, pl90, p6, hooks, steps, visits)
+    let lines = if r == "" { 0 } else { r.split("\n").length() }
+    if lines != 5 { panic("90% residual run=" + run.to_string() + ": expected 5 rows, got " + lines.to_string()) }
+    // Must scan more than 15 rows (since 90% rejected) and far fewer than 2850 total active rows
+    if v < 30 || v > 400 { panic("90% residual run=" + run.to_string() + ": unexpected visits=" + v.to_string()) }
+  }
+}
+
+test "join_early_stop: LEFT JOIN NULL padding, matched-then-rejected WHERE, duplicate left keys, and ORDER BY/GROUP BY/DISTINCT guards" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE a (id INTEGER PRIMARY KEY, k TEXT)",
+    "CREATE TABLE b (id INTEGER PRIMARY KEY, k TEXT, tag INTEGER)",
+    "CREATE INDEX idx_b_k ON b(k)",
+    "INSERT INTO a VALUES (1, 'k1'), (2, 'k2'), (3, 'k3'), (4, 'k4'), (5, 'k5'), (6, 'k6')",
+    // k1 matches b with tag=0 (fails WHERE b.tag IS NULL, must NOT NULL-pad!)
+    // k2 has NO match in b (NULL-pads -> passes WHERE b.tag IS NULL)
+    // k3 matches b with tag=1 (fails WHERE b.tag IS NULL)
+    // k4 has NO match in b (NULL-pads -> passes WHERE b.tag IS NULL)
+    // k5 has NO match in b (NULL-pads -> passes WHERE b.tag IS NULL)
+    // k6 has NO match in b (NULL-pads -> passes WHERE b.tag IS NULL)
+    "INSERT INTO b VALUES (10, 'k1', 0), (11, 'k1', 0), (20, 'k3', 1)",
+  ] { let _ = must_exec(cat, sql) }
+
+  let steps = [0]; let visits = [0]
+  let hooks = jes_make_hooks(cat, steps, visits)
+  let ep = QueryParams::empty()
+
+  // LEFT JOIN anti-join with OFFSET 1 LIMIT 2 -> should return ids 4, 5 (NOT 1 or 3!)
+  let sql_left = "SELECT a.id, b.tag FROM a LEFT JOIN b ON a.k = b.k WHERE b.tag IS NULL LIMIT 2 OFFSET 1"
+  guard parse_stmt(sql_left) is Ok(Select(st_left)) else { panic("parse left") }
+  guard prepare_select_plan(cat, st_left, hooks) is Ok(pl_left) else { panic("prepare left") }
+  for run in 0..<3 {
+    let (r, _, _) = jes_run_prepared(cat, st_left, pl_left, ep, hooks, steps, visits)
+    if r != "4|NULL\n5|NULL" { panic("left anti-join run=" + run.to_string() + ": got " + r) }
+  }
+
+  // Duplicate keys in left: ('k1'), ('k1') each match 2 rows in b -> 4 total; LIMIT 3 returns 3 rows
+  let sql_dup = "SELECT s.key, b.id FROM json_each('[\"k1\",\"k1\"]') AS s INNER JOIN b ON b.k = s.value LIMIT 3"
+  guard parse_stmt(sql_dup) is Ok(Select(st_dup)) else { panic("parse dup") }
+  guard prepare_select_plan(cat, st_dup, hooks) is Ok(pl_dup) else { panic("prepare dup") }
+  for run in 0..<3 {
+    let (r, _, _) = jes_run_prepared(cat, st_dup, pl_dup, ep, hooks, steps, visits)
+    let lines = if r == "" { 0 } else { r.split("\n").length() }
+    if lines != 3 { panic("dup left run=" + run.to_string() + ": expected 3 rows, got " + lines.to_string() + " (" + r + ")") }
+  }
+
+  // ORDER BY guard: must sort all matching rows before LIMIT 1 (b.id DESC must return 20, not 10!)
+  let sql_ob = "SELECT b.id FROM a INNER JOIN b ON a.k = b.k ORDER BY b.id DESC LIMIT 1"
+  guard parse_stmt(sql_ob) is Ok(Select(st_ob)) else { panic("parse ob") }
+  guard prepare_select_plan(cat, st_ob, hooks) is Ok(pl_ob) else { panic("prepare ob") }
+  for run in 0..<3 {
+    let (r, _, _) = jes_run_prepared(cat, st_ob, pl_ob, ep, hooks, steps, visits)
+    if r != "20" { panic("order by guard run=" + run.to_string() + ": expected 20, got " + r) }
+  }
+
+  // GROUP BY guard: must aggregate all matching rows before LIMIT 1
+  let sql_gb = "SELECT b.k, count(*) FROM a INNER JOIN b ON a.k = b.k GROUP BY b.k ORDER BY b.k LIMIT 1"
+  guard parse_stmt(sql_gb) is Ok(Select(st_gb)) else { panic("parse gb") }
+  guard prepare_select_plan(cat, st_gb, hooks) is Ok(pl_gb) else { panic("prepare gb") }
+  for run in 0..<3 {
+    let (r, _, _) = jes_run_prepared(cat, st_gb, pl_gb, ep, hooks, steps, visits)
+    if r != "k1|2" { panic("group by guard run=" + run.to_string() + ": expected k1|2, got " + r) }
+  }
+
+  // DISTINCT guard: b.tag has (0, 0, 1) -> DISTINCT LIMIT 2 must return 2 distinct values (0 and 1), NOT stop at (0, 0)!
+  let sql_dist = "SELECT DISTINCT b.tag FROM a INNER JOIN b ON a.k = b.k LIMIT 2"
+  guard parse_stmt(sql_dist) is Ok(Select(st_dist)) else { panic("parse dist") }
+  guard prepare_select_plan(cat, st_dist, hooks) is Ok(pl_dist) else { panic("prepare dist") }
+  for run in 0..<3 {
+    let (r, _, _) = jes_run_prepared(cat, st_dist, pl_dist, ep, hooks, steps, visits)
+    let lines = if r == "" { 0 } else { r.split("\n").length() }
+    if lines != 2 { panic("distinct guard run=" + run.to_string() + ": expected 2 distinct rows, got " + lines.to_string() + " (" + r + ")") }
+  }
+}
