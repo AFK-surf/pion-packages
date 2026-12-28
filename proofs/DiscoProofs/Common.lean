@@ -59,7 +59,7 @@ theorem ensures_loop (body : α → Result (ControlFlow α β)) (inv : α → Pr
       | .done out => post out))
     (x : α) (hx : inv x) : Ensures (loop body x) post := by
   induction n : fuel x using Nat.strong_induction_on generalizing x with
-  | h n ih =>
+  | ind n ih =>
     rw [loop.eq_1]
     refine ensures_bind (step x hx) ?_
     intro r hr

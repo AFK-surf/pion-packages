@@ -169,7 +169,7 @@ private theorem clear_blocks (cap i : I32) (prev : U64) (w : ReplayWindow)
           (prev.val + 1 + t) % 128 ≠ k) →
         w'.blocks.val[k]? = w.blocks.val[k]? := by
   induction fuel : (cap.val - i.val).toNat using Nat.strong_induction_on generalizing i w with
-  | h count ih =>
+  | ind count ih =>
     by_cases more : i < cap
     · have moreVal : i.val < cap.val := more
       let crossed := Pion.U64.add (Pion.U64.add prev 1#u64)

@@ -535,7 +535,7 @@ private theorem shift_frame (slot ptr i k : I32) (page after : Pion.Bytes) (j : 
     (hj : (j : Int) < ptr.val + 2 * (slot.val + 1) ∨ ptr.val + 2 * i.val + 2 ≤ j) :
     after.val[j]? = page.val[j]? := by
   induction n : i.val.toNat using Nat.strong_induction_on generalizing i page with
-  | h n ih =>
+  | ind n ih =>
     rw [apply_insert_loop0, loop.eq_1] at h
     simp only [apply_insert_loop0.body] at h
     by_cases hi : slot < i
@@ -572,7 +572,7 @@ private theorem copy_frame (width target pos k : I32) (cell page after : Pion.By
     (hj : (j : Int) < target.val + pos.val ∨ target.val + width.val ≤ j) :
     after.val[j]? = page.val[j]? := by
   induction n : (width.val - pos.val).toNat using Nat.strong_induction_on generalizing pos page with
-  | h n ih =>
+  | ind n ih =>
     rw [apply_insert_loop1, loop.eq_1] at h
     simp only [apply_insert_loop1.body] at h
     by_cases hi : pos < width
@@ -1176,7 +1176,7 @@ private theorem shift_slot (slot ptr i k j v : I32) (page after : Pion.Bytes)
     (hr : read_be16 page (slotAddress ptr j) = ok v) :
     read_be16 after (slotAddress ptr (if j < slot then j else Pion.I32.add j 1#i32)) = ok v := by
   induction n : i.val.toNat using Nat.strong_induction_on generalizing i page with
-  | h n ih =>
+  | ind n ih =>
     rw [apply_insert_loop0, loop.eq_1] at h
     simp only [apply_insert_loop0.body] at h
     by_cases hi : slot < i
@@ -1233,7 +1233,7 @@ private theorem copy_cell_byte (width target pos k : I32) (cell page after : Pio
     (hj : pos.val ≤ j ∧ (j : Int) < width.val) :
     after.val[target.val.toNat + j]? = cell.val[j]? := by
   induction n : (width.val - pos.val).toNat using Nat.strong_induction_on generalizing pos page with
-  | h n ih =>
+  | ind n ih =>
     rw [apply_insert_loop1, loop.eq_1] at h
     simp only [apply_insert_loop1.body] at h
     have hi : pos < width := by change pos.val < width.val; omega
