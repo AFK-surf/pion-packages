@@ -1,0 +1,180 @@
+///| Boundary and security regression tests for one-shot decoder preallocation,
+///| `prescan_initial_cap`, `decompress_into`, and anti-OOM invariants.
+
+///| Unwrap a `Result[Int, ZstdError]` in tests.
+fn expect_int(r : Result[Int, ZstdError], label : String) -> Int {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(label + ": " + zstd_error_to_string(e))
+  }
+}
+
+///| Build a minimal frame with a forged 4-byte FCS (not single-segment, 8 MiB window) and
+///| arbitrary block payload bytes.
+fn forged_fcs_frame(fcs : UInt, body : Bytes) -> Bytes {
+  // Magic (4) + FHD (0x80: fcs_flag=2 -> 4-byte FCS, single_segment=0) + WD (0x68: 8 MiB) + FCS (4)
+  let out = Bytes::new(10 + body.length())
+  out[0] = 0x28.to_byte()
+  out[1] = 0xB5.to_byte()
+  out[2] = 0x2F.to_byte()
+  out[3] = 0xFD.to_byte()
+  out[4] = 0x80.to_byte()
+  out[5] = 0x68.to_byte()
+  out[6] = (fcs & 0xFFU).to_int().to_byte()
+  out[7] = ((fcs >> 8) & 0xFFU).to_int().to_byte()
+  out[8] = ((fcs >> 16) & 0xFFU).to_int().to_byte()
+  out[9] = ((fcs >> 24) & 0xFFU).to_int().to_byte()
+  body.blit_to(out, 0, 10, body.length())
+  out
+}
+
+test "decode alloc: single-frame exact FCS above 4 MiB and decompress_into" {
+  // 5 MiB input exceeds the old 4 MiB preallocation cap.
+  let raw = varied_text(5242880, 77U)
+  let frame = expect_ok(compress_with_checksum(raw, 1), "compress 5 MiB")
+  let h = FrameHeader::new()
+  let cap = prescan_initial_cap(frame, frame.length(), ZstdLimits::default(), 67108864, h)
+  must(cap == raw.length(), "prescan must return exact 5 MiB FCS, got " + cap.to_string())
+  let dec = expect_ok(decompress(frame), "decompress 5 MiB")
+  must(bytes_eq(dec, raw), "5 MiB decompress mismatch")
+  let dst = Bytes::new(raw.length())
+  let n = expect_int(decompress_into(frame, dst), "decompress_into 5 MiB")
+  must(n == raw.length() && bytes_eq(dst, raw), "5 MiB decompress_into mismatch")
+  // One byte short in dst must fail cleanly with LimitExceeded.
+  let short_dst = Bytes::new(raw.length() - 1)
+  match decompress_into(frame, short_dst) {
+    Err(LimitExceeded(_)) => ()
+    Ok(_) => panic("short dst should fail")
+    Err(e) => panic("expected LimitExceeded, got " + zstd_error_to_string(e))
+  }
+}
+
+test "decode alloc: multi-frame concatenation with skippable frames" {
+  let a = varied_text(200000, 11U)
+  let b = varied_text(300000, 22U)
+  let c = Bytes::new(0)
+  let fa = expect_ok(compress_with_checksum(a, 1), "fa")
+  let fb = expect_ok(compress_with_level(b, 3), "fb")
+  let fc = expect_ok(compress_with_checksum(c, 3), "fc")
+  let skip = from_hex("532a4d1804000000deadbeef")
+  let combined = concat_all([fa, skip, fb, fc])
+  let expected = concat_all([a, b, c])
+  let h = FrameHeader::new()
+  let cap = prescan_initial_cap(combined, combined.length(), ZstdLimits::default(), 67108864, h)
+  must(cap == expected.length(), "multi-frame prescan exact sum")
+  let dec = expect_ok(decompress(combined), "multi-frame decompress")
+  must(bytes_eq(dec, expected), "multi-frame mismatch")
+  let dst = Bytes::new(expected.length())
+  let n = expect_int(decompress_into(combined, dst), "multi-frame decompress_into")
+  must(n == expected.length() && bytes_eq(dst, expected), "multi-frame decompress_into mismatch")
+}
+
+test "decode alloc: unknown FCS frame (streaming header without FCS)" {
+  let raw = varied_text(300000, 33U)
+  let enc = match ZstdStreamEncoder::new(3, true) {
+    Ok(e) => e
+    Err(e) => panic("stream enc: " + zstd_error_to_string(e))
+  }
+  let p1 = expect_ok(enc.write(raw), "write")
+  let p2 = expect_ok(enc.finish(), "finish")
+  let frame = concat_all([p1, p2])
+  let dec = expect_ok(decompress(frame), "unknown-fcs decompress")
+  must(bytes_eq(dec, raw), "unknown-fcs mismatch")
+  let dst = Bytes::new(raw.length())
+  let n = expect_int(decompress_into(frame, dst), "unknown-fcs decompress_into")
+  must(n == raw.length() && bytes_eq(dst, raw), "unknown-fcs decompress_into mismatch")
+}
+
+test "decode alloc: truncated frames fail cleanly without upfront allocation" {
+  let raw = varied_text(100000, 44U)
+  let frame = expect_ok(compress_with_checksum(raw, 3), "compress")
+  let h = FrameHeader::new()
+  let cuts = [1, 3, 4, 5, 10, frame.length() / 2, frame.length() - 5, frame.length() - 1]
+  for cut in cuts {
+    let part = frame.slice(0, cut)
+    let cap = prescan_initial_cap(part, part.length(), ZstdLimits::default(), 67108864, h)
+    must(cap == -1, "truncated cut " + cut.to_string() + " must not preallocate")
+    match decompress(part) {
+      Err(UnexpectedEof(_)) => ()
+      Ok(_) => panic("truncated frame succeeded at cut " + cut.to_string())
+      Err(e) => panic("expected UnexpectedEof at cut " + cut.to_string() + ", got " + zstd_error_to_string(e))
+    }
+  }
+}
+
+test "decode alloc: forged huge FCS small payload does not OOM and is rejected" {
+  let h = FrameHeader::new()
+  // Case 1: 64 MiB forged FCS with 1 tiny raw last block (1 byte).
+  let tiny_raw = from_hex("09000041")
+  let f1 = forged_fcs_frame(67108864U, tiny_raw)
+  must(prescan_initial_cap(f1, f1.length(), ZstdLimits::default(), 67108864, h) == -1, "forged f1 prescan")
+  match decompress(f1) {
+    Err(ContentSizeMismatch(_)) => ()
+    Ok(_) => panic("forged f1 should fail")
+    Err(e) => panic("unexpected f1 err: " + zstd_error_to_string(e))
+  }
+  // Case 2: 64 MiB forged FCS with 600 fake 1-byte compressed blocks (ratio > 32x, invalid data).
+  let blocks = Bytes::new(600 * 4)
+  let mut i = 0
+  while i < 600 {
+    let last = if i == 599 { 1 } else { 0 }
+    // block_type=2 (compressed), block_size=1 => bh = (1 << 3) | (2 << 1) | last = 12 | last
+    blocks[i * 4] = (12 | last).to_byte()
+    blocks[i * 4 + 1] = 0.to_byte()
+    blocks[i * 4 + 2] = 0.to_byte()
+    blocks[i * 4 + 3] = 0xFF.to_byte()
+    i = i + 1
+  }
+  let f2 = forged_fcs_frame(67108864U, blocks)
+  must(prescan_initial_cap(f2, f2.length(), ZstdLimits::default(), 67108864, h) == -1, "forged f2 prescan")
+  match decompress(f2) {
+    Err(_) => ()
+    Ok(_) => panic("forged f2 should fail")
+  }
+  // Case 3: Multi-frame where a large valid frame 2 follows a tiny forged-FCS frame 1.
+  // Frame 2's length must NEVER back frame 1's preallocation.
+  let big_valid = expect_ok(compress_with_level(varied_text(200000, 55U), 1), "big_valid")
+  let f3 = concat_all([f1, big_valid])
+  must(prescan_initial_cap(f3, f3.length(), ZstdLimits::default(), 67108864, h) == -1, "forged multi-frame prescan")
+  match decompress(f3) {
+    Err(ContentSizeMismatch(_)) => ()
+    Ok(_) => panic("forged multi-frame should fail")
+    Err(e) => panic("unexpected f3 err: " + zstd_error_to_string(e))
+  }
+}
+
+test "decode alloc: max_output limits and zero-length frames" {
+  let empty_frame = expect_ok(compress_with_checksum(Bytes::new(0), 3), "empty frame")
+  let zero_limits = ZstdLimits::new(1024, 0, 1024, 16)
+  let dec0 = expect_ok(decompress_with_limits(empty_frame, zero_limits), "empty with max_output=0")
+  must(dec0.length() == 0, "empty len 0")
+  let dst0 = Bytes::new(0)
+  let n0 = expect_int(decompress_into_with_limits(empty_frame, dst0, zero_limits), "empty into 0")
+  must(n0 == 0, "empty into len 0")
+
+  // Concatenated zero-length frames + skippable frame.
+  let skip = from_hex("502a4d1800000000")
+  let multi_empty = concat_all([empty_frame, skip, empty_frame])
+  let dec_me = expect_ok(decompress_with_limits(multi_empty, zero_limits), "multi empty")
+  must(dec_me.length() == 0, "multi empty len 0")
+
+  // Exact max_output vs one byte over.
+  let data = varied_text(50000, 66U)
+  let frame = expect_ok(compress_with_level(data, 3), "compress 50k")
+  let exact_lim = ZstdLimits::new(100000, 50000, 8388608, 16)
+  let over_lim = ZstdLimits::new(100000, 49999, 8388608, 16)
+  let ok_exact = expect_ok(decompress_with_limits(frame, exact_lim), "exact max_output")
+  must(bytes_eq(ok_exact, data), "exact max_output bytes")
+  match decompress_with_limits(frame, over_lim) {
+    Err(LimitExceeded(_)) => ()
+    Ok(_) => panic("over max_output should fail")
+    Err(e) => panic("expected LimitExceeded, got " + zstd_error_to_string(e))
+  }
+  let dst = Bytes::new(50000)
+  must(expect_int(decompress_into_with_limits(frame, dst, exact_lim), "into exact") == 50000, "into exact n")
+  match decompress_into_with_limits(frame, dst, over_lim) {
+    Err(LimitExceeded(_)) => ()
+    Ok(_) => panic("into over max_output should fail")
+    Err(e) => panic("expected LimitExceeded, got " + zstd_error_to_string(e))
+  }
+}
