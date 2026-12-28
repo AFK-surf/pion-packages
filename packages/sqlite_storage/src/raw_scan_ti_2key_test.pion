@@ -1,0 +1,424 @@
+import "sqlite_verify_core"
+
+fn ti2_term(coll : sqlite_verify_core::Collation, desc : Bool) -> IndexTerm {
+  IndexTerm::{ collation: coll, descending: desc }
+}
+
+fn ti2_bin_asc() -> IndexTerm {
+  ti2_term(sqlite_verify_core::Collation::Binary, false)
+}
+
+fn ti2_repeat(s : String, n : Int) -> String {
+  let mut out = ""
+  for _ in 0..<n { out = out + s }
+  out
+}
+
+fn ti2_sign(x : Int) -> Int {
+  if x < 0 { -1 } else if x > 0 { 1 } else { 0 }
+}
+
+fn ti2_collect(ic : IndexCursor, ubuf : UnboxedProbeBuf, reverse : Bool, seek_strict : Bool) -> Array[Int64] {
+  let out : Array[Int64] = []
+  must_write(
+    ic.scan_range_rowids_unboxed(ubuf, reverse, seek_strict, fn(e) { e }, fn(r) { out.push(r); Ok(true) }),
+    "ti2 scan_range_rowids_unboxed",
+  )
+  out
+}
+
+fn ti2_bruteforce_eq(pager : Pager, idx : UInt, target_text : String, target_int : Int64) -> Array[Int64] {
+  let ic = must_write(IndexCursor::open(pager, idx), "ti2 bf open")
+  let out : Array[Int64] = []
+  let mut cur = must_write(ic.first(), "ti2 bf first")
+  while cur is Some(k) {
+    if k.length() >= 3 && k[0] is Text(tb, _) && tb.to_string() == target_text {
+      let col1_eq = match k[1] {
+        Int(v) => v == target_int
+        Real(d) => !d.is_nan() && sqlite_verify_core::compare_int_double(target_int, d) == 0
+        _ => false
+      }
+      if col1_eq && k[2] is Int(rid) { out.push(rid) }
+    }
+    cur = must_write(ic.next(), "ti2 bf next")
+  }
+  out
+}
+
+test "fast_mode=3 multi-page (TEXT, INTEGER) index: 1B/2B serial, all int widths, hits/misses, cross-page prefix skip" {
+  let empty = ImmBytes::new()
+  let storage = MemoryStorage::new(empty, empty)
+  let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "open ti2 db")
+  let tx = must_write(writer.begin(), "begin ti2 db")
+  let idx = must_write(tx.allocate_index_btree(), "alloc ti2 idx")
+  let t = ti2_bin_asc()
+  let terms = [t, t, t]
+
+  // Cover empty, short (1B serial), 57B (s0=127 max 1B), 58B (s0=129 min 2B), 72B (2B), 100B (2B).
+  let prefixes = [
+    "",
+    "a",
+    "grp-short-01",
+    ti2_repeat("x", 57),
+    ti2_repeat("y", 58),
+    "prefix-72-" + ti2_repeat("0123456789", 6) + "ab",
+    "prefix-long-" + ti2_repeat("abcdefghij", 8) + "01234567",
+  ]
+  let int_min = -9223372036854775807L - 1L
+  let int_max = 9223372036854775807L
+  // Cover s1=8 (0), s1=9 (1), 1B, 2B, 3B, 4B, 6B, 8B signed ints + dense sequence to span multiple 512B leaves.
+  let vals : Array[Int64] = [
+    int_min, -140737488355329L, -140737488355328L, -2147483649L, -2147483648L,
+    -8388609L, -8388608L, -32769L, -32768L, -129L, -128L, -1L,
+    0L, 1L, 2L, 10L, 20L, 30L, 40L, 50L, 60L, 70L, 80L, 90L, 100L,
+    127L, 128L, 32767L, 32768L, 8388607L, 8388608L,
+    2147483647L, 2147483648L, 140737488355327L, 140737488355328L, int_max,
+  ]
+
+  let mut rid = 1L
+  for p in prefixes {
+    for v in vals {
+      must_write(tx.insert_entry(idx, [utf8_value(p), Int(v), Int(rid)], terms), "insert ti2")
+      rid = rid + 1L
+    }
+  }
+  must_write(tx.commit(Delete), "commit ti2")
+
+  let pager = parsed_pager(storage, -2000L)
+  let depth = sc_tree_depth(pager, idx)
+  require_write(depth >= 3, "expected >=3-level B-tree, got depth=" + depth.to_string())
+
+  let ic = must_write(IndexCursor::open(pager, idx), "open ti2 ic")
+  let ubuf = UnboxedProbeBuf::new()
+
+  // Verify every inserted (p, v) hits with fast_mode == 3.
+  let mut expected_rid = 1L
+  for p in prefixes {
+    for v in vals {
+      ubuf.reset(2, 2)
+      ubuf.set_key(0, 2, 0L, p, Null, t)
+      ubuf.set_key(1, 1, v, "", Null, t)
+      let got = ti2_collect(ic, ubuf, false, false)
+      require_write(ubuf.fast_mode == 3, "expected fast_mode=3")
+      require_write(got == [expected_rid], "hit mismatch for v=" + v.to_string())
+      expected_rid = expected_rid + 1L
+    }
+  }
+
+  // Verify misses (before min, between keys, end-of-leaf, after max, missing text) short-circuit via use_prefix.
+  let miss_ints : Array[Int64] = [-200L, -2L, 3L, 15L, 55L, 95L, 129L, 50000L, 9000000L, 9223372036854775806L]
+  for p in prefixes {
+    for mv in miss_ints {
+      ubuf.reset(2, 2)
+      ubuf.set_key(0, 2, 0L, p, Null, t)
+      ubuf.set_key(1, 1, mv, "", Null, t)
+      let got = ti2_collect(ic, ubuf, false, false)
+      require_write(ubuf.fast_mode == 3, "expected fast_mode=3 on miss")
+      require_write(got.length() == 0, "expected 0 rows on miss")
+      if !check_probe_compare && !ubuf.had_overflow {
+        require_write(ic.tree.depth == 0, "use_prefix must short-circuit 0-row miss with depth == 0 for fast_mode=3")
+      }
+    }
+  }
+  for mp in ["!", "grp-short-00", "grp-short-02", "zzzzzzzz"] {
+    ubuf.reset(2, 2)
+    ubuf.set_key(0, 2, 0L, mp, Null, t)
+    ubuf.set_key(1, 1, 0L, "", Null, t)
+    let got = ti2_collect(ic, ubuf, false, false)
+    require_write(ubuf.fast_mode == 3 && got.length() == 0, "missing prefix expected 0 rows")
+    if !check_probe_compare && !ubuf.had_overflow {
+      require_write(ic.tree.depth == 0, "missing prefix must short-circuit with depth == 0")
+    }
+  }
+
+  // Cross-page range scan (prefix_len=1, seek_len=2 with range on col 1).
+  let target_p = "prefix-72-" + ti2_repeat("0123456789", 6) + "ab"
+  ubuf.reset(1, 2)
+  ubuf.set_key(0, 2, 0L, target_p, Null, t)
+  ubuf.set_key(1, 1, 10L, "", Null, t)
+  ubuf.has_range = true
+  ubuf.rterm = t
+  ubuf.set_bound(false, 1, 10L, "", Null, true)
+  ubuf.set_bound(true, 1, 100L, "", Null, true)
+  let rgot = ti2_collect(ic, ubuf, false, false)
+  require_write(ubuf.fast_mode == 3, "range seek with (TEXT, INT) should use fast_mode=3")
+  require_write(rgot.length() == 10, "expected 10 rows in [10, 100], got " + rgot.length().to_string())
+}
+
+test "fast_mode=3 heterogeneous fallback: NULL/INT/REAL/TEXT/BLOB in col0 and col1, NaN and 1.0==1" {
+  let empty = ImmBytes::new()
+  let storage = MemoryStorage::new(empty, empty)
+  let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "open het db")
+  let tx = must_write(writer.begin(), "begin het db")
+  let idx = must_write(tx.allocate_index_btree(), "alloc het idx")
+  let t = ti2_bin_asc()
+  let terms = [t, t, t]
+  let nan_val = Double::from_bits(0x7FF8000000000000L)
+
+  let rows : Array[Array[SqlValue]] = [
+    [Null, Int(1L), Int(1L)],
+    [Int(1L), Int(1L), Int(2L)],
+    [Real(1.5), Int(1L), Int(3L)],
+    [utf8_value("k"), Null, Int(4L)],
+    [utf8_value("k"), Real(nan_val), Int(5L)],
+    [utf8_value("k"), Int(-1L), Int(6L)],
+    [utf8_value("k"), Real(-0.0), Int(7L)],
+    [utf8_value("k"), Int(0L), Int(8L)],
+    [utf8_value("k"), Real(0.5), Int(9L)],
+    [utf8_value("k"), Int(1L), Int(10L)],
+    [utf8_value("k"), Real(1.0), Int(11L)],
+    [utf8_value("k"), Real(1.5), Int(12L)],
+    [utf8_value("k"), Int(2L), Int(13L)],
+    [utf8_value("k"), utf8_value("1"), Int(14L)],
+    [utf8_value("k"), Blob(ImmBytes::from_string("b")), Int(15L)],
+    [Blob(ImmBytes::from_string("k")), Int(1L), Int(16L)],
+  ]
+  for r in rows {
+    must_write(tx.insert_entry(idx, r, terms), "insert het")
+  }
+  must_write(tx.commit(Delete), "commit het")
+
+  let pager = parsed_pager(storage, -2000L)
+  let ic = must_write(IndexCursor::open(pager, idx), "open het ic")
+  let ubuf = UnboxedProbeBuf::new()
+  for q in [-2L, -1L, 0L, 1L, 2L, 3L] {
+    ubuf.reset(2, 2)
+    ubuf.set_key(0, 2, 0L, "k", Null, t)
+    ubuf.set_key(1, 1, q, "", Null, t)
+    let got = ti2_collect(ic, ubuf, false, false)
+    let want = ti2_bruteforce_eq(pager, idx, "k", q)
+    require_write(ubuf.fast_mode == 3, "het query should run fast_mode=3")
+    require_write(got == want, "het mismatch for q=" + q.to_string())
+  }
+}
+
+test "compare_record_unboxed fast_mode=3 vs fast_mode=0 whitebox equivalence (skip_cols 0/1/2, short records, >8185B text)" {
+  let utf8 = sqlite_verify_core::TextEnc::Utf8
+  let t = ti2_bin_asc()
+  let nan_val = Double::from_bits(0x7FF8000000000000L)
+  let long_8200 = ti2_repeat("abcdefghij", 820) // > 8185B -> 3-byte serial varint
+  let med_72 = "k72-" + ti2_repeat("01234567", 8) + "abcd"
+
+  let recs : Array[Bytes] = [
+    must_write(encode_record([], utf8), "enc 0-col"),
+    must_write(encode_record([utf8_value("k")], utf8), "enc 1-col eq"),
+    must_write(encode_record([utf8_value("a")], utf8), "enc 1-col lt"),
+    must_write(encode_record([utf8_value("z")], utf8), "enc 1-col gt"),
+    must_write(encode_record([Null, Int(1L)], utf8), "enc null col0"),
+    must_write(encode_record([Int(5L), Int(1L)], utf8), "enc int col0"),
+    must_write(encode_record([Real(1.0), Int(1L)], utf8), "enc real col0"),
+    must_write(encode_record([Blob(ImmBytes::from_string("k")), Int(1L)], utf8), "enc blob col0"),
+    must_write(encode_record([utf8_value("k"), Null], utf8), "enc null col1"),
+    must_write(encode_record([utf8_value("k"), Real(nan_val)], utf8), "enc nan col1"),
+    must_write(encode_record([utf8_value("k"), Real(1.0)], utf8), "enc real 1.0 col1"),
+    must_write(encode_record([utf8_value("k"), Real(1.5)], utf8), "enc real 1.5 col1"),
+    must_write(encode_record([utf8_value("k"), Real(0.5)], utf8), "enc real 0.5 col1"),
+    must_write(encode_record([utf8_value("k"), utf8_value("1")], utf8), "enc text col1"),
+    must_write(encode_record([utf8_value("k"), Blob(ImmBytes::from_string("x"))], utf8), "enc blob col1"),
+    must_write(encode_record([utf8_value("k"), Int(0L)], utf8), "enc int 0"),
+    must_write(encode_record([utf8_value("k"), Int(1L)], utf8), "enc int 1"),
+    must_write(encode_record([utf8_value("k"), Int(-128L)], utf8), "enc int -128"),
+    must_write(encode_record([utf8_value("k"), Int(9223372036854775807L)], utf8), "enc int max"),
+    must_write(encode_record([utf8_value(med_72), Int(42L)], utf8), "enc 72B text"),
+    must_write(encode_record([utf8_value(long_8200), Int(1L)], utf8), "enc 8200B text"),
+  ]
+
+  let queries : Array[(String, Int64)] = [
+    ("k", 0L), ("k", 1L), ("k", 2L), ("a", 1L), ("z", 1L), (med_72, 42L), (med_72, 41L), (long_8200, 1L), (long_8200, 2L),
+  ]
+
+  let u0 = UnboxedProbeBuf::new()
+  let u3 = UnboxedProbeBuf::new()
+  for rec in recs {
+    for q in queries {
+      for skip in [0, 1, 2] {
+        // skip=1 is only valid when col0 actually matched, skip=2 when col0 and col1 matched;
+        // still test skip=0 on all, skip=1 on matching col0, skip=2 on matching col0+col1.
+        u0.reset(2, 2); u0.set_key(0, 2, 0L, q.0, Null, t); u0.set_key(1, 1, q.1, "", Null, t)
+        u0.fast_mode = 0; u0.skip_cols = 0
+        let base_cmp = compare_record_unboxed(rec, 0, rec.length(), Some(utf8), u0, rec.length())
+        let base_m = u0.matched_cols
+        if skip > base_m { continue }
+
+        u0.fast_mode = 0; u0.skip_cols = skip; u0.matched_cols = -1
+        let c0 = compare_record_unboxed(rec, 0, rec.length(), Some(utf8), u0, rec.length())
+        let m0 = u0.matched_cols
+
+        u3.reset(2, 2); u3.set_key(0, 2, 0L, q.0, Null, t); u3.set_key(1, 1, q.1, "", Null, t)
+        u3.fast_mode = 3; u3.skip_cols = skip; u3.matched_cols = -1
+        let c3 = compare_record_unboxed(rec, 0, rec.length(), Some(utf8), u3, rec.length())
+        let m3 = u3.matched_cols
+
+        require_write(ti2_sign(c3) == ti2_sign(c0), "cmp mismatch mode3=" + c3.to_string() + " mode0=" + c0.to_string())
+        require_write(m3 == m0, "matched_cols mismatch mode3=" + m3.to_string() + " mode0=" + m0.to_string())
+        let _ = base_cmp
+      }
+    }
+  }
+}
+
+test "fast_mode=3 gating: DESC, NOCASE, UTF-16, reverse, seek_strict must stay fast_mode=0" {
+  let empty = ImmBytes::new()
+  let storage = MemoryStorage::new(empty, empty)
+  let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "open gate db")
+  let tx = must_write(writer.begin(), "begin gate db")
+  let idx_asc = must_write(tx.allocate_index_btree(), "alloc asc")
+  let idx_desc1 = must_write(tx.allocate_index_btree(), "alloc desc1")
+  let idx_nocase = must_write(tx.allocate_index_btree(), "alloc nocase")
+  let t_asc = ti2_bin_asc()
+  let t_desc = ti2_term(sqlite_verify_core::Collation::Binary, true)
+  let t_nc = ti2_term(sqlite_verify_core::Collation::NoCase, false)
+  for i in 0..<5 {
+    let iv = i.to_int64()
+    must_write(tx.insert_entry(idx_asc, [utf8_value("Abc"), Int(iv), Int(iv + 1L)], [t_asc, t_asc, t_asc]), "ins asc")
+    must_write(tx.insert_entry(idx_desc1, [utf8_value("Abc"), Int(iv), Int(iv + 1L)], [t_asc, t_desc, t_asc]), "ins desc1")
+    must_write(tx.insert_entry(idx_nocase, [utf8_value("Abc"), Int(iv), Int(iv + 1L)], [t_nc, t_asc, t_asc]), "ins nc")
+  }
+  must_write(tx.commit(Delete), "commit gate")
+  let pager = parsed_pager(storage, -2000L)
+  let ubuf = UnboxedProbeBuf::new()
+
+  // reverse=true
+  let ic_asc = must_write(IndexCursor::open(pager, idx_asc), "open asc")
+  ubuf.reset(2, 2); ubuf.set_key(0, 2, 0L, "Abc", Null, t_asc); ubuf.set_key(1, 1, 2L, "", Null, t_asc)
+  require_write(ti2_collect(ic_asc, ubuf, true, false) == [3L] && ubuf.fast_mode == 0, "reverse must use fast_mode=0")
+
+  // seek_strict=true
+  ubuf.reset(1, 2); ubuf.set_key(0, 2, 0L, "Abc", Null, t_asc); ubuf.set_key(1, 1, 2L, "", Null, t_asc)
+  let _ = ti2_collect(ic_asc, ubuf, false, true)
+  require_write(ubuf.fast_mode == 0, "seek_strict must use fast_mode=0")
+
+  // col1 DESC
+  let ic_d1 = must_write(IndexCursor::open(pager, idx_desc1), "open desc1")
+  ubuf.reset(2, 2); ubuf.set_key(0, 2, 0L, "Abc", Null, t_asc); ubuf.set_key(1, 1, 2L, "", Null, t_desc)
+  require_write(ti2_collect(ic_d1, ubuf, false, false) == [3L] && ubuf.fast_mode == 0, "DESC col1 must use fast_mode=0")
+
+  // col0 NOCASE
+  let ic_nc = must_write(IndexCursor::open(pager, idx_nocase), "open nc")
+  ubuf.reset(2, 2); ubuf.set_key(0, 2, 0L, "abc", Null, t_nc); ubuf.set_key(1, 1, 2L, "", Null, t_asc)
+  require_write(ti2_collect(ic_nc, ubuf, false, false) == [3L] && ubuf.fast_mode == 0, "NOCASE must use fast_mode=0")
+
+  // UTF-16 pager encoding must stay fast_mode=0
+  let raw_u16 = must_write(storage.read_main(0L, storage.main_len().to_int()), "read raw for utf16")
+  // Database header offset 56..59 is text encoding: 2 = UTF-16le.
+  raw_u16[56] = 0.to_byte(); raw_u16[57] = 0.to_byte(); raw_u16[58] = 0.to_byte(); raw_u16[59] = 2.to_byte()
+  let st_u16 = MemoryStorage::new(raw_u16.take_imm(), empty)
+  let p_u16 = parsed_pager(st_u16, -2000L)
+  let ic_u16 = must_write(IndexCursor::open(p_u16, idx_asc), "open u16")
+  ubuf.reset(2, 2); ubuf.set_key(0, 2, 0L, "Abc", Null, t_asc); ubuf.set_key(1, 1, 2L, "", Null, t_asc)
+  let _ = ti2_collect(ic_u16, ubuf, false, false)
+  require_write(ubuf.fast_mode == 0, "UTF-16 must use fast_mode=0")
+}
+
+test "fast_mode=3 corruption checks: truncated w0/w1, reserved serial 10/11, truncated 2B varint" {
+  let utf8 = sqlite_verify_core::TextEnc::Utf8
+  let t = ti2_bin_asc()
+  let ubuf = UnboxedProbeBuf::new()
+  ubuf.reset(2, 2)
+  ubuf.set_key(0, 2, 0L, "abc", Null, t)
+  ubuf.set_key(1, 1, 1L, "", Null, t)
+  ubuf.fast_mode = 3
+
+  // 1) Truncated w0 (1B serial s0=19 => text len 3, but body has only 2 bytes)
+  let bad_w0 = Bytes::new(5)
+  bad_w0[0] = 3.to_byte(); bad_w0[1] = 19.to_byte(); bad_w0[2] = 9.to_byte()
+  bad_w0[3] = 97.to_byte(); bad_w0[4] = 98.to_byte()
+  require_write(compare_record_unboxed(bad_w0, 0, 5, Some(utf8), ubuf, 5) == -2, "truncated w0 (1B) must return -2")
+
+  // 2) Truncated w0 (2B serial s0=129 => text len 58, body has only 10 bytes)
+  let bad_w0_2b = Bytes::new(14)
+  bad_w0_2b[0] = 4.to_byte(); bad_w0_2b[1] = 0x81.to_byte(); bad_w0_2b[2] = 0x01.to_byte(); bad_w0_2b[3] = 9.to_byte()
+  require_write(compare_record_unboxed(bad_w0_2b, 0, 14, Some(utf8), ubuf, 14) == -2, "truncated w0 (2B) must return -2")
+
+  // 3) Truncated w1 (s0=19 text "abc", s1=6 => 8-byte int, but only 4 bytes left in body)
+  let bad_w1 = Bytes::new(10)
+  bad_w1[0] = 3.to_byte(); bad_w1[1] = 19.to_byte(); bad_w1[2] = 6.to_byte()
+  bad_w1[3] = 97.to_byte(); bad_w1[4] = 98.to_byte(); bad_w1[5] = 99.to_byte()
+  require_write(compare_record_unboxed(bad_w1, 0, 10, Some(utf8), ubuf, 10) == -2, "truncated w1 must return -2")
+  // Also with skip_cols=1 and skip_cols=2 (must still validate col 1 bounds!)
+  ubuf.skip_cols = 1
+  require_write(compare_record_unboxed(bad_w1, 0, 10, Some(utf8), ubuf, 10) == -2, "truncated w1 with skip_cols=1 must return -2")
+  ubuf.skip_cols = 2
+  require_write(compare_record_unboxed(bad_w1, 0, 10, Some(utf8), ubuf, 10) == -2, "truncated w1 with skip_cols=2 must return -2")
+  // Truncated REAL col 1 (s1=7 => 8-byte float, only 4 bytes left) with skip_cols=0/2
+  bad_w1[2] = 7.to_byte()
+  ubuf.skip_cols = 0
+  require_write(compare_record_unboxed(bad_w1, 0, 10, Some(utf8), ubuf, 10) == -2, "truncated REAL w1 must return -2")
+  ubuf.skip_cols = 2
+  require_write(compare_record_unboxed(bad_w1, 0, 10, Some(utf8), ubuf, 10) == -2, "truncated REAL w1 with skip_cols=2 must return -2")
+  ubuf.skip_cols = 0
+
+  // 4) Reserved serial 10/11 in s1 (including skip_cols=2)
+  let bad_s1 = Bytes::new(6)
+  bad_s1[0] = 3.to_byte(); bad_s1[1] = 19.to_byte(); bad_s1[2] = 10.to_byte()
+  bad_s1[3] = 97.to_byte(); bad_s1[4] = 98.to_byte(); bad_s1[5] = 99.to_byte()
+  require_write(compare_record_unboxed(bad_s1, 0, 6, Some(utf8), ubuf, 6) == -2, "s1=10 must return -2")
+  ubuf.skip_cols = 2
+  require_write(compare_record_unboxed(bad_s1, 0, 6, Some(utf8), ubuf, 6) == -2, "s1=10 with skip_cols=2 must return -2")
+  ubuf.skip_cols = 0
+  bad_s1[2] = 11.to_byte()
+  require_write(compare_record_unboxed(bad_s1, 0, 6, Some(utf8), ubuf, 6) == -2, "s1=11 must return -2")
+
+  // 5) Truncated 2-byte varint in s0 (header ends right after high-bit byte)
+  let bad_v = Bytes::new(2)
+  bad_v[0] = 2.to_byte(); bad_v[1] = 0x81.to_byte()
+  require_write(compare_record_unboxed(bad_v, 0, 2, Some(utf8), ubuf, 2) == -2, "truncated 2B s0 must return -2")
+}
+
+test "fast_mode=3 heterogeneous REAL col1 and BLOB col0 multi-page index parity" {
+  let empty = ImmBytes::new()
+  let storage = MemoryStorage::new(empty, empty)
+  let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "open real/blob db")
+  let tx = must_write(writer.begin(), "begin real/blob db")
+  let idx_real = must_write(tx.allocate_index_btree(), "alloc real idx")
+  let idx_blob = must_write(tx.allocate_index_btree(), "alloc blob idx")
+  let t = ti2_bin_asc()
+  let terms = [t, t, t]
+  let mut rid = 1L
+  // idx_real: same TEXT prefix with REAL fractional & integral col 1
+  for i in 0..<40 {
+    let f = (i.to_double() + 0.5)
+    must_write(tx.insert_entry(idx_real, [utf8_value("same-prefix"), Real(f), Int(rid)], terms), "ins real frac")
+    rid = rid + 1L
+    if i % 4 == 0 {
+      must_write(tx.insert_entry(idx_real, [utf8_value("same-prefix"), Real(i.to_double()), Int(rid)], terms), "ins real int")
+      rid = rid + 1L
+    }
+  }
+  // idx_blob: BLOB col 0 entries interleaved with TEXT col 0 entries
+  for i in 0..<40 {
+    let b = ImmBytes::from_string("blob-key-" + (100 + i).to_string())
+    must_write(tx.insert_entry(idx_blob, [Blob(b), Int(i.to_int64()), Int(rid)], terms), "ins blob")
+    rid = rid + 1L
+    must_write(tx.insert_entry(idx_blob, [utf8_value("text-key-" + (100 + i).to_string()), Int(i.to_int64()), Int(rid)], terms), "ins text")
+    rid = rid + 1L
+  }
+  must_write(tx.commit(Delete), "commit real/blob")
+
+  let pager = parsed_pager(storage, -2000L)
+  let ic_real = must_write(IndexCursor::open(pager, idx_real), "open real ic")
+  let ic_blob = must_write(IndexCursor::open(pager, idx_blob), "open blob ic")
+  let ubuf = UnboxedProbeBuf::new()
+
+  for q in 0..<42 {
+    ubuf.reset(2, 2)
+    ubuf.set_key(0, 2, 0L, "same-prefix", Null, t)
+    ubuf.set_key(1, 1, q.to_int64(), "", Null, t)
+    let got = ti2_collect(ic_real, ubuf, false, false)
+    require_write(ubuf.fast_mode == 3, "real col1 query should use fast_mode=3")
+    let expect_len = if q < 40 && q % 4 == 0 { 1 } else { 0 }
+    require_write(got.length() == expect_len, "real col1 parity mismatch for q=" + q.to_string())
+  }
+  for q in 0..<40 {
+    let k = "text-key-" + (100 + q).to_string()
+    ubuf.reset(2, 2)
+    ubuf.set_key(0, 2, 0L, k, Null, t)
+    ubuf.set_key(1, 1, q.to_int64(), "", Null, t)
+    let got = ti2_collect(ic_blob, ubuf, false, false)
+    require_write(ubuf.fast_mode == 3 && got.length() == 1, "blob-mixed index hit mismatch for q=" + q.to_string())
+  }
+  ubuf.reset(2, 2)
+  ubuf.set_key(0, 2, 0L, "zzz-after-text-before-blob", Null, t)
+  ubuf.set_key(1, 1, 0L, "", Null, t)
+  require_write(ti2_collect(ic_blob, ubuf, false, false).length() == 0 && ubuf.fast_mode == 3, "miss before blob entries must be empty")
+}
