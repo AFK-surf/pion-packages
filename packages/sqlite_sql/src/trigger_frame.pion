@@ -1,0 +1,201 @@
+///| Per-statement thread-local trigger execution frame (all RC objects stay local).
+
+struct CachedTriggerEntry {
+  compiled : CompiledTrigger
+  scratch_params : QueryParams
+  mut body_plans : Option[Array[Option[CachedTriggerBodyPlan]]]
+  mut when_plan : Option[CachedTriggerWhen]
+  cached_ctx : Option[ExecCtx]
+}
+
+struct TriggerExecFrame {
+  plan_epoch : Int64
+  ext_sig : ExtSignature
+  ext : CatalogExtHooks
+  cache_entries : Bool
+  empty_named : Array[(String, Value)]
+  empty_bcols : Array[BoundCol]
+  empty_erow : EvalRow
+  mut base_eval_ctx : Option[EvalCtx]
+  mut empty_trig_result : Option[ExecResult]
+  mut before_entries : Option[Array[CachedTriggerEntry]]
+  mut after_entries : Option[Array[CachedTriggerEntry]]
+}
+
+fn TriggerExecFrame::new[C : ReadCatalog](catalog : C, ext : CatalogExtHooks, cache_entries : Bool = true) -> TriggerExecFrame {
+  TriggerExecFrame::{
+    plan_epoch: catalog.plan_epoch(), ext_sig: ExtSignature::from_ext(ext), ext, cache_entries,
+    empty_named: [], empty_bcols: [], empty_erow: EvalRow::empty(),
+    base_eval_ctx: None, empty_trig_result: None, before_entries: None, after_entries: None,
+  }
+}
+
+fn TriggerExecFrame::get_eval_ctx(self : TriggerExecFrame) -> EvalCtx {
+  match self.base_eval_ctx { Some(c) => c; None => { let c = eval_ctx_for_ext(self.ext); self.base_eval_ctx = Some(c); c } }
+}
+
+fn TriggerExecFrame::get_empty_trig_result(self : TriggerExecFrame) -> ExecResult {
+  match self.empty_trig_result { Some(r) => r; None => { let r = ExecResult::{ columns: [], rows: [], changes: 0L, last_insert_rowid: 0L }; self.empty_trig_result = Some(r); r } }
+}
+
+fn trigger_frame_mode(row_count : Int, triggers : Array[TriggerSchema]) -> Int {
+  if row_count >= 4 || (row_count >= 2 && triggers.length() >= 2) { return 2 }
+  if row_count == 1 && triggers.length() >= 2 {
+    let mut sites = 0
+    for tr in triggers {
+      if tr.when_clause is Some(_) { sites = sites + 1; if sites >= 2 { return 1 } }
+      for st in tr.body {
+        if (match st { Update(_) | Delete(_) | Select(_) => true; Insert(ins) => ins.source is SelectSource(_); _ => false }) {
+          sites = sites + 1
+          if sites >= 2 { return 1 }
+        }
+      }
+    }
+  }
+  0
+}
+
+fn build_cached_trigger_entries[C : ReadCatalog](
+  catalog : C, triggers : Array[TriggerSchema], schema : TableSchema, timing_want : Int,
+  event_kind : Int, updated_cols : Array[String], has_old : Bool, has_new : Bool,
+  stmt_or : Option[ConflictAction], base_params : QueryParams, ctx : ExecCtx, fr : TriggerExecFrame,
+) -> Array[CachedTriggerEntry] {
+  let entries : Array[CachedTriggerEntry] = []
+  let mut i = triggers.length() - 1
+  while i >= 0 {
+    let tr = triggers[i]
+    let timing_ok = match tr.timing { Before => timing_want == 0; After => timing_want == 1; InsteadOf => timing_want == 2 }
+    if timing_ok && trigger_matches_event(tr.event, event_kind, updated_cols) {
+      let compiled = get_or_compile_trigger(catalog, ctx.ext, tr, schema, has_old, has_new, ctx.constraint_cache)
+      let (body_plans, when_plan) = if compiled.template_id > 0 && ctx.constraint_cache is Some(cc) {
+        let wp = match cc.trigger_when_plans.get(compiled.template_id) {
+          Some(c) if c.plan_epoch == fr.plan_epoch && c.ext_sig.same(ctx.ext) => Some(c)
+          _ => None
+        }
+        (cc.trigger_body_plans.get(compiled.template_id), wp)
+      } else { (None, None) }
+      let cached_ctx = if !compiled.use_named && !compiled.needs_trigger_rows && ctx.trigger_depth == 0 {
+        Some(ExecCtx::{ trigger_depth: 1, active_triggers: compiled.scratch_active, inherited_or: stmt_or, trigger_rows: None, root_params: Some(base_params), ext: ctx.ext, constraint_cache: ctx.constraint_cache, locked_tables: ctx.locked_tables })
+      } else { None }
+      entries.push(CachedTriggerEntry::{ compiled, scratch_params: QueryParams::{ positional: compiled.scratch_positional, named: fr.empty_named }, body_plans, when_plan, cached_ctx })
+    }
+    i = i - 1
+  }
+  entries
+}
+
+fn eval_trigger_when_framed[C : ReadCatalog + WriteCatalog](
+  catalog : C, entry : CachedTriggerEntry, w : Expr, trig_params : QueryParams, ctx : ExecCtx, fr : TriggerExecFrame,
+) -> Result[Bool, SqlError] {
+  let base_ec = fr.get_eval_ctx()
+  if entry.when_plan is Some(cw) && catalog.plan_epoch() == fr.plan_epoch {
+    let (w_ctx, w_lease) = match cw.subq_plan {
+      Some(sp) => { let (c, b) = sp.acquire_update_cache(catalog); (EvalCtx::{ ..base_ec, prepared_plan: Some(sp), update_cache: Some(c) }, Some((sp, b))) }
+      None => (base_ec, None)
+    }
+    let res = match acquire_lazy_slot(Some(cw.slot)) {
+      Some(s) => WhereFilter::new(cw.expr, fr.empty_bcols, slot=Some(s)).test(catalog, fr.empty_erow, trig_params, w_ctx)
+      None => eval_predicate(catalog, cw.expr, fr.empty_bcols, fr.empty_erow, None, trig_params, w_ctx)
+    }
+    release_dml_eval_cache(w_lease)
+    return res
+  }
+  let res = eval_trigger_when(catalog, entry.compiled, w, trig_params, ctx, fr.empty_bcols, fr.empty_erow, base_ec)
+  if entry.when_plan is None && entry.compiled.template_id > 0 && ctx.constraint_cache is Some(cc) && catalog.plan_epoch() == fr.plan_epoch &&
+  cc.trigger_when_plans.get(entry.compiled.template_id) is Some(c) && c.plan_epoch == fr.plan_epoch && c.ext_sig.same(ctx.ext) {
+    entry.when_plan = Some(c)
+  }
+  res
+}
+
+fn run_trigger_compiled[C : ReadCatalog + WriteCatalog](
+  catalog : C, schema : TableSchema, compiled : CompiledTrigger, entry_opt : Option[CachedTriggerEntry],
+  old_row : Option[Row], new_row : Option[Row], stmt_or : Option[ConflictAction], base_params : QueryParams,
+  empty_named : Array[(String, Value)], ctx : ExecCtx, fr_opt : Option[TriggerExecFrame],
+) -> Result[Bool, SqlError] {
+  let borrow = !compiled.use_named && ctx.trigger_depth == 0 && !compiled.scratch_in_use
+  let mut filled = 0
+  let trig_params = if borrow {
+    compiled.scratch_in_use = true
+    filled = if compiled.when_clause is Some(_) { compiled.when_slot_count } else { compiled.slots.length() }
+    if filled > 0 { fill_trigger_positional_range(compiled.scratch_positional, compiled.slots, 0, filled, old_row, new_row) }
+    match entry_opt { Some(e) => e.scratch_params; None => QueryParams::{ positional: compiled.scratch_positional, named: empty_named } }
+  } else { build_trigger_params(compiled.slots, old_row, new_row, base_params, compiled.use_named, empty_named) }
+  let mut should_fire = true
+  let mut fire_err : Option[SqlError] = None
+  if compiled.when_clause is Some(w) {
+    let wr = if entry_opt is Some(e) && fr_opt is Some(fr) {
+      eval_trigger_when_framed(catalog, e, w, trig_params, ctx, fr)
+    } else if fr_opt is Some(fr) {
+      eval_trigger_when(catalog, compiled, w, trig_params, ctx, fr.empty_bcols, fr.empty_erow, fr.get_eval_ctx())
+    } else {
+      eval_trigger_when(catalog, compiled, w, trig_params, ctx, [], EvalRow::empty(), eval_ctx_for_ext(ctx.ext))
+    }
+    match wr { Ok(b) => if !b { should_fire = false }; Err(e) => { fire_err = Some(e); should_fire = false } }
+  }
+  let mut raised_ignore = false
+  if should_fire && fire_err is None {
+    if borrow && filled < compiled.slots.length() {
+      fill_trigger_positional_range(compiled.scratch_positional, compiled.slots, filled, compiled.slots.length(), old_row, new_row)
+      filled = compiled.slots.length()
+    }
+    let next_ctx = if borrow && entry_opt is Some(e) && e.cached_ctx is Some(cctx) { cctx } else if borrow {
+      ExecCtx::{ trigger_depth: 1, active_triggers: compiled.scratch_active, inherited_or: stmt_or, trigger_rows: if compiled.needs_trigger_rows { Some(TriggerRows::{ schema, old_row, new_row }) } else { None }, root_params: Some(base_params), ext: ctx.ext, constraint_cache: ctx.constraint_cache, locked_tables: ctx.locked_tables }
+    } else { ctx.with_trigger(compiled.tr.name, stmt_or, TriggerRows::{ schema, old_row, new_row }, base_params) }
+    if entry_opt is Some(e) && fr_opt is Some(fr) {
+      for bsi, bstmt in compiled.body {
+        if catalog.plan_epoch() == fr.plan_epoch && e.body_plans is Some(arr) && bsi < arr.length() && arr[bsi] is Some(bp) && bp.plan_epoch == fr.plan_epoch && bp.ext_sig.same(next_ctx.ext) {
+          match run_cached_trigger_body(catalog, bstmt, trig_params, next_ctx, bp.plan, frame=fr_opt) { Ok(_) => (); Err(TriggerRaise(RaiseIgnore, _)) => { raised_ignore = true; break }; Err(err) => { fire_err = Some(err); break } }
+        } else {
+          match execute_trigger_body_stmt(catalog, compiled, bsi, bstmt, trig_params, next_ctx, frame=fr_opt) {
+            Ok(_) => if e.body_plans is None && compiled.template_id > 0 && next_ctx.constraint_cache is Some(cc) && catalog.plan_epoch() == fr.plan_epoch { e.body_plans = cc.trigger_body_plans.get(compiled.template_id) }
+            Err(TriggerRaise(RaiseIgnore, _)) => { raised_ignore = true; break }
+            Err(err) => { fire_err = Some(err); break }
+          }
+        }
+      }
+    } else {
+      for bsi, bstmt in compiled.body {
+        match execute_trigger_body_stmt(catalog, compiled, bsi, bstmt, trig_params, next_ctx, frame=fr_opt) { Ok(_) => (); Err(TriggerRaise(RaiseIgnore, _)) => { raised_ignore = true; break }; Err(err) => { fire_err = Some(err); break } }
+      }
+    }
+  }
+  if borrow {
+    if filled > 0 { clear_trigger_positional_range(compiled.scratch_positional, filled) }
+    compiled.scratch_in_use = false
+  }
+  if raised_ignore { return Ok(false) }
+  if fire_err is Some(e) { return Err(e) }
+  Ok(true)
+}
+
+fn fire_triggers_framed[C : ReadCatalog + WriteCatalog](
+  catalog : C, schema : TableSchema, timing_want : Int, event_kind : Int, updated_cols : Array[String],
+  old_row : Option[Row], new_row : Option[Row], stmt_or : Option[ConflictAction], params : QueryParams,
+  ctx : ExecCtx, triggers : Array[TriggerSchema], fr : TriggerExecFrame,
+) -> Result[Bool, SqlError] {
+  let base_params = match ctx.root_params { Some(rp) => rp; None => params }
+  let entries = match (if timing_want == 0 { fr.before_entries } else { fr.after_entries }) {
+    Some(es) => es
+    None => {
+      let es = build_cached_trigger_entries(catalog, triggers, schema, timing_want, event_kind, updated_cols, old_row is Some(_), new_row is Some(_), stmt_or, base_params, ctx, fr)
+      if timing_want == 0 { fr.before_entries = Some(es) } else { fr.after_entries = Some(es) }
+      es
+    }
+  }
+  if entries.length() == 0 { return Ok(true) }
+  let (saved_last_rowid, saved_changes, has_old, has_new) = (catalog.get_last_insert_rowid(), catalog.get_changes(), old_row is Some(_), new_row is Some(_))
+  for entry in entries {
+    let (compiled, eopt) = if catalog.plan_epoch() == fr.plan_epoch { (entry.compiled, Some(entry)) } else {
+      (get_or_compile_trigger(catalog, ctx.ext, entry.compiled.tr, schema, has_old, has_new, ctx.constraint_cache), None)
+    }
+    match run_trigger_compiled(catalog, schema, compiled, eopt, old_row, new_row, stmt_or, base_params, fr.empty_named, ctx, Some(fr)) {
+      Ok(true) => ()
+      Ok(false) => { catalog.set_last_insert_rowid(saved_last_rowid); catalog.set_changes(saved_changes); return Ok(false) }
+      Err(e) => { catalog.set_last_insert_rowid(saved_last_rowid); catalog.set_changes(saved_changes); return Err(e) }
+    }
+  }
+  catalog.set_last_insert_rowid(saved_last_rowid)
+  catalog.set_changes(saved_changes)
+  Ok(true)
+}
