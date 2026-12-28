@@ -55,6 +55,7 @@
   ```
   正常解析、写入 `pion.lock` 并通过 `pionc check`。
 - 升级 `PION_REV` 时须对现行标签跑 `python3 scripts/check_released_tags.py`：包从自己的发版提交取依赖，依赖修好后，没改源码的下游包也可能要重新发版。提 PR 前和打完标签后各跑一次。
+- 升钉 `PION_REV` 提 PR 前须先在 `main` 触发 `ci.yml` `workflow_dispatch` 预热新编译器 CAS：`gh workflow run ci.yml -R AFK-surf/pion-packages --ref main -f pion_rev=<40-hex-SHA> -f toolchain_sha256='linux-x86_64 <64-hex-sha256>'`；若 `main` 尚无法用新编译器编译任何包，可给 PR 加 `ci:allow-cold-cas` 标签逃生。
 - 发版集成（新增 / 升级 `index/<name>.toml`）时同一提交内必须执行 `python3 scripts/gen_catalog.py` 重新生成根目录 `catalog.json`（新包请同时在脚本 `PACKAGE_META` 中补齐 `category` / `summary` / `keywords`），并以 `python3 scripts/gen_catalog.py --check` 确认一致。
 
 ### 1.5 零 worktree 污染
