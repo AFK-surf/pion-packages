@@ -13,6 +13,7 @@ CHECKS = [
     "python3 -B scripts/test_main_reuse.py",
     "python3 -B scripts/test_ci_path_gate.py",
     "python3 -B scripts/test_sqlite_main_reuse.py",
+    "python3 -B scripts/test_proofs_gate_reuse.py",
     "python3 -B scripts/test_run_sqlite_win_suite.py",
     "python3 -B -m unittest discover -s scripts -p test_doc_view_*.py",
     "python3 -B scripts/check_native_sources.py",
