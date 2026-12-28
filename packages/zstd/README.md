@@ -79,14 +79,22 @@ pub fn compress_bound(src_len : Int) -> Result[Int, ZstdError]  // worst-case bo
 pub fn compress(data : Bytes) -> Result[Bytes, ZstdError]
 pub fn compress_with_level(data : Bytes, level : Int) -> Result[Bytes, ZstdError]  // levels 0..=19
 pub fn compress_with_checksum(data : Bytes, level : Int) -> Result[Bytes, ZstdError]
+pub fn compress_into(data : Bytes, dst : Bytes, level : Int, with_checksum : Bool) -> Result[Int, ZstdError]  // output-buffer-free; dst must not alias data; Ok(n) may overwrite dst[n..dst.length()] as scratch; Err leaves dst unspecified
 pub fn ZstdCompressor::new() -> ZstdCompressor
 pub fn ZstdCompressor::compress(self : ZstdCompressor, data : Bytes, level : Int, with_checksum : Bool) -> Result[Bytes, ZstdError]
 pub fn ZstdCompressor::compress_with_window_log(self : ZstdCompressor, data : Bytes, level : Int, with_checksum : Bool, window_log : Int) -> Result[Bytes, ZstdError]  // levels 0..=19, window_log 10..=25
+pub fn ZstdCompressor::compress_into(self : ZstdCompressor, data : Bytes, dst : Bytes, level : Int, with_checksum : Bool) -> Result[Int, ZstdError]
+pub fn ZstdCompressor::compress_into_with_window_log(self : ZstdCompressor, data : Bytes, dst : Bytes, level : Int, with_checksum : Bool, window_log : Int) -> Result[Int, ZstdError]  // levels 0..=19, window_log 10..=25
 pub fn zstd_error_to_string(err : ZstdError) -> String
 
 // Streaming decoder.
 pub struct ZstdDecodeOutput {
   pub data : Bytes      // decompressed bytes produced by this call
+  pub has_more : Bool   // more output is ready: call again, with empty input if need be
+  pub whole : Bool      // the input so far ends exactly at the end of a frame, all output returned
+}
+pub struct ZstdDecodeIntoOutput {
+  pub written : Int     // decompressed bytes written to dst[0..written] by this call
   pub has_more : Bool   // more output is ready: call again, with empty input if need be
   pub whole : Bool      // the input so far ends exactly at the end of a frame, all output returned
 }
@@ -101,6 +109,7 @@ pub fn ZstdStreamDecoder::with_limits(limits : ZstdLimits) -> Result[ZstdStreamD
 pub fn ZstdStreamDecoder::with_max_output(max_output_bytes : Int64) -> Result[ZstdStreamDecoder, ZstdError]
 pub fn ZstdStreamDecoder::with_limits_max_output(limits : ZstdLimits, max_output_bytes : Int64) -> Result[ZstdStreamDecoder, ZstdError]
 pub fn ZstdStreamDecoder::decode(self : ZstdStreamDecoder, input : Bytes, max_output : Int, chunk_limit : Int) -> Result[ZstdDecodeOutput, ZstdError]
+pub fn ZstdStreamDecoder::decode_into(self : ZstdStreamDecoder, input : Bytes, dst : Bytes, max_output : Int) -> Result[ZstdDecodeIntoOutput, ZstdError]  // output-buffer-free; pass non-empty dst to advance when has_more is true; aliasing input fails stickily
 pub fn ZstdStreamDecoder::reset(self : ZstdStreamDecoder) -> Unit
 pub fn ZstdStreamDecoder::at_frame_boundary(self : ZstdStreamDecoder) -> Bool
 pub fn ZstdStreamDecoder::finish(self : ZstdStreamDecoder) -> Result[Unit, ZstdError]
@@ -170,6 +179,7 @@ Verified directly with `pionc check --json` using `scope(world, fn(s : Scope) ->
 | `ZstdStreamDecoder` | **`!Send`** | Mutable stream state and history. Construct and drive it inside one worker. |
 | `ZstdStreamEncoder` | **`!Send`** | Mutable stream state and history. Construct and drive it inside one worker. |
 | `ZstdDecodeOutput` | **`!Send`** | Carries `Bytes`. |
+| `ZstdDecodeIntoOutput` | **`Send`** | Immutable `Int`/`Bool` fields — may be captured directly inside `spawn`. |
 | `Bytes` / `Result[Bytes, ZstdError]` | **`!Send`** | `Bytes` is a mutable byte buffer in Pion (`E_NOT_SEND` on capture). Pass UTF-8 payloads as `String` or transfer ownership explicitly instead of sharing `Bytes` across `spawn`. |
 
 ## Verification
@@ -178,7 +188,7 @@ Verified directly with `pionc check --json` using `scope(world, fn(s : Scope) ->
 sh scripts/verify.sh packages/zstd
 ```
 
-`99` tests: RFC 8878 golden vectors, DoS limits, encoder round trips and workspace reuse, official `zstd` frames (`-3 --check`, `-19 --check`, `-1` from stdin) decoded under every split from one byte at a time to whole, exact `whole` frame boundaries, `chunk_limit` backpressure, per-call and total output limits, window limits before allocation, truncated / corrupt / dictionary streams, frame infos, streaming encoder round trips at every level through both decoders, `flush` decodability, window reach, bounded memory over long streams, randomized writes / flushes / splits / chunk limits, Huffman literal sections with deep codes, and random corruption / truncation of official and Pion frames through both decoders, declared content sizes near 2^64, raw-block fallback keeping the sequence tables, Huffman room bounds, the buffered-input limit, and 64-bit total output limits (negative and `0L` bounds, exact budget and one byte over across frames, declared sizes past 2 GiB refused on the header, a 2,202,009,600-byte RLE stream decoded to the byte, and `with_limits_max_output` keeping window, frame and input limits), and for the high levels: every level `0..=19` with and without checksum, raw fallback of incompressible input, dense three-byte matches, Treeless literal sections with a raw block in between (through both decoders), `compress_with_window_log` bounds / headers / determinism across levels, windows and an epoch rollover, a match 20 MiB back found with `window_log = 25` one-shot and streaming (decoded with a 32 MiB window limit and refused under the default one), and streaming memory at every high level, the 64-bit frame size bound for 1 KiB blocks, the streaming write bound refused before any state changes, the workspace size accounting, matches at every distance `1..=40` ending up to the last byte of an output buffer without slack, single matches by distance, length and room left, readable bytes before a sequences bitstream near the start of the input, block ends next to the largest `Int`, double-fast candidates around `2^10..2^13`-byte windows with a reused compressor, eight threads compressing and decompressing at once, and Wave 7 block-granular ring history (multi-lap wraps, cross-zero seam overlaps, multi-sequence `lit=0`/`lit=1` ring loops, deterministic malformed ring-wrap mutation parity and error recovery, `ZstdStreamEncoder::reset` byte-identical reuse, `compress_bound`, and `decompressed_size(_with_limits)`).
+`109` tests: RFC 8878 golden vectors, DoS limits, encoder round trips and workspace reuse, official `zstd` frames (`-3 --check`, `-19 --check`, `-1` from stdin) decoded under every split from one byte at a time to whole, exact `whole` frame boundaries, `chunk_limit` backpressure, per-call and total output limits, window limits before allocation, truncated / corrupt / dictionary streams, frame infos, streaming encoder round trips at every level through both decoders, `flush` decodability, window reach, bounded memory over long streams, randomized writes / flushes / splits / chunk limits, Huffman literal sections with deep codes, and random corruption / truncation of official and Pion frames through both decoders, declared content sizes near 2^64, raw-block fallback keeping the sequence tables, Huffman room bounds, the buffered-input limit, and 64-bit total output limits (negative and `0L` bounds, exact budget and one byte over across frames, declared sizes past 2 GiB refused on the header, a 2,202,009,600-byte RLE stream decoded to the byte, and `with_limits_max_output` keeping window, frame and input limits), and for the high levels: every level `0..=19` with and without checksum, raw fallback of incompressible input, dense three-byte matches, Treeless literal sections with a raw block in between (through both decoders), `compress_with_window_log` bounds / headers / determinism across levels, windows and an epoch rollover, a match 20 MiB back found with `window_log = 25` one-shot and streaming (decoded with a 32 MiB window limit and refused under the default one), and streaming memory at every high level, the 64-bit frame size bound for 1 KiB blocks, the streaming write bound refused before any state changes, the workspace size accounting, matches at every distance `1..=40` ending up to the last byte of an output buffer without slack, single matches by distance, length and room left, readable bytes before a sequences bitstream near the start of the input, block ends next to the largest `Int`, double-fast candidates around `2^10..2^13`-byte windows with a reused compressor, eight threads compressing and decompressing at once, Wave 7 block-granular ring history (multi-lap wraps, cross-zero seam overlaps, multi-sequence `lit=0`/`lit=1` ring loops, deterministic malformed ring-wrap mutation parity and error recovery, `ZstdStreamEncoder::reset` byte-identical reuse, `compress_bound`, and `decompressed_size(_with_limits)`), and Wave 8 output-buffer-free caller-buffer APIs (`ZstdStreamDecoder::decode_into`, `ZstdCompressor::compress_into`, `ZstdCompressor::compress_into_with_window_log`, and `compress_into`).
 
 The red-team audit (`sh packages/zstd/audit/run_audit.sh`) also compares each frame from a reused compressor byte for byte with its one-shot counterpart before checking the resulting frames with `zstd -t` and `zstd -d` (levels 0–9, checksum off and on).
 
