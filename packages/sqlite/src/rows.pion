@@ -2341,6 +2341,101 @@ pub fn StorageCatalog::seek_index_deferred_staged(
   })?; Ok(true)
 }
 
+struct DeferredSeekCache {
+  index_name : String
+  plan_epoch : Int64
+  objects_version : Int64
+  temp_version : Int64
+  needed : Array[Bool]
+  index : sqlite_sql::IndexMeta
+  root : UInt
+  read_plan : IndexReadPlan
+  cov_plan : CoveringDecodePlan
+  covered : Array[Bool]
+  mut cursor : Option[sqlite_storage::IndexCursor]
+  mut cursor_busy : Bool
+  mut pending_name : String
+  mut pending_len : Int
+  mut pending_bits : UInt64
+}
+
+fn StorageCatalog::deferred_cache_should_install(
+  self : StorageCatalog, pager : sqlite_storage::Pager, index_name : String, needed : Array[Bool],
+) -> Bool {
+  guard self.deferred_seek_cache is Some(prev) else { return true }
+  let pager_stale = match prev.cursor { Some(cur) => !cur.same_pager(pager); None => false }
+  if prev.plan_epoch != self.plan_epoch || prev.objects_version != self.objects.version ||
+  prev.temp_version != self.temp_schema_version || pager_stale {
+    self.deferred_seek_cache = None; return true
+  }
+  let nlen = needed.length(); let mut nbits = 0UL
+  for i in 0..<nlen { if needed[i] { nbits = nbits ^ (1UL << (i & 63)) } }
+  if prev.pending_len == nlen && prev.pending_bits == nbits && prev.pending_name == index_name { return true }
+  prev.pending_name = index_name; prev.pending_len = nlen; prev.pending_bits = nbits
+  false
+}
+
+fn deferred_single_bound(bound : Option[(Array[sqlite_sql::Value], Bool)]) -> Option[Option[(sqlite_sql::Value, Bool)]] {
+  match bound {
+    None => Some(None)
+    Some((vals, incl)) if vals.length() == 1 => Some(Some((vals[0], incl)))
+    Some(_) => None
+  }
+}
+
+fn deferred_bool_eq(a : Array[Bool], b : Array[Bool]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() { if a[i] != b[i] { return false } }
+  true
+}
+
+// WITHOUT ROWID fast path: `covered` is all-true, `needed[ci] == false` stays `Value::Null`,
+// and `load()` returns that partial row; callers must not read columns outside `needed`.
+fn StorageCatalog::run_without_rowid_deferred_fast(
+  self : StorageCatalog, c : DeferredSeekCache, key : Array[sqlite_sql::Value],
+  lower : Option[(sqlite_sql::Value, Bool)], upper : Option[(sqlite_sql::Value, Bool)],
+  visit : (sqlite_sql::Row, Array[Bool], () -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError]) -> Result[
+    Bool, sqlite_sql::SqlError,
+  ],
+) -> Result[Unit, sqlite_sql::SqlError] {
+  let pager = self.pager(); let enc = page_encoding(pager)
+  let use_owned = !c.cursor_busy
+  let cursor = if use_owned {
+    c.cursor_busy = true
+    match c.cursor {
+      Some(prev) if prev.same_pager(pager) => match storage_result(prev.rebind_root(c.root)) {
+        Ok(_) => prev
+        Err(e) => { prev.park(); c.cursor_busy = false; return Err(e) }
+      }
+      _ => match storage_result(sqlite_storage::IndexCursor::open(pager, c.root)) {
+        Ok(opened) => { c.cursor = Some(opened); opened }
+        Err(e) => { c.cursor_busy = false; return Err(e) }
+      }
+    }
+  } else {
+    storage_result(sqlite_storage::IndexCursor::open(pager, c.root))?
+  }
+  let ubuf = self.take_scratch_ubuf()
+  let ss = match fill_unboxed_probe_buf(ubuf, c.index, c.read_plan, key, lower, upper, enc, false) {
+    Ok(v) => v
+    Err(e) => {
+      self.put_scratch_ubuf(ubuf)
+      if use_owned { cursor.park(); c.cursor_busy = false }
+      return Err(e)
+    }
+  }
+  let table = c.read_plan.table
+  let cplan = c.cov_plan
+  let covered = c.covered
+  let res = cursor.scan_range_raw_unboxed(ubuf, false, ss, map_storage_err, fn(p) {
+    let row = self.decode_covering_record_direct(p, enc, table, cplan)?
+    visit(row, covered, fn() { Ok(row.values) })
+  })
+  self.put_scratch_ubuf(ubuf)
+  if use_owned { cursor.park(); c.cursor_busy = false }
+  res
+}
+
 pub fn StorageCatalog::seek_index_deferred(
   self : StorageCatalog,
   index_name : String,
@@ -2351,6 +2446,23 @@ pub fn StorageCatalog::seek_index_deferred(
   needed : Array[Bool],
   visit : (sqlite_sql::Row, Array[Bool], () -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError]) -> Result[Bool, sqlite_sql::SqlError],
 ) -> Result[Unit, sqlite_sql::SqlError] {
+  if !reverse {
+    match self.deferred_seek_cache {
+      Some(c) if c.index_name == index_name &&
+      c.plan_epoch == self.plan_epoch &&
+      c.objects_version == self.objects.version &&
+      c.temp_version == self.temp_schema_version &&
+      deferred_bool_eq(c.needed, needed) =>
+      match (deferred_single_bound(lower_tuple), deferred_single_bound(upper_tuple)) {
+        (Some(lo), Some(hi)) => {
+          if c.pending_len >= 0 { c.pending_len = -1; c.pending_name = "" }
+          return self.run_without_rowid_deferred_fast(c, key, lo, hi, visit)
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+  }
   let (ns, bare) = split_qualified_name(index_name)
   if ns == 1 || (ns == 0 && self.temp_db.get_index(bare) is Some(_)) {
     let all_cov : Array[Bool] = []
@@ -2432,6 +2544,23 @@ pub fn StorageCatalog::seek_index_deferred(
     Some(pk_terms)
   } else {
     None
+  }
+  if !reverse && table.without_rowid && !has_missing && needed.length() == table.columns.length() {
+    match (deferred_single_bound(lower_tuple), deferred_single_bound(upper_tuple)) {
+      (Some(lo), Some(hi)) =>
+      if self.deferred_cache_should_install(pager, index_name, needed) &&
+      self.build_covering_plan_opt(plan, index, is_primary_btree, Some(needed))? is Some(cov_plan) {
+        let cache = DeferredSeekCache::{
+          index_name, plan_epoch: self.plan_epoch, objects_version: self.objects.version,
+          temp_version: self.temp_schema_version, needed: needed.copy(), index, root,
+          read_plan: plan, cov_plan, covered, cursor: None, cursor_busy: false,
+          pending_name: "", pending_len: -1, pending_bits: 0UL,
+        }
+        self.deferred_seek_cache = Some(cache)
+        return self.run_without_rowid_deferred_fast(cache, key, lo, hi, visit)
+      }
+      (None, _) | (_, None) => ()
+    }
   }
   let phys_missing = if has_missing && !table.without_rowid { physical_needed_mask(table, [], missing_mask) } else { [] }
   let emit_record = fn(record : Array[sqlite_storage::SqlValue]) -> Result[Bool, sqlite_sql::SqlError] {
