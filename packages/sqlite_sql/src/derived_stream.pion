@@ -10,6 +10,7 @@ struct DerivedStreamPlan {
   remapped_where_prog : ProgSlot
   remapped_proj_slots : Array[Int]
   remapped_proj_exprs : Array[Expr]
+  mut predicate_spec : Option[DerivedPredicateSpec]
   mut probe_warm : Bool
   mut probe_handle : Option[IndexProbeHandle]
   mut probe_owner : Option[DmlProbeOwner]
@@ -139,8 +140,235 @@ fn build_derived_stream_plan(stmt : SelectStmt, plan : PreparedSelectPlan, core 
   Some(DerivedStreamPlan::{
     inner_stmt, inner_core, outer_all_bound_cols: all_bound, outer_proj_slots: slots,
     direct_remap, remapped_where, remapped_where_prog: ProgSlot::new(), remapped_proj_slots, remapped_proj_exprs,
-    probe_warm: false, probe_handle: None, probe_owner: None, probe_index: "", probe_reverse: false, probe_needed: None,
+    predicate_spec: None, probe_warm: false, probe_handle: None, probe_owner: None, probe_index: "", probe_reverse: false, probe_needed: None,
   })
+}
+
+struct DerivedStreamScan {
+  mut inner_skip : Int
+  mut inner_yielded : Int
+  mut outer_skip : Int
+  mut predicate : Option[DerivedPredicateMemo]
+  mut sample_slot : Int
+  mut sample : (Int, Value, Value)
+}
+
+struct DerivedPredicateSpec {
+  prog : ExprProg
+  builtin_hooks : (Option[(String, Int) -> Bool], Option[(String, Int) -> Bool], (Bool, Bool))
+  slots : Array[Int]
+  max_slot : Int
+  init_regs : Array[Int]
+  mut table : Option[(FixedArray[Value], FixedArray[Int])]
+  mut skip_runs : Int
+}
+
+struct DerivedPredicateMemo {
+  spec : DerivedPredicateSpec
+  keys : FixedArray[Value]
+  steps : FixedArray[Int]
+  quiet_ctx : EvalCtx
+  bindings : Array[(ParamRef, Value)]
+  init_values : Array[(Int, Value)]
+  mut hits : Int
+  mut misses : Int
+  mut enabled : Bool
+}
+
+fn collect_derived_predicate_slots(code : Array[ExprInstr], slots : Array[Int], init : Bool) -> Bool {
+  for ins in code {
+    match ins.op {
+      OpCol if !init && ins.b >= 0 => if !slots.contains(ins.b) {
+        if slots.length() == 6 { return false }
+        slots.push(ins.b)
+      }
+      OpJumpCmp | OpCmp | OpMatch | OpNoMatch | OpEnd | OpJump | OpParam | OpJumpTruth | OpJumpNull |
+      OpAnd | OpOr | OpTruth | OpIsNull | OpCopy | OpConcat | OpChar | OpInstr => ()
+      _ => return false
+    }
+  }
+  true
+}
+
+fn derived_predicate_builtins(expr : Expr, ext : CatalogExtHooks) -> Bool {
+  if expr is Call(name, distinct, args, star) &&
+  (distinct || star || builtin_opcode(name, args.length(), ext) is None) { return false }
+  let accepted = [true]
+  visit_expr_parts(expr,
+    fn(e) { if accepted[0] { accepted[0] = derived_predicate_builtins(e, ext) } },
+    fn(_) { accepted[0] = false },
+    fn(_) { accepted[0] = false },
+  )
+  accepted[0]
+}
+
+fn derived_predicate_binding(params : QueryParams, p : ParamRef) -> Value {
+  match p {
+    Anonymous(idx) | Indexed(idx) => params.get_positional(idx)
+    Named(name) => params.get_named(name)
+  }
+}
+
+fn analyze_derived_predicate(prog : ExprProg, expr : Expr, ext : CatalogExtHooks, calls : (Bool, Bool)) -> Option[DerivedPredicateSpec] {
+  let slots : Array[Int] = []
+  let init_regs : Array[Int] = []
+  if prog.init is Some(init) {
+    if !collect_derived_predicate_slots(init, slots, true) { return None }
+    let mut parameterized = false
+    for ins in init {
+      match ins.op {
+        OpParam => { parameterized = true; init_regs.push(ins.a) }
+        OpAnd | OpOr | OpTruth | OpIsNull | OpCopy | OpConcat | OpChar | OpInstr => init_regs.push(ins.a)
+        OpCmp => init_regs.push(ins.to)
+        _ => ()
+      }
+    }
+    if !parameterized { init_regs.clear() }
+  }
+  if !collect_derived_predicate_slots(prog.code, slots, false) || !derived_predicate_builtins(expr, ext) { return None }
+  let mut max_slot = -1
+  for slot in slots { if slot > max_slot { max_slot = slot } }
+  let table = (FixedArray::make(64 * slots.length(), Value::Null), FixedArray::make(64, 0))
+  Some(DerivedPredicateSpec::{ prog, builtin_hooks: (ext.has_scalar_ext, ext.has_aggregate_ext, calls), slots, max_slot, init_regs, table: Some(table), skip_runs: 0 })
+}
+
+fn start_derived_predicate_memo(
+  ds : Option[DerivedStreamPlan], flt : WhereFilter, params : QueryParams, ctx : EvalCtx,
+) -> Option[DerivedPredicateMemo] {
+  guard !expr_prog_shadow && flt.init_done && !flt.by_tree && flt.prog is Some(prog) &&
+  !prog.running && prog.last_err is None && !prog.has_eval && !prog.has_subs &&
+  prog.code.length() >= 8 && prog.outer.length() == 0 else { return None }
+  let ext = ctx.ext
+  let calls = (ext.call_scalar_ext is Some(_), ext.call_scalar_ext2 is Some(_) || ext.prepare_scalar_ext2 is Some(_))
+  let kept = match ds { Some(plan) => plan.predicate_spec; None => None }
+  if kept is Some(spec) && spec.table is None { return None }
+  let spec_opt = if kept is Some(spec) && physical_equal(prog, spec.prog) &&
+  physical_equal(spec.builtin_hooks.0, ext.has_scalar_ext) && physical_equal(spec.builtin_hooks.1, ext.has_aggregate_ext) &&
+  spec.builtin_hooks.2.0 == calls.0 && spec.builtin_hooks.2.1 == calls.1 { kept } else { analyze_derived_predicate(prog, flt.expr, ext, calls) }
+  guard spec_opt is Some(spec) && spec.table is Some((keys, steps)) else { return None }
+  spec.table = None
+  if ds is Some(plan) { plan.predicate_spec = Some(spec) }
+  // Caller-supplied scans and projections can reenter even without a progress hook.
+  let bindings : Array[(ParamRef, Value)] = []
+  for param in prog.params { bindings.push((param, derived_predicate_binding(params, param))) }
+  let init_values : Array[(Int, Value)] = []
+  for reg in spec.init_regs { init_values.push((reg, prog.value(reg))) }
+  let quiet_ctx = if ext.on_vm_step is None { ctx } else { EvalCtx::{ ..ctx, ext: CatalogExtHooks::{ ..ext, on_vm_step: None } } }
+  Some(DerivedPredicateMemo::{ spec, keys, steps, quiet_ctx, bindings, init_values, hits: 0, misses: 0, enabled: true })
+}
+
+fn DerivedPredicateMemo::give_back(self : DerivedPredicateMemo) -> Unit {
+  let width = self.spec.slots.length()
+  for bucket in 0..<64 {
+    if self.steps[bucket] == 0 { continue }
+    self.steps[bucket] = 0
+    let start = bucket * width
+    for i in start..<(start + width) { self.keys[i] = Null }
+  }
+  if self.hits == 0 && self.misses > 0 { self.spec.skip_runs = 16 }
+  if self.hits > 0 && self.hits >= self.misses { self.spec.skip_runs = 0 }
+  self.spec.table = Some((self.keys, self.steps))
+}
+
+fn derived_predicate_bucket(slots : Array[Int], row : Array[Value]) -> Int {
+  let mut hash = 0UL
+  for slot in slots {
+    let part = match row[slot] {
+      Null => 13UL
+      Integer(i) => i.to_uint64()
+      Real(r) if r == r => r.to_bits().to_uint64()
+      Text(s) if s.length() <= 256 => {
+        let n = s.length()
+        if n == 0 { 29UL }
+        else {
+          (n + s.code_unit_at(0) * 3 + s.code_unit_at(n / 2) * 11 +
+            s.code_unit_at(n - 1) * 23).to_int64().to_uint64()
+        }
+      }
+      _ => return -1
+    }
+    hash = (hash ^ part) * 0x9E3779B97F4A7C15UL
+  }
+  ((hash ^ (hash >> 58)) & 63UL).to_int()
+}
+
+fn derived_predicate_value_eq(a : Value, b : Value) -> Bool {
+  match (a, b) {
+    (Null, Null) => true
+    (Integer(x), Integer(y)) => x == y
+    (Real(x), Real(y)) => x.to_bits() == y.to_bits()
+    (Text(x), Text(y)) => x == y
+    _ => false
+  }
+}
+
+fn DerivedStreamScan::sample_inputs(self : DerivedStreamScan, prog : ExprProg, row : Array[Value]) -> Unit {
+  for ins in prog.code {
+    if !(ins.op is OpCol) || ins.b < 0 || ins.b == self.sample_slot { continue }
+    if ins.b >= row.length() || (row[ins.b] is Text(v) && v.length() > 256) { self.sample_slot = -1; return }
+    if self.sample_slot >= 0 {
+      self.sample = (ins.b, self.sample.1, row[ins.b])
+      return
+    }
+    self.sample_slot = ins.b
+    self.sample = (-1, row[ins.b], Null)
+  }
+}
+
+fn DerivedPredicateMemo::usable(self : DerivedPredicateMemo, flt : WhereFilter, params : QueryParams) -> Bool {
+  let prog = self.spec.prog
+  if prog.running || prog.last_err is Some(_) || flt.by_tree { return false }
+  for item in self.bindings {
+    let (param, saved) = item
+    if !derived_predicate_value_eq(saved, derived_predicate_binding(params, param)) { return false }
+  }
+  for item in self.init_values {
+    let (reg, saved) = item
+    if prog.ext is Some(ex) && ex.tags[reg] == tag_buf {
+      guard saved is Text(text) && text.length() == ex.lens[reg] else { return false }
+      let bytes = ex.bufs[reg]
+      for i in 0..<text.length() { if bytes[i].to_int() != text.code_unit_at(i) { return false } }
+    } else if !derived_predicate_value_eq(saved, prog.value(reg)) { return false }
+  }
+  true
+}
+
+fn test_derived_predicate[C : ReadCatalog](
+  memo : DerivedPredicateMemo, flt : WhereFilter, catalog : C, row : EvalRow, params : QueryParams, ctx : EvalCtx,
+) -> Result[Bool, SqlError] {
+  if memo.spec.max_slot >= row.values.length() || !memo.usable(flt, params) {
+    // A short row can invoke the tree evaluator. Leave its side effects and steps untouched.
+    memo.enabled = false
+    return flt.test(catalog, row, params, ctx)
+  }
+  let bucket = derived_predicate_bucket(memo.spec.slots, row.values)
+  let saved = if bucket >= 0 { memo.steps[bucket] } else { 0 }
+  let start = bucket * memo.spec.slots.length()
+  if saved != 0 {
+    let mut equal = true
+    for i, slot in memo.spec.slots {
+      if !derived_predicate_value_eq(row.values[slot], memo.keys[start + i]) { equal = false; break }
+    }
+    if equal {
+      memo.hits = memo.hits + 1
+      add_vm_steps(ctx.ext, (if saved > 0 { saved } else { -saved }) - 1)
+      return Ok(saved > 0)
+    }
+  }
+  memo.misses = memo.misses + 1
+  if (memo.misses >= 10 && memo.hits == 0) || (memo.misses >= 16 && memo.hits < memo.misses) {
+    memo.enabled = false; memo.spec.skip_runs = 16
+  }
+  if !memo.enabled || bucket < 0 { return flt.test(catalog, row, params, ctx) }
+  // Capture the count and key before calling the external adder, which may reenter.
+  let result = flt.test(catalog, row, params, memo.quiet_ctx)
+  let steps = memo.spec.prog.steps
+  if result is Ok(matches) {
+    for i, slot in memo.spec.slots { memo.keys[start + i] = row.values[slot] }
+    memo.steps[bucket] = if matches { steps + 1 } else { -steps - 1 }
+  } else { memo.enabled = false }
+  add_vm_steps(ctx.ext, steps)
+  result
 }
 
 fn try_execute_derived_stream[C : ReadCatalog](
@@ -204,7 +432,10 @@ fn try_execute_derived_stream[C : ReadCatalog](
   } else {
     (WhereFilter::from_opt(core.bound_where, core.schema_cols, slot=Some(core.where_prog)), core.schema_cols, ds.outer_proj_slots, core.bound_proj_exprs)
   }
-  let (inner_skip, inner_yielded, outer_skip) = ([inner_offset], [0], [outer_offset])
+  let scan = DerivedStreamScan::{ inner_skip: inner_offset, inner_yielded: 0, outer_skip: outer_offset, predicate: None, sample_slot: -1, sample: (-1, Null, Null) }
+  let sample_row = if ds.predicate_spec is Some(spec) && spec.table is None { -1 }
+  else if ds.predicate_spec is Some(spec) && spec.skip_runs > 0 { spec.skip_runs = spec.skip_runs - 1; -1 }
+  else if expr_prog_shadow || (inner_limit is Some(n) && n <= rows_before_compiling + 16) { -1 } else { rows_before_compiling }
   let out_rows : Array[Array[Value]] = []
   let probe_opt : Option[IndexProbeHandle] = if !ds.probe_warm {
     ds.probe_warm = true
@@ -234,7 +465,7 @@ fn try_execute_derived_stream[C : ReadCatalog](
     }
   }
   let visit = fn(r : Row) -> Result[Bool, SqlError] {
-    if (outer_limit is Some(m) && out_rows.length() >= m) || (inner_limit is Some(im) && inner_yielded[0] >= im) { return Ok(false) }
+    if (outer_limit is Some(m) && out_rows.length() >= m) || (inner_limit is Some(im) && scan.inner_yielded >= im) { return Ok(false) }
     tick_vm_step(ext)?
     let mut ier_opt : Option[EvalRow] = None
     if inner_flt is Some(iflt) {
@@ -242,9 +473,9 @@ fn try_execute_derived_stream[C : ReadCatalog](
       if !iflt.test(catalog, ier, params, inner_ctx)? { return Ok(true) }
       ier_opt = Some(ier)
     }
-    if inner_skip[0] > 0 { inner_skip[0] = inner_skip[0] - 1; return Ok(true) }
-    inner_yielded[0] = inner_yielded[0] + 1
-    let inner_cont = match inner_limit { Some(im) => inner_yielded[0] < im; None => true }
+    if scan.inner_skip > 0 { scan.inner_skip = scan.inner_skip - 1; return Ok(true) }
+    scan.inner_yielded = scan.inner_yielded + 1
+    let inner_cont = match inner_limit { Some(im) => scan.inner_yielded < im; None => true }
     let ovals = if ds.direct_remap { r.values } else {
       let v : Array[Value] = Array::with_capacity(ds.inner_core.bound_proj_exprs.length())
       if iallb { for s in islots { v.push(r.values[s]) } } else {
@@ -254,8 +485,26 @@ fn try_execute_derived_stream[C : ReadCatalog](
       v
     }
     let oer = EvalRow::{ values: ovals, table_rowids: [] }
-    if outer_flt is Some(flt) && !flt.test(catalog, oer, params, outer_ctx)? { return Ok(inner_cont) }
-    if outer_skip[0] > 0 { outer_skip[0] = outer_skip[0] - 1; return Ok(inner_cont) }
+    if outer_flt is Some(flt) {
+      if scan.sample_slot >= 0 {
+        let s0 = scan.sample_slot
+        let s1 = scan.sample.0
+        if s0 >= ovals.length() || s1 >= ovals.length() || scan.inner_yielded > 2 * rows_before_compiling + 1 {
+          scan.sample_slot = -1
+        } else if (s1 < 0 || derived_predicate_value_eq(scan.sample.2, ovals[s1])) && derived_predicate_value_eq(scan.sample.1, ovals[s0]) {
+          scan.sample_slot = -1
+          scan.predicate = start_derived_predicate_memo(Some(ds), flt, params, outer_ctx)
+        }
+      } else if scan.inner_yielded == sample_row && flt.prog is Some(prog) && prog.code.length() >= 8 {
+        scan.sample_inputs(prog, ovals)
+      }
+      let matched = match scan.predicate {
+        Some(memo) if memo.enabled => test_derived_predicate(memo, flt, catalog, oer, params, outer_ctx)?
+        _ => flt.test(catalog, oer, params, outer_ctx)?
+      }
+      if !matched { return Ok(inner_cont) }
+    }
+    if scan.outer_skip > 0 { scan.outer_skip = scan.outer_skip - 1; return Ok(inner_cont) }
     let proj_row : Array[Value] = Array::with_capacity(core.bound_proj_exprs.length())
     if ds.outer_all_bound_cols { for slot in oslots { proj_row.push(ovals[slot]) } } else {
       for pe in oexprs { proj_row.push(eval_expr_ctx(catalog, pe, ocols, oer, None, params, outer_ctx)?) }
@@ -264,10 +513,11 @@ fn try_execute_derived_stream[C : ReadCatalog](
     Ok((match outer_limit { Some(m) => out_rows.length() < m; None => true }) && inner_cont)
   }
   let ok = match probe_opt {
-    Some(h) => { (h.run)(ieq, ilo, ihi, visit)?; true }
-    None => seek_index_stream(catalog, iname, irange, irev, ieq, ilo, ihi, ineeded, inner_ctx, visit)?
+    Some(h) => match (h.run)(ieq, ilo, ihi, visit) { Ok(_) => Ok(true); Err(e) => Err(e) }
+    None => seek_index_stream(catalog, iname, irange, irev, ieq, ilo, ihi, ineeded, inner_ctx, visit)
   }
-  Ok(if ok { Some(QueryResult::{ columns: core.out_names, rows: out_rows }) } else { None })
+  if scan.predicate is Some(memo) { memo.give_back() }
+  Ok(if ok? { Some(QueryResult::{ columns: core.out_names, rows: out_rows }) } else { None })
 }
 
 fn eval_from_subquery[C : ReadCatalog](
