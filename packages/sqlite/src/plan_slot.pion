@@ -91,6 +91,11 @@ fn StorageCatalog::object_stamp(self : StorageCatalog, name : String) -> Option[
   if self.virtual_extension(bare) is Some(instance) {
     return Some(Stamp::{ space: "virtual", id: instance.schema_rowid, root: 0L, name: instance.schema_obj.name, sql: instance.schema_obj.sql })
   }
+  for def in self.disk_virtual_tables {
+    if sqlite_sql::ascii_eq_ignore_case(def.name, bare) {
+      return Some(Stamp::{ space: "virtual", id: 0L, root: 0L, name: def.name, sql: def.sql })
+    }
+  }
   if self.find_object(bare) is Some(entry) {
     return Some(Stamp::{ space: "main", id: entry.id, root: entry.schema.rootpage, name: entry.schema.name, sql: entry.schema.sql })
   }
@@ -196,6 +201,7 @@ struct SelectPlanSlot {
   // As written, for the labels of unnamed columns.
   original : sqlite_sql::Stmt
   cache_key : String
+  syntax : PreparedSyntax
   mut key : PlanKey
   mut built : Option[SelectPlan]
 }
@@ -227,8 +233,14 @@ struct SharedSelectPlanEntry {
   deps : PlanDeps; pragma_key : SelectPlanPragmaKey; stats_snapshot : Option[sqlite_sql::Stat1]
 }
 
+///| The last two plans kept for one text, so that two databases that differ do not drop each other's.
+struct SharedSelectPlanBucket {
+  mut first : SharedSelectPlanEntry
+  mut second : Option[SharedSelectPlanEntry]
+}
+
 #thread_local
-let thread_select_plan_cache : Map[String, SharedSelectPlanEntry] = Map::new()
+let thread_select_plan_cache : Map[String, SharedSelectPlanBucket] = Map::new()
 #thread_local
 let thread_select_plan_ring : Array[String] = []
 #thread_local
@@ -249,12 +261,35 @@ fn select_has_with(s : sqlite_sql::SelectStmt) -> Bool {
 }
 
 fn StorageCatalog::can_use_shared_select_plan(self : StorageCatalog, ext : sqlite_sql::CatalogExtHooks) -> Bool {
-  ext.plan_probe is None && self.temp_schema_version == 0L && self.vtab_registry_version == 0L &&
-  self.virtual_tables.length() == 0 && self.disk_virtual_tables.length() == 0
+  ext.plan_probe is None && self.temp_schema_version == 0L && self.vtab_registry_version == 0L
+}
+
+fn StorageCatalog::has_virtual_tables(self : StorageCatalog) -> Bool {
+  self.virtual_tables.length() != 0 || self.disk_virtual_tables.length() != 0
+}
+
+///| Whether `select` names a virtual table. One reached through a view is left to `PlanDeps::all_main_only`.
+fn StorageCatalog::select_uses_virtual_table(self : StorageCatalog, select : sqlite_sql::SelectStmt) -> Bool {
+  if !self.has_virtual_tables() { return false }
+  sqlite_sql::select_names_table(select, fn(name) {
+    let (_, bare) = split_qualified_name(name)
+    self.virtual_extension(bare) is Some(_) || has_virtual_definition(self.disk_virtual_tables, bare)
+  })
 }
 
 fn stats_opt_same(a : Option[sqlite_sql::Stat1], b : Option[sqlite_sql::Stat1]) -> Bool {
   match (a, b) { (Some(x), Some(y)) => x.same(y); (None, None) => true; (Some(_), None) | (None, Some(_)) => false }
+}
+
+///| Whether every object and index the plan found is an ordinary one of the main database.
+fn PlanDeps::all_main_only(self : PlanDeps) -> Bool {
+  for entry in self.objects {
+    if entry.1 is Some(stamp) && stamp.space != "main" { return false }
+  }
+  for entry in self.indexes {
+    for stamp in entry.1 { if stamp.space != "main" { return false } }
+  }
+  true
 }
 
 fn PlanDeps::hold_shared(self : PlanDeps, catalog : StorageCatalog, stats_snapshot : Option[sqlite_sql::Stat1]) -> Bool {
@@ -278,6 +313,20 @@ fn PlanDeps::hold_shared(self : PlanDeps, catalog : StorageCatalog, stats_snapsh
   true
 }
 
+fn SharedSelectPlanEntry::holds(self : SharedSelectPlanEntry, catalog : StorageCatalog, pragma_key : SelectPlanPragmaKey) -> Bool {
+  self.pragma_key.same(pragma_key) && self.deps.hold_shared(catalog, self.stats_snapshot)
+}
+
+///| The kept plan that holds in `catalog`, which is then the first to be tried.
+fn SharedSelectPlanBucket::find(self : SharedSelectPlanBucket, catalog : StorageCatalog) -> Option[SharedSelectPlanEntry] {
+  let pragma_key = SelectPlanPragmaKey::of(catalog)
+  if self.first.holds(catalog, pragma_key) { return Some(self.first) }
+  guard self.second is Some(entry) && entry.holds(catalog, pragma_key) else { return None }
+  self.second = Some(self.first)
+  self.first = entry
+  Some(entry)
+}
+
 fn Db::remember_select_names(self : Db, cache_key : String, names : Array[String]) -> Unit {
   if cache_key != "" { self.catalog.objects.set_prepared_meta(cache_key, PreparedMeta::{ names, registry: self.catalog.vtab_registry_version, temp: self.catalog.temp_schema_version }) }
 }
@@ -295,12 +344,11 @@ fn Db::select_plan(self : Db, slot : SelectPlanSlot, select : sqlite_sql::Select
     }
   }
   slot.built = None
-  let allow_prebuild = catalog.can_use_shared_select_plan(ext)
-  let can_share = slot.cache_key != "" && allow_prebuild
-  if can_share {
-    let cur_pragma = SelectPlanPragmaKey::of(catalog)
-    if thread_select_plan_cache.get(slot.cache_key) is Some(entry) &&
-    entry.pragma_key.same(cur_pragma) && entry.deps.hold_shared(catalog, entry.stats_snapshot) {
+  // Beside virtual tables a text is looked up, built at prepare and kept only once a plan of it read ordinary tables alone,
+  // so that one prepared once, or one that reads a virtual table, does not pay for sharing.
+  let shared_ok = catalog.can_use_shared_select_plan(ext) && (slot.syntax.ordinary_plan || !catalog.has_virtual_tables())
+  if shared_ok && slot.cache_key != "" {
+    if thread_select_plan_cache.get(slot.cache_key) is Some(bucket) && bucket.find(catalog) is Some(entry) {
       let plan = entry.template.clone_fresh_runtime(catalog.plan_epoch)
       self.remember_select_names(slot.cache_key, entry.names)
       catalog.plan_cache_hits = catalog.plan_cache_hits + 1L
@@ -311,6 +359,9 @@ fn Db::select_plan(self : Db, slot : SelectPlanSlot, select : sqlite_sql::Select
       return Ok(built)
     }
   }
+  // A kept plan reads no virtual table (`all_main_only`), so only a statement not found above is searched for one.
+  let allow_prebuild = shared_ok && !catalog.select_uses_virtual_table(select)
+  let can_share = slot.cache_key != "" && allow_prebuild
   let (result, deps) = catalog.record_plan_reads(false, fn() -> Result[(sqlite_sql::SelectStmt, sqlite_sql::PreparedSelectPlan, Array[String]), sqlite_sql::SqlError] {
     let bound = catalog.bind_extension_select(select)?
     let plan = sqlite_sql::prepare_select_plan(catalog, bound, ext, prebuild=allow_prebuild)?
@@ -323,16 +374,25 @@ fn Db::select_plan(self : Db, slot : SelectPlanSlot, select : sqlite_sql::Select
     Ok((bound, plan, names))
   })
   let (bound, plan, names) = result?
-  if can_share && !deps.schema && !plan.has_compound_merge() {
-    let exists = thread_select_plan_cache.get(slot.cache_key) is Some(_)
-    let admit = exists || thread_select_plan_ring.length() < max_shared_select_plans || {
+  let ordinary = !deps.schema && deps.all_main_only() && !plan.has_compound_merge()
+  if slot.syntax.ordinary_plan != ordinary { slot.syntax.ordinary_plan = ordinary }
+  if can_share && ordinary {
+    let bucket = thread_select_plan_cache.get(slot.cache_key)
+    let admit = bucket is Some(_) || catalog.has_virtual_tables() || thread_select_plan_ring.length() < max_shared_select_plans || {
       let raw = sqlite_sql::ascii_lower_fnv1a(slot.cache_key)
       let h = if raw == 0L { 1L } else { raw }
       let idx = h.to_int() & 1023
       if thread_select_plan_seen[idx] == h { thread_select_plan_seen[idx] = 0L; true } else { thread_select_plan_seen[idx] = h; false }
     }
     if admit {
-      if !exists {
+      let entry = SharedSelectPlanEntry::{
+        bound, template: plan.clone_fresh_runtime(-1L), names, deps,
+        pragma_key: SelectPlanPragmaKey::of(catalog), stats_snapshot: if deps.stats { catalog.stats } else { None },
+      }
+      if bucket is Some(kept) {
+        kept.second = Some(kept.first)
+        kept.first = entry
+      } else {
         if thread_select_plan_ring.length() < max_shared_select_plans {
           thread_select_plan_ring.push(slot.cache_key)
         } else {
@@ -341,11 +401,8 @@ fn Db::select_plan(self : Db, slot : SelectPlanSlot, select : sqlite_sql::Select
           thread_select_plan_ring[pos] = slot.cache_key
           thread_select_plan_cursor[0] = (pos + 1) % max_shared_select_plans
         }
+        thread_select_plan_cache.set(slot.cache_key, SharedSelectPlanBucket::{ first: entry, second: None })
       }
-      thread_select_plan_cache.set(slot.cache_key, SharedSelectPlanEntry::{
-        bound, template: plan.clone_fresh_runtime(-1L), names, deps,
-        pragma_key: SelectPlanPragmaKey::of(catalog), stats_snapshot: if deps.stats { catalog.stats } else { None },
-      })
     }
   }
   catalog.plan_builds = catalog.plan_builds + 1L
