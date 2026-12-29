@@ -17,15 +17,15 @@ profiles. Malformed invites report `InvalidInvite`.
 | Record and blob AEAD | ChaCha20-Poly1305 (through `crypto_accel`: SIMD on native hosts, the same constant-time Pion code on Wasm32) |
 | Content hash, record hash, KDF, MAC | BLAKE3 (hash, `derive_key`, keyed mode) |
 | Key exchange and static envelopes | `X25519MLKEM768` (TLS group `0x11EC`): `ml-kem-768` key or ciphertext first, X25519 last |
-| Roster (governance) and Connect `ReleaseHead` signatures | ML-DSA-87 |
+| Roster (governance) signatures | ML-DSA-87 |
 | TLS raw public keys, blind segment headers and `SealApproval` (1-byte `sig_alg`) | Ed25519 |
 
 TLS 1.3 keeps its own RFC 8446 key schedule (`TLS_CHACHA20_POLY1305_SHA256`). The
 hybrid KEM protects recorded traffic and stored envelopes against a future quantum
 adversary; Ed25519 authenticates live sessions, blind segments and seal approvals
-only, while ML-DSA-87 keeps the roster and Connect release heads verifiable by a
-device that was offline for years. The measured AEAD choice is in `bench/aead`
-(native and Wasm32 p50/p95 for 32 B to 4 MiB).
+only, while ML-DSA-87 keeps the roster verifiable by a device that was offline for
+years. The measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95
+for 32 B to 4 MiB).
 
 ## Host contract
 
@@ -35,7 +35,7 @@ device that was offline for years. The measured AEAD choice is in `bench/aead`
   and a 32-byte `exporter_secret` exported with `AppDomain::exporter_label()` and context `Some(group_id)`. Inbound
   streams must call `OpenStream` before `BytesReceived` (each chunk <= 65,536 B). Rejected `OpenStream` emits
   `Fault(Some(id), err)` and `Close(id)` (duplicate active `stream_id` emits only `Fault(None, State)` without closing
-  the live stream). `Write` emits length-prefixed Seep frames directly; pairing/sharing over relays keep inner TLS.
+  the live stream). `Write` emits length-prefixed Seep frames directly; pairing over relays keeps inner TLS.
 - **Clock and entropy** — call `step(event, now_ms)` on readiness and deadlines. `next_deadline_ms() == None`
   allows an indefinite wait. Supply fresh CSPRNG output for identities (32-byte Ed25519, 32-byte ML-DSA-87 and
   64-byte ML-KEM seeds), handshakes, invitations, roster signatures and recipient envelopes.
@@ -224,10 +224,9 @@ connections require mutual Ed25519 RPK TLS 1.3 with `X25519MLKEM768` and no resu
   `RelayAction::Reply(conn, RelayReply::Matched)`, both TCP and WebSocket hosts
   send a 1-byte binary readiness frame `[0x01]` (`meet_ready_byte`) to each
   endpoint before switching to transparent byte forwarding. `meet/1` serves
-  pairing (`PairingSession`) and Connect share bootstrap (`ShareCapability::bootstrap_slot`)
-  only — live sync runs over outer `seep_quic` `seep/5` streams and `/v1/pkt` rather
-  than feeding `meet/1` to `SeepEngine`. Client adapters consume `[0x01]` (stripping
-  leading in-flight `[0x00]` keepalives) before forwarding to `PairingSession` or share bootstrap.
+  pairing (`PairingSession`). Live sync runs over outer `seep_quic` `seep/5`
+  streams and `/v1/pkt`. Client adapters consume `[0x01]` and strip leading in-flight
+  `[0x00]` keepalives before forwarding bytes to `PairingSession`.
 
 ## Passive storage
 
@@ -238,35 +237,6 @@ refers to any more, and both run against a `BlindStore` (S3, WebDAV, mailbox). A
 start with `v4/`, and content objects survive a change of epoch without another upload.
 Names, formats, durable rows, the collection handshake and its known limits are in
 [PASSIVE_STORAGE.md](PASSIVE_STORAGE.md).
-
-## Sharing
-
-The transport-independent `seep/share-2` protocol uses one frame format for
-main-group and guest peers after authenticating per-share Ed25519 pseudonyms.
-The 97-byte v2 capability (130 base64url chars; v1 rejected with `LegacyFormat`)
-holds version `2`, 32-byte share/job ID, 32-byte bearer secret, and
-`BLAKE3("seep/share-2 pubkey", mldsa87_pk)`. Writers keep the ML-DSA-87 signing
-seed in protected credentials. Each 7,336-byte `ReleaseHead` holds `SSH2`,
-1-byte flags (bit 0 = expiry, bit 1 reserved), job ID, version, `tree_root`,
-`table_root`, expiry in Unix ms, 2,592-byte ML-DSA-87 pubkey, and 4,627-byte
-signature; receivers check the pubkey hash before verifying the signature.
-`ShareSwarm` enforces monotonic `max_installed_version` anti-rollback (highest
-head digest breaks ties). The paged `ShareTable` maps validated relative paths
-to `BlobRef`/`PackedBlobManifest` records committed by `table_root`. Stateless
-`chunk_select_start` / `select_next_chunks` stagger starts per `(node_id,
-digest)` and prefer rarest-first chunks when peer bitmaps are known.
-
-`ShareSwarm` reserves incoming guest data before requesting it (8 MiB pool,
-four blocks per guest) and releases reservations after storing or discarding
-verified blocks; corruption disconnects and blacklists the pseudonym. Main-group
-peers recheck incoming guest blocks against the authenticated root. Unexpired
-heads provide local GC roots; roster operations never carry share heads or
-expiries. PEX is capped at 32 addresses per peer per 120 s, and LAN discovery
-tags rotate every five minutes.
-
-Hosts use `ShareIdentity::tls_client` / `tls_server` with `ConnectionEntropy`
-for mutual Ed25519 raw public keys on `seep/share-2`, verify capability proofs
-via `EXPORTER-seep/share-2`, and use `ShareCapability::bootstrap_slot` on meet/1.
 
 ## Verification
 
