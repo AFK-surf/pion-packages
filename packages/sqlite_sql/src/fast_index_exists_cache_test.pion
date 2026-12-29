@@ -1,0 +1,294 @@
+///| Tests for `PreparedSelectPlan.has_subquery` persistent `CorrelatedExists` cache
+///| across `fast_index` (WITHOUT ROWID + rowid index ORDER BY) and zero-`once_slots` paths:
+///| - WITHOUT ROWID + multi `NOT EXISTS` (covering index + partial index + WITHOUT ROWID PK)
+///| - Rowid secondary-index `fast_index` + correlated `EXISTS`/`NOT EXISTS`
+///| - Zero-tax guard for subquery-free `fast_index` plans (`has_subquery == false`)
+///| - Empty outer table (0 rows) does not eagerly compile probes
+///| - Schema epoch invalidation (`DROP INDEX` / `CREATE INDEX` / `ALTER TABLE`) prunes tail `None`s without leak
+///| - Reentrant execution of the same `PreparedSelectPlan` isolates `in_use` and cache
+///| - Interruption (`on_vm_step`) and runtime error release `in_use = false`
+
+fn fiec_rows_str(rows : Array[Array[Value]]) -> String {
+  let out : Array[String] = []
+  for r in rows {
+    let cols : Array[String] = []
+    for v in r {
+      cols.push(match v {
+        Null => "NULL"
+        Integer(i) => i.to_string()
+        Real(d) => d.to_string()
+        Text(t) => t
+        Blob(b) => "blob(" + b.length().to_string() + ")"
+      })
+    }
+    out.push(cols.join("|"))
+  }
+  out.join("\n")
+}
+
+fn fiec_count_ready(plan : PreparedSelectPlan) -> Int {
+  let mut n = 0
+  for slot in plan.persisted_cache {
+    if slot is Some(CorrelatedExists(entry)) && entry.plan is Ready(_) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn fiec_prep(cat : MemoryCatalog, sql : String, ext : CatalogExtHooks) -> (SelectStmt, PreparedSelectPlan) {
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse failed: " + sql) }
+  guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic("prepare failed: " + sql) }
+  (stmt, plan)
+}
+
+test "fast_index_exists_cache: WITHOUT ROWID and rowid fast_index populate and reuse persisted_cache" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE cas_a(k TEXT PRIMARY KEY NOT NULL, open_cnt INTEGER NOT NULL) WITHOUT ROWID")
+  let _ = must_exec(cat, "CREATE TABLE fmt_t(book TEXT NOT NULL, slot INTEGER NOT NULL, k TEXT NOT NULL, PRIMARY KEY(book, slot)) WITHOUT ROWID")
+  let _ = must_exec(cat, "CREATE INDEX idx_fmt_k ON fmt_t(k)")
+  let _ = must_exec(cat, "CREATE TABLE book_t(id INTEGER PRIMARY KEY, cover_k TEXT)")
+  let _ = must_exec(cat, "CREATE INDEX idx_book_cover ON book_t(cover_k) WHERE cover_k IS NOT NULL")
+  let _ = must_exec(cat, "CREATE TABLE hold_t(k TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID")
+  let _ = must_exec(cat, "INSERT INTO cas_a VALUES ('k1', 0), ('k2', 1), ('k3', 2), ('k4', 3), ('k5', 4)")
+  let _ = must_exec(cat, "INSERT INTO fmt_t VALUES ('b1', 0, 'k1')")
+  let _ = must_exec(cat, "INSERT INTO book_t VALUES (1, 'k2'), (2, NULL)")
+  let _ = must_exec(cat, "INSERT INTO hold_t VALUES ('k3')")
+
+  let ext = cat.ext_hooks()
+  let sql =
+  "SELECT k, open_cnt FROM cas_a WHERE NOT EXISTS (SELECT 1 FROM fmt_t f WHERE f.k = cas_a.k) AND NOT EXISTS (SELECT 1 FROM book_t b WHERE b.cover_k = cas_a.k) AND NOT EXISTS (SELECT 1 FROM hold_t h WHERE h.k = cas_a.k) ORDER BY k"
+  let (stmt, plan) = fiec_prep(cat, sql, ext)
+  guard plan.once_slots == 0 && plan.has_subquery else {
+    panic("expected once_slots==0 && has_subquery, got slots=" + plan.once_slots.to_string())
+  }
+  guard planned_core_for(plan.stmt, plan) is Some(core) && core.fast_index is Some(_) else {
+    panic("expected fast_index plan for WITHOUT ROWID ORDER BY PK")
+  }
+
+  // First execution compiles probes into plan.persisted_cache
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) is Ok(r1) else { panic("exec 1 failed") }
+  guard fiec_rows_str(r1.rows) == "k4|3\nk5|4" else { panic("unexpected r1: " + fiec_rows_str(r1.rows)) }
+  guard !plan.in_use else { panic("in_use must be false after exec 1") }
+  let len1 = plan.persisted_cache.length()
+  let ready1 = fiec_count_ready(plan)
+  guard len1 == 3 && ready1 == 3 else {
+    panic("expected 3 compiled ready probes in persisted_cache, got len=" + len1.to_string() + " ready=" + ready1.to_string())
+  }
+
+  // Repeated executions reuse the same slots without growing persisted_cache
+  for _ in 0..<4 {
+    guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) is Ok(rn) else { panic("re-exec failed") }
+    guard fiec_rows_str(rn.rows) == "k4|3\nk5|4" else { panic("unexpected re-exec: " + fiec_rows_str(rn.rows)) }
+    guard !plan.in_use && plan.persisted_cache.length() == len1 else {
+      panic("persisted_cache grew or leaked in_use: len=" + plan.persisted_cache.length().to_string())
+    }
+  }
+
+  // Rowid table + secondary index ORDER BY fast_index
+  let _ = must_exec(cat, "CREATE TABLE items(id INTEGER PRIMARY KEY, ord INTEGER, k TEXT)")
+  let _ = must_exec(cat, "CREATE INDEX idx_items_ord ON items(ord)")
+  let _ = must_exec(cat, "INSERT INTO items VALUES (1, 30, 'k1'), (2, 10, 'k4'), (3, 20, 'k3')")
+  let sql_rid = "SELECT id, k FROM items WHERE EXISTS (SELECT 1 FROM hold_t h WHERE h.k = items.k) ORDER BY ord"
+  let (stmt_rid, plan_rid) = fiec_prep(cat, sql_rid, ext)
+  guard plan_rid.once_slots == 0 && plan_rid.has_subquery else { panic("expected rowid fast_index has_subquery") }
+  guard planned_core_for(plan_rid.stmt, plan_rid) is Some(rcore) && rcore.fast_index is Some(rfi) else {
+    panic("expected fast_index on rowid secondary index ORDER BY")
+  }
+  guard execute_select_with_plan(cat, stmt_rid, QueryParams::empty(), ext, plan_rid) is Ok(rr) else {
+    panic("rowid fast_index exec failed")
+  }
+  guard fiec_rows_str(rr.rows) == "3|k3" else { panic("unexpected rowid rows: " + fiec_rows_str(rr.rows)) }
+  guard !plan_rid.in_use && fiec_count_ready(plan_rid) == 1 else { panic("expected 1 ready probe on rowid fast_index") }
+
+  // Subquery-free fast_index pays zero cache setup
+  let (stmt_plain, plan_plain) = fiec_prep(cat, "SELECT id, k FROM items ORDER BY ord", ext)
+  guard plan_plain.once_slots == 0 && !plan_plain.has_subquery else { panic("plain query must have has_subquery=false") }
+  guard execute_select_with_plan(cat, stmt_plain, QueryParams::empty(), ext, plan_plain) is Ok(rp) else {
+    panic("plain exec failed")
+  }
+  guard fiec_rows_str(rp.rows) == "2|k4\n3|k3\n1|k1" else { panic("unexpected plain rows") }
+  guard !plan_plain.in_use && plan_plain.persisted_cache.length() == 0 else {
+    panic("plain query must not allocate persisted_cache")
+  }
+}
+
+test "fast_index_exists_cache: empty outer table does not compile; schema epoch invalidation prunes without leak" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE o_wr(k TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID")
+  let _ = must_exec(cat, "CREATE TABLE i_t(id INTEGER PRIMARY KEY, k TEXT)")
+  let _ = must_exec(cat, "CREATE INDEX idx_it_k ON i_t(k)")
+  let _ = must_exec(cat, "INSERT INTO i_t VALUES (1, 'a')")
+  let ext = cat.ext_hooks()
+
+  let sql = "SELECT k FROM o_wr WHERE NOT EXISTS (SELECT 1 FROM i_t WHERE i_t.k = o_wr.k) ORDER BY k"
+  let (stmt, plan) = fiec_prep(cat, sql, ext)
+  guard plan.once_slots == 0 && plan.has_subquery else { panic("expected has_subquery") }
+
+  // 0 outer rows: must NOT compile correlated probe
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) is Ok(r0) else { panic("empty exec failed") }
+  guard r0.rows.length() == 0 && plan.persisted_cache.length() == 0 && !plan.in_use else {
+    panic("0-row outer table must not populate persisted_cache, len=" + plan.persisted_cache.length().to_string())
+  }
+
+  // Insert outer rows -> compiles 1 probe
+  let _ = must_exec(cat, "INSERT INTO o_wr VALUES ('a'), ('b')")
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) is Ok(r1) else { panic("exec 1 failed") }
+  guard fiec_rows_str(r1.rows) == "b" && plan.persisted_cache.length() == 1 else {
+    panic("expected 1 cached entry after insert, len=" + plan.persisted_cache.length().to_string())
+  }
+
+  // Repeated schema epoch bumps (DROP INDEX / CREATE INDEX / ALTER TABLE) must prune trailing Nones and never leak
+  for round in 0..<5 {
+    let _ = must_exec(cat, "DROP INDEX idx_it_k")
+    let _ = must_exec(cat, "CREATE INDEX idx_it_k ON i_t(k)")
+    if round == 2 {
+      let _ = must_exec(cat, "ALTER TABLE i_t ADD COLUMN extra INTEGER DEFAULT 0")
+    }
+    guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) is Ok(rk) else {
+      panic("exec after epoch bump failed at round " + round.to_string())
+    }
+    guard fiec_rows_str(rk.rows) == "b" else { panic("wrong rows after epoch bump") }
+    guard !plan.in_use && plan.persisted_cache.length() == 1 else {
+      panic("persisted_cache leaked across epoch bump: len=" + plan.persisted_cache.length().to_string())
+    }
+  }
+}
+
+test "fast_index_exists_cache: reentrancy isolation and in_use release on interrupt or error" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE o_re(k TEXT PRIMARY KEY NOT NULL, v INTEGER) WITHOUT ROWID")
+  let _ = must_exec(cat, "CREATE TABLE i_re(k TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID")
+  let _ = must_exec(cat, "INSERT INTO o_re VALUES ('a', 1), ('b', 2), ('c', 3)")
+  let _ = must_exec(cat, "INSERT INTO i_re VALUES ('b')")
+
+  let sql = "SELECT k FROM o_re WHERE NOT EXISTS (SELECT 1 FROM i_re WHERE i_re.k = o_re.k) ORDER BY k"
+  let base_ext = cat.ext_hooks()
+  let (stmt, plan) = fiec_prep(cat, sql, base_ext)
+
+  // 1. Reentrant execution via on_vm_step hook while outer holds in_use=true
+  let reentered = [false]
+  let re_ext = CatalogExtHooks::{
+    ..base_ext,
+    on_vm_step: Some(fn() -> Result[Unit, SqlError] {
+      if !reentered[0] {
+        reentered[0] = true
+        guard plan.in_use else { return Err(Runtime("expected outer in_use=true")) }
+        let inner = execute_select_with_plan(cat, stmt, QueryParams::empty(), base_ext, plan)?
+        if fiec_rows_str(inner.rows) != "a\nc" {
+          return Err(Runtime("inner reentrant mismatch: " + fiec_rows_str(inner.rows)))
+        }
+        guard plan.in_use else { return Err(Runtime("inner release must not clear outer in_use")) }
+      }
+      Ok(())
+    }),
+  }
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), re_ext, plan) is Ok(ro) else {
+    panic("reentrant outer exec failed")
+  }
+  guard reentered[0] && fiec_rows_str(ro.rows) == "a\nc" && !plan.in_use else {
+    panic("reentrancy check failed")
+  }
+
+  // 2. Interruption via on_vm_step must release in_use = false
+  let ticks = [0]
+  let int_ext = CatalogExtHooks::{
+    ..base_ext,
+    on_vm_step: Some(fn() -> Result[Unit, SqlError] {
+      ticks[0] = ticks[0] + 1
+      if ticks[0] >= 2 { Err(Runtime("interrupted")) } else { Ok(()) }
+    }),
+  }
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), int_ext, plan) is Err(Runtime("interrupted")) else {
+    panic("expected interrupted error")
+  }
+  guard !plan.in_use else { panic("in_use leaked true after interrupted") }
+
+  // 3. Runtime error in projection (abs(INT64_MIN) overflow) must release in_use = false
+  let sql_err = "SELECT abs(-9223372036854775807 - 1) FROM o_re WHERE NOT EXISTS (SELECT 1 FROM i_re WHERE i_re.k = o_re.k) ORDER BY k"
+  let (stmt_err, plan_err) = fiec_prep(cat, sql_err, base_ext)
+  guard execute_select_with_plan(cat, stmt_err, QueryParams::empty(), base_ext, plan_err) is Err(_) else {
+    panic("expected runtime error from abs(INT64_MIN)")
+  }
+  guard !plan_err.in_use else { panic("in_use leaked true after runtime error") }
+
+  // Plan remains healthy and reusable after interruption
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), base_ext, plan) is Ok(r_after) else {
+    panic("re-exec after interrupt failed")
+  }
+  guard fiec_rows_str(r_after.rows) == "a\nc" && !plan.in_use else {
+    panic("post-interrupt result mismatch")
+  }
+}
+
+test "fast_index_exists_cache: eval_expr_val with update_cache wraps subqueries and UPDATE mixed caches" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE o_w(id INTEGER PRIMARY KEY, ord INTEGER, v INTEGER, k TEXT)")
+  let _ = must_exec(cat, "CREATE INDEX idx_ow_ord ON o_w(ord)")
+  let _ = must_exec(cat, "CREATE TABLE i_w(id INTEGER PRIMARY KEY, v INTEGER, k TEXT)")
+  let _ = must_exec(cat, "CREATE INDEX idx_iw_v ON i_w(v)")
+  let _ = must_exec(cat, "CREATE INDEX idx_iw_k ON i_w(k)")
+  let _ = must_exec(cat, "CREATE TABLE ref_w(n INTEGER)")
+  let _ = must_exec(cat, "INSERT INTO o_w VALUES (1, 10, 1, 'a'), (2, 20, 2, 'b'), (3, 30, 3, 'c'), (4, 40, 4, 'd')")
+  let _ = must_exec(cat, "INSERT INTO i_w VALUES (1, 1, 'a'), (2, 3, 'C')")
+  let _ = must_exec(cat, "INSERT INTO ref_w VALUES (10), (20)")
+  let ext = cat.ext_hooks()
+
+  // 1. Binary / Unary / Cast / IsNull / IsBool / Collate wrapping scalar, EXISTS, and IN subqueries
+  let sql_mix =
+  "SELECT id, CAST((SELECT max(n) FROM ref_w) + v AS TEXT), " +
+  "-(SELECT min(n) FROM ref_w) + v, " +
+  "((SELECT max(v) FROM i_w WHERE i_w.v = o_w.v) IS NOT NULL), " +
+  "(EXISTS (SELECT 1 FROM i_w WHERE i_w.v = o_w.v) IS TRUE), " +
+  "(v IN (SELECT v FROM i_w)) FROM o_w " +
+  "WHERE (NOT EXISTS (SELECT 1 FROM i_w WHERE i_w.v = o_w.v + 100)) " +
+  "AND (((SELECT k FROM i_w WHERE i_w.id = 2) COLLATE NOCASE) = 'c') " +
+  "ORDER BY ord"
+  let (stmt_mix, plan_mix) = fiec_prep(cat, sql_mix, ext)
+  guard plan_mix.once_slots > 0 && plan_mix.has_subquery else {
+    panic("expected once_slots > 0 && has_subquery")
+  }
+  for _ in 0..<2 {
+    guard execute_select_with_plan(cat, stmt_mix, QueryParams::empty(), ext, plan_mix) is Ok(rm) else {
+      panic("mixed subquery exec failed")
+    }
+    let expected = "1|21|-9|1|1|1\n2|22|-8|0|0|0\n3|23|-7|1|1|1\n4|24|-6|0|0|0"
+    guard fiec_rows_str(rm.rows) == expected else {
+      panic("unexpected mixed rows: " + fiec_rows_str(rm.rows))
+    }
+    guard !plan_mix.in_use else { panic("in_use leaked on mixed query") }
+  }
+  guard fiec_count_ready(plan_mix) >= 1 else {
+    panic("expected correlated EXISTS probe compiled under Binary/Unary/IsBool wrapper")
+  }
+
+  // 2. Non-indexable inner predicate (i_w.v = o_w.v + 1000) & function predicate (lower(i_w.k) = o_w.k)
+  let sql_no_idx =
+  "SELECT id FROM o_w WHERE NOT EXISTS (SELECT 1 FROM i_w WHERE i_w.v = o_w.v + 1000) ORDER BY ord"
+  let (stmt_ni, plan_ni) = fiec_prep(cat, sql_no_idx, ext)
+  guard execute_select_with_plan(cat, stmt_ni, QueryParams::empty(), ext, plan_ni) is Ok(r_ni) else {
+    panic("no-idx exec failed")
+  }
+  guard fiec_rows_str(r_ni.rows) == "1\n2\n3\n4" else { panic("unexpected no-idx rows: " + fiec_rows_str(r_ni.rows)) }
+
+  let sql_lower =
+  "SELECT id FROM o_w WHERE EXISTS (SELECT 1 FROM i_w WHERE lower(i_w.k) = o_w.k) ORDER BY ord"
+  let (stmt_lo, plan_lo) = fiec_prep(cat, sql_lower, ext)
+  guard execute_select_with_plan(cat, stmt_lo, QueryParams::empty(), ext, plan_lo) is Ok(r_lo) else {
+    panic("lower exec failed")
+  }
+  guard fiec_rows_str(r_lo.rows) == "1\n3" else { panic("unexpected lower rows: " + fiec_rows_str(r_lo.rows)) }
+
+  // 3. UPDATE combining once_slots (scalar + IN subquery) with CorrelatedExists wrapped in Binary/Unary/IsBool
+  let _ = must_exec(
+    cat,
+    "UPDATE o_w SET v = v + (SELECT max(n) FROM ref_w) + " +
+    "CAST((EXISTS (SELECT 1 FROM i_w WHERE i_w.v = o_w.v)) AS INTEGER) " +
+    "WHERE (EXISTS (SELECT 1 FROM i_w WHERE i_w.v = o_w.v) IS TRUE) " +
+    "OR (v IN (SELECT id FROM i_w WHERE id = 2))",
+  )
+  let r_upd = must_exec(cat, "SELECT id, v FROM o_w ORDER BY id")
+  guard fiec_rows_str(r_upd.rows) == "1|22\n2|22\n3|24\n4|4" else {
+    panic("unexpected UPDATE mixed rows: " + fiec_rows_str(r_upd.rows))
+  }
+}
