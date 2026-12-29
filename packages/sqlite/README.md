@@ -42,9 +42,17 @@ file:
 
 - While one process has a WAL transaction or a table cursor open, every other
   process is refused, for reads too. It gets `SQLITE_BUSY` once its busy timeout
-  has passed.
+  has passed. On physically read-only files (`EACCES`/`EROFS`), `OPEN_READONLY`
+  falls back to an OS `SHARED` main-file lock plus a persistent shared lock on
+  `<db>-shm` bytes `123` and `127` (`WAL_READ_LOCK(0)` and `WAL_READ_LOCK(4)`):
+  during a Pion fallback read transaction, external writers may still append to
+  the WAL while checkpoint and WAL reset/truncation are blocked; entry is
+  refused with `SQLITE_BUSY` when `-shm` is absent and cannot be created.
 - While a SQLite process keeps a connection that has used the WAL database
-  open, even an idle one, this package gets `SQLITE_BUSY`.
+  open, even an idle one, this package gets `SQLITE_BUSY` (on physically
+  read-only files with a read-only `-shm`, concurrent readers are allowed;
+  entering Pion readers receive `SQLITE_BUSY` while an external writer or
+  checkpointer is active, and yield under sustained heavy external writes).
 - A writable connection removes a `-shm` file that no process uses any more, so
   that SQLite never trusts an outdated index.
 
