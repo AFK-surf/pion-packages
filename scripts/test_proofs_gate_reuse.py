@@ -470,19 +470,25 @@ class ProofsGateReuseTest(unittest.TestCase):
         self.assertTrue(_path_covered_by_globs("packages/a/b/c/pion.toml", ["packages/**/pion.toml"]))
         self.assertFalse(_path_covered_by_globs("packages/crypto/src/lib.pion", ["packages/**/pion.toml"]))
 
-        # Ensure proofs job no longer uses combined actions/cache@ and guards both saves on main.
+        # Ensure proof jobs no longer use combined actions/cache@ and guard all saves on main.
         proofs_block = pgr._extract_job_block(PROOFS_WF_TEXT, "proofs")
-        self.assertNotIn("actions/cache@", proofs_block)
-        self.assertIn("actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830", proofs_block)
-        self.assertEqual(
-            proofs_block.count("if: github.ref == 'refs/heads/main' && steps."),
-            2,
-        )
-        self.assertIn("needs: gate-and-reuse", proofs_block)
-        self.assertIn("needs.gate-and-reuse.outputs.run_proofs != 'false'", proofs_block)
-
         sqlite_block = pgr._extract_job_block(PROOFS_WF_TEXT, "sqlite-proofs")
-        self.assertIn("needs: gate-and-reuse", sqlite_block)
+        for job_id, block, lake_prefix in (
+            ("proofs", proofs_block, "proofs-lake-v1-"),
+            ("sqlite-proofs", sqlite_block, "proofs-sqlite-lake-v1-"),
+        ):
+            self.assertNotIn("actions/cache@", block, job_id)
+            self.assertIn("actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830", block, job_id)
+            self.assertEqual(
+                block.count("if: github.ref == 'refs/heads/main' && steps."),
+                3,
+                job_id,
+            )
+            self.assertIn(f"key: {lake_prefix}", block, job_id)
+            self.assertIn(f"restore-keys: {lake_prefix}", block, job_id)
+            self.assertIn("if: github.ref == 'refs/heads/main' && steps.build.outputs.save_lake == 'true'", block, job_id)
+            self.assertIn("needs: gate-and-reuse", block, job_id)
+        self.assertIn("needs.gate-and-reuse.outputs.run_proofs != 'false'", proofs_block)
         self.assertIn("needs.gate-and-reuse.outputs.run_sqlite_proofs != 'false'", sqlite_block)
 
         gate_block = pgr._extract_job_block(PROOFS_WF_TEXT, "gate-and-reuse")
@@ -520,6 +526,7 @@ class ProofsGateReuseTest(unittest.TestCase):
             (["packages/sqlite/src/rows.pion"], "false", "false", ()),
             (["packages/seep/src/main.pion"], "false", "false", ()),
             (["pion.lock"], "true", "true", ("proofs", "sqlite-proofs")),
+            (["scripts/proofs_build_trim.py"], "true", "true", ("proofs", "sqlite-proofs")),
             (["scripts/proofs_gate_reuse.py"], "true", "true", ("proofs", "sqlite-proofs")),
             (["scripts/ci_path_gate.py"], "true", "true", ("proofs", "sqlite-proofs")),
             ([".github/workflows/proofs.yml"], "true", "true", ("proofs", "sqlite-proofs")),

@@ -9,5 +9,14 @@ if [[ ${#models[@]} != "${#packages[@]}" ]]; then
   echo "FAIL: ${#models[@]} modules in proofs/Models, ${#packages[@]} packages named here" >&2
   exit 1
 fi
+work=()
+if [[ ${1:-} == --work ]]; then
+  if (($# < 2)) || [[ -z $2 ]]; then
+    echo "FAIL: --work requires a directory" >&2
+    exit 2
+  fi
+  work=(--work "$2")
+  shift 2
+fi
 (($#)) || set -- "${packages[@]}"
-exec python3 -BI "$proofs/build.py" "$@"
+exec python3 -BI "$proofs/build.py" ${work[@]+"${work[@]}"} "$@"

@@ -27,7 +27,8 @@ FAMILY_KEYS = [
         rf"(pion-packages-git-{PLATFORM})-(?:none|{HASH})",
         rf"(pionc-{RUNNER})-[0-9a-f]{{40}}-(v\d+)",
         rf"(quic-interop-go(?:-v2)?-{RUNNER})-[0-9a-f]{{64}}",
-        rf"(proofs-packages-v4-{RUNNER})-[0-9a-f]{{40}}-[0-9a-f]{{64}}",
+        rf"(proofs-packages-v[45]-{RUNNER})-[0-9a-f]{{40}}-[0-9a-f]{{64}}",
+        rf"(proofs-(?:sqlite-)?lake-v1-{RUNNER})-[0-9a-f]{{40}}-[A-Za-z0-9._-]+-[0-9a-f]{{40}}-\d+-\d+",
         r"((?:ucd-16\.0\.0|pinyin-data|tzdb-data))-[0-9a-f]{64}",
     )
 ]

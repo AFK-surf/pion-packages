@@ -86,6 +86,7 @@ SQLITE_ROOT_PACKAGES: tuple[str, ...] = ("packages/sqlite_verify_core",)
 
 REUSE_INVALIDATING_FILES: frozenset[str] = frozenset({
     WORKFLOW_PATH,
+    "scripts/proofs_build_trim.py",
     "scripts/proofs_gate_reuse.py",
     "scripts/ci_path_gate.py",
 })
