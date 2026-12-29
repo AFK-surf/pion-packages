@@ -112,13 +112,20 @@ fn PreparedRightProbe::for_driver[C : ReadCatalog](
 
 struct PreparedSubqueryStep { sub_ref : TableRef; cols : Array[BoundCol]; trivial_single_row_exprs : Option[Array[Expr]] }
 
+enum PreparedLeftAccess {
+  LeftUnchecked
+  LeftSeenOnce
+  LeftBuilt(Option[PreparedTableAccess])
+}
+
 struct PreparedJoinStep {
   join_ref : TableRef; compiled_where : Option[Expr]; compiled_hint_predicates : Option[Expr]; orig_on : Option[Expr]
   expected_left_cols : Array[BoundCol]; right_cols : Array[BoundCol]; right_flags : Array[(String, Bool)]
   combined_cols : Array[BoundCol]; combined_flags : Array[(String, Bool)]
   right_nulls : Array[Value]; right_zero_subs : Array[Int]; right_null_rids : Array[(String, Bool, Option[Int64])]
   static_predicates : Bool; left_where : Option[Expr]; right_where : Option[Expr]; left_hints : Option[Expr]; right_hints : Option[Expr]
-  left_order_by_matches : Bool; bound_cross_prefilter : Option[(Expr, Bool)]; probe : Option[PreparedRightProbe]; bound_on : Option[Expr]; on_prog : ProgSlot
+  left_order_by_matches : Bool; mut left_access : PreparedLeftAccess; bound_cross_prefilter : Option[(Expr, Bool)]
+  probe : Option[PreparedRightProbe]; bound_on : Option[Expr]; on_prog : ProgSlot
 }
 
 struct PreparedFromPlan {
@@ -141,8 +148,13 @@ fn PreparedRightProbe::clone_fresh_runtime(self : PreparedRightProbe) -> Prepare
 fn PreparedFromPlan::clone_fresh_runtime(self : PreparedFromPlan) -> PreparedFromPlan {
   let join_steps : Array[PreparedJoinStep] = Array::with_capacity(self.join_steps.length())
   for s in self.join_steps {
+    let left_access = match s.left_access {
+      LeftBuilt(Some(la)) => LeftBuilt(Some(la.clone_fresh_runtime()))
+      LeftBuilt(None) => LeftBuilt(None)
+      LeftUnchecked | LeftSeenOnce => LeftUnchecked
+    }
     let probe = match s.probe { Some(p) => Some(p.clone_fresh_runtime()); None => None }
-    join_steps.push(PreparedJoinStep::{ ..s, probe, on_prog: ProgSlot::new() })
+    join_steps.push(PreparedJoinStep::{ ..s, left_access, probe, on_prog: ProgSlot::new() })
   }
   PreparedFromPlan::{ ..self, join_steps, right_strips: [] }
 }
@@ -432,8 +444,22 @@ fn build_prepared_from_plan[C : ReadCatalog](
   let base_proj_map = build_select_table_projections(catalog, stmt, tref, core.schema_cols, core.proj_exprs, core.aliases, core.resolved_where, core.resolved_group_by, core.resolved_having)
   let alias_counts : Map[String, Int] = Map::new(); count_from_aliases(tref, alias_counts)
   let mut needs_driver_coverage = false
-  if leftmost_join_table(tref) is RefTable(_, lname, _, lhint) && !(lhint is NotIndexed) && core.resolved_where is Some(w) && predicate_is_pure_infallible_no_ext(w) {
-    for ix in catalog.list_indexes(lname) { if ix.where_clause is Some(_) { needs_driver_coverage = true; break } }
+  if leftmost_join_table(tref) is RefTable(_, lname, lalias_opt, lhint) && !(lhint is NotIndexed) &&
+  core.resolved_where is Some(w) {
+    let lindexes = catalog.list_indexes(lname)
+    let mut has_partial = false
+    for ix in lindexes { if ix.where_clause is Some(_) { has_partial = true; break } }
+    if has_partial && predicate_is_pure_infallible_no_ext(w) && catalog.get_table(lname) is Some(lschema) {
+      let lalias = lalias_opt.unwrap_or(lschema.name)
+      let lcols = table_bound_cols(lschema, lalias)
+      let wterms : Array[Expr] = []
+      collect_and_conjuncts(w, wterms)
+      for ix in lindexes {
+        if ix.where_clause is Some(pw) && partial_where_implied(pw, wterms, lalias, lcols) {
+          needs_driver_coverage = true; break
+        }
+      }
+    }
   }
   let outer_meta = execution_outer_meta(plan_ctx); let compiled_outer_cols : Array[Array[BoundCol]] = []
   for m in outer_meta { compiled_outer_cols.push(m.cols) }
@@ -473,7 +499,8 @@ fn collect_prepared_from_steps[C : ReadCatalog](
         RefTable(None, tn, _, NoIndexHint) => find_cte_in_list(plan_ctx.ctes, tn) is None && !is_sqlite_schema_name(tn) && catalog.get_table(tn) is None && catalog.get_view(tn) is None && pragma_table_function_columns(tn) is Some(_)
         _ => false
       }
-      let static_predicates = !is_rtvf && !needs_driver_coverage && !(left_ref is RefTable(_, _, _, _) && step_where is Some(w) && expr_has_subquery(w))
+      let static_predicates = !is_rtvf && !needs_driver_coverage &&
+      !(left_ref is RefTable(_, _, _, _) && step_where is Some(w) && where_has_left_in_subquery(w))
       let left_where = if static_predicates {
         match nested_join_probe_where(catalog, tref, step_where, plan_ctx, visited_views) { Some(nw) => Some(nw); None => join_left_predicate(catalog, left_ref, right_ref, step_where, plan_ctx, alias_counts, join_cond=cond) }
       } else { None }
@@ -504,15 +531,95 @@ fn collect_prepared_from_steps[C : ReadCatalog](
       let bound_on : Option[Expr] = if cond is JoinUsing(_) || on_has_match { None } else {
         match partial_index_join_condition(catalog, right_ref, cond, selected=sel_partial) { JoinOn(rem) => Some(prebind_expr_slots(rem, combined_cols)); _ => None }
       }
+      let left_access : PreparedLeftAccess = if static_predicates &&
+      !left_ob_matches &&
+      left_where is Some(_) &&
+      left_ref is RefTable(None, lname, _, lhint) &&
+      !(lhint is NotIndexed) &&
+      catalog.list_indexes(lname).length() > 0 {
+        LeftUnchecked
+      } else { LeftBuilt(None) }
       join_steps.push(PreparedJoinStep::{
         join_ref: tref, compiled_where: step_where, compiled_hint_predicates: step_hints, orig_on: on_expr,
         expected_left_cols: left_cols, right_cols, right_flags, combined_cols, combined_flags,
         right_nulls: Array::make(right_cols.length(), Value::Null), right_zero_subs: Array::make(right_cols.length(), 0), right_null_rids,
         static_predicates, left_where, right_where, left_hints, right_hints, left_order_by_matches: left_ob_matches,
-        bound_cross_prefilter, probe, bound_on, on_prog: ProgSlot::new(),
+        left_access, bound_cross_prefilter, probe, bound_on, on_prog: ProgSlot::new(),
       })
     }
     _ => ()
+  }
+}
+
+fn where_has_left_in_subquery(expr : Expr) -> Bool {
+  if expr is Binary(And, a, b) { return where_has_left_in_subquery(a) || where_has_left_in_subquery(b) }
+  expr is InSubquery(Column(_, _), _, false)
+}
+
+fn eval_prepared_left_access[C : ReadCatalog](
+  catalog : C,
+  step : PreparedJoinStep,
+  proj_map : Option[Map[String, Array[Bool]]],
+  alias_counts : Option[Map[String, Int]],
+  params : QueryParams,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+) -> Result[Option[(BoundSource, Bool)], SqlError] {
+  let ta_opt = match step.left_access {
+    LeftBuilt(opt) => opt
+    LeftUnchecked => {
+      step.left_access = LeftSeenOnce
+      return Ok(None)
+    }
+    LeftSeenOnce => {
+      let built : Option[PreparedTableAccess] = if step.join_ref is RefJoin(left_ref, _, _, _) &&
+      left_ref is RefTable(None, lname, lalias_opt, lhint) &&
+      !(lhint is NotIndexed) &&
+      step.left_where is Some(lw) &&
+      !expr_has_volatile_call_with_catalog(catalog, lw, ctx.ext, visited_views) {
+        let lalias = lalias_opt.unwrap_or(lname)
+        let lneeded = match proj_map { Some(pm) => pm.get(ascii_lower_string(lalias)); None => None }
+        let plan_ctx = EvalCtx::{
+          ..ctx,
+          ext: CatalogExtHooks::{ ..ctx.ext, on_vm_step: None, plan_probe: None },
+        }
+        let synth = SelectStmt::{
+          distinct: false, columns: [], from: Some(left_ref), where_clause: Some(lw),
+          group_by: [], having: None, windows: [], order_by: [], limit: None, offset: None,
+          values_rows: None, with_clause: None, compound_terms: [],
+          update_cache_slot: None, plan_slot: None,
+        }
+        build_prepared_table_access(
+          catalog, synth, synth, plan_ctx, step.expected_left_cols, [], Some(lw),
+          [], None, false, false, expr_has_subquery(lw), [], [], false,
+          hint_where=step.left_hints, base_needed=lneeded, use_select_for_covering=false,
+        )
+      } else { None }
+      step.left_access = LeftBuilt(built)
+      built
+    }
+  }
+  guard ta_opt is Some(ta) && catalog.get_table(ta.table_name) is Some(schema) else { return Ok(None) }
+  match materialize_table_access(catalog, step.expected_left_cols, ta, params, ctx)? {
+    AccessFallback => Ok(None)
+    AccessEmpty => {
+      let src = BoundSource::{
+        cols: step.expected_left_cols, table_rowid_flags: [(ta.alias, ta.has_rid)],
+        rows: [], row_subtypes: [],
+      }
+      Ok(Some((src, true)))
+    }
+    AccessReady(iplan) => {
+      let rows = scan_index_plan_rows(
+        catalog, schema, ta.alias, ta.has_rid, step.expected_left_cols, iplan,
+        ta.needed_mask, alias_counts, None, ta.bound_residual, Some(ta.residual_prog), params, ctx,
+      )?
+      let src = BoundSource::{
+        cols: step.expected_left_cols, table_rowid_flags: [(ta.alias, ta.has_rid)],
+        rows, row_subtypes: [],
+      }
+      Ok(Some((src, true)))
+    }
   }
 }
 
