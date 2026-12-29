@@ -6,6 +6,7 @@ Zero-`World`, Wasm32-compatible application self-update core.
 
 - **Signed Release Manifest & Feed Verification (`src/manifest.pion`)**:
   - Wire-compatible with desktop/app single-file feeds (`latest.json` with `signed`, `raw`, `deltas[]`, `min_os`, `expires`, `revoked_builds`/`revoked_versions`) and multi-platform service feeds (`builds[platform]`).
+  - Use `verify_desktop_feed_with_manifest` to retrieve signed release notes or build metadata with the update decision in one verification. The outer result authenticates and validates the manifest. The inner result applies the host policy and selects the artifact. Install only when the policy result is `Ok(UpdateAvailable(...))`.
   - Strict Ed25519 verification (`crypto::ed25519_verify_strict`) with explicit `KeyRing` (zero hardcoded keys), mandatory `expected_kind` domain separation, pre-allocation Base64 caps, RFC 8785 canonical JSON signing, and strict JSON parsing that rejects duplicate keys (see *JSON* below).
   - `semver::cmp_precedence` rollback protection, monotonic build baseline guard, fail-closed non-empty `KeyRing`, `published_at` anti-freeze watermark, non-skippable `min_os` check, legacy `expires`/`expires_at` accepted and ignored, opt-in delta selection (`allow_delta = false` by default) with strict delta-to-signed-`raw` binding, and strongly-typed `DesktopManifest.notes_url` and `PlatformManifest.{file, notes_url}`.
 - **Bit-Exact `SFDELTA1` Binary Delta Codec (`src/delta.pion`, `src/bsdiff.pion`, `src/sais.pion`)**:
