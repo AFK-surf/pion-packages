@@ -1,0 +1,627 @@
+///| Unit tests for WITHOUT ROWID zero-boxing fast path and single-slot resolution
+///| cache in `StorageCatalog::seek_index_deferred`.
+
+fn must_sql_ok(r : Result[Unit, sqlite_sql::SqlError]) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(e) => panic("unexpected sql error: " + e.to_string())
+  }
+}
+
+test "without_rowid seek_index_deferred: primary btree, covering secondary, partial needed, SELECT *, ORDER BY, correlated subquery" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE wr_pk(" +
+      "  k1 TEXT COLLATE NOCASE," +
+      "  k2 INT," +
+      "  tag TEXT," +
+      "  score REAL," +
+      "  extra TEXT," +
+      "  PRIMARY KEY(k1, k2 DESC)" +
+      ") WITHOUT ROWID;" +
+      "CREATE INDEX idx_wr_cov ON wr_pk(tag, k1, k2);" +
+      "CREATE TABLE wr_outer(id INT PRIMARY KEY, k1 TEXT, tag TEXT) WITHOUT ROWID;" +
+      "INSERT INTO wr_pk VALUES('Alpha', 10, 't1', 1.5, 'e1');" +
+      "INSERT INTO wr_pk VALUES('alpha', 20, 't1', 2.5, 'e2');" +
+      "INSERT INTO wr_pk VALUES('ALPHA', 30, 't2', 3.5, 'e3');" +
+      "INSERT INTO wr_pk VALUES('Beta', 10, 't1', 4.5, 'e4');" +
+      "INSERT INTO wr_pk VALUES('Beta', 5, 't2', 5.5, 'e5');" +
+      "INSERT INTO wr_outer VALUES(1, 'alpha', 't1');" +
+      "INSERT INTO wr_outer VALUES(2, 'Beta', 't2');",
+    ),
+  )
+
+  // 1. Direct seek_index_deferred on primary B-tree with partial needed mask -> populates cache
+  let pk_idx = "sqlite_autoindex_wr_pk_1"
+  let partial_mask = [true, true, false, true, false]
+  let mut hits1 : Array[(String, Int64, Double)] = []
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_idx,
+      [sqlite_sql::Value::Text("ALPHA")],
+      Some(([sqlite_sql::Value::Integer(10L)], true)),
+      Some(([sqlite_sql::Value::Integer(30L)], true)),
+      false,
+      partial_mask,
+      fn(row, cov, _load) {
+        guard cov.length() == 5 && cov[0] && cov[1] && cov[2] && cov[3] && cov[4] else {
+          panic("unexpected covered mask on primary btree")
+        }
+        guard row.values[0] is Text(k1) && row.values[1] is Integer(k2) && row.values[3] is Real(sc) else {
+          panic("unexpected decoded values on primary btree")
+        }
+        guard row.values[2] is Null && row.values[4] is Null else {
+          panic("unneeded columns should remain Null in partial primary btree decode")
+        }
+        hits1.push((k1, k2, sc))
+        Ok(true)
+      },
+    ),
+  )
+  // DESC order on k2: 30, 20, 10
+  guard hits1.length() == 3 && hits1[0].1 == 30L && hits1[1].1 == 20L && hits1[2].1 == 10L else {
+    panic("primary btree DESC range mismatch: " + hits1.length().to_string())
+  }
+  guard db.catalog.deferred_seek_cache is Some(c) && c.index_name == pk_idx && !c.cursor_busy else {
+    panic("expected deferred_seek_cache populated and cursor unbusy")
+  }
+
+  // 2. Cache hit on second call with same index + needed mask, plus empty-prefix full scan
+  let mut full_cnt = 0
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_idx,
+      [],
+      None,
+      None,
+      false,
+      partial_mask,
+      fn(_row, _cov, _load) { full_cnt = full_cnt + 1; Ok(true) },
+    ),
+  )
+  guard full_cnt == 5 else { panic("expected 5 rows on empty-prefix full scan, got " + full_cnt.to_string()) }
+
+  // 3. Covering WITHOUT ROWID secondary index (all needed cols in idx_wr_cov)
+  let cov_mask = [true, true, true, false, false]
+  let mut cov_hits : Array[(String, Int64)] = []
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      "idx_wr_cov",
+      [sqlite_sql::Value::Text("t1")],
+      None,
+      None,
+      false,
+      cov_mask,
+      fn(row, cov, _load) {
+        guard cov.length() == 5 && cov[0] && cov[1] && cov[2] else { panic("cov secondary mask mismatch") }
+        guard row.values[0] is Text(k1) && row.values[1] is Integer(k2) else { panic("cov secondary decode mismatch") }
+        cov_hits.push((k1, k2))
+        Ok(true)
+      },
+    ),
+  )
+  guard cov_hits.length() == 3 else { panic("expected 3 covering secondary hits, got " + cov_hits.length().to_string()) }
+
+  // 4. SQL end-to-end: SELECT *, post-filter on non-key column, ORDER BY non-key column, deep correlated subquery
+  let star = must_db(proj_query_rows(db, "SELECT * FROM wr_pk WHERE k1 = 'alpha' AND extra >= 'e2' ORDER BY extra DESC"))
+  guard star.length() == 2 && star[0][4] is Text("e3") && star[1][4] is Text("e2") else {
+    panic("SELECT * with post-filter and ORDER BY mismatch")
+  }
+  let corr = must_db(
+    proj_query_rows(
+      db,
+      "SELECT o.id, (SELECT max(p.score) FROM wr_pk p WHERE p.k1 = o.k1 AND p.tag = o.tag AND p.extra != 'e1') " +
+      "FROM wr_outer o ORDER BY o.id",
+    ),
+  )
+  guard corr.length() == 2 && corr[0][1] is Real(r0) && r0 == 2.5 && corr[1][1] is Real(r1) && r1 == 5.5 else {
+    panic("correlated subquery on WITHOUT ROWID mismatch")
+  }
+}
+
+test "without_rowid seek_index_deferred: fallback guards, overflow >8KB key, affinity, UTF-16, reentrancy, DDL invalidation, early stop" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE wr_edge(k TEXT, n INT, v TEXT, PRIMARY KEY(k, n)) WITHOUT ROWID;" +
+      "CREATE INDEX idx_wr_edge_n ON wr_edge(n);",
+    ),
+  )
+  let big_k = repeat_text("overflow-wr-key-", 550) // 8800 bytes > 8 KiB
+  must_db(
+    db.exec_all(
+      "INSERT INTO wr_edge VALUES('" + big_k + "', 10, 'big-val');" +
+      "INSERT INTO wr_edge VALUES('a', 10, 'v1');" +
+      "INSERT INTO wr_edge VALUES('a', 20, 'v2');" +
+      "INSERT INTO wr_edge VALUES('b', 10, 'v3');" +
+      "INSERT INTO wr_edge VALUES('b', 30, 'v4');",
+    ),
+  )
+  let pk_idx = "sqlite_autoindex_wr_edge_1"
+  let all3 = [true, true, true]
+
+  // 1. Overflow >8KB TEXT primary key lookup + affinity mismatch (text '10' for INT column n)
+  let mut got_big = ""
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_idx,
+      [sqlite_sql::Value::Text(big_k)],
+      Some(([sqlite_sql::Value::Text("10")], true)),
+      Some(([sqlite_sql::Value::Real(10.0)], true)),
+      false,
+      all3,
+      fn(row, _cov, _load) {
+        if row.values[2] is Text(v) { got_big = v }
+        Ok(true)
+      },
+    ),
+  )
+  guard got_big == "big-val" else { panic("overflow key / affinity mismatch: " + got_big) }
+
+  // 2. Fallback paths: reverse=true, multi-column tuple range, non-covering secondary (has_missing=true), wrong needed length
+  let mut rev_ns : Array[Int64] = []
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_idx,
+      [sqlite_sql::Value::Text("a")],
+      None,
+      None,
+      true,
+      all3,
+      fn(row, _cov, _load) {
+        if row.values[1] is Integer(n) { rev_ns.push(n) }
+        Ok(true)
+      },
+    ),
+  )
+  guard rev_ns.length() == 2 && rev_ns[0] == 20L && rev_ns[1] == 10L else { panic("reverse fallback mismatch") }
+
+  let mut tup_cnt = 0
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_idx,
+      [],
+      Some(([sqlite_sql::Value::Text("a"), sqlite_sql::Value::Integer(15L)], true)),
+      Some(([sqlite_sql::Value::Text("b"), sqlite_sql::Value::Integer(20L)], true)),
+      false,
+      all3,
+      fn(_row, _cov, _load) { tup_cnt = tup_cnt + 1; Ok(true) },
+    ),
+  )
+  guard tup_cnt == 2 else { panic("multi-col tuple range fallback mismatch: " + tup_cnt.to_string()) }
+
+  // Non-covering WITHOUT ROWID secondary index (v is missing -> has_missing=true -> load() must fetch v)
+  let mut loaded_vs : Array[String] = []
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      "idx_wr_edge_n",
+      [sqlite_sql::Value::Integer(10L)],
+      None,
+      None,
+      false,
+      all3,
+      fn(_row, cov, load) {
+        guard !cov[2] else { panic("expected v uncovered on idx_wr_edge_n") }
+        let full = load()?
+        if full[2] is Text(v) { loaded_vs.push(v) }
+        Ok(true)
+      },
+    ),
+  )
+  guard loaded_vs.length() == 3 else { panic("has_missing secondary load mismatch: " + loaded_vs.length().to_string()) }
+
+  // Mismatched needed.length() != table.columns.length() -> fallback
+  let mut short_cnt = 0
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_idx,
+      [sqlite_sql::Value::Text("a")],
+      None,
+      None,
+      false,
+      [true],
+      fn(row, _cov, _load) {
+        guard row.values.length() == 3 && row.values[2] is Text(_) else { panic("short needed fallback should decode full row") }
+        short_cnt = short_cnt + 1
+        Ok(true)
+      },
+    ),
+  )
+  guard short_cnt == 2 else { panic("short needed fallback count mismatch") }
+
+  // 3. Reentrancy: nested seek on same index inside visit + early stop (LIMIT) + error unwind
+  let mut pairs = 0
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_idx,
+      [sqlite_sql::Value::Text("a")],
+      None,
+      None,
+      false,
+      all3,
+      fn(_outer, _cov, _load) {
+        must_sql_ok(
+          db.catalog.seek_index_deferred(
+            pk_idx,
+            [sqlite_sql::Value::Text("b")],
+            None,
+            None,
+            false,
+            all3,
+            fn(_inner, _c2, _l2) { pairs = pairs + 1; Ok(true) },
+          ),
+        )
+        Ok(true)
+      },
+    ),
+  )
+  guard pairs == 4 else { panic("reentrant nested seek mismatch: " + pairs.to_string()) }
+
+  // Early stop (LIMIT 1) returns cursor cleanly
+  let mut stopped = 0
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_idx,
+      [sqlite_sql::Value::Text("a")],
+      None,
+      None,
+      false,
+      all3,
+      fn(_r, _c, _l) { stopped = stopped + 1; Ok(false) },
+    ),
+  )
+  guard stopped == 1 else { panic("early stop count mismatch") }
+  guard db.catalog.deferred_seek_cache is Some(c2) && !c2.cursor_busy else {
+    panic("cursor_busy stuck true after early stop")
+  }
+
+  // Error unwind inside visit returns cursor and scratch_ubuf cleanly
+  let err_res = db.catalog.seek_index_deferred(
+    pk_idx,
+    [sqlite_sql::Value::Text("a")],
+    None,
+    None,
+    false,
+    all3,
+    fn(_r, _c, _l) { Err(sqlite_sql::SqlError::Runtime("injected stop")) },
+  )
+  guard err_res is Err(_) else { panic("expected error from visit") }
+  guard db.catalog.deferred_seek_cache is Some(c3) && !c3.cursor_busy else {
+    panic("cursor_busy stuck true after error")
+  }
+
+  // 4. DDL invalidation (ALTER TABLE ADD COLUMN) + TEMP index shadowing invalidation
+  must_db(db.exec_all("ALTER TABLE wr_edge ADD COLUMN extra TEXT DEFAULT 'def';"))
+  let mut after_ddl : Array[String] = []
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_idx,
+      [sqlite_sql::Value::Text("a")],
+      None,
+      None,
+      false,
+      [true, true, true, true],
+      fn(row, _c, _l) {
+        guard row.values.length() == 4 && row.values[3] is Text("def") else {
+          panic("DDL schema invalidation failed")
+        }
+        if row.values[2] is Text(v) { after_ddl.push(v) }
+        Ok(true)
+      },
+    ),
+  )
+  guard after_ddl.length() == 2 else { panic("post-DDL count mismatch") }
+
+  // Temp index shadowing
+  must_db(
+    db.exec_all(
+      "CREATE TEMP TABLE t_shadow(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;" +
+      "CREATE INDEX temp.idx_wr_edge_n ON t_shadow(k);" +
+      "INSERT INTO temp.t_shadow VALUES('tk', 'tv');",
+    ),
+  )
+  let mut temp_hits = 0
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      "idx_wr_edge_n",
+      [sqlite_sql::Value::Text("tk")],
+      None,
+      None,
+      false,
+      [true, true],
+      fn(row, _c, _l) {
+        guard row.values[1] is Text("tv") else { panic("temp shadow row mismatch") }
+        temp_hits = temp_hits + 1
+        Ok(true)
+      },
+    ),
+  )
+  guard temp_hits == 1 else { panic("temp shadow index mismatch") }
+
+  // 5. UTF-16le database with WITHOUT ROWID primary key range
+  let db16 = must_db(Db::open_in_memory())
+  must_db(
+    db16.exec_all(
+      "PRAGMA encoding = 'UTF-16le';" +
+      "CREATE TABLE u16(k TEXT, v TEXT, PRIMARY KEY(k)) WITHOUT ROWID;" +
+      "INSERT INTO u16 VALUES('alpha', 'one'), ('beta', 'two'), ('gamma', 'three');",
+    ),
+  )
+  let mut u16_vs : Array[String] = []
+  must_sql_ok(
+    db16.catalog.seek_index_deferred(
+      "sqlite_autoindex_u16_1",
+      [],
+      Some(([sqlite_sql::Value::Text("alpha")], true)),
+      Some(([sqlite_sql::Value::Text("beta")], true)),
+      false,
+      [true, true],
+      fn(row, _c, _l) {
+        if row.values[1] is Text(v) { u16_vs.push(v) }
+        Ok(true)
+      },
+    ),
+  )
+  guard u16_vs.length() == 2 && u16_vs[0] == "one" && u16_vs[1] == "two" else {
+    panic("UTF-16le WITHOUT ROWID seek_index_deferred mismatch")
+  }
+}
+
+test "without_rowid seek_index_deferred: needed mask change, DROP/CREATE + TEMP shadow + ROLLBACK invalidation, 2-strike anti-thrash" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE wr_m(k TEXT, a TEXT, b TEXT, PRIMARY KEY(k)) WITHOUT ROWID;" +
+      "INSERT INTO wr_m VALUES('k1', 'va', 'vb');" +
+      "CREATE TABLE wr_b(k TEXT, v TEXT, PRIMARY KEY(k)) WITHOUT ROWID;" +
+      "INSERT INTO wr_b VALUES('k1', 'vb_only');" +
+      "CREATE TABLE wr_s(k TEXT, v TEXT, PRIMARY KEY(k)) WITHOUT ROWID;" +
+      "CREATE INDEX idx_wr_s_cov ON wr_s(k, v);" +
+      "INSERT INTO wr_s VALUES('k1', 'main_s');",
+    ),
+  )
+  let pk_m = "sqlite_autoindex_wr_m_1"
+  let pk_b = "sqlite_autoindex_wr_b_1"
+
+  // 1. Needed mask change on same WITHOUT ROWID table: narrow -> other col -> all cols
+  //    (kills mutation that removes `deferred_bool_eq(c.needed, needed)`)
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_m,
+      [sqlite_sql::Value::Text("k1")],
+      None,
+      None,
+      false,
+      [true, true, false],
+      fn(row, _cov, _load) {
+        guard row.values[1] is Text("va") && row.values[2] is Null else {
+          panic("narrow mask decode mismatch")
+        }
+        Ok(true)
+      },
+    ),
+  )
+  let mut got_b = ""
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_m,
+      [sqlite_sql::Value::Text("k1")],
+      None,
+      None,
+      false,
+      [true, false, true],
+      fn(row, _cov, _load) {
+        guard row.values[2] is Text(b) else { panic("needed mask check bypassed: col b is Null") }
+        got_b = b
+        Ok(true)
+      },
+    ),
+  )
+  guard got_b == "vb" else { panic("col b value mismatch: " + got_b) }
+
+  let mut got_ab = ""
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_m,
+      [sqlite_sql::Value::Text("k1")],
+      None,
+      None,
+      false,
+      [true, true, true],
+      fn(row, _cov, _load) {
+        guard row.values[1] is Text(a) && row.values[2] is Text(b) else {
+          panic("full mask decode missing col")
+        }
+        got_ab = a + ":" + b
+        Ok(true)
+      },
+    ),
+  )
+  guard got_ab == "va:vb" else { panic("full mask value mismatch: " + got_ab) }
+
+  // 2. 2-strike anti-thrashing: slot holds pk_m; alternating pk_b & pk_m must NOT evict pk_m;
+  //    2 consecutive misses of pk_b MUST promote pk_b into the slot.
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_m,
+      [sqlite_sql::Value::Text("k1")],
+      None,
+      None,
+      false,
+      [true, true, true],
+      fn(_r, _c, _l) { Ok(true) },
+    ),
+  )
+  for _ in 0..<4 {
+    must_sql_ok(
+      db.catalog.seek_index_deferred(
+        pk_b,
+        [sqlite_sql::Value::Text("missing")],
+        None,
+        None,
+        false,
+        [true, true],
+        fn(_r, _c, _l) { Ok(true) },
+      ),
+    )
+    guard db.catalog.deferred_seek_cache is Some(c) && c.index_name == pk_m else {
+      panic("1st alternating miss should not evict cached slot")
+    }
+    must_sql_ok(
+      db.catalog.seek_index_deferred(
+        pk_m,
+        [sqlite_sql::Value::Text("k1")],
+        None,
+        None,
+        false,
+        [true, true, true],
+        fn(_r, _c, _l) { Ok(true) },
+      ),
+    )
+  }
+  // Two consecutive misses of pk_b -> promotes pk_b
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_b,
+      [sqlite_sql::Value::Text("k1")],
+      None,
+      None,
+      false,
+      [true, true],
+      fn(_r, _c, _l) { Ok(true) },
+    ),
+  )
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_b,
+      [sqlite_sql::Value::Text("k1")],
+      None,
+      None,
+      false,
+      [true, true],
+      fn(_r, _c, _l) { Ok(true) },
+    ),
+  )
+  guard db.catalog.deferred_seek_cache is Some(c2) && c2.index_name == pk_b else {
+    panic("2nd consecutive miss should promote pk_b into cache")
+  }
+
+  // 3. Version invalidation with SAME index_name & SAME needed mask:
+  //    (a) DROP/CREATE with dummy table in between so rootpage changes
+  must_db(
+    db.exec_all(
+      "DROP TABLE wr_b;" +
+      "CREATE TABLE wr_pad(x INT PRIMARY KEY) WITHOUT ROWID;" +
+      "CREATE TABLE wr_b(k TEXT, v TEXT, PRIMARY KEY(k)) WITHOUT ROWID;" +
+      "INSERT INTO wr_b VALUES('k1', 'recreated_b');",
+    ),
+  )
+  let mut got_rec = ""
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_b,
+      [sqlite_sql::Value::Text("k1")],
+      None,
+      None,
+      false,
+      [true, true],
+      fn(row, _cov, _load) {
+        if row.values[1] is Text(v) { got_rec = v }
+        Ok(true)
+      },
+    ),
+  )
+  guard got_rec == "recreated_b" else {
+    panic("DROP/CREATE version invalidation failed: got " + got_rec)
+  }
+  // Stale slot must have been replaced immediately on 1st call (not blocked by 2-strike)
+  guard db.catalog.deferred_seek_cache is Some(c3) &&
+  c3.index_name == pk_b &&
+  c3.objects_version == db.catalog.objects.version else {
+    panic("stale slot was not replaced immediately after DDL")
+  }
+
+  //    (b) BEGIN / DDL / ROLLBACK invalidation
+  must_db(db.exec_all("BEGIN; DROP TABLE wr_b; CREATE TABLE wr_b(k TEXT, v TEXT, PRIMARY KEY(k)) WITHOUT ROWID; INSERT INTO wr_b VALUES('k1', 'tx_b');"))
+  let mut got_tx = ""
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_b,
+      [sqlite_sql::Value::Text("k1")],
+      None,
+      None,
+      false,
+      [true, true],
+      fn(row, _cov, _load) {
+        if row.values[1] is Text(v) { got_tx = v }
+        Ok(true)
+      },
+    ),
+  )
+  guard got_tx == "tx_b" else { panic("in-tx DDL invalidation failed: " + got_tx) }
+  must_db(db.exec_all("ROLLBACK;"))
+  let mut got_rb = ""
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      pk_b,
+      [sqlite_sql::Value::Text("k1")],
+      None,
+      None,
+      false,
+      [true, true],
+      fn(row, _cov, _load) {
+        if row.values[1] is Text(v) { got_rb = v }
+        Ok(true)
+      },
+    ),
+  )
+  guard got_rb == "recreated_b" else { panic("ROLLBACK version invalidation failed: " + got_rb) }
+
+  //    (c) TEMP index shadowing same index_name & same needed mask [true, true]
+  //        (populate cache with idx_wr_s_cov via 2 calls, then create temp.idx_wr_s_cov)
+  for _ in 0..<2 {
+    must_sql_ok(
+      db.catalog.seek_index_deferred(
+        "idx_wr_s_cov",
+        [sqlite_sql::Value::Text("k1")],
+        None,
+        None,
+        false,
+        [true, true],
+        fn(row, _cov, _load) {
+          guard row.values[1] is Text("main_s") else { panic("main idx_wr_s_cov mismatch") }
+          Ok(true)
+        },
+      ),
+    )
+  }
+  guard db.catalog.deferred_seek_cache is Some(c4) && c4.index_name == "idx_wr_s_cov" else {
+    panic("expected idx_wr_s_cov cached before temp shadow")
+  }
+  must_db(
+    db.exec_all(
+      "CREATE TEMP TABLE ts(k TEXT, v TEXT, PRIMARY KEY(k)) WITHOUT ROWID;" +
+      "CREATE INDEX temp.idx_wr_s_cov ON ts(k, v);" +
+      "INSERT INTO temp.ts VALUES('k1', 'temp_s');",
+    ),
+  )
+  let mut got_ts = ""
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      "idx_wr_s_cov",
+      [sqlite_sql::Value::Text("k1")],
+      None,
+      None,
+      false,
+      [true, true],
+      fn(row, _cov, _load) {
+        if row.values[1] is Text(v) { got_ts = v }
+        Ok(true)
+      },
+    ),
+  )
+  guard got_ts == "temp_s" else {
+    panic("TEMP shadow version invalidation failed: got " + got_ts)
+  }
+}
