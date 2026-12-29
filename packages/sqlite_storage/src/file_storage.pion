@@ -84,6 +84,7 @@ struct InodeLock {
   mut wal_shm_exclusive : Bool
   mut wal_shm_stale_present : Bool
   mut wal_guard_fd : Option[fs::File]
+  mut wal_ro_shm_fd : Option[fs::File]
   // Cross-process open-connection liveness lock on PION_OPEN_BYTE.
   // Held SHARED while n_open > 0; upgraded to EXCLUSIVE only when n_open == 1
   // during close() before unlinking WAL sidecars.
@@ -104,7 +105,7 @@ fn InodeLock::new() -> InodeLock {
     os_lock_fd: None, process_lock_fd: None, process_generation: 0L, process_wal_path: None, has_wal_aliases: false, process_version: None, process_wal_salt: None, process_main_header: None,
     backfill: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
     wal_ckpt_owner: 0L, wal_reader_marks: Map::new(), reserved_wal_frame: 0,
-    wal_shm_users: 0, wal_shm_exclusive: false, wal_shm_stale_present: false, wal_guard_fd: None,
+    wal_shm_users: 0, wal_shm_exclusive: false, wal_shm_stale_present: false, wal_guard_fd: None, wal_ro_shm_fd: None,
     os_open_lock: false, os_open_fd: None, last_shm_hdr: None, last_shm_gen: 0L, local_write_gen: 0L, shm_node: None, shm_mode: 0,
   }
 }
@@ -197,6 +198,15 @@ fn drain_idle_fds(world : World, inode : InodeLock) -> Unit {
   drain_pending_files(world, inode.idle_ro_fds)
 }
 
+fn release_wal_ro_shm_fd(world : World, inode : InodeLock) -> Unit {
+  if inode.wal_ro_shm_fd is Some(fd) {
+    inode.wal_ro_shm_fd = None
+    let _ = fs::unlock_range(world, fd, WAL_SHM_READ0_BYTE, 1L)
+    let _ = fs::unlock_range(world, fd, WAL_SHM_READ4_BYTE, 1L)
+    let _ = fs::close(world, fd)
+  }
+}
+
 fn release_wal_guard_fd(world : World, inode : InodeLock) -> Unit {
   if inode.wal_shm_users <= 0 {
     if inode.wal_guard_fd is Some(g) {
@@ -263,6 +273,7 @@ fn safe_close_main_fd(world : World, key : String, wal_path : String, file : fs:
         } else {
           release_open_lock_if_idle(world, inode, file)
           release_wal_guard_fd(world, inode)
+          if inode.wal_shm_users <= 0 { release_wal_ro_shm_fd(world, inode) }
           drain_idle_fds(world, inode)
           let closed = fs::close(world, file)
           if close_result is Ok(_) { close_result = closed }
@@ -806,20 +817,26 @@ fn read_shm_header_from_fd(self : FileStorage, file : fs::File) -> Option[ShmHea
   }
 }
 
-fn read_shm_header_path(self : FileStorage, shm_node_present : Bool) -> Option[ShmHeader] {
-  // Guardrail 2: never open/close -shm while a process -shm node is active (would drop POSIX locks).
+fn read_shm_header_path(self : FileStorage, shm_node_present : Bool, locked_reg : Bool = false) -> Option[ShmHeader] {
+  // Guardrail 2: never open/close -shm while a -shm node or wal_ro_shm_fd is active.
   if shm_node_present { return None }
-  let world = self.world
-  let shm_path = self.shm_path
-  let options = fs::OpenOptions::{ ..fs::open_options(), read: true, write: false, create: false }
-  match fs::open(world, shm_path, options) {
-    Ok(file) => {
-      let hdr = read_shm_header_from_fd(self, file)
-      let _ = fs::close(world, file)
-      hdr
+  let open_and_read = fn() -> Option[ShmHeader] {
+    let opts = fs::OpenOptions::{ ..fs::open_options(), read: true, write: false, create: false }
+    match fs::open(self.world, self.shm_path, opts) {
+      Ok(file) => { let h = read_shm_header_from_fd(self, file); let _ = fs::close(self.world, file); h }
+      Err(err) => { let _ = err; None }
     }
-    Err(_) => None
   }
+  if locked_reg { return open_and_read() }
+  let mut hdr : Option[ShmHeader] = None
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(self.inode_key) is Some(inode) {
+      if inode.shm_node is Some(_) { return }
+      if inode.wal_ro_shm_fd is Some(ro_fd) { hdr = read_shm_header_from_fd(self, ro_fd); return }
+    }
+    hdr = open_and_read()
+  })
+  hdr
 }
 
 fn record_shm_header(inode : InodeLock, hdr : Option[ShmHeader]) -> Unit {
@@ -836,9 +853,28 @@ fn record_shm_header(inode : InodeLock, hdr : Option[ShmHeader]) -> Unit {
   }
 }
 
+let WAL_SHM_LOCK_FIRST : Int64 = 120L
+let WAL_SHM_READ0_BYTE : Int64 = 123L
+let WAL_SHM_READ4_BYTE : Int64 = 127L
+
+fn lock_wal_ro_marks(world : World, fd : fs::File) -> Result[Bool, StorageError] {
+  let r0 = file_io(fs::try_lock_range_shared(world, fd, WAL_SHM_READ0_BYTE, 1L))
+  if !(r0 is Ok(true)) { return r0 }
+  let r4 = file_io(fs::try_lock_range_shared(world, fd, WAL_SHM_READ4_BYTE, 1L))
+  if !(r4 is Ok(true)) { let _ = fs::unlock_range(world, fd, WAL_SHM_READ0_BYTE, 1L) }
+  r4
+}
+
+fn is_readonly_open_error(error : ioerr::IoError) -> Bool {
+  ioerr::is_permission_denied(error) || ioerr::is_kind(error, ioerr::ErrorKind::ReadOnlyFilesystem)
+}
+
 fn probe_external_wal_shm_dms(self : FileStorage, inode : InodeLock) -> Result[(Bool, Option[ShmHeader], Bool), StorageError] {
-  // Guardrail 2: never open/close -shm while a process -shm node is active (would drop POSIX locks).
-  if inode.shm_node is Some(_) { return Ok((false, None, true)) }
+  // Guardrail 2: never open/close -shm while a process -shm node or persistent
+  // read-only -shm fd is active (closing any fd for the inode drops POSIX locks).
+  if inode.shm_node is Some(_) || inode.wal_ro_shm_fd is Some(_) {
+    return Ok((false, None, true))
+  }
   let world = self.world
   let shm_path = self.shm_path
   let options = fs::OpenOptions::{ ..fs::open_options(), read: true, write: true, create: false }
@@ -865,20 +901,70 @@ fn probe_external_wal_shm_dms(self : FileStorage, inode : InodeLock) -> Result[(
   }
 }
 
+fn acquire_wal_ro_shm_lock(self : FileStorage, inode : InodeLock,
+  force_shared : Bool = false) -> Result[(Bool, Option[ShmHeader], Bool), StorageError] {
+  if inode.shm_node is Some(_) { return Ok((false, None, true)) }
+  if inode.wal_ro_shm_fd is Some(existing) { return Ok((true, read_shm_header_from_fd(self, existing), true)) }
+  let world = self.world
+  let shm_path = self.shm_path
+  let mut probe_dms_excl = false
+  let ro_opts = fs::OpenOptions::{ ..fs::open_options(), read: true, write: false, create: false }
+  let opened = if force_shared {
+    match fs::open(world, shm_path, ro_opts) { Ok(f) => f; Err(fe) => { let _ = fe; return Ok((false, None, true)) } }
+  } else {
+    match fs::open(world, shm_path, fs::OpenOptions::{ ..fs::open_options(), read: true, write: true, create: false }) {
+      Ok(f) => { probe_dms_excl = true; f }
+      Err(err) => {
+        let fallback = if ioerr::is_not_found(err) {
+          fs::open(world, shm_path, fs::OpenOptions::{ ..fs::open_options(), read: true, write: true, create: true })
+        } else if is_readonly_open_error(err) { fs::open(world, shm_path, ro_opts) } else { return Ok((false, None, true)) }
+        match fallback { Ok(f) => f; Err(fe) => { let _ = fe; return Ok((false, None, !ioerr::is_not_found(err))) } }
+      }
+    }
+  }
+  let checked = file_io(checked_file(world, opened, shm_path))?.file
+  let fail = fn(res : Result[Bool, StorageError]) -> Result[(Bool, Option[ShmHeader], Bool), StorageError] {
+    let _ = fs::close(world, checked)
+    match res { Ok(_) => Ok((false, None, true)); Err(e) => Err(e) }
+  }
+  if probe_dms_excl {
+    let dms = file_io(fs::try_lock_range(world, checked, WAL_SHM_DMS_BYTE, 1L))
+    if !(dms is Ok(true)) { return fail(dms) }
+    let hdr = read_shm_header_from_fd(self, checked)
+    let rlock = lock_wal_ro_marks(world, checked)
+    let _ = fs::unlock_range(world, checked, WAL_SHM_DMS_BYTE, 1L)
+    if !(rlock is Ok(true)) { return fail(rlock) }
+    inode.wal_ro_shm_fd = Some(checked)
+    return Ok((true, hdr, true))
+  }
+  let wcr = file_io(fs::try_lock_range_shared(world, checked, WAL_SHM_LOCK_FIRST, 3L))
+  if !(wcr is Ok(true)) { return fail(wcr) }
+  let rlock = lock_wal_ro_marks(world, checked)
+  if !(rlock is Ok(true)) { let _ = fs::unlock_range(world, checked, WAL_SHM_LOCK_FIRST, 3L); return fail(rlock) }
+  let dms = file_io(fs::try_lock_range_shared(world, checked, WAL_SHM_DMS_BYTE, 1L))
+  let hdr = if dms is Ok(true) { read_shm_header_from_fd(self, checked) } else { None }
+  let _ = fs::unlock_range(world, checked, WAL_SHM_LOCK_FIRST, 3L)
+  if dms is Ok(true) {
+    let _ = fs::unlock_range(world, checked, WAL_SHM_DMS_BYTE, 1L)
+    inode.wal_ro_shm_fd = Some(checked)
+    return Ok((true, hdr, true))
+  }
+  let _ = fs::unlock_range(world, checked, WAL_SHM_READ0_BYTE, 1L)
+  let _ = fs::unlock_range(world, checked, WAL_SHM_READ4_BYTE, 1L)
+  fail(dms)
+}
+
 /// Protect WAL access across processes:
-/// Both writable and OPEN_READONLY WAL connections hold an OS EXCLUSIVE
-/// byte-range lock on the main database file (so any external C SQLite process
-/// immediately receives SQLITE_BUSY in milliseconds) and transiently probe
-/// -shm byte 128 (UNIX_SHM_DMS) to reject entry if an external C SQLite
-/// process already has -shm mapped. Pion never holds long-lived locks on -shm,
-/// and writable WAL entry removes any stale -shm left by a crashed C process
-/// so subsequent external C connections cleanly recover from -wal.
-/// A unix-excl process lock needs neither step. SQLite maps -shm only while
-/// it holds SHARED on the main file, which that lock denies to every other
-/// process until the last connection closes. A stale -shm is then unlinked
-/// by that close, or truncated by the next SQLite process to open it.
-/// In-process Pion connections share this OS guard via refcounting while
-/// retaining full in-process WAL reader/writer snapshot concurrency.
+/// Writable and O_RDWR-capable OPEN_READONLY WAL connections hold OS EXCLUSIVE
+/// on the main file and transiently probe -shm byte 128 (UNIX_SHM_DMS). When
+/// OPEN_READONLY cannot open main O_RDWR (EACCES/EROFS), it falls back to OS
+/// SHARED on main plus a persistent F_RDLCK on -shm bytes 123 and 127 (blocking
+/// external checkpoint and WAL reset/truncation while leaving 124..126 free;
+/// creating -shm if absent in a writable dir, or refusing with SQLITE_BUSY when
+/// -shm is absent and cannot be created).
+/// Writable WAL entry removes any stale -shm so external C recovers from -wal.
+/// A unix-excl process lock needs neither step. In-process Pion connections
+/// share this OS guard via refcounting with full WAL snapshot concurrency.
 pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, StorageError] {
   if self.wal_shm_acquired { return Ok(true) }
   let mut result : Result[Bool, StorageError] = Ok(false)
@@ -895,14 +981,15 @@ pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, Storage
       result = Ok(true)
       return
     }
+    let mut want_exclusive = true
     let lock_fd = if self.writable || inode.process_lock_fd is Some(_) {
       self.main.file
     } else {
       // OPEN_READONLY in WAL mode: reuse a single O_RDWR guard descriptor on
       // InodeLock across busy_timeout retries (never written to) so waiting
       // never accumulates extra descriptors in pending_close. If the file or
-      // directory is read-only, refuse with SQLITE_BUSY rather than running an
-      // unprotected WAL snapshot.
+      // filesystem is physically read-only, fall back to an OS SHARED guard on
+      // self.main.file paired with a persistent -shm 123 & 127 F_RDLCK.
       match inode.wal_guard_fd {
         Some(existing) => existing
         None => {
@@ -912,7 +999,8 @@ pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, Storage
               pooled
             }
             None => {
-              match fs::open(self.world, self.main_path, fs::OpenOptions::{ ..fs::open_options(), write: true, create: false }) {
+              let open_opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: false }
+              match fs::open(self.world, self.main_path, open_opts) {
                 Ok(raw) => {
                   match file_io(checked_file(self.world, raw, self.main_path)) {
                     Ok(checked) => {
@@ -922,14 +1010,27 @@ pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, Storage
                     Err(err) => { result = Err(err); return }
                   }
                 }
-                Err(_) => { result = Ok(false); return }
+                Err(open_err) => {
+                  if is_readonly_open_error(open_err) {
+                    want_exclusive = false
+                    self.main.file
+                  } else {
+                    result = Ok(false)
+                    return
+                  }
+                }
               }
             }
           }
         }
       }
     }
-    match os_acquire_exclusive(self.world, lock_fd, inode, false) {
+    if !want_exclusive && inode.wal_shm_users > 0 && inode.wal_ro_shm_fd is Some(_) {
+      inode.wal_shm_users = inode.wal_shm_users + 1; self.wal_shm_acquired = true; result = Ok(true); return
+    }
+    let os_locked = if want_exclusive { os_acquire_exclusive(self.world, lock_fd, inode, false) }
+    else if inode.shm_node is Some(_) { Ok(false) } else { os_acquire_shared(self.world, lock_fd, inode) }
+    match os_locked {
       Ok(true) => ()
       other => {
         if inode.os_level == 0 { release_wal_guard_fd(self.world, inode) }
@@ -937,36 +1038,31 @@ pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, Storage
         return
       }
     }
+    let had_ro_shm = inode.wal_ro_shm_fd is Some(_)
+    if want_exclusive && had_ro_shm { release_wal_ro_shm_fd(self.world, inode) }
     // As unixOpenSharedMemory does under bProcessLock, leave -shm alone.
-    let probed = if inode.process_lock_fd is Some(_) { Ok((true, None, false)) } else { probe_external_wal_shm_dms(self, inode) }
+    let probed = if inode.process_lock_fd is Some(_) { Ok((true, None, false)) }
+    else if want_exclusive { probe_external_wal_shm_dms(self, inode) }
+    else { acquire_wal_ro_shm_lock(self, inode) }
     match probed {
       Ok((true, shm_hdr, shm_exists)) => {
         record_shm_header(inode, shm_hdr)
         if shm_exists {
           if self.writable {
-            // Guardrail 1: never unlink -shm while a process -shm node is active.
             remove_shm_file_if_unmanaged(self.world, inode, self.shm_path)
             inode.wal_shm_stale_present = false
-          } else {
-            inode.wal_shm_stale_present = true
-          }
-        } else {
-          inode.wal_shm_stale_present = false
-        }
+          } else { inode.wal_shm_stale_present = true }
+        } else { inode.wal_shm_stale_present = false }
         inode.wal_shm_users = inode.wal_shm_users + 1
-        inode.wal_shm_exclusive = true
+        if want_exclusive { inode.wal_shm_exclusive = true }
         self.wal_shm_acquired = true
         result = Ok(true)
       }
-      Ok((false, _, _)) => {
+      other => {
+        if want_exclusive && had_ro_shm && inode.wal_shm_users > 0 { let _ = acquire_wal_ro_shm_lock(self, inode, force_shared=true) }
         let _ = os_downgrade(self.world, lock_fd, inode, desired_os_level(inode))
         if inode.os_level == 0 { release_wal_guard_fd(self.world, inode) }
-        result = Ok(false)
-      }
-      Err(err) => {
-        let _ = os_downgrade(self.world, lock_fd, inode, desired_os_level(inode))
-        if inode.os_level == 0 { release_wal_guard_fd(self.world, inode) }
-        result = Err(err)
+        result = match other { Ok(_) => Ok(false); Err(err) => Err(err) }
       }
     }
   })
@@ -989,6 +1085,7 @@ pub fn FileStorage::unlock_wal_shm(self : FileStorage) -> Result[Unit, StorageEr
     if inode.wal_shm_users == 0 {
       inode.wal_shm_exclusive = false
       inode.wal_shm_stale_present = false
+      release_wal_ro_shm_fd(self.world, inode)
       let unlock_fd = match inode.wal_guard_fd {
         Some(g) => g
         None => self.main.file
@@ -1666,7 +1763,10 @@ fn FileStorage::version_under_process_lock(self : FileStorage, inode : InodeLock
     }
   } else { None }
   let cached_main_header = if !inode.has_wal_aliases { inode.process_main_header } else { None }
-  let sampled = self.sample_version_against(meta_prior, true, inode.shm_node is Some(_), cached_wal_salt=cached_wal_salt, cached_main_header=cached_main_header)?
+  let sampled = self.sample_version_against(
+    meta_prior, true, inode.shm_node is Some(_) || inode.wal_ro_shm_fd is Some(_),
+    cached_wal_salt=cached_wal_salt, cached_main_header=cached_main_header, locked_reg=true,
+  )?
   inode.process_wal_salt = if !inode.has_wal_aliases && sampled.wal_len >= 32L {
     Some((self.wal_path, sampled.wal_salt))
   } else { None }
@@ -1683,8 +1783,15 @@ fn record_version_shm(inode : InodeLock, version : FileVersion) -> FileVersion {
   FileVersion::{ ..version, shm_gen: inode.last_shm_gen, shm_hdr: inode.last_shm_hdr, local_write_gen: inode.local_write_gen }
 }
 
-fn FileStorage::sample_version_against(self : FileStorage, prior : Option[FileVersion], check_wal : Bool, shm_node_present : Bool, cached_wal_salt : Option[Int64] = None, cached_main_header : Option[(Int64, Bool, UInt, UInt)] = None) -> Result[FileVersion, StorageError] {
-  let res = self.sample_version_against_inner(prior, check_wal, shm_node_present, cached_wal_salt=cached_wal_salt, cached_main_header=cached_main_header)
+fn FileStorage::sample_version_against(
+  self : FileStorage, prior : Option[FileVersion], check_wal : Bool, shm_node_present : Bool,
+  cached_wal_salt : Option[Int64] = None, cached_main_header : Option[(Int64, Bool, UInt, UInt)] = None,
+  locked_reg : Bool = false,
+) -> Result[FileVersion, StorageError] {
+  let res = self.sample_version_against_inner(
+    prior, check_wal, shm_node_present,
+    cached_wal_salt=cached_wal_salt, cached_main_header=cached_main_header, locked_reg=locked_reg,
+  )
   if fs::is_windows() && self.shared && self.main_view_level == 0 && !self.wal_shm_acquired {
     let wal_close = close_wal_handles(self)
     match (res, wal_close) {
@@ -1695,7 +1802,11 @@ fn FileStorage::sample_version_against(self : FileStorage, prior : Option[FileVe
   res
 }
 
-fn FileStorage::sample_version_against_inner(self : FileStorage, prior : Option[FileVersion], check_wal : Bool, shm_node_present : Bool, cached_wal_salt : Option[Int64] = None, cached_main_header : Option[(Int64, Bool, UInt, UInt)] = None) -> Result[FileVersion, StorageError] {
+fn FileStorage::sample_version_against_inner(
+  self : FileStorage, prior : Option[FileVersion], check_wal : Bool, shm_node_present : Bool,
+  cached_wal_salt : Option[Int64] = None, cached_main_header : Option[(Int64, Bool, UInt, UInt)] = None,
+  locked_reg : Bool = false,
+) -> Result[FileVersion, StorageError] {
   let main_meta = file_io(fs::file_metadata(self.world, self.main.file))?
   let main_len = main_meta.size
   let now_ms = clock_now_ms(self.world)
@@ -1808,7 +1919,7 @@ fn FileStorage::sample_version_against_inner(self : FileStorage, prior : Option[
   let on_disk_shm = if self.wal_shm_acquired || wal_len > 0L || write_ver != 2 || read_ver != 2 || !main_racy_or_prior {
     None
   } else {
-    read_shm_header_path(self, shm_node_present)
+    read_shm_header_path(self, shm_node_present, locked_reg=locked_reg)
   }
   Ok(FileVersion::{
     main_len,
