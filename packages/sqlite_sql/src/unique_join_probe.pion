@@ -28,7 +28,8 @@ struct UniqueProbeScratch {
   right_rid_slot : Option[Array[(String, Bool, Option[Int64])]]
   mut comb_row : Option[EvalRow]
   mut cur_lr : Option[EvalRow]
-  mut hit_seen : Bool; mut hit_right_ok : Bool; mut hit_rowid : Option[Int64]; mut hit_merged : Option[EvalRow]
+  mut hit_seen : Bool; mut hit_right_ok : Bool; mut hit_inplace : Bool
+  mut hit_rowid : Option[Int64]; mut hit_merged : Option[EvalRow]
   mut used_comb : Bool; mut has_prev_sub : Bool; mut prev_lsub : Option[Array[Int]]; mut prev_msub : Option[Array[Int]]; mut prev_comb_ctx : Option[EvalCtx]
 }
 
@@ -38,14 +39,15 @@ fn UniqueProbeScratch::new(
   let right_rid_slot = if has_res_right { Some([null_rid_entry]) } else { None }
   UniqueProbeScratch::{
     key_buf: Array::make(ncols, Value::Null), right_rid_slot, comb_row: None, cur_lr: None,
-    hit_seen: false, hit_right_ok: false, hit_rowid: None, hit_merged: None,
+    hit_seen: false, hit_right_ok: false, hit_inplace: false, hit_rowid: None, hit_merged: None,
     used_comb: false, has_prev_sub: false, prev_lsub: None, prev_msub: None, prev_comb_ctx: None,
   }
 }
 
 fn UniqueProbeScratch::clear_refs(self : UniqueProbeScratch, null_rid_entry : (String, Bool, Option[Int64])) -> Unit {
   for ci in 0..<self.key_buf.length() { self.key_buf[ci] = Value::Null }
-  self.cur_lr = None; self.hit_merged = None; self.hit_rowid = None; self.hit_seen = false; self.hit_right_ok = false
+  self.cur_lr = None; self.hit_merged = None; self.hit_rowid = None
+  self.hit_seen = false; self.hit_right_ok = false; self.hit_inplace = false
   if self.right_rid_slot is Some(slot) { slot[0] = null_rid_entry }
   if self.used_comb {
     if self.comb_row is Some(cr) {
@@ -206,6 +208,35 @@ fn unique_get_or_open_probe(slot_full : Bool, uplan : UniqueJoinProbePlan, ix_na
   }
 }
 
+fn unique_join_driver_owned(
+  left_ref : TableRef, ctx : EvalCtx, ordered_join_input : Option[OrderedJoinInput], no_mem_reads : Bool,
+) -> Bool {
+  if ordered_join_input is Some(_) { return false }
+  match left_ref {
+    RefTable(schema_opt, table_name, _, _) =>
+    no_mem_reads && !(schema_opt is None && find_cte_in_list(ctx.ctes, table_name) is Some(_))
+    RefJoin(_, _, _, _) => true
+    RefTableValued(_, _, _) => true
+    RefSubquery(sub, _) => sub.update_cache_slot is None && ctx.ctes.length() == 0
+  }
+}
+
+fn unique_extend_row_inplace(
+  lr : EvalRow, rvals : Array[Value], null_rid_entry : (String, Bool, Option[Int64]),
+  ralias : String, has_rid : Bool, rid : Option[Int64],
+) -> Unit {
+  for v in rvals { lr.values.push(v) }
+  lr.table_rowids.push(if has_rid && rid is Some(_) { (ralias, true, rid) } else { null_rid_entry })
+}
+
+fn unique_nullify_right_inplace(
+  lr : EvalRow, left_cols_len : Int, left_rids_len : Int,
+  null_rid_entry : (String, Bool, Option[Int64]),
+) -> Unit {
+  for ci in left_cols_len..<lr.values.length() { lr.values[ci] = Value::Null }
+  lr.table_rowids[left_rids_len] = null_rid_entry
+}
+
 fn unique_alloc_merged_row(
   lr : EvalRow, rvals : Array[Value], null_rid_entry : (String, Bool, Option[Int64]),
   ralias : String, has_rid : Bool, rid : Option[Int64],
@@ -270,7 +301,7 @@ fn unique_store_merged(
 
 fn execute_unique_join_probe_loop[C : ReadCatalog](
   catalog : C, step : PreparedJoinStep, uplan : UniqueJoinProbePlan, tname : String, ralias : String, ix : IndexMeta,
-  is_left : Bool, has_subs : Bool, driver : BoundSource, params : QueryParams, ctx : EvalCtx,
+  is_left : Bool, has_subs : Bool, driver : BoundSource, driver_owned : Bool, params : QueryParams, ctx : EvalCtx,
   driver_keys : Array[Option[(JoinKey, UniqueKeyCoerce)]], sc : UniqueProbeScratch,
   use_two_stage : Bool, probe_needed : Option[Array[Bool]],
   res_right_filter : Option[WhereFilter], res_combined_filter : Option[WhereFilter], split_probe : Option[SplitIndexProbe],
@@ -278,9 +309,13 @@ fn execute_unique_join_probe_loop[C : ReadCatalog](
 ) -> Result[BoundSource, SqlError] {
   let n_driver = driver.rows.length(); let ncols = driver_keys.length(); let key_buf = sc.key_buf
   let has_res_comb = res_combined_filter is Some(_); let total_rids = left_rids_len + 1
-  let res_right_ctx = if res_right_filter is Some(_) && ctx.deferred_rows is Some(_) { EvalCtx::{ ..ctx, deferred_rows: None } } else { ctx }
-  let mut out_rows : Array[EvalRow] = if is_left { Array::with_capacity(n_driver) } else { [] }
+  let res_right_ctx = if res_right_filter is Some(_) && ctx.deferred_rows is Some(_) {
+    EvalCtx::{ ..ctx, deferred_rows: None }
+  } else { ctx }
+  let mut out_rows : Array[EvalRow] = if driver_owned { driver.rows }
+  else if is_left { Array::with_capacity(n_driver) } else { [] }
   let mut out_subs : Array[Array[Int]] = if is_left && has_subs { Array::with_capacity(n_driver) } else { [] }
+  let mut write_idx = 0
   let split_path = split_probe is Some(_)
   let visitor = fn(raw_row : Row) -> Result[Bool, SqlError] {
     if sc.hit_seen { return Ok(false) }
@@ -295,23 +330,37 @@ fn execute_unique_join_probe_loop[C : ReadCatalog](
     sc.hit_right_ok = true; sc.hit_rowid = raw_row.rowid
     if use_two_stage { return Ok(split_path) }
     if sc.cur_lr is Some(cur_lr) {
-      if has_res_comb { unique_store_merged(sc, cur_lr, raw_row, ralias, uplan.has_rid, left_cols_len, left_rids_len, total_rids, null_rid_entry) }
-      else { sc.hit_merged = Some(unique_alloc_merged_row(cur_lr, raw_row.values, null_rid_entry, ralias, uplan.has_rid, raw_row.rowid)) }
+      if driver_owned && cur_lr.values.length() == left_cols_len && cur_lr.table_rowids.length() == left_rids_len {
+        unique_extend_row_inplace(cur_lr, raw_row.values, null_rid_entry, ralias, uplan.has_rid, raw_row.rowid)
+        sc.hit_inplace = true
+      } else if has_res_comb {
+        unique_store_merged(sc, cur_lr, raw_row, ralias, uplan.has_rid, left_cols_len, left_rids_len, total_rids, null_rid_entry)
+      } else {
+        sc.hit_merged = Some(unique_alloc_merged_row(cur_lr, raw_row.values, null_rid_entry, ralias, uplan.has_rid, raw_row.rowid))
+      }
     }
     Ok(false)
   }
   let dispatch = match split_probe {
     Some(probe) => (None, Some((probe.bind)(visitor, fn(row) {
       if sc.cur_lr is Some(lr) {
-        if has_res_comb { unique_store_merged(sc, lr, row, ralias, uplan.has_rid, left_cols_len, left_rids_len, total_rids, null_rid_entry) }
-        else { sc.hit_merged = Some(unique_alloc_merged_row(lr, row.values, null_rid_entry, ralias, uplan.has_rid, row.rowid)) }
+        if driver_owned && lr.values.length() == left_cols_len && lr.table_rowids.length() == left_rids_len {
+          unique_extend_row_inplace(lr, row.values, null_rid_entry, ralias, uplan.has_rid, row.rowid)
+          sc.hit_inplace = true
+        } else if has_res_comb {
+          unique_store_merged(sc, lr, row, ralias, uplan.has_rid, left_cols_len, left_rids_len, total_rids, null_rid_entry)
+        } else {
+          sc.hit_merged = Some(unique_alloc_merged_row(lr, row.values, null_rid_entry, ralias, uplan.has_rid, row.rowid))
+        }
       }
       Ok(())
     })))
     None => (unique_get_or_open_probe(!use_two_stage, uplan, ix.name, probe_needed, ctx.ext), None)
   }
   for li in 0..<n_driver {
-    let lr = driver.rows[li]; let mut any_null = false
+    let lr = driver.rows[li]
+    let row_inplace = driver_owned && lr.values.length() == left_cols_len && lr.table_rowids.length() == left_rids_len
+    let mut any_null = false
     for ci in 0..<ncols {
       if driver_keys[ci] is Some((jk, coerce)) {
         let raw_v = join_key_value_deferred(jk, driver.cols, lr, li, ctx)?
@@ -324,9 +373,16 @@ fn execute_unique_join_probe_loop[C : ReadCatalog](
     let mut emit_row : Option[EvalRow] = None; let mut sub_ready = false
     if any_null {
       tick_vm_step(ctx.ext)?
-      if is_left { emit_row = Some(unique_alloc_merged_row(lr, step.right_nulls, null_rid_entry, ralias, uplan.has_rid, None)) }
+      if is_left {
+        if row_inplace {
+          unique_extend_row_inplace(lr, step.right_nulls, null_rid_entry, ralias, uplan.has_rid, None)
+          emit_row = Some(lr)
+        } else {
+          emit_row = Some(unique_alloc_merged_row(lr, step.right_nulls, null_rid_entry, ralias, uplan.has_rid, None))
+        }
+      }
     } else {
-      sc.cur_lr = Some(lr); sc.hit_seen = false; sc.hit_right_ok = false
+      sc.cur_lr = Some(lr); sc.hit_seen = false; sc.hit_right_ok = false; sc.hit_inplace = false
       let needs_row_fetch = match dispatch {
         (handle, None) => {
           match (handle, ctx.ext.seek_index_covering, probe_needed) {
@@ -350,48 +406,87 @@ fn execute_unique_join_probe_loop[C : ReadCatalog](
       if sc.hit_right_ok {
         if needs_row_fetch {
           let full_row = match sc.hit_rowid {
-            Some(rid) => match fetch_row_by_rowid(catalog, tname, rid, uplan.full_needed, ctx.ext)? { Some(fr) => fr; None => return Err(SqlError::Runtime("database disk image is malformed")) }
+            Some(rid) => match fetch_row_by_rowid(catalog, tname, rid, uplan.full_needed, ctx.ext)? {
+              Some(fr) => fr
+              None => return Err(SqlError::Runtime("database disk image is malformed"))
+            }
             None => return Err(SqlError::Runtime("database disk image is malformed"))
           }
-          if has_res_comb { unique_store_merged(sc, lr, full_row, ralias, uplan.has_rid, left_cols_len, left_rids_len, total_rids, null_rid_entry) }
-          else { emit_row = Some(unique_alloc_merged_row(lr, full_row.values, null_rid_entry, ralias, uplan.has_rid, full_row.rowid)) }
+          if row_inplace {
+            unique_extend_row_inplace(lr, full_row.values, null_rid_entry, ralias, uplan.has_rid, full_row.rowid)
+            sc.hit_inplace = true
+          } else if has_res_comb {
+            unique_store_merged(sc, lr, full_row, ralias, uplan.has_rid, left_cols_len, left_rids_len, total_rids, null_rid_entry)
+          } else {
+            emit_row = Some(unique_alloc_merged_row(lr, full_row.values, null_rid_entry, ralias, uplan.has_rid, full_row.rowid))
+          }
         }
         match res_combined_filter {
           Some(cf) => {
             let comb_ctx = if has_subs { sub_ready = true; unique_ensure_sub(sc, li, driver, left_cols_len, total_cols, ctx, true) } else { ctx }
-            match sc.hit_merged {
-              Some(merged) => {
-                sc.hit_merged = None
-                if cf.test(catalog, merged, params, comb_ctx)? { emit_row = Some(merged) }
-                else if merged.values.length() == total_cols && merged.table_rowids.length() == total_rids { sc.comb_row = Some(merged); sc.used_comb = true }
+            if sc.hit_inplace {
+              sc.hit_inplace = false
+              if cf.test(catalog, lr, params, comb_ctx)? { emit_row = Some(lr) }
+              else if is_left {
+                unique_nullify_right_inplace(lr, left_cols_len, left_rids_len, null_rid_entry)
+                sub_ready = false; emit_row = Some(lr)
               }
-              None => if sc.comb_row is Some(cr) {
-                for j in 0..<left_cols_len { cr.values[j] = lr.values[j] }
-                for j in 0..<left_rids_len { cr.table_rowids[j] = lr.table_rowids[j] }
-                cr.table_rowids[left_rids_len] = if uplan.has_rid && sc.hit_rowid is Some(_) { (ralias, true, sc.hit_rowid) } else { null_rid_entry }
-                if cf.test(catalog, cr, params, comb_ctx)? { sc.comb_row = None; sc.used_comb = false; emit_row = Some(cr) }
+            } else {
+              match sc.hit_merged {
+                Some(merged) => {
+                  sc.hit_merged = None
+                  if cf.test(catalog, merged, params, comb_ctx)? { emit_row = Some(merged) }
+                  else if merged.values.length() == total_cols && merged.table_rowids.length() == total_rids {
+                    sc.comb_row = Some(merged); sc.used_comb = true
+                  }
+                }
+                None => if sc.comb_row is Some(cr) {
+                  for j in 0..<left_cols_len { cr.values[j] = lr.values[j] }
+                  for j in 0..<left_rids_len { cr.table_rowids[j] = lr.table_rowids[j] }
+                  cr.table_rowids[left_rids_len] = if uplan.has_rid && sc.hit_rowid is Some(_) {
+                    (ralias, true, sc.hit_rowid)
+                  } else { null_rid_entry }
+                  if cf.test(catalog, cr, params, comb_ctx)? { sc.comb_row = None; sc.used_comb = false; emit_row = Some(cr) }
+                }
               }
             }
           }
-          None => if sc.hit_merged is Some(merged) { sc.hit_merged = None; emit_row = Some(merged) }
+          None => if sc.hit_inplace { sc.hit_inplace = false; emit_row = Some(lr) }
+          else if sc.hit_merged is Some(merged) { sc.hit_merged = None; emit_row = Some(merged) }
         }
       }
       if emit_row is None && is_left {
-        sub_ready = false; emit_row = Some(unique_alloc_merged_row(lr, step.right_nulls, null_rid_entry, ralias, uplan.has_rid, None))
+        sub_ready = false
+        if row_inplace {
+          unique_extend_row_inplace(lr, step.right_nulls, null_rid_entry, ralias, uplan.has_rid, None)
+          emit_row = Some(lr)
+        } else {
+          emit_row = Some(unique_alloc_merged_row(lr, step.right_nulls, null_rid_entry, ralias, uplan.has_rid, None))
+        }
       }
     }
     if emit_row is Some(row) {
-      if !is_left && out_rows.length() == 0 {
-        let rem = n_driver - li; let cap = if rem < 256 { rem } else { 256 }
-        out_rows = Array::with_capacity(cap); if has_subs { out_subs = Array::with_capacity(cap) }
+      if driver_owned {
+        if write_idx != li || !physical_equal(row, lr) { out_rows[write_idx] = row }
+        write_idx = write_idx + 1
+        if !is_left && has_subs && out_subs.length() == 0 {
+          let rem = n_driver - li; let cap = if rem < 256 { rem } else { 256 }
+          out_subs = Array::with_capacity(cap)
+        }
+      } else {
+        if !is_left && out_rows.length() == 0 {
+          let rem = n_driver - li; let cap = if rem < 256 { rem } else { 256 }
+          out_rows = Array::with_capacity(cap); if has_subs { out_subs = Array::with_capacity(cap) }
+        }
+        out_rows.push(row)
       }
-      out_rows.push(row)
       if has_subs {
         if !sub_ready { let _ = unique_ensure_sub(sc, li, driver, left_cols_len, total_cols, ctx, false) }
         if sc.prev_msub is Some(pm) { out_subs.push(pm) }
       }
     }
   }
+  if driver_owned && write_idx < n_driver { out_rows.truncate(write_idx) }
   Ok(BoundSource::{ cols: step.combined_cols, table_rowid_flags: step.combined_flags, rows: out_rows, row_subtypes: out_subs })
 }
 
@@ -399,6 +494,7 @@ fn execute_unique_join_probe[C : ReadCatalog](
   catalog : C, step : PreparedJoinStep, uplan : UniqueJoinProbePlan, tname : String, ralias : String, ix : IndexMeta,
   join_type : JoinType, driver : BoundSource, params : QueryParams, ctx : EvalCtx, left_keys : Array[JoinKeyResult],
   probe_projection : Option[JoinProbeProjection], alias_counts : Option[Map[String, Int]],
+  driver_owned : Bool = false,
 ) -> Result[ProbeExecResult, SqlError] {
   let n_driver = driver.rows.length()
   if n_driver == 0 {
@@ -429,16 +525,27 @@ fn execute_unique_join_probe[C : ReadCatalog](
     }
   }
   let is_left = join_type is Left; let has_subs = driver.row_subtypes.length() > 0
-  let left_cols_len = driver.cols.length(); let total_cols = step.combined_cols.length()
+  let left_cols_len = driver.cols.length(); let left_rids_len = driver.rows[0].table_rowids.length()
+  let total_cols = step.combined_cols.length()
   let null_rid_entry = if step.right_null_rids.length() > 0 { step.right_null_rids[0] } else { (ralias, uplan.has_rid, None) }
   if const_null {
-    let out_rows : Array[EvalRow] = if is_left { Array::with_capacity(n_driver) } else { [] }
+    let out_rows : Array[EvalRow] = if driver_owned && is_left { driver.rows }
+    else if is_left { Array::with_capacity(n_driver) } else { [] }
     let out_subs : Array[Array[Int]] = if is_left && has_subs { Array::with_capacity(n_driver) } else { [] }
     if is_left {
       let mut has_prev = false; let mut prev_l : Array[Int] = []; let mut prev_m : Array[Int] = []
       for li in 0..<n_driver {
         tick_vm_step(ctx.ext)?
-        out_rows.push(unique_alloc_merged_row(driver.rows[li], step.right_nulls, null_rid_entry, ralias, uplan.has_rid, None))
+        let lr = driver.rows[li]
+        if driver_owned {
+          if lr.values.length() == left_cols_len && lr.table_rowids.length() == left_rids_len {
+            unique_extend_row_inplace(lr, step.right_nulls, null_rid_entry, ralias, uplan.has_rid, None)
+          } else {
+            out_rows[li] = unique_alloc_merged_row(lr, step.right_nulls, null_rid_entry, ralias, uplan.has_rid, None)
+          }
+        } else {
+          out_rows.push(unique_alloc_merged_row(lr, step.right_nulls, null_rid_entry, ralias, uplan.has_rid, None))
+        }
         if has_subs {
           let lsub = if li < driver.row_subtypes.length() { driver.row_subtypes[li] } else { [] }
           if !has_prev || !unique_subtypes_eq(lsub, prev_l) {
@@ -478,7 +585,6 @@ fn execute_unique_join_probe[C : ReadCatalog](
   let res_right_filter = match uplan.res_right_expr { Some(re) => Some(WhereFilter::new(re, step.right_cols, slot=Some(uplan.res_right_prog))); None => None }
   let res_combined_filter = match uplan.res_combined_expr { Some(ce) => Some(WhereFilter::new(ce, step.combined_cols, slot=Some(uplan.res_combined_prog))); None => None }
   let has_res_right = res_right_filter is Some(_)
-  let left_rids_len = driver.rows[0].table_rowids.length()
   let prev_sc = uplan.scratch; uplan.scratch = None
   let sc = match prev_sc {
     Some(prev) if prev.key_buf.length() == ncols && (!has_res_right || prev.right_rid_slot is Some(_)) => prev
@@ -486,7 +592,7 @@ fn execute_unique_join_probe[C : ReadCatalog](
   }
   for ci in 0..<ncols { if const_vals[ci] is Some(cv) { sc.key_buf[ci] = cv } }
   let res = execute_unique_join_probe_loop(
-    catalog, step, uplan, tname, ralias, ix, is_left, has_subs, driver, params, ctx, driver_keys, sc,
+    catalog, step, uplan, tname, ralias, ix, is_left, has_subs, driver, driver_owned, params, ctx, driver_keys, sc,
     use_two_stage, probe_needed, res_right_filter, res_combined_filter, split_probe,
     left_cols_len, left_rids_len, total_cols, null_rid_entry,
   )
