@@ -152,62 +152,12 @@ theorem loss_delay_bounded (e : RttEstimate) (h : RttBounded e) :
   rw [granularity_val] at ht
   omega
 
-/-- RFC 9002 §6.2.1: the probe timeout never fails, is at least the timer granularity and
-never exceeds `4611686018427`, for any backoff count and any peer-advertised `max_ack_delay`. -/
-theorem pto_bounded (e : RttEstimate) (mad : I64) (backoff : I32) (h : RttBounded e) :
-    Spec (e.pto_us mad backoff) (fun d => 1000 ≤ d.val ∧ d.val ≤ 4611686018427) := by
-  obtain ⟨-, -, -, -, s0, s1, v0, v1⟩ := h
-  have zero : (0#i64 : I64).val = 0 := by rfl
-  have two : (2#i64 : I64).val = 2 := by rfl
-  have four : (4#i64 : I64).val = 4 := by rfl
-  have mb := i64_bounds mad
-  unfold RttEstimate.pto_us
-  have p4 := i64_mul 4#i64 e.rttvar_us (by rw [four]; omega) (by rw [four]; omega)
-  rw [four] at p4
-  refine spec_bind (max_i64_spec _ _) (fun g hg => ?_)
-  rw [p4, granularity_val] at hg
-  refine spec_bind (max_i64_spec _ _) (fun a ha => ?_)
-  rw [zero] at ha
-  refine spec_bind (min_i64_spec _ _) (fun c hc => ?_)
-  rw [time_max_val] at hc
-  have s1' := i64_add e.smoothed_rtt_us g (by omega) (by omega)
-  have s2' := i64_add (Pion.I64.add e.smoothed_rtt_us g) c (by rw [s1']; omega) (by rw [s1']; omega)
-  rw [s1'] at s2'
-  refine spec_bind (min_i64_spec _ _) (fun d0 hd0 => ?_)
-  rw [s2', time_max_val] at hd0
-  have hb := i32_max backoff
-  have z32 : (0#i32 : I32).val = 0 := by rfl
-  refine spec_bind (spec_loop _ (fun s : I32 × I64 => 0 ≤ s.1.val ∧ 1000 ≤ s.2.val ∧ s.2.val ≤ 4611686018427)
-    (fun s => (backoff.val - s.1.val).toNat) (fun s : I32 × I64 => 1000 ≤ s.2.val ∧ s.2.val ≤ 4611686018427)
-    ?_ (0#i32, d0) ⟨by dsimp only; rw [z32], by dsimp only; omega, by dsimp only; omega⟩)
-    (fun r hr => spec_ok hr)
-  rintro ⟨i, dur⟩ ⟨i0, d1, d2⟩
-  dsimp only at i0 d1 d2 ⊢
-  unfold RttEstimate.pto_us_loop0.body
-  dsimp only
-  split
-  · rename_i hc
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
-    obtain ⟨hi, -⟩ := hc
-    change i.val < backoff.val at hi
-    have p2 := i64_mul 2#i64 dur (by rw [two]; omega) (by rw [two]; omega)
-    rw [two] at p2
-    refine spec_bind (min_i64_spec _ _) (fun n hn => spec_ok ?_)
-    rw [p2, time_max_val] at hn
-    have hs := succ_i32 i i0 (by omega)
-    simp only
-    refine ⟨⟨by omega, by omega, by omega⟩, by omega⟩
-  · exact spec_ok ⟨d1, d2⟩
-
 /-- The un-backed-off probe timeout: `smoothed + max(4·rttvar, granularity) + max_ack_delay`,
 with the peer's `max_ack_delay` clamped to `[0, recovery_time_max]` and the sum clamped to
 `recovery_time_max`. -/
 def ptoBase (e : RttEstimate) (mad : I64) : Int :=
   min (e.smoothed_rtt_us.val + max (4 * e.rttvar_us.val) 1000 + min (max mad.val 0) 4611686018427)
     4611686018427
-
-theorem pow2_succ (k : Nat) : ((2 ^ (k + 1) : Nat) : Int) = 2 * ((2 ^ k : Nat) : Int) := by
-  push_cast; ring
 
 theorem pow2_mono {k m : Nat} (h : k ≤ m) : ((2 ^ k : Nat) : Int) ≤ ((2 ^ m : Nat) : Int) := by
   exact_mod_cast Nat.pow_le_pow_right (by decide) h
@@ -219,7 +169,6 @@ theorem pto_closed_form (e : RttEstimate) (mad : I64) (backoff : I32) (h : RttBo
       d.val = min (ptoBase e mad * ((2 ^ backoff.val.toNat : Nat) : Int)) 4611686018427) := by
   obtain ⟨-, -, -, -, s0, s1, v0, v1⟩ := h
   have zero : (0#i64 : I64).val = 0 := by rfl
-  have two : (2#i64 : I64).val = 2 := by rfl
   have four : (4#i64 : I64).val = 4 := by rfl
   have mb := i64_bounds mad
   have hB0 : 1000 ≤ ptoBase e mad := by simp only [ptoBase]; omega
@@ -239,59 +188,73 @@ theorem pto_closed_form (e : RttEstimate) (mad : I64) (backoff : I32) (h : RttBo
   refine spec_bind (min_i64_spec _ _) (fun d0 hd0 => ?_)
   rw [s2', time_max_val] at hd0
   have hd0B : d0.val = ptoBase e mad := by simp only [ptoBase]; omega
-  have hb := i32_max backoff
-  have z32 : (0#i32 : I32).val = 0 := by rfl
-  generalize hBdef : ptoBase e mad = B at hB0 hB1 hd0B ⊢
-  refine spec_bind (spec_loop _
-    (fun s : I32 × I64 => 0 ≤ s.1.val ∧ (s.1.val ≤ backoff.val ∨ s.1.val = 0) ∧
-      s.2.val = min (B * ((2 ^ s.1.val.toNat : Nat) : Int)) 4611686018427)
-    (fun s => (backoff.val - s.1.val).toNat)
-    (fun s : I32 × I64 => s.2.val = min (B * ((2 ^ backoff.val.toNat : Nat) : Int)) 4611686018427)
-    ?_ (0#i32, d0) ⟨by dsimp only; rw [z32], by dsimp only; right; rw [z32],
-      by dsimp only; rw [z32]; simp only [Int.toNat_zero, pow_zero, Nat.cast_one, mul_one]; omega⟩)
-    (fun r hr => spec_ok hr)
-  rintro ⟨i, dur⟩ ⟨i0, i1, hd⟩
-  dsimp only at i0 i1 hd ⊢
-  unfold RttEstimate.pto_us_loop0.body
-  dsimp only
   split
-  · rename_i hc
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
-    obtain ⟨hi, hdT⟩ := hc
-    change i.val < backoff.val at hi
-    change dur.val < (recovery_time_max).val at hdT
-    rw [time_max_val] at hdT
-    have hPi := pow2_succ i.val.toNat
-    have hPpos : (1 : Int) ≤ ((2 ^ i.val.toNat : Nat) : Int) := by exact_mod_cast Nat.one_le_two_pow
-    generalize ((2 ^ i.val.toNat : Nat) : Int) = P at hPi hPpos hd
-    have hBP : B * (2 * P) = 2 * (B * P) := by ring
-    have hBPlo : B ≤ B * P := by
-      have := Int.mul_le_mul_of_nonneg_left hPpos (show (0 : Int) ≤ B by omega)
-      simpa using this
-    have p2 := i64_mul 2#i64 dur (by rw [two]; omega) (by rw [two]; omega)
-    rw [two] at p2
-    refine spec_bind (min_i64_spec _ _) (fun n hn => spec_ok ?_)
-    rw [p2, time_max_val] at hn
-    have hs := succ_i32 i i0 (by omega)
-    simp only
-    have ht : (Pion.I32.add i 1#i32).val.toNat = i.val.toNat + 1 := by omega
-    refine ⟨⟨by omega, Or.inl (by omega), ?_⟩, by omega⟩
-    rw [ht, hPi, hBP]
+  · rename_i hskip
+    simp only [Bool.or_eq_true, decide_eq_true_eq] at hskip
+    change backoff.val ≤ 0 ∨ d0.val ≤ 0 at hskip
+    have hz : backoff.val.toNat = 0 := by omega
+    apply spec_ok
+    simp only [hz, pow_zero, Nat.cast_one, mul_one]
     omega
-  · rename_i hc
-    simp only [Bool.and_eq_true, decide_eq_true_eq, not_and_or] at hc
-    refine spec_ok ?_
-    show dur.val = _
-    rcases hc with hi | hdT
-    · change ¬ i.val < backoff.val at hi
-      have : i.val.toNat = backoff.val.toNat := by omega
-      rw [← this]
-      exact hd
-    · change ¬ dur.val < (recovery_time_max).val at hdT
-      rw [time_max_val] at hdT
-      have hle : i.val.toNat ≤ backoff.val.toNat := by omega
-      have hm := Int.mul_le_mul_of_nonneg_left (pow2_mono hle) (show (0 : Int) ≤ B by omega)
-      omega
+  · rename_i hshift
+    have hpos : 0 < backoff.val := by
+      by_contra h
+      apply hshift
+      simp only [Bool.or_eq_true, decide_eq_true_eq]
+      exact Or.inl (show backoff.val ≤ 0 by omega)
+    split
+    · rename_i hlarge
+      change 43 ≤ backoff.val at hlarge
+      have hp := pow2_mono (show 43 ≤ backoff.val.toNat by omega)
+      have hs := Int.mul_le_mul_of_nonneg_left hp (show 0 ≤ ptoBase e mad by omega)
+      have hfast : ((2 ^ 43 : Nat) : Int) = 8796093022208 := by decide
+      rw [hfast] at hs
+      have hc := Int.mul_le_mul_of_nonneg_right hB0 (show (0 : Int) ≤ 8796093022208 by decide)
+      apply spec_ok
+      rw [time_max_val, min_eq_right]
+      exact Int.le_trans (Int.le_trans (by decide) hc) hs
+    · rename_i hsmall
+      change ¬ 43 ≤ backoff.val at hsmall
+      have hcount : 0 ≤ backoff.val ∧ backoff.val < 64 := by omega
+      rw [Pion.I64.shr_i32_if, ite_eq_left hcount, bind_ok]
+      have hcut : (⟨recovery_time_max.bv.sshiftRight backoff.val.toNat⟩ : I64).val =
+          4611686018427 / ((2 ^ backoff.val.toNat : Nat) : Int) := by
+        change (recovery_time_max.bv.sshiftRight backoff.val.toNat).toInt = _
+        rw [BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow]
+        rfl
+      have hpow : (0 : Int) < ((2 ^ backoff.val.toNat : Nat) : Int) := by positivity
+      have hcap := Int.le_ediv_iff_mul_le (a := d0.val) (b := 4611686018427) hpow
+      split
+      · rename_i habove
+        change (⟨recovery_time_max.bv.sshiftRight backoff.val.toNat⟩ : I64).val < d0.val at habove
+        rw [hcut] at habove
+        have hlt := Int.lt_of_not_ge (fun h => Int.not_lt_of_ge (hcap.mpr h) habove)
+        apply spec_ok
+        rw [time_max_val, min_eq_right]
+        simpa [hd0B] using Int.le_of_lt hlt
+      · rename_i hfits
+        change ¬ (⟨recovery_time_max.bv.sshiftRight backoff.val.toNat⟩ : I64).val < d0.val at hfits
+        have hle := hcap.mp (hcut ▸ Int.le_of_not_gt hfits)
+        have hlo := Int.mul_nonneg (show 0 ≤ d0.val by omega) (Int.le_of_lt hpow)
+        rw [Pion.I64.shl_i32_if, ite_eq_left hcount]
+        apply spec_ok
+        change (d0.bv <<< backoff.val.toNat).toInt = _
+        rw [BitVec.toInt_shiftLeft_eq_toInt_shiftLeft_bmod, Int.shiftLeft_eq']
+        change (d0.val * ((2 ^ backoff.val.toNat : Nat) : Int)).bmod 18446744073709551616 = _
+        rw [Int.bmod_eq_of_le (by omega) (by omega), hd0B, min_eq_left]
+        simpa [hd0B] using hle
+
+/-- RFC 9002 §6.2.1: the probe timeout never fails, stays at or above timer granularity,
+and never exceeds the recovery cap. -/
+theorem pto_bounded (e : RttEstimate) (mad : I64) (backoff : I32) (h : RttBounded e) :
+    Spec (e.pto_us mad backoff) (fun d => 1000 ≤ d.val ∧ d.val ≤ 4611686018427) := by
+  have hb := h
+  obtain ⟨-, -, -, -, s0, s1, v0, v1⟩ := hb
+  have hbase : 1000 ≤ ptoBase e mad := by simp only [ptoBase]; omega
+  have hpow : (1 : Int) ≤ ((2 ^ backoff.val.toNat : Nat) : Int) := by
+    exact_mod_cast Nat.one_le_two_pow
+  have hmul := Int.mul_le_mul_of_nonneg_left hpow (show 0 ≤ ptoBase e mad by omega)
+  exact (pto_closed_form e mad backoff h).weaken (fun d hd => by omega)
 
 /-- RFC 9002 §6.2.1 exponential backoff never shortens the probe timeout: for the same RTT
 estimate and `max_ack_delay`, a larger backoff count yields a PTO at least as long, including

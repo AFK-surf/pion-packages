@@ -2688,19 +2688,6 @@ def RttEstimate.loss_delay_us (self : _root_.quic.RttEstimate) :
   let __t_2 ← _root_.quic.max_i64 _root_.quic.recovery_granularity_us __t_1
   _root_.Aeneas.Std.Result.ok __t_2
 
-def RttEstimate.pto_us_loop0.body (backoff : _root_.Aeneas.Std.I32) (i : _root_.Aeneas.Std.I32) (duration : _root_.Aeneas.Std.I64) :
-    _root_.Aeneas.Std.Result (_root_.Aeneas.Std.ControlFlow (_root_.Aeneas.Std.I32 × _root_.Aeneas.Std.I64) (_root_.Aeneas.Std.I32 × _root_.Aeneas.Std.I64)) := do
-  if ((_root_.Decidable.decide (i < backoff)) && (_root_.Decidable.decide (duration < _root_.quic.recovery_time_max))) then
-    let duration1 ← _root_.quic.min_i64 (_root_.Pion.I64.mul 2#i64 duration) _root_.quic.recovery_time_max
-    let i1 := (_root_.Pion.I32.add i 1#i32)
-    _root_.Aeneas.Std.Result.ok (_root_.Aeneas.Std.ControlFlow.cont (i1, duration1))
-  else
-    _root_.Aeneas.Std.Result.ok (_root_.Aeneas.Std.ControlFlow.done (i, duration))
-
-def RttEstimate.pto_us_loop0 (backoff : _root_.Aeneas.Std.I32) (i : _root_.Aeneas.Std.I32) (duration : _root_.Aeneas.Std.I64) :
-    _root_.Aeneas.Std.Result (_root_.Aeneas.Std.I32 × _root_.Aeneas.Std.I64) :=
-  _root_.Aeneas.Std.loop (fun (i, duration) => _root_.quic.RttEstimate.pto_us_loop0.body backoff i duration) (i, duration)
-
 /-- `fn:quic::RttEstimate::pto_us` -/
 def RttEstimate.pto_us (self : _root_.quic.RttEstimate) (max_ack_delay_us : _root_.Aeneas.Std.I64) (backoff : _root_.Aeneas.Std.I32) :
     _root_.Aeneas.Std.Result _root_.Aeneas.Std.I64 := do
@@ -2709,9 +2696,16 @@ def RttEstimate.pto_us (self : _root_.quic.RttEstimate) (max_ack_delay_us : _roo
   let __t_2 ← _root_.quic.min_i64 __t_1 _root_.quic.recovery_time_max
   let base := (_root_.Pion.I64.add (_root_.Pion.I64.add self.smoothed_rtt_us __t) __t_2)
   let duration ← _root_.quic.min_i64 base _root_.quic.recovery_time_max
-  let i := 0#i32
-  let (i1, duration1) ← _root_.quic.RttEstimate.pto_us_loop0 backoff i duration
-  _root_.Aeneas.Std.Result.ok duration1
+  if (decide (backoff ≤ 0#i32) || decide (duration ≤ 0#i64)) then
+    _root_.Aeneas.Std.Result.ok duration
+  else if backoff ≥ 43#i32 then
+    _root_.Aeneas.Std.Result.ok _root_.quic.recovery_time_max
+  else
+    let limit ← _root_.Pion.I64.shr_i32 _root_.quic.recovery_time_max backoff
+    if duration > limit then
+      _root_.Aeneas.Std.Result.ok _root_.quic.recovery_time_max
+    else
+      _root_.Pion.I64.shl_i32 duration backoff
 
 /-- `fn:quic::recovery_packet_lost` -/
 def recovery_packet_lost (number : _root_.Aeneas.Std.U64) (largest_acked : _root_.Aeneas.Std.U64) (elapsed_us : _root_.Aeneas.Std.I64) (threshold_us : _root_.Aeneas.Std.I64) :
