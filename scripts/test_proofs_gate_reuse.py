@@ -362,6 +362,38 @@ def _write_pkg_manifest(root: pathlib.Path, rel_dir: str, name: str) -> None:
     manifest.write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n', encoding="utf-8")
 
 
+def _parse_cache_steps(job_block: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Return `(restore_paths_by_id, save_paths_by_restore_id)` for a job YAML block."""
+    restore_paths: dict[str, str] = {}
+    save_paths: dict[str, str] = {}
+    for step in re.split(r"(?m)^      - ", job_block)[1:]:
+        m_uses = re.search(r"uses:\s*actions/cache/(restore|save)@", step)
+        if m_uses is None:
+            continue
+        kind = m_uses.group(1)
+        m_path = re.search(r"(?m)^          path:\s*(.+?)\s*$", step)
+        if m_path is None:
+            raise AssertionError(f"actions/cache/{kind} step missing path:\n{step}")
+        path_val = pgr._unquote_yaml_scalar(m_path.group(1))
+        if kind == "restore":
+            m_id = re.search(r"(?m)^        id:\s*(.+?)\s*$", step)
+            if m_id is None:
+                raise AssertionError(f"actions/cache/restore step missing id:\n{step}")
+            step_id = pgr._unquote_yaml_scalar(m_id.group(1))
+            if step_id in restore_paths:
+                raise AssertionError(f"duplicate cache/restore id `{step_id}`")
+            restore_paths[step_id] = path_val
+        else:
+            m_key = re.search(r"\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.cache-primary-key\s*\}\}", step)
+            if m_key is None:
+                raise AssertionError(f"actions/cache/save step missing cache-primary-key ref:\n{step}")
+            ref_id = m_key.group(1)
+            if ref_id in save_paths:
+                raise AssertionError(f"duplicate cache/save ref `{ref_id}`")
+            save_paths[ref_id] = path_val
+    return restore_paths, save_paths
+
+
 class ProofsGateReuseTest(unittest.TestCase):
     def test_run_proofs_sh_single_source_and_real_member_names(self) -> None:
         self.assertEqual(pgr.parse_proof_packages(REPO_ROOT), EXPECTED_PROOF_PACKAGES)
@@ -488,6 +520,15 @@ class ProofsGateReuseTest(unittest.TestCase):
             self.assertIn(f"restore-keys: {lake_prefix}", block, job_id)
             self.assertIn("if: github.ref == 'refs/heads/main' && steps.build.outputs.save_lake == 'true'", block, job_id)
             self.assertIn("needs: gate-and-reuse", block, job_id)
+            # actions/cache hashes `path:` into the cache version, so every restore/save pair must match exactly.
+            restore_paths, save_paths = _parse_cache_steps(block)
+            self.assertEqual(set(restore_paths.keys()), {"pion", "lean", "lake-build"}, job_id)
+            self.assertEqual(restore_paths, save_paths, job_id)
+            self.assertEqual(
+                restore_paths["lake-build"],
+                "${{ runner.temp }}/proofs-work/proj/.lake/build",
+                job_id,
+            )
         self.assertIn("needs.gate-and-reuse.outputs.run_proofs != 'false'", proofs_block)
         self.assertIn("needs.gate-and-reuse.outputs.run_sqlite_proofs != 'false'", sqlite_block)
 
