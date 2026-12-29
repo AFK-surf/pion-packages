@@ -70,6 +70,32 @@ class PlanTests(unittest.TestCase):
             cache(2, "custom", 26, ref="refs/heads/deleted"),
         ]), [2])
 
+    def test_proofs_package_and_lake_families_keep_newest_two_and_stay_separate(self):
+        aeneas = "a" * 40
+        other_aeneas = "b" * 40
+        seed = "proofs-seed-v2"
+        other_seed = "proofs-seed-v3"
+        entries = [
+            # proofs-packages-v4 and v5 are separate families.
+            cache(1, f"proofs-packages-v4-Linux-X64-{aeneas}-{'1' * 64}", 60),
+            cache(2, f"proofs-packages-v4-Linux-X64-{aeneas}-{'2' * 64}", 50),
+            cache(3, f"proofs-packages-v4-Linux-X64-{aeneas}-{'3' * 64}", 40),
+            cache(4, f"proofs-packages-v5-Linux-X64-{aeneas}-{'1' * 64}", 60),
+            cache(5, f"proofs-packages-v5-Linux-X64-{aeneas}-{'2' * 64}", 50),
+            cache(6, f"proofs-packages-v5-Linux-X64-{aeneas}-{'3' * 64}", 40),
+            # proofs-lake-v1 keeps newest 2 across seed/Aeneas upgrades on the same runner.
+            cache(7, f"proofs-lake-v1-Linux-X64-{aeneas}-{seed}-{'1' * 40}-101-1", 60),
+            cache(8, f"proofs-lake-v1-Linux-X64-{aeneas}-{other_seed}-{'2' * 40}-102-1", 50),
+            cache(9, f"proofs-lake-v1-Linux-X64-{other_aeneas}-{seed}-{'3' * 40}-103-2", 40),
+            cache(10, f"proofs-lake-v1-Linux-X64-{aeneas}-{seed}-{'4' * 40}-104-1", 30),
+            # proofs-sqlite-lake-v1 is separate from proofs-lake-v1.
+            cache(11, f"proofs-sqlite-lake-v1-Linux-X64-{aeneas}-{seed}-{'1' * 40}-201-1", 60),
+            cache(12, f"proofs-sqlite-lake-v1-Linux-X64-{aeneas}-{seed}-{'2' * 40}-202-1", 50),
+            cache(13, f"proofs-sqlite-lake-v1-Linux-X64-{aeneas}-{seed}-{'3' * 40}-203-1", 40),
+        ]
+        self.assertEqual(sorted(self.candidates(entries)), [1, 4, 7, 8, 11])
+        self.assertEqual(sorted(self.candidates(entries, keep=1)), [1, 2, 4, 5, 7, 8, 9, 11, 12])
+
 
 class CommandTests(unittest.TestCase):
     def setUp(self):
