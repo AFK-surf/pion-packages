@@ -9,7 +9,7 @@ let initial_write_max_bytes : Int = 2048
 struct Stream {
   id : UInt64
   recv : Reassembly
-  recv_window : UInt64
+  mut recv_window : UInt64
   mut recv_limit : UInt64
   mut recv_highest : UInt64
   mut recv_final : Option[UInt64]
@@ -23,8 +23,12 @@ struct Stream {
   mut unacked_bytes : Int
   mut send_terminal_acked : Bool
   mut blocked_at : Option[UInt64]
+  mut flow_blocked : Bool
   ///| Delivered bytes the application has released (`QuicConnection::release_stream_credit`).
   mut app_offset : UInt64
+  mut auto_window_offset : UInt64
+  mut auto_window_at_us : Int64
+  mut auto_window_epoch : Int
 }
 
 struct StreamTable {
@@ -41,6 +45,8 @@ struct StreamTable {
   mut sent : UInt64
   mut buffered : Int
   mut send_buffer_limit : Int
+  mut saturated_remaining : Int
+  mut flow_blocked_streams : Int
   mut data_blocked_at : Option[UInt64]
   mut recv_limit : UInt64
   mut received : UInt64
@@ -58,7 +64,7 @@ fn StreamTable::new(local : TransportParams, server : Bool) -> StreamTable {
     opened: [0UL, 0UL], peer_opened: [0UL, 0UL], peer_closed: [[], []],
     peer_limit: [0UL, 0UL], local_limit: [local.initial_max_streams_bidi, local.initial_max_streams_uni],
     stream_blocked: [None, None], send_limit: 0UL, sent: 0UL, buffered: 0,
-    send_buffer_limit: default_send_buffer_limit, data_blocked_at: None,
+    send_buffer_limit: default_send_buffer_limit, saturated_remaining: 0, flow_blocked_streams: 0, data_blocked_at: None,
     recv_limit: local.initial_max_data, received: 0UL, consumed: 0UL, datagrams_queued: 0,
     datagram_queue_limit: default_datagram_queue_limit, spare_datagrams: [], server: server,
   }
@@ -94,7 +100,8 @@ fn StreamTable::create(self : StreamTable, id : UInt64) -> Stream {
     id: id, recv: Reassembly::new(), recv_window: recv, recv_limit: recv,
     recv_highest: 0UL, recv_final: None, recv_done: !bidi && !from_peer, stop_requested: false,
     send_limit: send, send_offset: 0UL, send_done: !bidi && from_peer,
-    send_reset: false, fin_acked: false, unacked_bytes: 0, send_terminal_acked: !bidi && from_peer, blocked_at: None, app_offset: 0UL,
+    send_reset: false, fin_acked: false, unacked_bytes: 0, send_terminal_acked: !bidi && from_peer, blocked_at: None, flow_blocked: false, app_offset: 0UL,
+    auto_window_offset: 0UL, auto_window_at_us: -1L, auto_window_epoch: 0,
   }
   self.entries.set(id, stream)
   stream
@@ -129,6 +136,29 @@ fn StreamTable::local_reference(self : StreamTable, id : UInt64, receive_side : 
   Err(QuicClientError::StreamState)
 }
 
+fn StreamTable::release_buffered(self : StreamTable, bytes : Int) -> Unit {
+  self.buffered = self.buffered - bytes
+  if bytes >= self.saturated_remaining {
+    self.saturated_remaining = 0
+  } else {
+    self.saturated_remaining = self.saturated_remaining - bytes
+  }
+  if self.saturated_remaining > self.buffered {
+    self.saturated_remaining = self.buffered
+  }
+}
+
+fn StreamTable::clear_flow_blocked(self : StreamTable, stream : Stream) -> Unit {
+  if stream.flow_blocked {
+    stream.flow_blocked = false
+    if self.flow_blocked_streams > 0 { self.flow_blocked_streams -= 1 }
+  }
+}
+
+fn StreamTable::has_flow_blocked_stream(self : StreamTable) -> Bool {
+  self.flow_blocked_streams > 0
+}
+
 ///| Bounded extra headroom above `send_buffer_limit` for new streams' small initial writes.
 fn StreamTable::initial_write_headroom(self : StreamTable) -> Int {
   let eighth = self.send_buffer_limit / 8
@@ -151,6 +181,7 @@ pub fn QuicConnection::set_send_buffer_limit(self : QuicConnection, bytes : Int)
   }
   if self.closed { return Err(QuicClientError::InvalidState) }
   self.streams.send_buffer_limit = bytes
+  if self.streams.buffered < bytes { self.streams.saturated_remaining = 0 }
   Ok(())
 }
 
@@ -279,15 +310,27 @@ fn QuicConnection::write_from[S : WriteSource](
   table.sent = table.sent + take.to_int64().to_uint64()
   table.buffered = table.buffered + take
   stream.unacked_bytes = stream.unacked_bytes + take
-  if finish { stream.send_done = true }
+  if finish {
+    stream.send_done = true
+    table.clear_flow_blocked(stream)
+  }
+  if table.buffered >= table.send_buffer_limit || (take < length && room < requested && room <= credit) {
+    table.saturated_remaining = table.buffered
+  }
   if take < length {
     if table.sent == table.send_limit && table.data_blocked_at != Some(table.send_limit) {
       table.data_blocked_at = Some(table.send_limit)
       space.enqueue(Frame::DataBlocked(table.send_limit), true, 0)
     }
-    if stream.send_offset == stream.send_limit && stream.blocked_at != Some(stream.send_limit) {
-      stream.blocked_at = Some(stream.send_limit)
-      space.enqueue(Frame::StreamDataBlocked(id, stream.send_limit), true, 0)
+    if stream.send_offset == stream.send_limit {
+      if !stream.flow_blocked {
+        stream.flow_blocked = true
+        table.flow_blocked_streams += 1
+      }
+      if stream.blocked_at != Some(stream.send_limit) {
+        stream.blocked_at = Some(stream.send_limit)
+        space.enqueue(Frame::StreamDataBlocked(id, stream.send_limit), true, 0)
+      }
     }
   }
   Ok(take)
@@ -306,7 +349,7 @@ fn QuicConnection::abort_send(self : QuicConnection, stream : Stream, code : UIn
   if stream.send_reset || stream.send_terminal_acked { return }
   let space = self.spaces[2]
   let cancelled = space.cancel_stream(stream.id)
-  self.streams.buffered = self.streams.buffered - cancelled
+  self.streams.release_buffered(cancelled)
   self.cancel_sent_stream(space.sent, stream.id)
   // Sent records on inactive paths may outlive the consumed pending prefix.
   for i in 0..<self.mp.slots.length() {
@@ -315,6 +358,7 @@ fn QuicConnection::abort_send(self : QuicConnection, stream : Stream, code : UIn
   stream.send_done = true
   stream.send_reset = true
   stream.unacked_bytes = 0
+  self.streams.clear_flow_blocked(stream)
   space.enqueue(Frame::ResetStream(stream.id, code, stream.send_offset), true, 0)
 }
 
@@ -327,7 +371,7 @@ fn QuicConnection::cancel_sent_stream(self : QuicConnection, sent : SentRing, id
 fn QuicConnection::cancel_stream_item(self : QuicConnection, item : Transmission, id : UInt64) -> Unit {
   if !item.delivered && ((item.lazy && item.stream_id == id) || (item.frame is Frame::Stream(frame) && frame.stream_id == id)) {
     item.delivered = true
-    self.streams.buffered = self.streams.buffered - item.stream_bytes
+    self.streams.release_buffered(item.stream_bytes)
   }
 }
 
@@ -376,6 +420,7 @@ fn QuicConnection::release_stream(self : QuicConnection, stream : Stream) -> Uni
   if self.app_credit && stream.app_offset < stream.recv.read_offset { return }
   let id = stream.id
   let table = self.streams
+  table.clear_flow_blocked(stream)
   table.entries.remove(id)
   if !table.is_peer(id) { return }
   let kind = stream_kind(id)

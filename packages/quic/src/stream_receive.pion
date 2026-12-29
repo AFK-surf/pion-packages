@@ -38,6 +38,12 @@ fn QuicConnection::receive_stream_raw(
   let code = self.receive_limit(stream, end, final_size)
   if code != 0UL { return code }
   if stream.recv_done { return 0UL }
+  if len > 0 && stream_kind(stream.id) == 0 && self.max_stream_recv_window > stream.recv_window &&
+  (stream.auto_window_at_us < 0L || stream.auto_window_epoch != self.auto_window_epoch) {
+    stream.auto_window_offset = if self.app_credit { stream.app_offset } else { stream.recv.read_offset }
+    stream.auto_window_at_us = self.now
+    stream.auto_window_epoch = self.auto_window_epoch
+  }
   if !stream.stop_requested {
     let body = if start == 0 && len == payload.length() { payload } else { payload.slice(start, start + len) }
     if stream.recv.take_in_order(offset, body) {
@@ -49,6 +55,7 @@ fn QuicConnection::receive_stream_raw(
         stream.recv_done = true
         self.release_stream(stream)
       } else {
+        self.maybe_autotune_stream_window(stream)
         self.extend_stream_window(stream, false)
       }
       self.extend_connection_window(false)
@@ -68,6 +75,7 @@ fn QuicConnection::receive_stream_raw(
       stream.recv_done = true
       self.release_stream(stream)
     } else {
+      self.maybe_autotune_stream_window(stream)
       self.extend_stream_window(stream, false)
     }
   } else if final_size {
@@ -105,7 +113,51 @@ pub fn QuicConnection::defer_receive_credit(self : QuicConnection) -> Unit {
   if self.stat_bytes_received == 0UL { self.app_credit = true }
 }
 
+///| Cap automatic bidirectional stream receive-window scaling at `min(bytes, initial_max_data)`.
+///| `0UL` (the default) disables auto-tuning so every stream keeps its initial transport-parameter window.
+///| Changing this ceiling only bounds future window growth and never shrinks an already advertised window (RFC 9000 §4.1).
+pub fn QuicConnection::set_max_stream_receive_window(self : QuicConnection, bytes : UInt64) -> Unit {
+  if !self.closed {
+    let next = min_u64(bytes, self.local.initial_max_data)
+    if next != self.max_stream_recv_window {
+      self.max_stream_recv_window = next
+      self.auto_window_epoch = self.auto_window_epoch + 1
+    }
+  }
+}
+
+///| Effective ceiling for automatic bidirectional stream receive-window scaling (`0UL` when disabled).
+pub fn QuicConnection::max_stream_receive_window(self : QuicConnection) -> UInt64 {
+  self.max_stream_recv_window
+}
+
+fn QuicConnection::maybe_autotune_stream_window(self : QuicConnection, stream : Stream) -> Unit {
+  if stream_kind(stream.id) != 0 { return }
+  let cap = self.max_stream_recv_window
+  if cap <= stream.recv_window || stream.auto_window_at_us < 0L { return }
+  let base = if self.app_credit { stream.app_offset } else { stream.recv.read_offset }
+  if stream.auto_window_epoch != self.auto_window_epoch {
+    stream.auto_window_offset = base
+    stream.auto_window_at_us = self.now
+    stream.auto_window_epoch = self.auto_window_epoch
+    return
+  }
+  if self.first_rtt_at is None || self.rtt.smoothed_rtt_us <= 0L { return }
+  let half = (stream.recv_window + 1UL) / 2UL
+  if half == 0UL || base < stream.auto_window_offset || base - stream.auto_window_offset < half {
+    return
+  }
+  let elapsed = self.now - stream.auto_window_at_us
+  if elapsed >= 0L && elapsed <= 2L * self.rtt.smoothed_rtt_us {
+    stream.recv_window = if stream.recv_window <= cap / 2UL { stream.recv_window * 2UL } else { cap }
+  }
+  stream.auto_window_offset = base
+  stream.auto_window_at_us = self.now
+}
+
 ///| Return `count` delivered bytes of stream `id` to the peer's send windows (after `defer_receive_credit`).
+///| Callers should advance the connection clock via `poll`, `receive`, or `ingest_us` before releasing credit so
+///| automatic receive-window scaling observes current elapsed time.
 pub fn QuicConnection::release_stream_credit(self : QuicConnection, id : UInt64, count : Int) -> Unit {
   if !self.app_credit || self.closed || count <= 0 { return }
   let table = self.streams
@@ -116,6 +168,7 @@ pub fn QuicConnection::release_stream_credit(self : QuicConnection, id : UInt64,
   let n = min_u64(count.to_int64().to_uint64(), stream.recv.read_offset - stream.app_offset)
   stream.app_offset = stream.app_offset + n
   table.consumed = table.consumed + n
+  self.maybe_autotune_stream_window(stream)
   self.extend_stream_window(stream, false)
   self.extend_connection_window(false)
   if stream.app_offset == stream.recv.read_offset { self.release_stream(stream) }
@@ -125,7 +178,7 @@ fn QuicConnection::extend_connection_window(self : QuicConnection, blocked : Boo
   let table = self.streams
   let window = self.local.initial_max_data
   let target = min_u64(varint_max, table.consumed + window)
-  let increment = if self.bbr is Some(bbr) && bbr.v3 is Some(_) {
+  let increment = if (self.bbr is Some(bbr) && bbr.v3 is Some(_)) || (self.app_credit && window >= 8388608UL) {
     window / 8UL
   } else if self.app_credit && window >= 262144UL {
     window / 4UL
@@ -143,7 +196,7 @@ fn QuicConnection::extend_stream_window(self : QuicConnection, stream : Stream, 
   let window = stream.recv_window
   let base = if self.app_credit { stream.app_offset } else { stream.recv.read_offset }
   let target = min_u64(varint_max, base + window)
-  let increment = if self.bbr is Some(bbr) && bbr.v3 is Some(_) {
+  let increment = if (self.bbr is Some(bbr) && bbr.v3 is Some(_)) || (self.app_credit && window >= 2097152UL) {
     window / 8UL
   } else if self.app_credit && window >= 65536UL {
     window / 4UL
@@ -186,6 +239,7 @@ fn QuicConnection::handle_stream_control(self : QuicConnection, frame : Frame, o
       }
       if limit > stream.send_limit {
         stream.send_limit = limit
+        if stream.send_offset < stream.send_limit { table.clear_flow_blocked(stream) }
         out.push(QuicEvent::Writable)
       }
       Ok(())
@@ -213,6 +267,7 @@ fn QuicConnection::handle_stream_control(self : QuicConnection, frame : Frame, o
       }
       if limit <= stream.recv_limit && !stream.recv_done && !stream.stop_requested {
         let before = stream.recv_limit
+        self.maybe_autotune_stream_window(stream)
         self.extend_stream_window(stream, true)
         if before == stream.recv_limit && limit < stream.recv_limit { self.spaces[2].enqueue(Frame::MaxStreamData(id, stream.recv_limit), true, 0) }
       }
