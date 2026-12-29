@@ -20,23 +20,123 @@ pub struct NfaState {
   pub mut out2 : Int // -1 if none (only for Split)
 }
 
+///| Precomputed rarest-byte anchor and inline literal comparison data for 2..=4 literals.
+val struct AnchorLit {
+  anchor_b : Int
+  aoff : Int // anchor byte offset from branch match start
+  lit_off : Int // extracted literal start offset from branch match start
+  lit_len : Int // extracted literal length (>= 1)
+  end_rel : Int // lit_off + lit_len
+  exact_len : Int // full branch exact literal length, or -1 if non-exact
+  data_off : Int // offset in `lits_data` for bytes past index 7
+  q0 : Int64 // little-endian bytes 0..min(8, lit_len)
+  q1 : Int64 // little-endian bytes (lit_len - 4)..lit_len when 4 <= lit_len <= 7
+}
+
+fn empty_anchor_lit() -> AnchorLit {
+  AnchorLit::{
+    anchor_b: 0,
+    aoff: 0,
+    lit_off: 0,
+    lit_len: 0,
+    end_rel: 0,
+    exact_len: -1,
+    data_off: 0,
+    q0: 0L,
+    q1: 0L,
+  }
+}
+
 ///| Multi-literal prefilter (2..=64 fixed-offset ASCII literals).
-///| Uses `simd_find_byte`/`any{2,3,4}` for `1..=4` distinct first bytes or a
-///| 4 KB Wu-Manber B=2 shift table for `>4` first bytes with `min_len >= 3`,
-///| plus a 4 KB 2-byte `pair_ok` filter; the automaton verifies candidates in O(N).
+///| For 2..=4 literals (`anchor_mode = true`), scans either a shared rare byte,
+///| each literal's rarest ASCII byte with `simd_find_byte`/`any{2,3,4}`, or (when
+///| one long literal has a substantially more common rarest byte) splits that
+///| literal onto a paired `simd_find_str`/`simd_find_bytes` cursor; verifies the
+///| full extracted literal inline and checks overlapping earlier offsets for
+///| strict leftmost-first order.
+///| For 5..=64 literals, uses `simd_find_byte`/`any{2,3,4}` for `1..=4` distinct first
+///| bytes or a 4-lane parallel 4 KB Wu-Manber B=2 shift table for `>4` first bytes
+///| with `min_len >= 3`, plus a 4 KB 2-byte `pair_ok` filter.
 struct PackedPairPrefilter {
-  priv wm_shift : Bytes // 4096 bytes when first_n == 0 && min_len >= 3, else len 0
-  priv pair_ok : Bytes // 4096 bytes when min_len >= 2 (1 = some literal starts with this byte pair), else len 0
+  priv wm_shift : Bytes // 4096 bytes when !anchor_mode && first_n == 0 && min_len >= 3, else len 0
+  priv pair_ok : Bytes // 4096 bytes when min_len >= 2 (also retained for anchor_mode fallback)
+  priv lits_data : Bytes // packed full literals for anchor_mode entries longer than 8 bytes
   priv min_off : Int
   priv max_off : Int
   priv min_len : Int
   priv max_len : Int
-  priv first_n : Int // 1..=4: every literal starts with one of first0..first3; 0: more
+  priv first_n : Int // 1..=4: byte-anchor/first bytes fit in first0..first3; 0: more
   priv first0 : Int
   priv first1 : Int
   priv first2 : Int
   priv first3 : Int
+  priv fb_first_n : Int // 1..=4: baseline first-byte fallback for anchor_mode
+  priv fb_first0 : Int
+  priv fb_first1 : Int
+  priv fb_first2 : Int
+  priv fb_first3 : Int
   priv exact_alt : Bool
+  priv anchor_mode : Bool
+  priv has_exact_branch : Bool
+  priv lit_count : Int // 2..=4 when anchor_mode, else 0
+  priv min_aoff : Int // min anchor offset across byte-group literals
+  priv max_byte_aoff : Int // max anchor offset across byte-group literals
+  priv min_tail_after : Int // min(end_rel - aoff - 1) across byte-group literals
+  priv split_idx : Int // -1 when single-cursor, else 0..lit_count-1 searched via simd_find_lit
+  priv split_s : String
+  priv split_b : ImmBytes
+  priv lit0 : AnchorLit
+  priv lit1 : AnchorLit
+  priv lit2 : AnchorLit
+  priv lit3 : AnchorLit
+}
+
+///| Runtime adaptive reversible state for `anchor_mode` prefilters.
+///| States:
+///| - `!inert && sampling`: cross-call sample window (up to 128 false-positive
+///|   skips) measuring inter-skip byte gaps and modeled baseline candidate cost.
+///| - `!inert && !sampling`: steady anchor hot loop using only a single
+///|   decrementing `budget` skip counter for periodic re-sampling.
+///| - `inert`: baseline `fb_first_n + pair_ok` fallback with a byte `budget`
+///|   that periodically re-probes anchor mode so sparse inputs recover speed.
+pub struct AnchorState {
+  pub mut inert : Bool
+  pub mut sampling : Bool
+  pub mut budget : Int
+  pub mut fp_skips : Int
+  pub mut fp_bytes : Int64
+  pub mut fb_hits : Int
+  pub mut short_skips : Int
+}
+
+pub fn AnchorState::new() -> AnchorState {
+  AnchorState::{
+    inert: false,
+    sampling: true,
+    budget: 0,
+    fp_skips: 0,
+    fp_bytes: 0L,
+    fb_hits: 0,
+    short_skips: 0,
+  }
+}
+
+fn anchor_reset_sample(state : AnchorState) -> Unit {
+  state.inert = false
+  state.sampling = true
+  state.budget = 0
+  state.fp_skips = 0
+  state.fp_bytes = 0L
+  state.fb_hits = 0
+  state.short_skips = 0
+}
+
+///| Unboxed return value for stateful 2-cursor anchor search.
+val struct AnchorHit {
+  cand : Int
+  exact_end : Int
+  p_byte : Int
+  p_split : Int
 }
 
 ///| Fast prefilter extracted from HIR for accelerating unanchored search.
@@ -833,32 +933,348 @@ fn wm_hash2(b0 : Int, b1 : Int) -> Int {
   ((b0 << 5) ^ b1) & 4095
 }
 
+///| Compact 128-byte ASCII byte frequency rank table (lower = rarer), derived
+///| from typical English prose, source code, and structured text distributions.
+let ascii_freq_tbl : String = "         al  H                  ~$R*(,:NKK68^egcd`]YVTRPOQ`D@Y@<&K9DCE7;=J)/B@HIA'GJL?15+3%J#J![ yZjl|c`pwFTneuxbCstzhX^L\\AB\"B  "
+
+fn ascii_freq_rank(b : Int) -> Int {
+  if b >= 0 && b < 128 {
+    ascii_freq_tbl.code_unit_at(b)
+  } else {
+    32
+  }
+}
+
+fn anchor_lit_at(
+  l0 : AnchorLit,
+  l1 : AnchorLit,
+  l2 : AnchorLit,
+  l3 : AnchorLit,
+  idx : Int,
+) -> AnchorLit {
+  if idx == 0 {
+    l0
+  } else if idx == 1 {
+    l1
+  } else if idx == 2 {
+    l2
+  } else {
+    l3
+  }
+}
+
+fn pack_le_i64(bs : Array[Int], start : Int, n : Int) -> Int64 {
+  let mut v = 0L
+  let mut i = 0
+  while i < n && start + i < bs.length() {
+    v = v | (bs[start + i].to_int64() << (i * 8))
+    i = i + 1
+  }
+  v
+}
+
+fn build_anchor_lit_with_byte(
+  lit : Array[Int],
+  lit_off : Int,
+  exact_len : Int,
+  data_buf : Array[Int],
+  forced_byte : Int,
+) -> (AnchorLit, Int) {
+  let m = lit.length()
+  let mut best_k = 0
+  let mut best_rank = ascii_freq_rank(lit[0])
+  if forced_byte >= 0 {
+    let mut k = 0
+    while k < m {
+      if lit[k] == forced_byte {
+        best_k = k
+        best_rank = ascii_freq_rank(forced_byte)
+        break
+      }
+      k = k + 1
+    }
+  } else {
+    let mut k = 1
+    while k < m {
+      let r = ascii_freq_rank(lit[k])
+      if r < best_rank {
+        best_rank = r
+        best_k = k
+      }
+      k = k + 1
+    }
+  }
+  let q0 = pack_le_i64(lit, 0, if m < 8 { m } else { 8 })
+  let q1 = if m >= 4 && m < 8 { pack_le_i64(lit, m - 4, 4) } else { 0L }
+  let data_off = data_buf.length()
+  if m > 8 {
+    let mut j = 8
+    while j < m {
+      data_buf.push(lit[j])
+      j = j + 1
+    }
+  }
+  (
+    AnchorLit::{
+      anchor_b: lit[best_k],
+      aoff: lit_off + best_k,
+      lit_off,
+      lit_len: m,
+      end_rel: lit_off + m,
+      exact_len,
+      data_off,
+      q0,
+      q1,
+    },
+    best_rank,
+  )
+}
+
+fn lit_contains_byte(lit : Array[Int], b : Int) -> Bool {
+  let mut i = 0
+  while i < lit.length() {
+    if lit[i] == b {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
 fn build_packed_pair(
   lits : Array[Array[Int]],
+  offs : Array[Int],
   min_off : Int,
   max_off : Int,
   exact_alt : Bool,
+  exact_lens : Array[Int],
 ) -> PackedPairPrefilter {
   let nlits = lits.length()
   let mut min_len = lits[0].length()
   let mut max_len = 0
-  let firsts : Array[Int] = Array::new()
   let mut i = 0
-  while i < 256 {
-    firsts.push(0)
-    i = i + 1
-  }
-  i = 0
   while i < nlits {
-    let lit = lits[i]
-    let m = lit.length()
+    let m = lits[i].length()
     if m < min_len {
       min_len = m
     }
     if m > max_len {
       max_len = m
     }
-    firsts[lit[0]] = 1
+    i = i + 1
+  }
+  if nlits >= 2 && nlits <= 4 {
+    // Prefer a single byte shared by every literal when it is reasonably rare
+    // (avoids multi-byte anchor expansion on prefix-sharing sets like `foo_a|foo_b|foo_c` or `foo7|bar7`).
+    let mut sum_best = 0
+    i = 0
+    while i < nlits {
+      let lit = lits[i]
+      let mut br = ascii_freq_rank(lit[0])
+      let mut k = 1
+      while k < lit.length() {
+        let r = ascii_freq_rank(lit[k])
+        if r < br {
+          br = r
+        }
+        k = k + 1
+      }
+      sum_best = sum_best + br
+      i = i + 1
+    }
+    let avg_best = sum_best / nlits
+    let mut shared_b = -1
+    let mut shared_rank = 1000
+    let l_first = lits[0]
+    i = 0
+    while i < l_first.length() {
+      let cb = l_first[i]
+      let cr = ascii_freq_rank(cb)
+      if cr < shared_rank && cr <= 96 && cr <= avg_best + 20 {
+        let mut all_have = true
+        let mut j = 1
+        while j < nlits {
+          if !lit_contains_byte(lits[j], cb) {
+            all_have = false
+            break
+          }
+          j = j + 1
+        }
+        if all_have {
+          shared_b = cb
+          shared_rank = cr
+        }
+      }
+      i = i + 1
+    }
+    let data_buf : Array[Int] = Array::new()
+    let (l0, r0) = build_anchor_lit_with_byte(lits[0], offs[0], exact_lens[0], data_buf, shared_b)
+    let (l1, r1) = build_anchor_lit_with_byte(lits[1], offs[1], exact_lens[1], data_buf, shared_b)
+    let (l2, r2) = if nlits >= 3 {
+      build_anchor_lit_with_byte(lits[2], offs[2], exact_lens[2], data_buf, shared_b)
+    } else {
+      (empty_anchor_lit(), 0)
+    }
+    let (l3, r3) = if nlits >= 4 {
+      build_anchor_lit_with_byte(lits[3], offs[3], exact_lens[3], data_buf, shared_b)
+    } else {
+      (empty_anchor_lit(), 0)
+    }
+    let lits_data = Bytes::new(data_buf.length())
+    i = 0
+    while i < data_buf.length() {
+      lits_data[i] = data_buf[i].to_byte()
+      i = i + 1
+    }
+    // If no shared byte was picked and exactly one long literal (len >= 4) has a common
+    // rarest byte (rank >= 80) while all other literals are rare (rank < 80), split that
+    // outlier onto a paired `simd_find_lit` cursor so it never floods the single-byte SIMD pass.
+    let mut split_idx = -1
+    if shared_b < 0 {
+      let mut hi_cnt = 0
+      let mut hi_idx = -1
+      let ranks : Array[Int] = [r0, r1, r2, r3]
+      i = 0
+      while i < nlits {
+        if ranks[i] >= 80 {
+          hi_cnt = hi_cnt + 1
+          hi_idx = i
+        }
+        i = i + 1
+      }
+      if hi_cnt == 1 && lits[hi_idx].length() >= 4 {
+        split_idx = hi_idx
+      }
+    }
+    let (split_s, split_b) = if split_idx >= 0 {
+      let sl = lits[split_idx]
+      let sb = Bytes::new(sl.length())
+      i = 0
+      while i < sl.length() {
+        sb[i] = sl[i].to_byte()
+        i = i + 1
+      }
+      (sb.to_string(), sb.to_imm())
+    } else {
+      ("", Bytes::new(0).to_imm())
+    }
+    let mut first_n = 0
+    let mut first0 = 0
+    let mut first1 = 0
+    let mut first2 = 0
+    let mut first3 = 0
+    let mut min_aoff = 1000000
+    let mut max_byte_aoff = 0
+    let mut min_tail_after = 1000000
+    i = 0
+    while i < nlits {
+      if i != split_idx {
+        let al = anchor_lit_at(l0, l1, l2, l3, i)
+        let ab = al.anchor_b
+        let dup = (first_n >= 1 && first0 == ab) ||
+        (first_n >= 2 && first1 == ab) ||
+        (first_n >= 3 && first2 == ab)
+        if !dup {
+          if first_n == 0 {
+            first0 = ab
+          } else if first_n == 1 {
+            first1 = ab
+          } else if first_n == 2 {
+            first2 = ab
+          } else {
+            first3 = ab
+          }
+          first_n = first_n + 1
+        }
+        if al.aoff < min_aoff {
+          min_aoff = al.aoff
+        }
+        if al.aoff > max_byte_aoff {
+          max_byte_aoff = al.aoff
+        }
+        let tail = al.end_rel - al.aoff - 1
+        if tail < min_tail_after {
+          min_tail_after = tail
+        }
+      }
+      i = i + 1
+    }
+    // Same-first-byte groups with no offset/split win (e.g. `E1001|E1002|E1003|E1004`,
+    // `<script|<iframe|<object|<embed`, `<span>|<li>|<td>`) and length-<=2 literal groups
+    // (e.g. `ab|cd`, `ee|tt`, `id|ok`) avoid anchor struct overhead / fanning out up to 4
+    // `anchor_lit_eq` checks per hit by falling through to `first_n` + 4 KB `pair_ok`.
+    if max_len > 2 && !(split_idx < 0 && first_n == 1 && min_aoff == 0 && max_byte_aoff == 0 && min_len >= 2) {
+      let fb_firsts : Array[Int] = Array::new()
+      i = 0
+      while i < 256 {
+        fb_firsts.push(0)
+        i = i + 1
+      }
+      i = 0
+      while i < nlits {
+        fb_firsts[lits[i][0]] = 1
+        i = i + 1
+      }
+      let (fb_first_n, fb_first0, fb_first1, fb_first2, fb_first3) = small_byte_set(fb_firsts)
+      let fb_pair_ok = if min_len >= 2 {
+        let tbl = Bytes::new(4096)
+        i = 0
+        while i < nlits {
+          tbl[wm_hash2(lits[i][0], lits[i][1])] = (1).to_byte()
+          i = i + 1
+        }
+        tbl
+      } else {
+        Bytes::new(0)
+      }
+      let has_exact_branch = l0.exact_len >= 0 ||
+      l1.exact_len >= 0 ||
+      (nlits >= 3 && l2.exact_len >= 0) ||
+      (nlits >= 4 && l3.exact_len >= 0)
+      return PackedPairPrefilter::{
+        wm_shift: Bytes::new(0),
+        pair_ok: fb_pair_ok,
+        lits_data,
+        min_off,
+        max_off,
+        min_len,
+        max_len,
+        first_n,
+        first0,
+        first1,
+        first2,
+        first3,
+        fb_first_n,
+        fb_first0,
+        fb_first1,
+        fb_first2,
+        fb_first3,
+        exact_alt,
+        anchor_mode: true,
+        has_exact_branch,
+        lit_count: nlits,
+        min_aoff,
+        max_byte_aoff,
+        min_tail_after,
+        split_idx,
+        split_s,
+        split_b,
+        lit0: l0,
+        lit1: l1,
+        lit2: l2,
+        lit3: l3,
+      }
+    }
+  }
+  let firsts : Array[Int] = Array::new()
+  i = 0
+  while i < 256 {
+    firsts.push(0)
+    i = i + 1
+  }
+  i = 0
+  while i < nlits {
+    firsts[lits[i][0]] = 1
     i = i + 1
   }
   let (first_n, first0, first1, first2, first3) = small_byte_set(firsts)
@@ -905,6 +1321,7 @@ fn build_packed_pair(
   PackedPairPrefilter::{
     wm_shift,
     pair_ok,
+    lits_data: Bytes::new(0),
     min_off,
     max_off,
     min_len,
@@ -914,13 +1331,791 @@ fn build_packed_pair(
     first1,
     first2,
     first3,
+    fb_first_n: first_n,
+    fb_first0: first0,
+    fb_first1: first1,
+    fb_first2: first2,
+    fb_first3: first3,
     exact_alt,
+    anchor_mode: false,
+    has_exact_branch: false,
+    lit_count: 0,
+    min_aoff: 0,
+    max_byte_aoff: 0,
+    min_tail_after: 0,
+    split_idx: -1,
+    split_s: "",
+    split_b: Bytes::new(0).to_imm(),
+    lit0: empty_anchor_lit(),
+    lit1: empty_anchor_lit(),
+    lit2: empty_anchor_lit(),
+    lit3: empty_anchor_lit(),
   }
 }
 
-///| Next position in `[from, end_pos - min_len]` where some literal may start (its first two
-///| bytes fit), or `-1`. The caller verifies with the automaton: one step per byte, however
-///| many literals share a prefix.
+unsafe fn anchor_lit_eq(
+  p : Ptr,
+  lp : Ptr,
+  lit : AnchorLit,
+  at : Int,
+) -> Bool {
+  let len = lit.lit_len
+  let at64 = at.to_int64()
+  if len == 1 {
+    return true
+  }
+  if len == 8 {
+    return ptr_read_i64(p, at64) == lit.q0
+  }
+  if len >= 4 && len < 8 {
+    if ptr_read_i32(p, at64) != lit.q0.to_int() {
+      return false
+    }
+    return len == 4 || ptr_read_i32(p, at64 + (len - 4).to_int64()) == lit.q1.to_int()
+  }
+  if len < 4 {
+    let q = lit.q0.to_int()
+    if ptr_read_u8(p, at64) != (q & 255) {
+      return false
+    }
+    if ptr_read_u8(p, at64 + 1L) != ((q >> 8) & 255) {
+      return false
+    }
+    return len == 2 || ptr_read_u8(p, at64 + 2L) == ((q >> 16) & 255)
+  }
+  if ptr_read_i64(p, at64) != lit.q0 {
+    return false
+  }
+  let mut k = 8
+  let doff = lit.data_off.to_int64() - 8L
+  while k < len {
+    let k64 = k.to_int64()
+    if ptr_read_u8(p, at64 + k64) != ptr_read_u8(lp, doff + k64) {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+unsafe fn anchor_lit_eq_full(
+  p : Ptr,
+  lp : Ptr,
+  lit : AnchorLit,
+  at : Int,
+) -> Bool {
+  if lit.lit_len == 1 {
+    return ptr_read_u8(p, at.to_int64()) == lit.anchor_b
+  }
+  anchor_lit_eq(p, lp, lit, at)
+}
+
+///| Check earlier starts `s` in `[max(from, pos + 1 - lit.aoff), best_cand)` for `lit`.
+unsafe fn anchor_earlier_hit(
+  p : Ptr,
+  lp : Ptr,
+  lit : AnchorLit,
+  from : Int,
+  end_pos : Int,
+  pos : Int,
+  best_cand : Int,
+) -> Int {
+  let mut s = pos + 1 - lit.aoff
+  if s < from {
+    s = from
+  }
+  let hi = best_cand
+  while s < hi {
+    if s + lit.end_rel <= end_pos &&
+    ptr_read_u8(p, (s + lit.aoff).to_int64()) == lit.anchor_b &&
+    anchor_lit_eq(p, lp, lit, s + lit.lit_off) {
+      return s
+    }
+    s = s + 1
+  }
+  best_cand
+}
+
+unsafe fn anchor_find_byte_pos(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  from : Int,
+  to : Int,
+) -> Int {
+  let n = pf.first_n
+  if n == 1 {
+    hay_find_byte(s, b, from, to, pf.first0)
+  } else if n == 2 {
+    hay_find_any2(s, b, from, to, pf.first0, pf.first1)
+  } else if n == 3 {
+    hay_find_any3(s, b, from, to, pf.first0, pf.first1, pf.first2)
+  } else {
+    hay_find_any4(s, b, from, to, pf.first0, pf.first1, pf.first2, pf.first3)
+  }
+}
+
+unsafe fn anchor_exact_end(
+  lp : Ptr,
+  p : Ptr,
+  l0 : AnchorLit,
+  l1 : AnchorLit,
+  l2 : AnchorLit,
+  l3 : AnchorLit,
+  nlits : Int,
+  best : Int,
+  end_pos : Int,
+) -> Int {
+  if best + l0.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l0, best + l0.lit_off) {
+    return if l0.exact_len >= 0 { best + l0.exact_len } else { -1 }
+  }
+  if best + l1.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l1, best + l1.lit_off) {
+    return if l1.exact_len >= 0 { best + l1.exact_len } else { -1 }
+  }
+  if nlits >= 3 && best + l2.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l2, best + l2.lit_off) {
+    return if l2.exact_len >= 0 { best + l2.exact_len } else { -1 }
+  }
+  if nlits >= 4 && best + l3.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l3, best + l3.lit_off) {
+    return if l3.exact_len >= 0 { best + l3.exact_len } else { -1 }
+  }
+  -1
+}
+
+unsafe fn anchor_exact_end_before(
+  lp : Ptr,
+  p : Ptr,
+  l0 : AnchorLit,
+  l1 : AnchorLit,
+  l2 : AnchorLit,
+  l3 : AnchorLit,
+  best_idx : Int,
+  best_ex : Int,
+  best : Int,
+  end_pos : Int,
+) -> Int {
+  if best_idx > 0 && best + l0.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l0, best + l0.lit_off) {
+    return if l0.exact_len >= 0 { best + l0.exact_len } else { -1 }
+  }
+  if best_idx > 1 && best + l1.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l1, best + l1.lit_off) {
+    return if l1.exact_len >= 0 { best + l1.exact_len } else { -1 }
+  }
+  if best_idx > 2 && best + l2.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l2, best + l2.lit_off) {
+    return if l2.exact_len >= 0 { best + l2.exact_len } else { -1 }
+  }
+  if best_ex >= 0 { best + best_ex } else { -1 }
+}
+
+///| Count modeled baseline fallback cost in `[lo, hi)` using the same SIMD
+///| `fb_first_n` search and `pair_ok` filter as `hay_anchor_fb_start`:
+///| each SIMD first-byte stop scores 1, and each `pair_ok` candidate entering
+///| verification scores +4 (total `stops + 4 * cands`).
+unsafe fn anchor_count_fb_score(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  lo : Int,
+  hi : Int,
+  end_pos : Int,
+  need : Int,
+) -> Int {
+  let lim = end_pos - pf.min_len + 1
+  let scan_hi = if hi < lim { hi } else { lim }
+  if need <= 0 || lo < 0 || scan_hi <= lo {
+    return 0
+  }
+  let n = pf.fb_first_n
+  let f0 = pf.fb_first0
+  let f1 = pf.fb_first1
+  let f2 = pf.fb_first2
+  let f3 = pf.fb_first3
+  let has_pair = pf.pair_ok.length() > 0
+  let pok = bytes_data_ptr(pf.pair_ok)
+  let mut score = 0
+  let mut sc = lo
+  while sc < scan_hi {
+    if n == 1 {
+      sc = hay_find_byte(s, b, sc, scan_hi, f0)
+    } else if n == 2 {
+      sc = hay_find_any2(s, b, sc, scan_hi, f0, f1)
+    } else if n == 3 {
+      sc = hay_find_any3(s, b, sc, scan_hi, f0, f1, f2)
+    } else {
+      sc = hay_find_any4(s, b, sc, scan_hi, f0, f1, f2, f3)
+    }
+    if sc < 0 {
+      break
+    }
+    score = score + 1
+    if !has_pair ||
+    ptr_read_u8(
+      pok,
+      wm_hash2(ptr_read_u8(p, sc.to_int64()), ptr_read_u8(p, (sc + 1).to_int64())).to_int64(),
+    ) != 0 {
+      score = score + 4
+    }
+    if score >= need {
+      return score
+    }
+    sc = sc + 1
+  }
+  score
+}
+
+///| Accumulate one sample segment `[lo, hi)` (ending right after the last skip,
+///| never including trailing unmatched tail bytes). Evaluates at `>= 128` skips:
+///| - Always measures modeled baseline `fb_first_n + pair_ok` candidate cost
+///|   (no `< 32 B` average-gap gate, so sparse-but-worse anchors like `=` in
+///|   `?page=` access logs or mixed access/app logs still deactivate).
+///| - Flips `inert = true` (budget 1 MB) if short non-exact unsplit calls dominate
+///|   with `avg_gap < 32 B`, or if `2 * fp_skips > fb_hits` (where `fb_hits` holds
+///|   baseline `stops + 4 * cands` plus `+4` per avoided exact match verification).
+///| - Otherwise keeps anchor (`sampling = false`, budget 4096 skips).
+///| Returns true if `state.inert` just flipped on.
+unsafe fn anchor_record_sample(
+  pf : PackedPairPrefilter,
+  state : AnchorState,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  lo : Int,
+  hi : Int,
+  skips : Int,
+  end_pos : Int,
+  hay_len : Int,
+) -> Bool {
+  state.fp_skips = state.fp_skips + skips
+  if hi > lo {
+    state.fp_bytes = state.fp_bytes + (hi - lo).to_int64()
+    // Cap score search at 384 (covers max 2 * (127 + 64) = 382) so anchor-winning
+    // workloads never spend time scanning the rest of a large sample segment.
+    let cap = if state.fp_skips > 191 { state.fp_skips * 2 + 2 } else { 384 }
+    let need = cap - state.fb_hits
+    if need > 0 {
+      state.fb_hits = state.fb_hits + anchor_count_fb_score(pf, s, b, p, lo, hi, end_pos, need)
+    }
+  }
+  if hay_len < 256 && !pf.exact_alt {
+    state.short_skips = state.short_skips + skips
+  }
+  if state.fp_skips < 128 {
+    return false
+  }
+  let skips64 = state.fp_skips.to_int64()
+  let dense_short = !pf.exact_alt &&
+  pf.split_idx < 0 &&
+  state.short_skips * 2 >= state.fp_skips &&
+  state.fp_bytes < skips64 * 32L
+  let worse_than_fb = state.fp_skips * 2 > state.fb_hits
+  if dense_short || worse_than_fb {
+    state.inert = true
+    state.sampling = false
+    state.budget = 1048576
+    return true
+  }
+  state.inert = false
+  state.sampling = false
+  state.budget = 4096
+  false
+}
+
+///| Baseline `fb_first_n + pair_ok` fallback for an inert/short-split `anchor_mode` prefilter,
+///| returning a safe match-start lower bound `>= from` or `-1`.
+///| Periodically re-probes `anchor_mode` when `state.inert` and `state.budget` expires so
+///| a workload shifting from dense back to sparse automatically recovers anchor speed.
+///| Kept inline (no 11-arg helper call) so fallback matches baseline's tight loop.
+unsafe fn hay_anchor_fb_start(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  from_in : Int,
+  end_pos : Int,
+  state : AnchorState,
+  allow_reprobe : Bool,
+) -> Int {
+  let limit = end_pos - pf.min_len
+  let has_pair = pf.pair_ok.length() > 0
+  let pok = bytes_data_ptr(pf.pair_ok)
+  let first_n = pf.fb_first_n
+  let mut from_cur = from_in
+  let mut scan = from_cur + pf.min_off
+  while scan <= limit {
+    let mut step_limit = limit
+    let mut reprobe_at = -1
+    if allow_reprobe && state.inert {
+      let cur_budget = if state.budget > 0 { state.budget } else { 1048576 }
+      if limit - scan >= cur_budget {
+        let step_end = scan + cur_budget
+        if step_end - pf.max_off > from_cur {
+          step_limit = step_end - 1
+          reprobe_at = step_end - pf.max_off
+        }
+      }
+    }
+    let mut hit = -1
+    let mut sc = scan
+    while sc <= step_limit {
+      if first_n == 1 {
+        sc = hay_find_byte(s, b, sc, step_limit + 1, pf.fb_first0)
+      } else if first_n == 2 {
+        sc = hay_find_any2(s, b, sc, step_limit + 1, pf.fb_first0, pf.fb_first1)
+      } else if first_n == 3 {
+        sc = hay_find_any3(s, b, sc, step_limit + 1, pf.fb_first0, pf.fb_first1, pf.fb_first2)
+      } else {
+        sc = hay_find_any4(s, b, sc, step_limit + 1, pf.fb_first0, pf.fb_first1, pf.fb_first2, pf.fb_first3)
+      }
+      if sc < 0 {
+        break
+      }
+      if !has_pair ||
+      ptr_read_u8(
+        pok,
+        wm_hash2(ptr_read_u8(p, sc.to_int64()), ptr_read_u8(p, (sc + 1).to_int64())).to_int64(),
+      ) != 0 {
+        hit = sc
+        break
+      }
+      sc = sc + 1
+    }
+    if hit >= 0 {
+      if allow_reprobe && state.inert {
+        state.budget = state.budget - (hit - scan)
+        if state.budget <= 0 {
+          anchor_reset_sample(state)
+        }
+      }
+      return if hit - pf.max_off > from_cur { hit - pf.max_off } else { from_cur }
+    }
+    if reprobe_at < 0 {
+      if allow_reprobe && state.inert {
+        state.budget = state.budget - (end_pos - scan)
+        if state.budget <= 0 {
+          anchor_reset_sample(state)
+        }
+      }
+      return -1
+    }
+    // Budget expired mid-scan with no match in `[scan, step_end)`: re-probe anchor.
+    anchor_reset_sample(state)
+    let (ac, _) = hay_anchor_match(pf, s, b, p, reprobe_at, end_pos, state)
+    if ac != -3 {
+      return ac
+    }
+    from_cur = reprobe_at
+    scan = from_cur + pf.min_off
+  }
+  -1
+}
+
+///| Sampling-phase anchor search (`state.sampling == true`). Separated from the
+///| steady hot loop so steady-state scans carry zero tracking variables.
+unsafe fn hay_anchor_match_sample(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  from : Int,
+  end_pos : Int,
+  p_byte_in : Int,
+  p_split_in : Int,
+  state : AnchorState,
+) -> AnchorHit {
+  let lp = bytes_data_ptr(pf.lits_data)
+  let scan_hi = end_pos - pf.min_tail_after
+  let byte_lo = from + pf.min_aoff
+  let hay_len = end_pos - from
+  let nlits = pf.lit_count
+  let sp = pf.split_idx
+  let l0 = pf.lit0
+  let l1 = pf.lit1
+  let l2 = pf.lit2
+  let l3 = pf.lit3
+
+  let mut p_split = p_split_in
+  let mut split_off = 0
+  if sp >= 0 {
+    let sl = anchor_lit_at(l0, l1, l2, l3, sp)
+    split_off = sl.lit_off
+    let s_lo = from + split_off
+    if p_split == -2 || (p_split >= 0 && p_split < s_lo) {
+      p_split = if s_lo < end_pos {
+        hay_find_lit(s, b, s_lo, end_pos, pf.split_s, pf.split_b)
+      } else {
+        -1
+      }
+    }
+  } else {
+    p_split = -1
+  }
+
+  let mut p_byte = p_byte_in
+  if p_byte == -2 || (p_byte >= 0 && p_byte < byte_lo) {
+    p_byte = if byte_lo < scan_hi {
+      anchor_find_byte_pos(pf, s, b, byte_lo, scan_hi)
+    } else {
+      -1
+    }
+  }
+
+  let mut local_skips = 0
+  let mut seg_start = if p_byte_in == -2 {
+    from + pf.min_off
+  } else if p_byte >= 0 {
+    p_byte
+  } else {
+    byte_lo
+  }
+  let mut last_skip_pos = -1
+
+  while p_byte >= 0 || p_split >= 0 {
+    let c_split = if p_split >= 0 { p_split - split_off } else { -1 }
+    if p_split >= 0 && (p_byte < 0 || p_byte - pf.max_byte_aoff >= c_split) {
+      if local_skips > 0 {
+        let _ = anchor_record_sample(pf, state, s, b, p, seg_start, last_skip_pos + 1, local_skips, end_pos, hay_len)
+      }
+      let ex = anchor_exact_end(lp, p, l0, l1, l2, l3, nlits, c_split, end_pos)
+      if ex >= 0 && state.fb_hits < 2048 {
+        state.fb_hits = state.fb_hits + 4
+      }
+      return AnchorHit::{ cand: c_split, exact_end: ex, p_byte, p_split }
+    }
+    let pos = p_byte
+    let ch = ptr_read_u8(p, pos.to_int64())
+    let mut best = -1
+    let mut best_idx = -1
+    let mut best_ex = -1
+    if sp != 0 && ch == l0.anchor_b {
+      let c = pos - l0.aoff
+      if c >= from && c + l0.end_rel <= end_pos && anchor_lit_eq(p, lp, l0, c + l0.lit_off) {
+        best = c
+        best_idx = 0
+        best_ex = l0.exact_len
+      }
+    }
+    if sp != 1 && ch == l1.anchor_b {
+      let c = pos - l1.aoff
+      if c >= from && (best < 0 || c < best) && c + l1.end_rel <= end_pos && anchor_lit_eq(p, lp, l1, c + l1.lit_off) {
+        best = c
+        best_idx = 1
+        best_ex = l1.exact_len
+      }
+    }
+    if nlits >= 3 && sp != 2 && ch == l2.anchor_b {
+      let c = pos - l2.aoff
+      if c >= from && (best < 0 || c < best) && c + l2.end_rel <= end_pos && anchor_lit_eq(p, lp, l2, c + l2.lit_off) {
+        best = c
+        best_idx = 2
+        best_ex = l2.exact_len
+      }
+    }
+    if nlits >= 4 && sp != 3 && ch == l3.anchor_b {
+      let c = pos - l3.aoff
+      if c >= from && (best < 0 || c < best) && c + l3.end_rel <= end_pos && anchor_lit_eq(p, lp, l3, c + l3.lit_off) {
+        best = c
+        best_idx = 3
+        best_ex = l3.exact_len
+      }
+    }
+    if best >= 0 {
+      if local_skips > 0 {
+        let _ = anchor_record_sample(pf, state, s, b, p, seg_start, last_skip_pos + 1, local_skips, end_pos, hay_len)
+      }
+      let span = pos + 1 - best
+      if sp != 0 && l0.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l0, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 0
+          best_ex = l0.exact_len
+        }
+      }
+      if sp != 1 && l1.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l1, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 1
+          best_ex = l1.exact_len
+        }
+      }
+      if nlits >= 3 && sp != 2 && l2.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l2, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 2
+          best_ex = l2.exact_len
+        }
+      }
+      if nlits >= 4 && sp != 3 && l3.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l3, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 3
+          best_ex = l3.exact_len
+        }
+      }
+      if p_split >= 0 && c_split < best {
+        let ex = anchor_exact_end(lp, p, l0, l1, l2, l3, nlits, c_split, end_pos)
+        return AnchorHit::{ cand: c_split, exact_end: ex, p_byte, p_split }
+      }
+      let ex = if best_idx == 0 {
+        if best_ex >= 0 { best + best_ex } else { -1 }
+      } else {
+        anchor_exact_end_before(lp, p, l0, l1, l2, l3, best_idx, best_ex, best, end_pos)
+      }
+      if ex >= 0 && state.fb_hits < 2048 {
+        state.fb_hits = state.fb_hits + 4
+      }
+      return AnchorHit::{ cand: best, exact_end: ex, p_byte, p_split }
+    }
+    if local_skips == 0 && pos - seg_start > 1024 {
+      seg_start = pos
+    }
+    local_skips = local_skips + 1
+    last_skip_pos = pos
+    let next_s = pos + 1
+    p_byte = if next_s < scan_hi {
+      anchor_find_byte_pos(pf, s, b, next_s, scan_hi)
+    } else {
+      -1
+    }
+    if local_skips >= 64 {
+      if anchor_record_sample(pf, state, s, b, p, seg_start, last_skip_pos + 1, local_skips, end_pos, hay_len) {
+        return AnchorHit::{ cand: -3, exact_end: -1, p_byte: -1, p_split: -1 }
+      }
+      local_skips = 0
+      seg_start = next_s
+      last_skip_pos = -1
+      if !state.sampling {
+        return hay_anchor_match_cur(pf, s, b, p, from, end_pos, p_byte, p_split, state)
+      }
+    }
+  }
+  if local_skips > 0 {
+    let _ = anchor_record_sample(pf, state, s, b, p, seg_start, last_skip_pos + 1, local_skips, end_pos, hay_len)
+  }
+  AnchorHit::{ cand: -1, exact_end: -1, p_byte: -1, p_split: -1 }
+}
+
+///| Steady-state hot loop for `anchor_mode` (2..=4 literals).
+///| `p_byte_in` / `p_split_in`: `-2` uninitialized, `-1` exhausted, `>= 0` cached hit.
+///| Dispatches to `hay_anchor_match_sample` only while `state.sampling`; otherwise carries
+///| only one decrementing `rem` skip budget for periodic re-sampling.
+///| Returns `cand == -3` if `state.inert` is on / just flipped on and caller should fall back.
+unsafe fn hay_anchor_match_cur(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  from : Int,
+  end_pos : Int,
+  p_byte_in : Int,
+  p_split_in : Int,
+  state : AnchorState,
+) -> AnchorHit {
+  if state.inert {
+    return AnchorHit::{ cand: -3, exact_end: -1, p_byte: -1, p_split: -1 }
+  }
+  if state.sampling {
+    return hay_anchor_match_sample(pf, s, b, p, from, end_pos, p_byte_in, p_split_in, state)
+  }
+  let lp = bytes_data_ptr(pf.lits_data)
+  let scan_hi = end_pos - pf.min_tail_after
+  let byte_lo = from + pf.min_aoff
+  let nlits = pf.lit_count
+  let sp = pf.split_idx
+  let l0 = pf.lit0
+  let l1 = pf.lit1
+  let l2 = pf.lit2
+  let l3 = pf.lit3
+
+  let mut p_split = p_split_in
+  let mut split_off = 0
+  if sp >= 0 {
+    let sl = anchor_lit_at(l0, l1, l2, l3, sp)
+    split_off = sl.lit_off
+    let s_lo = from + split_off
+    if p_split == -2 || (p_split >= 0 && p_split < s_lo) {
+      p_split = if s_lo < end_pos {
+        hay_find_lit(s, b, s_lo, end_pos, pf.split_s, pf.split_b)
+      } else {
+        -1
+      }
+    }
+  } else {
+    p_split = -1
+  }
+
+  let mut p_byte = p_byte_in
+  if p_byte == -2 || (p_byte >= 0 && p_byte < byte_lo) {
+    p_byte = if byte_lo < scan_hi {
+      anchor_find_byte_pos(pf, s, b, byte_lo, scan_hi)
+    } else {
+      -1
+    }
+  }
+
+  let start_budget = state.budget
+  let mut rem = start_budget
+
+  while p_byte >= 0 || p_split >= 0 {
+    let c_split = if p_split >= 0 { p_split - split_off } else { -1 }
+    if p_split >= 0 && (p_byte < 0 || p_byte - pf.max_byte_aoff >= c_split) {
+      if rem != start_budget {
+        state.budget = rem
+      }
+      let ex = anchor_exact_end(lp, p, l0, l1, l2, l3, nlits, c_split, end_pos)
+      return AnchorHit::{ cand: c_split, exact_end: ex, p_byte, p_split }
+    }
+    let pos = p_byte
+    let ch = ptr_read_u8(p, pos.to_int64())
+    let mut best = -1
+    let mut best_idx = -1
+    let mut best_ex = -1
+    if sp != 0 && ch == l0.anchor_b {
+      let c = pos - l0.aoff
+      if c >= from && c + l0.end_rel <= end_pos && anchor_lit_eq(p, lp, l0, c + l0.lit_off) {
+        best = c
+        best_idx = 0
+        best_ex = l0.exact_len
+      }
+    }
+    if sp != 1 && ch == l1.anchor_b {
+      let c = pos - l1.aoff
+      if c >= from && (best < 0 || c < best) && c + l1.end_rel <= end_pos && anchor_lit_eq(p, lp, l1, c + l1.lit_off) {
+        best = c
+        best_idx = 1
+        best_ex = l1.exact_len
+      }
+    }
+    if nlits >= 3 && sp != 2 && ch == l2.anchor_b {
+      let c = pos - l2.aoff
+      if c >= from && (best < 0 || c < best) && c + l2.end_rel <= end_pos && anchor_lit_eq(p, lp, l2, c + l2.lit_off) {
+        best = c
+        best_idx = 2
+        best_ex = l2.exact_len
+      }
+    }
+    if nlits >= 4 && sp != 3 && ch == l3.anchor_b {
+      let c = pos - l3.aoff
+      if c >= from && (best < 0 || c < best) && c + l3.end_rel <= end_pos && anchor_lit_eq(p, lp, l3, c + l3.lit_off) {
+        best = c
+        best_idx = 3
+        best_ex = l3.exact_len
+      }
+    }
+    if best >= 0 {
+      if rem != start_budget {
+        state.budget = rem
+      }
+      let span = pos + 1 - best
+      if sp != 0 && l0.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l0, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 0
+          best_ex = l0.exact_len
+        }
+      }
+      if sp != 1 && l1.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l1, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 1
+          best_ex = l1.exact_len
+        }
+      }
+      if nlits >= 3 && sp != 2 && l2.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l2, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 2
+          best_ex = l2.exact_len
+        }
+      }
+      if nlits >= 4 && sp != 3 && l3.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l3, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 3
+          best_ex = l3.exact_len
+        }
+      }
+      if p_split >= 0 && c_split < best {
+        let ex = anchor_exact_end(lp, p, l0, l1, l2, l3, nlits, c_split, end_pos)
+        return AnchorHit::{ cand: c_split, exact_end: ex, p_byte, p_split }
+      }
+      let ex = if best_idx == 0 {
+        if best_ex >= 0 { best + best_ex } else { -1 }
+      } else {
+        anchor_exact_end_before(lp, p, l0, l1, l2, l3, best_idx, best_ex, best, end_pos)
+      }
+      return AnchorHit::{ cand: best, exact_end: ex, p_byte, p_split }
+    }
+    let next_s = pos + 1
+    p_byte = if next_s < scan_hi {
+      anchor_find_byte_pos(pf, s, b, next_s, scan_hi)
+    } else {
+      -1
+    }
+    rem = rem - 1
+    if rem <= 0 {
+      anchor_reset_sample(state)
+      return hay_anchor_match_sample(pf, s, b, p, from, end_pos, p_byte, p_split, state)
+    }
+  }
+  if rem != start_budget {
+    state.budget = rem
+  }
+  AnchorHit::{ cand: -1, exact_end: -1, p_byte: -1, p_split: -1 }
+}
+
+unsafe fn hay_anchor_match(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  from : Int,
+  end_pos : Int,
+  state : AnchorState,
+) -> (Int, Int) {
+  let h = hay_anchor_match_cur(pf, s, b, p, from, end_pos, -2, -2, state)
+  (h.cand, h.exact_end)
+}
+
+unsafe fn wm2_pair_ok(p : Ptr, pok : Ptr, back : Int, pi : Int64) -> Bool {
+  let c = (pi + 1L).to_int() - back
+  ptr_read_u8(pok, wm_hash2(ptr_read_u8(p, c.to_int64()), ptr_read_u8(p, (c + 1).to_int64())).to_int64()) != 0
+}
+
+///| Drain one 256-byte Wu-Manber B=2 lane `[pi, ei)` strictly left-to-right.
+unsafe fn wm2_drain_lane(
+  p : Ptr,
+  wp : Ptr,
+  pok : Ptr,
+  back : Int,
+  pi_in : Int64,
+  ei : Int64,
+) -> Int {
+  let mut pi = pi_in
+  while pi < ei {
+    let w = ptr_read_i32(p, pi) & 65535
+    let sh = ptr_read_u8(wp, (((w << 5) ^ (w >> 8)) & 4095).to_int64())
+    if sh > 0 {
+      pi = pi + sh.to_int64()
+      continue
+    }
+    if wm2_pair_ok(p, pok, back, pi) {
+      return (pi + 1L).to_int() - back
+    }
+    pi = pi + 1L
+  }
+  -1
+}
+
+///| Next position in `[from, end_pos - min_len]` where some literal may start.
+///| For `anchor_mode` (stateless callers), returns a safe match-start lower bound
+///| `>= from` via the `fb_first_n + pair_ok` fallback (or `-1`).
 unsafe fn hay_packed_pair_next(
   pf : PackedPairPrefilter,
   s : String,
@@ -929,6 +2124,9 @@ unsafe fn hay_packed_pair_next(
   from : Int,
   end_pos : Int,
 ) -> Int {
+  if pf.anchor_mode {
+    return hay_anchor_fb_start(pf, s, b, p, from, end_pos, AnchorState::new(), false)
+  }
   let limit = end_pos - pf.min_len
   let has_pair = pf.pair_ok.length() > 0
   let pok = bytes_data_ptr(pf.pair_ok)
@@ -962,6 +2160,73 @@ unsafe fn hay_packed_pair_next(
   let wp = bytes_data_ptr(pf.wm_shift)
   let back = pf.min_len - 1
   let mut end_idx = from + back
+  // 4-lane parallel Wu-Manber B=2 across 256-byte blocks (4 x 64 B) to break the serial
+  // load->hash->table-load->shift latency chain on both Native and Wasm32 while keeping
+  // speculative overshoot tiny on dense matches (e.g. ~1 hit / 150 B in English prose).
+  // False `sh == 0` stops rejected by `pair_ok` advance in place so all 4 lanes stay in lockstep.
+  while end_idx + 258 <= end_pos {
+    let base = (end_idx - 1).to_int64()
+    let mut p0 = base
+    let mut p1 = base + 64L
+    let mut p2 = base + 128L
+    let mut p3 = base + 192L
+    let e0 = p1
+    let e1 = p2
+    let e2 = p3
+    let e3 = base + 256L
+    while p0 < e0 && p1 < e1 && p2 < e2 && p3 < e3 {
+      let w0 = ptr_read_i32(p, p0) & 65535
+      let w1 = ptr_read_i32(p, p1) & 65535
+      let w2 = ptr_read_i32(p, p2) & 65535
+      let w3 = ptr_read_i32(p, p3) & 65535
+      let s0 = ptr_read_u8(wp, (((w0 << 5) ^ (w0 >> 8)) & 4095).to_int64())
+      let s1 = ptr_read_u8(wp, (((w1 << 5) ^ (w1 >> 8)) & 4095).to_int64())
+      let s2 = ptr_read_u8(wp, (((w2 << 5) ^ (w2 >> 8)) & 4095).to_int64())
+      let s3 = ptr_read_u8(wp, (((w3 << 5) ^ (w3 >> 8)) & 4095).to_int64())
+      if ((s0 - 1) | (s1 - 1) | (s2 - 1) | (s3 - 1)) < 0 {
+        if (s0 == 0 && wm2_pair_ok(p, pok, back, p0)) ||
+        (s1 == 0 && wm2_pair_ok(p, pok, back, p1)) ||
+        (s2 == 0 && wm2_pair_ok(p, pok, back, p2)) ||
+        (s3 == 0 && wm2_pair_ok(p, pok, back, p3)) {
+          break
+        }
+        p0 = p0 + (if s0 == 0 { 1L } else { s0.to_int64() })
+        p1 = p1 + (if s1 == 0 { 1L } else { s1.to_int64() })
+        p2 = p2 + (if s2 == 0 { 1L } else { s2.to_int64() })
+        p3 = p3 + (if s3 == 0 { 1L } else { s3.to_int64() })
+      } else {
+        p0 = p0 + s0.to_int64()
+        p1 = p1 + s1.to_int64()
+        p2 = p2 + s2.to_int64()
+        p3 = p3 + s3.to_int64()
+      }
+    }
+    if p0 < e0 {
+      let c0 = wm2_drain_lane(p, wp, pok, back, p0, e0)
+      if c0 >= 0 {
+        return c0
+      }
+    }
+    if p1 < e1 {
+      let c1 = wm2_drain_lane(p, wp, pok, back, p1, e1)
+      if c1 >= 0 {
+        return c1
+      }
+    }
+    if p2 < e2 {
+      let c2 = wm2_drain_lane(p, wp, pok, back, p2, e2)
+      if c2 >= 0 {
+        return c2
+      }
+    }
+    if p3 < e3 {
+      let c3 = wm2_drain_lane(p, wp, pok, back, p3, e3)
+      if c3 >= 0 {
+        return c3
+      }
+    }
+    end_idx = end_idx + 256
+  }
   while end_idx < end_pos {
     let h = wm_hash2(ptr_read_u8(p, (end_idx - 1).to_int64()), ptr_read_u8(p, end_idx.to_int64()))
     let sh = ptr_read_u8(wp, h.to_int64())
@@ -1313,17 +2578,21 @@ fn extract_exact_alt_packed_pair(
     return Option::None
   }
   let lits : Array[Array[Int]] = Array::new()
+  let offs : Array[Int] = Array::new()
+  let exact_lens : Array[Int] = Array::new()
   let mut i = 0
   while i < branches.length() {
     let bs : Array[Int] = Array::new()
     if !extract_pure_ascii_literal(branches[i], bs) || bs.length() == 0 {
       return Option::None
     }
+    exact_lens.push(bs.length())
     lits.push(bs)
+    offs.push(0)
     i = i + 1
   }
-  let pp = build_packed_pair(lits, 0, 0, true)
-  if pp.first_n == 0 && pp.min_len < 3 {
+  let pp = build_packed_pair(lits, offs, 0, 0, true, exact_lens)
+  if !pp.anchor_mode && pp.first_n == 0 && pp.min_len < 3 {
     // For min_len <= 2 with >4 distinct first bytes, LazyDfa's 2-load-per-byte transition
     // table outperforms byte-by-byte multi-literal scanning.
     return Option::None
@@ -1388,12 +2657,28 @@ fn extract_packed_pair(
     }
     i = i + 1
   }
-  let pp = build_packed_pair(lits, min_off, max_off, false)
+  let exact_lens : Array[Int] = Array::new()
+  let is_1to1 = branches.length() == lits.length()
+  i = 0
+  while i < lits.length() {
+    if is_1to1 && lits.length() <= 4 {
+      let full : Array[Int] = Array::new()
+      if extract_pure_ascii_literal(branches[i], full) && full.length() > 0 && full.length() == lits[i].length() {
+        exact_lens.push(full.length())
+      } else {
+        exact_lens.push(-1)
+      }
+    } else {
+      exact_lens.push(-1)
+    }
+    i = i + 1
+  }
+  let pp = build_packed_pair(lits, offs, min_off, max_off, false, exact_lens)
   // Avoid overriding FirstBytes(1..=4) for single-branch patterns like `(?:fa|fb)c`.
   if branches.length() == 1 && pp.first_n > 0 {
     return Option::None
   }
-  if pp.first_n == 0 && pp.min_len < 8 {
+  if !pp.anchor_mode && pp.first_n == 0 && pp.min_len < 8 {
     // Non-exact-alt patterns still invoke the LazyDfa; require >= 8-byte anchors for
     // Wu-Manber (>4 distinct first bytes) so short keyword+suffix patterns do not regress.
     return Option::None
