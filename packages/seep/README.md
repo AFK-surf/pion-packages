@@ -5,10 +5,10 @@ byte streams or through a passive object store. Use `SeepEngine::step` to drive
 synchronization and `RelayCore::step` to drive a rendezvous relay. Both accept values,
 return effects, and use a host-supplied monotonic clock.
 
-## Changes in 0.6.0
+## Changes in 0.6.x
 
-Use `SeepAppProfile::new(app_id, major_version, invite_prefix)` to construct
-profiles. Malformed invites report `InvalidInvite`.
+Use `SeepAppProfile::new(app_id, major_version, invite_prefix)` to construct profiles; malformed invites report `InvalidInvite`.
+`seep-v0.6.1` was superseded by `0.6.2+` (missing `share-2` modules) and should not be pinned.
 
 ## Cryptographic suite
 
