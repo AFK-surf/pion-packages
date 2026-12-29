@@ -1099,3 +1099,398 @@ test "BBRv1 Startup keeps nominal initial-window pacing floor until pipe is fill
     panic("filled_pipe=true must use measured btl_bw without nominal floor")
   }
 }
+
+test "bbr_truly_app_limited prevents false Startup lock under ACK-before-refill send-buffer cap and preserves real small-burst app_limited" {
+  let peer_tp = TransportParams::{
+    ..TransportParams::default(),
+    initial_max_data: 33554432UL,
+    initial_max_stream_data_bidi_remote: 33554432UL,
+    initial_max_streams_bidi: 16UL,
+    max_datagram_frame_size: Some(1500UL),
+  }
+  let tp = TransportParams::{ ..TransportParams::default(), max_datagram_frame_size: Some(1500UL) }
+  let c = fixture_bbr_client(tp, peer_tp, 1200)
+  // 256 KiB send_buffer_limit < 2 * BDP (~500 KiB cwnd on 50 Mbit/s x 40 ms RTT = 250 KiB BDP),
+  // matching desktop 8 MiB send_buffer_limit < 16 MiB cwnd on WAN 80 ms when ACKs arrive before write_stream refill.
+  require_ok(c.set_send_buffer_limit(262144))
+  let bbr = require_some(c.conn.bbr)
+  let sid = require_ok(c.open_stream(true))
+  let chunk = Bytes::new(16384)
+  let fill_send_buf = fn() -> Unit {
+    while c.conn.streams.buffered < c.conn.streams.send_buffer_limit {
+      let wrote = require_ok(c.write_stream(sid, chunk, false))
+      if wrote == 0 { break }
+    }
+  }
+
+  // Simulate 50 Mbit/s (6,250,000 B/s), 40 ms RTT FIFO bottleneck over 1600 ms with ACK-before-refill ordering:
+  // on each tick, cumulative ACK is processed and `poll` flushes BEFORE `fill_send_buf()` refills `write_stream`.
+  fill_send_buf()
+  let wire_pns : Array[UInt64] = []
+  let wire_deliver_ms : Array[Int64] = []
+  let mut wire_head = 0
+  let mut link_free_us = 0L
+  let mut checked_saturated = 0
+  let record_sent = fn(t_ms : Int64, before_sent : Int, after_sent : Int) -> Unit {
+    for i in before_sent..<after_sent {
+      let pkt = c.conn.spaces[2].sent_at(i)
+      let start_us = max_i64(t_ms * 1000L, link_free_us)
+      let ser_us = pkt.size * 1000000L / 6250000L
+      link_free_us = start_us + ser_us
+      let deliver_ms = (link_free_us + 40000L + 999L) / 1000L
+      wire_pns.push(pkt.number)
+      wire_deliver_ms.push(deliver_ms)
+    }
+  }
+
+  for t in 1..<1601 {
+    let t_ms = t.to_int64()
+    let mut largest_rx : Option[UInt64] = None
+    while wire_head < wire_deliver_ms.length() && wire_deliver_ms[wire_head] <= t_ms {
+      largest_rx = Some(wire_pns[wire_head])
+      wire_head += 1
+    }
+    if largest_rx is Some(pn) {
+      c.conn.now = t_ms * 1000L
+      let ack = AckFrame::{ largest_acked: pn, first_ack_range: pn, ack_delay: 0UL, ranges: [], ecn: None }
+      require_ok(c.conn.acknowledge(2, ack, []))
+    }
+
+    // 1. Run `poll(t_ms)` BEFORE refilling `write_stream` (ACK -> poll -> write_stream refill ordering).
+    let b0 = c.conn.spaces[2].in_flight_count()
+    let _ = c.poll(t_ms)
+    record_sent(t_ms, b0, c.conn.spaces[2].in_flight_count())
+    if t >= 300 && c.conn.streams.buffered >= 196608 {
+      checked_saturated += 1
+      if !(c.conn.app_limited_until == 0L) {
+        panic("ACK-before-refill under saturated send_buffer_limit must not stamp app_limited_until at t=" + t.to_string())
+      }
+    }
+
+    // 2. Upper layer refills `write_stream` after `poll` during the bulk phase (t <= 1400),
+    //    then stops writing so t = 1401..1650 naturally drains all queued and in-flight bytes cleanly.
+    if t <= 1400 {
+      fill_send_buf()
+    }
+    let b1 = c.conn.spaces[2].in_flight_count()
+    let _ = c.poll(t_ms)
+    record_sent(t_ms, b1, c.conn.spaces[2].in_flight_count())
+  }
+  for t in 1601..<1701 {
+    let t_ms = t.to_int64()
+    let mut largest_rx : Option[UInt64] = None
+    while wire_head < wire_deliver_ms.length() && wire_deliver_ms[wire_head] <= t_ms {
+      largest_rx = Some(wire_pns[wire_head])
+      wire_head += 1
+    }
+    if largest_rx is Some(pn) {
+      c.conn.now = t_ms * 1000L
+      let ack = AckFrame::{ largest_acked: pn, first_ack_range: pn, ack_delay: 0UL, ranges: [], ecn: None }
+      require_ok(c.conn.acknowledge(2, ack, []))
+    }
+    let b_drain = c.conn.spaces[2].in_flight_count()
+    let _ = c.poll(t_ms)
+    record_sent(t_ms, b_drain, c.conn.spaces[2].in_flight_count())
+  }
+
+  if !(checked_saturated > 0) {
+    panic("bulk loop must hit saturated send_buffer_limit check at least once")
+  }
+  if !(bbr.filled_pipe && bbr.mode() is BbrMode::ProbeBw) {
+    panic("BBRv1 must set filled_pipe=true and reach ProbeBw despite send_buffer_limit < cwnd with ACK-first ordering")
+  }
+  if !(c.conn.streams.buffered == 0 && !c.conn.spaces[2].has_pending() && bbr.in_flight == 0L) {
+    panic("natural drain after bulk phase must empty send buffer and in_flight")
+  }
+
+  // Verify a genuine 3-packet small burst (< BDP and < 75% send_buffer_limit) STILL marks app_limited_until
+  // and that acknowledging it does not overwrite btl_bw.
+  let bw_before_burst = bbr.btl_bw_bps()
+  c.conn.app_limited_until = 0L
+  for _ in 0..<3 { require_ok(c.send_datagram(Bytes::new(800))) }
+  let b_burst = c.conn.spaces[2].in_flight_count()
+  let _ = c.poll(1750L)
+  let after_burst = c.conn.spaces[2].in_flight_count()
+  if !(after_burst > b_burst && c.conn.app_limited_until > c.conn.delivered && bbr.btl_bw_bps() == bw_before_burst) {
+    panic("genuine small burst below BDP and send_buffer_limit must still mark app_limited_until")
+  }
+  let burst_pn = c.conn.spaces[2].sent_at(after_burst - 1).number
+  c.conn.now = 1790000L
+  require_ok(c.conn.acknowledge(2, AckFrame::{ largest_acked: burst_pn, first_ack_range: burst_pn, ack_delay: 0UL, ranges: [], ecn: None }, []))
+  if !(bbr.btl_bw_bps() == bw_before_burst) {
+    panic("acknowledging app_limited small burst must not overwrite btl_bw")
+  }
+
+  // Advance past 10 s min_rtt expiry into ProbeRtt and out again: filled_pipe == true must return to ProbeBw, NEVER Startup!
+  let rtt_us = 40000L
+  bbr.min_rtt_stamp_us = 0L
+  bbr.on_delivery_sample(c.conn.delivered + 1200L, c.conn.delivered, 1200L, rtt_us, rtt_us, rtt_us, 12000000L, false, false)
+  if !(bbr.mode() is BbrMode::ProbeRtt) { panic("10 s min_rtt expiry enters ProbeRtt") }
+  bbr.in_flight = 0L
+  bbr.on_delivery_sample(c.conn.delivered + 2400L, c.conn.delivered + 1200L, 1200L, rtt_us, rtt_us, rtt_us, 12000000L, true, true)
+  bbr.on_delivery_sample(c.conn.delivered + 3600L, c.conn.delivered + 2400L, 1200L, rtt_us, rtt_us, rtt_us, 12250000L, true, true)
+  if !(bbr.mode() is BbrMode::ProbeBw) {
+    panic("exiting ProbeRtt after filled_pipe must enter ProbeBw, not Startup")
+  }
+  c.abort()
+}
+
+test "bbr_truly_app_limited handles BBRv3 saturated_remaining, cold-start intermittent bursts, unblocked small buffer, and flow-control transitions" {
+  let peer_tp = TransportParams::{
+    ..TransportParams::default(),
+    initial_max_data: 33554432UL,
+    initial_max_stream_data_bidi_remote: 33554432UL,
+    initial_max_streams_bidi: 16UL,
+    max_datagram_frame_size: Some(1500UL),
+  }
+  let tp = TransportParams::{ ..TransportParams::default(), max_datagram_frame_size: Some(1500UL) }
+
+  // 1. BBRv3: outer bbr.btl_bw stays 0L; saturated_remaining suppresses app_limited until drained.
+  let tls_config = tls13::ClientConfig::{
+    ..tls13::ClientConfig::new("example.com"),
+    alpn: ["test"],
+    supported_groups: [0x001d],
+    key_share_groups: [0x001d],
+  }
+  let entropy = tls13::ClientEntropy::{
+    random: Bytes::new(32),
+    session_id: Bytes::new(0),
+    x25519_secret: Bytes::new(32),
+    p256_secret: Bytes::new(0),
+    mlkem_seed: Bytes::new(0),
+  }
+  let dcid = Bytes::new(8)
+  let scid = Bytes::new(8)
+  scid[0] = 2.to_byte()
+  let c3 = require_ok(QuicClient::with_bbr3(tls_config, entropy, tp, scid, dcid, Bbr3Config::default()))
+  require_ok(c3.set_max_send_udp_payload_size(1200))
+  let _ = c3.start(0L)
+  c3.conn.retire_space(0)
+  c3.conn.retire_space(1)
+  c3.conn.connected = true
+  c3.conn.confirmed = true
+  c3.conn.peer_validated = true
+  c3.conn.peer = Some(peer_tp)
+  c3.conn.streams.set_peer(peer_tp)
+  if !c3.conn.keys[2].install(CipherSuite::Aes128GcmSha256, Bytes::new(32), Bytes::new(32), true) {
+    panic("bbr3 fixture keys")
+  }
+  require_ok(c3.set_send_buffer_limit(262144))
+  let bbr3_wrap = require_some(c3.conn.bbr)
+  let v3 = require_some(bbr3_wrap.v3)
+  if !(bbr3_wrap.btl_bw == 0L) { panic("outer bbr.btl_bw must be 0 for BBRv3") }
+  v3.bandwidth_current = 6250000L
+  v3.min_rtt_us = 40000L
+  bbr3_wrap.window = 600000L
+  bbr3_wrap.in_flight = 250000L
+  c3.conn.streams.buffered = 65536
+  c3.conn.streams.saturated_remaining = 65536
+  if c3.conn.bbr_truly_app_limited(bbr3_wrap, 1200) {
+    panic("BBRv3 with saturated_remaining > 0 must not be app_limited")
+  }
+  c3.conn.streams.release_buffered(65536)
+  if !(c3.conn.streams.saturated_remaining == 0 && c3.conn.bbr_truly_app_limited(bbr3_wrap, 1200)) {
+    panic("BBRv3 must restore app_limited once saturated_remaining drains to 0")
+  }
+  c3.abort()
+
+  // 2. Cold-start BBRv1 (btl_bw == 0L): 1 equal-size DATAGRAM every 100 ms with 40 ms ACK for 5 rounds
+  //    must mark app_limited every round and never falsely set filled_pipe.
+  let c_cold = fixture_bbr_client(tp, peer_tp, 1200)
+  let bbr_cold = require_some(c_cold.conn.bbr)
+  if !(bbr_cold.btl_bw == 0L) { panic("cold-start btl_bw starts at 0") }
+  for round in 0..<5 {
+    let send_ms = (round * 100 + 10).to_int64()
+    c_cold.conn.app_limited_until = 0L
+    require_ok(c_cold.send_datagram(Bytes::new(800)))
+    let before = c_cold.conn.spaces[2].in_flight_count()
+    let _ = c_cold.poll(send_ms)
+    let after = c_cold.conn.spaces[2].in_flight_count()
+    if !(after == before + 1 && c_cold.conn.app_limited_until > c_cold.conn.delivered) {
+      panic("cold-start single-packet intermittent send must mark app_limited at round=" + round.to_string())
+    }
+    let pn = c_cold.conn.spaces[2].sent_at(after - 1).number
+    c_cold.conn.now = (send_ms + 40L) * 1000L
+    require_ok(c_cold.conn.acknowledge(2, AckFrame::{ largest_acked: pn, first_ack_range: pn, ack_delay: 0UL, ranges: [], ecn: None }, []))
+  }
+  if !(!bbr_cold.filled_pipe && bbr_cold.mode() is BbrMode::Startup) {
+    panic("cold-start intermittent 1-packet bursts must stay in Startup with filled_pipe=false")
+  }
+  c_cold.abort()
+
+  // 3. Cold-start small send_buffer_limit (1100 B): 5 rounds of new bidi streams (id 0/4/8/12/16),
+  //    each writing 825 B (< limit) every 100 ms with 40 ms ACK must stay app_limited and keep filled_pipe=false.
+  let c_small = fixture_bbr_client(tp, peer_tp, 1200)
+  require_ok(c_small.set_send_buffer_limit(1100))
+  let bbr_small = require_some(c_small.conn.bbr)
+  if !(bbr_small.btl_bw == 0L) { panic("cold-start small-limit btl_bw starts at 0") }
+  for round in 0..<5 {
+    let send_ms = (round * 100 + 10).to_int64()
+    c_small.conn.app_limited_until = 0L
+    let sid_s = require_ok(c_small.open_stream(true))
+    let wrote_s = require_ok(c_small.write_stream(sid_s, Bytes::new(825), false))
+    if !(wrote_s == 825 && c_small.conn.streams.saturated_remaining == 0 && c_small.conn.streams.buffered == 825) {
+      panic("unblocked 825 B write below limit=1100 must not set saturated_remaining")
+    }
+    let before = c_small.conn.spaces[2].in_flight_count()
+    let _ = c_small.poll(send_ms)
+    let after = c_small.conn.spaces[2].in_flight_count()
+    if !(after > before && c_small.conn.app_limited_until > c_small.conn.delivered) {
+      panic("cold-start 825 B stream write below limit=1100 must mark app_limited at round=" + round.to_string())
+    }
+    let pn = c_small.conn.spaces[2].sent_at(after - 1).number
+    c_small.conn.now = (send_ms + 40L) * 1000L
+    require_ok(c_small.conn.acknowledge(2, AckFrame::{ largest_acked: pn, first_ack_range: pn, ack_delay: 0UL, ranges: [], ecn: None }, []))
+  }
+  if !(!bbr_small.filled_pipe && bbr_small.mode() is BbrMode::Startup) {
+    panic("cold-start 825 B intermittent stream writes must stay in Startup with filled_pipe=false")
+  }
+  c_small.abort()
+
+  // 3b. Exact-full write (65536 B into limit=65536) must set saturated_remaining and keep app_limited_until == 0L
+  //     after draining the send queue, for both established BDP (cwnd=600000, BDP=250000) and cold-start (btl_bw == 0L).
+  for cold_case in [false, true] {
+    let c_exact = fixture_bbr_client(tp, peer_tp, 1200)
+    require_ok(c_exact.set_send_buffer_limit(65536))
+    let bbr_exact = require_some(c_exact.conn.bbr)
+    bbr_exact.window = 600000L
+    if !cold_case {
+      bbr_exact.btl_bw = 6250000L
+      bbr_exact.min_rtt_us = 40000L
+    }
+    let sid_e = require_ok(c_exact.open_stream(true))
+    let wrote_e = require_ok(c_exact.write_stream(sid_e, Bytes::new(65536), false))
+    if !(wrote_e == 65536 && c_exact.conn.streams.saturated_remaining == 65536 && c_exact.conn.streams.buffered == 65536) {
+      panic("exact-full 65536 B write must set saturated_remaining")
+    }
+    c_exact.conn.app_limited_until = 0L
+    let mut t_ms = 10L
+    while c_exact.conn.spaces[2].has_pending() {
+      let _ = c_exact.poll(t_ms)
+      t_ms += 10L
+    }
+    if !(bbr_exact.in_flight > 0L && c_exact.conn.app_limited_until == 0L) {
+      panic("exact-full 65536 B write must not mark app_limited_until (cold=" + cold_case.to_string() + ")")
+    }
+    c_exact.abort()
+  }
+
+  // 4. Connection MAX_DATA block -> reset + ACK clears buffered so subsequent DATAGRAM is app_limited;
+  //    single-stream send_limit block suppresses app_limited until MAX_STREAM_DATA unblocks it.
+  let peer_fc = TransportParams::{
+    ..peer_tp,
+    initial_max_data: 100UL,
+    initial_max_stream_data_bidi_remote: 500UL,
+  }
+  let c_fc = fixture_bbr_client(tp, peer_fc, 1200)
+  let bbr_fc = require_some(c_fc.conn.bbr)
+  let sid_fc = require_ok(c_fc.open_stream(true))
+  let w_fc = require_ok(c_fc.write_stream(sid_fc, Bytes::new(200), false))
+  if !(w_fc == 100 && c_fc.conn.streams.data_blocked_at == Some(100UL) && c_fc.conn.streams.buffered == 100) {
+    panic("connection MAX_DATA=100 must truncate write and record data_blocked_at")
+  }
+  let _ = c_fc.poll(10L)
+  if c_fc.conn.bbr_truly_app_limited(bbr_fc, 1200) {
+    panic("connection flow-control block with buffered > 0 must not be app_limited")
+  }
+  require_ok(c_fc.reset_stream(sid_fc, 0UL))
+  let _ = c_fc.poll(20L)
+  let last_fc = c_fc.conn.spaces[2].sent_at(c_fc.conn.spaces[2].in_flight_count() - 1).number
+  c_fc.conn.now = 60000L
+  require_ok(c_fc.conn.acknowledge(2, AckFrame::{ largest_acked: last_fc, first_ack_range: last_fc, ack_delay: 0UL, ranges: [], ecn: None }, []))
+  if !(c_fc.conn.streams.buffered == 0 && c_fc.conn.streams.data_blocked_at == Some(100UL)) {
+    panic("reset + ACK must drain buffered while data_blocked_at remains historical")
+  }
+  require_ok(c_fc.send_datagram(Bytes::new(600)))
+  let _ = c_fc.poll(70L)
+  if !c_fc.conn.bbr_truly_app_limited(bbr_fc, 1200) {
+    panic("independent DATAGRAM after reset/drain must be app_limited despite historical data_blocked_at")
+  }
+  c_fc.abort()
+
+  let peer_sfc = TransportParams::{
+    ..peer_tp,
+    initial_max_data: 33554432UL,
+    initial_max_stream_data_bidi_remote: 500UL,
+  }
+  let c_sfc = fixture_bbr_client(tp, peer_sfc, 1200)
+  let bbr_sfc = require_some(c_sfc.conn.bbr)
+  let sid_sfc = require_ok(c_sfc.open_stream(true))
+  let w_sfc = require_ok(c_sfc.write_stream(sid_sfc, Bytes::new(1000), false))
+  if !(w_sfc == 500 && c_sfc.conn.streams.has_flow_blocked_stream()) {
+    panic("stream send_limit=500 must mark stream flow_blocked")
+  }
+  let _ = c_sfc.poll(10L)
+  if c_sfc.conn.bbr_truly_app_limited(bbr_sfc, 1200) {
+    panic("single-stream flow-control block must suppress app_limited")
+  }
+  let ev_sfc : Array[QuicEvent] = []
+  require_ok(c_sfc.conn.handle_stream_control(Frame::MaxStreamData(sid_sfc, 4096UL), ev_sfc))
+  if !(!c_sfc.conn.streams.has_flow_blocked_stream() && c_sfc.conn.bbr_truly_app_limited(bbr_sfc, 1200)) {
+    panic("MAX_STREAM_DATA must clear stream flow_blocked and restore app_limited")
+  }
+  c_sfc.abort()
+
+  // 5. Group A vs Group B horizon-drain control test:
+  //    limit=1100, single bidi stream, warmed to 6,250,000 B/s & 40 ms RTT, writing every 19 ms with independent 40 ms ACKs.
+  //    Group A writes 500 B first then 300 B (briefly hits 1100 B at t=38 ms; those 1100 B are ACKed by t=78 ms);
+  //    Group B writes 300 B every time (never hits limit). From t=95 ms onward, both groups must mark every packet
+  //    app_limited and retain 6,250,000 B/s btl_bw across > 10 BBR rounds even though buffered never hits 0.
+  for group_a in [true, false] {
+    let cg = fixture_bbr_client(tp, peer_tp, 1200)
+    require_ok(cg.set_send_buffer_limit(1100))
+    let bbr_g = require_some(cg.conn.bbr)
+    bbr_g.btl_bw = 6250000L
+    bbr_g.min_rtt_us = 40000L
+    bbr_g.min_rtt_stamp_us = 0L
+    bbr_g.window = 500000L
+    bbr_g.filled_pipe = true
+    bbr_g.mode = BbrMode::ProbeBw
+    let sid_g = require_ok(cg.open_stream(true))
+    let pkt_pns : Array[UInt64] = []
+    let pkt_ack_ms : Array[Int64] = []
+    let mut ack_head = 0
+    let mut app_lim_after_95 = 0
+    for step in 0..<36 {
+      let t_ms = (step * 19).to_int64()
+      while ack_head < pkt_ack_ms.length() && pkt_ack_ms[ack_head] <= t_ms {
+        let pn = pkt_pns[ack_head]
+        cg.conn.now = pkt_ack_ms[ack_head] * 1000L
+        require_ok(cg.conn.acknowledge(2, AckFrame::{ largest_acked: pn, first_ack_range: pn, ack_delay: 0UL, ranges: [], ecn: None }, []))
+        ack_head += 1
+      }
+      if step == 5 && group_a {
+        if !(cg.conn.streams.saturated_remaining == 0 && cg.conn.streams.buffered > 0) {
+          panic("Group A must clear saturated_remaining by t=95 ms even while later 300 B writes keep buffered > 0")
+        }
+      }
+      let sz = if group_a && step == 0 { 500 } else { 300 }
+      let wrote = require_ok(cg.write_stream(sid_g, Bytes::new(sz), false))
+      if !(wrote == sz) { panic("group write must accept full payload at step=" + step.to_string()) }
+      let before = cg.conn.spaces[2].in_flight_count()
+      let _ = cg.poll(t_ms)
+      let after = cg.conn.spaces[2].in_flight_count()
+      if !(after == before + 1) { panic("each 19 ms write must emit one packet") }
+      let sent_pkt = cg.conn.spaces[2].sent_at(after - 1)
+      if t_ms >= 95L {
+        if !(cg.conn.app_limited_until > cg.conn.delivered) {
+          panic("from t=95 ms onward packet must be marked app_limited (group_a=" + group_a.to_string() + ", t=" + t_ms.to_string() + ")")
+        }
+        app_lim_after_95 += 1
+      }
+      pkt_pns.push(sent_pkt.number)
+      pkt_ack_ms.push(t_ms + 40L)
+    }
+    while ack_head < pkt_ack_ms.length() {
+      let pn = pkt_pns[ack_head]
+      cg.conn.now = pkt_ack_ms[ack_head] * 1000L
+      require_ok(cg.conn.acknowledge(2, AckFrame::{ largest_acked: pn, first_ack_range: pn, ack_delay: 0UL, ranges: [], ecn: None }, []))
+      ack_head += 1
+    }
+    if !(app_lim_after_95 >= 20 && bbr_g.round_count > 10L && bbr_g.btl_bw_bps() == 6250000L) {
+      panic("both groups must keep 6,250,000 B/s btl_bw across >10 rounds (group_a=" + group_a.to_string() +
+        ", rounds=" + bbr_g.round_count.to_string() + ", bw=" + bbr_g.btl_bw_bps().to_string() + ")")
+    }
+    cg.abort()
+  }
+}
