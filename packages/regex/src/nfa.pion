@@ -89,6 +89,54 @@ struct PackedPairPrefilter {
   priv lit1 : AnchorLit
   priv lit2 : AnchorLit
   priv lit3 : AnchorLit
+  priv teddy : Option[TeddyPrefilter]
+  priv teddy_active : Bool
+}
+
+///| Precomputed anchor, bucket metadata, and inline literal bytes for one Teddy pattern.
+val struct TeddyPat {
+  pat_idx : Int // original alternation branch order (0..nlits-1)
+  b0 : Int // anchor byte 0
+  b1 : Int // anchor byte 1 (0 for 1-byte Teddy)
+  aoff : Int // anchor byte offset from branch match start
+  lit_off : Int // extracted literal start offset from branch match start
+  lit_len : Int // extracted literal length (>= 1)
+  end_rel : Int // lit_off + lit_len
+  exact_len : Int // full branch exact literal length, or -1 if non-exact
+  instant_exact : Bool // true iff non-`all_exact` branch can return immediately on hit
+  data_off : Int // offset in `lits_data` for bytes past index 7
+  q0 : Int64 // little-endian bytes 0..min(8, lit_len)
+  q1 : Int64 // little-endian bytes (lit_len - 4)..lit_len when 4 <= lit_len <= 7
+}
+
+///| Slim Teddy 1-byte or 2-byte SIMD prefilter (8 buckets, 2..=64 patterns).
+///| For `all_exact` alternations, verified hits resolve LeftmostFirst spans directly
+///| without falling back to the DFA/NFA. For mixed or prefix patterns, variable anchor
+///| offsets scan through `best_start + max_aoff + width` to preserve LeftmostFirst order.
+struct TeddyPrefilter {
+  priv is_2b : Bool // true: simd_teddy_find2_bytes (masks64); false: find1 (masks32)
+  priv masks : Bytes // 64 B for 2B (lo0|hi0|lo1|hi1), 32 B for 1B (lo0|hi0)
+  priv lits_data : Bytes // packed literal bytes past index 7
+  priv pats : Array[TeddyPat]
+  priv bucket_offs : Array[Int] // len 9 CSR offsets into `bucket_pats`
+  priv bucket_pats : Array[Int] // indices into `pats`, sorted ascending by `pat_idx` per bucket
+  priv nlits : Int
+  priv all_exact : Bool
+  priv same_aoff : Bool
+  priv min_aoff : Int
+  priv max_aoff : Int
+  priv min_tail_after : Int // min(end_rel - aoff - width) across all patterns
+  priv min_len : Int
+  priv max_len : Int
+}
+
+///| Reusable chunk window for scanning `String` haystacks with byte-only Teddy SIMD.
+struct TeddyChunk {
+  mut buf : Bytes
+  mut lo : Int
+  mut hi : Int
+  mut cap : Int
+  progressive : Bool
 }
 
 ///| Runtime adaptive reversible state for `anchor_mode` prefilters.
@@ -1041,6 +1089,348 @@ fn lit_contains_byte(lit : Array[Int], b : Int) -> Bool {
   false
 }
 
+fn ascii_freq_weight(b : Int) -> Int64 {
+  if b < 0 || b >= 128 {
+    return 1L
+  }
+  let r = ascii_freq_rank(b)
+  let d = if r >= 126 { 0 } else { 126 - r }
+  let q = d / 10
+  let rem = d - q * 10
+  if q >= 12 {
+    return 1L
+  }
+  // Strictly monotonic approximation to `4096 * exp(-d / 14)` (`rem = 0..9`, `>> q`).
+  let base = match rem {
+    0 => 4096
+    1 => 3814
+    2 => 3551
+    3 => 3306
+    4 => 3078
+    5 => 2866
+    6 => 2668
+    7 => 2484
+    8 => 2313
+    _ => 2154
+  }
+  let v = base >> q
+  if v > 0 { v.to_int64() } else { 1L }
+}
+
+fn teddy_nib_add_cost(lo_m : Int, hi_m : Int, bl : Int, bh : Int, cur : Int64) -> (Int64, Int, Int) {
+  let lo_bit = 1 << bl
+  let hi_bit = 1 << bh
+  let has_lo = (lo_m & lo_bit) != 0
+  let has_hi = (hi_m & hi_bit) != 0
+  if has_lo && has_hi {
+    return (cur, lo_m, hi_m)
+  }
+  let nlo = lo_m | lo_bit
+  let nhi = hi_m | hi_bit
+  let mut sum = cur
+  if !has_lo {
+    let mut hm = nhi & 255
+    while hm != 0 {
+      let h = hm.trailing_zeros()
+      hm = hm & (hm - 1)
+      sum = sum + ascii_freq_weight((h << 4) | bl)
+    }
+  }
+  if !has_hi && bh < 8 {
+    let mut lm = lo_m
+    while lm != 0 {
+      let l = lm.trailing_zeros()
+      lm = lm & (lm - 1)
+      sum = sum + ascii_freq_weight((bh << 4) | l)
+    }
+  }
+  (sum, nlo, nhi)
+}
+
+fn teddy_pair_score(b0 : Int, b1 : Int) -> Int {
+  ascii_freq_rank(b0) + ascii_freq_rank(b1)
+}
+
+fn lits_mutually_exclusive_at_zero(
+  a : Array[Int],
+  off_a : Int,
+  b : Array[Int],
+  off_b : Int,
+) -> Bool {
+  if off_a != 0 || off_b != 0 {
+    return false
+  }
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  let mut i = 0
+  while i < n {
+    if a[i] != b[i] {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| Build a 1-byte (`min_len == 1`) or 2-byte (`min_len >= 2`) 8-bucket Slim Teddy prefilter.
+fn build_teddy_prefilter(
+  full_lits : Array[Array[Int]],
+  offs : Array[Int],
+  exact_lens : Array[Int],
+  all_exact : Bool,
+  is_1to1 : Bool,
+) -> Option[TeddyPrefilter] {
+  let nlits = full_lits.length()
+  if nlits < 2 || nlits > 64 {
+    return Option::None
+  }
+  let mut min_len = full_lits[0].length()
+  let mut max_len = 0
+  let mut i = 0
+  while i < nlits {
+    let m = full_lits[i].length()
+    if m == 0 {
+      return Option::None
+    }
+    if m < min_len {
+      min_len = m
+    }
+    if m > max_len {
+      max_len = m
+    }
+    i = i + 1
+  }
+  let is_2b = min_len >= 2
+  let width = if is_2b { 2 } else { 1 }
+  let masks = Bytes::new(if is_2b { 64 } else { 32 })
+  let data_buf : Array[Int] = Array::new()
+  let pats : Array[TeddyPat] = Array::new()
+  let bucket_of : Array[Int] = Array::new()
+  let b_loads : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let b_counts : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let b_lo0 : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let b_hi0 : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let b_lo1 : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let b_hi1 : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let b_s0 : Array[Int64] = [0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L]
+  let b_s1 : Array[Int64] = [0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L]
+  let mut min_aoff = 1000000
+  let mut max_aoff = 0
+  let mut min_tail_after = 1000000
+  i = 0
+  while i < nlits {
+    let lit = full_lits[i]
+    let m = lit.length()
+    let lit_off = offs[i]
+    // Pick offset 0 unless an interior anchor is meaningfully rarer (BONUS 24 for 2B, 12 for 1B),
+    // which avoids false positives on shared prefixes such as `status=50` vs `status=200`.
+    let mut best_j = 0
+    if is_2b {
+      let score0 = teddy_pair_score(lit[0], lit[1])
+      let mut best_score = score0
+      let mut j = 1
+      while j + 1 < m {
+        let sc = teddy_pair_score(lit[j], lit[j + 1])
+        if sc < best_score {
+          best_score = sc
+          best_j = j
+        }
+        j = j + 1
+      }
+      if best_j > 0 && best_score + 24 >= score0 {
+        best_j = 0
+      }
+    } else {
+      let score0 = ascii_freq_rank(lit[0])
+      let mut best_score = score0
+      let mut j = 1
+      while j < m {
+        let sc = ascii_freq_rank(lit[j])
+        if sc < best_score {
+          best_score = sc
+          best_j = j
+        }
+        j = j + 1
+      }
+      if best_j > 0 && best_score + 12 >= score0 {
+        best_j = 0
+      }
+    }
+    let b0 = lit[best_j]
+    let b1 = if is_2b { lit[best_j + 1] } else { 0 }
+    let aoff = lit_off + best_j
+    let end_rel = lit_off + m
+    if aoff < min_aoff {
+      min_aoff = aoff
+    }
+    if aoff > max_aoff {
+      max_aoff = aoff
+    }
+    let tail = end_rel - aoff - width
+    if tail < min_tail_after {
+      min_tail_after = tail
+    }
+    // Reuse the existing bucket if an identical anchor already lives there;
+    // otherwise assign to the bucket minimizing marginal expected nibble cross-talk FP.
+    let mut bk = -1
+    let mut j = 0
+    while j < i {
+      if pats[j].b0 == b0 && (!is_2b || pats[j].b1 == b1) {
+        bk = bucket_of[j]
+        break
+      }
+      j = j + 1
+    }
+    if bk < 0 {
+      let bl0 = b0 & 15
+      let bh0 = b0 >> 4
+      let bl1 = b1 & 15
+      let bh1 = b1 >> 4
+      let mut best_delta = 1000000000000000L
+      let mut best_nlo0 = 0
+      let mut best_nhi0 = 0
+      let mut best_nlo1 = 0
+      let mut best_nhi1 = 0
+      let mut best_s0 = 0L
+      let mut best_s1 = 0L
+      bk = 0
+      let mut c = 0
+      while c < 8 {
+        let (ns0, nlo0, nhi0) = teddy_nib_add_cost(b_lo0[c], b_hi0[c], bl0, bh0, b_s0[c])
+        let (ns1, nlo1, nhi1) = if is_2b {
+          teddy_nib_add_cost(b_lo1[c], b_hi1[c], bl1, bh1, b_s1[c])
+        } else {
+          (1L, 0, 0)
+        }
+        let delta = if is_2b {
+          ns0 * ns1 - b_s0[c] * b_s1[c]
+        } else {
+          ns0 - b_s0[c]
+        }
+        // On an exact expected-FP tie (e.g. pairing `40` with `50` adds zero extra
+        // cross-talk), reuse the fuller bucket to keep empty buckets free for disjoint pairs.
+        if delta < best_delta || (delta == best_delta && b_loads[c] > b_loads[bk]) {
+          best_delta = delta
+          bk = c
+          best_nlo0 = nlo0
+          best_nhi0 = nhi0
+          best_nlo1 = nlo1
+          best_nhi1 = nhi1
+          best_s0 = ns0
+          best_s1 = ns1
+        }
+        c = c + 1
+      }
+      b_lo0[bk] = best_nlo0
+      b_hi0[bk] = best_nhi0
+      b_lo1[bk] = best_nlo1
+      b_hi1[bk] = best_nhi1
+      b_s0[bk] = best_s0
+      b_s1[bk] = best_s1
+      let bit = (1 << bk).to_byte()
+      masks[bl0] = (masks[bl0].to_int() | bit.to_int()).to_byte()
+      masks[16 + bh0] = (masks[16 + bh0].to_int() | bit.to_int()).to_byte()
+      if is_2b {
+        masks[32 + bl1] = (masks[32 + bl1].to_int() | bit.to_int()).to_byte()
+        masks[48 + bh1] = (masks[48 + bh1].to_int() | bit.to_int()).to_byte()
+      }
+    }
+    bucket_of.push(bk)
+    b_loads[bk] = b_loads[bk] + 1
+    b_counts[bk] = b_counts[bk] + 1
+    let ex_len = exact_lens[i]
+    let mut instant_exact = false
+    if !all_exact && is_1to1 && ex_len >= 0 && lit_off == 0 {
+      let mut ok = true
+      let mut p = 0
+      while p < i {
+        if !lits_mutually_exclusive_at_zero(full_lits[p], offs[p], lit, lit_off) {
+          ok = false
+          break
+        }
+        p = p + 1
+      }
+      instant_exact = ok
+    }
+    let q0 = pack_le_i64(lit, 0, if m < 8 { m } else { 8 })
+    let q1 = if m >= 4 && m < 8 { pack_le_i64(lit, m - 4, 4) } else { 0L }
+    let data_off = data_buf.length()
+    if m > 8 {
+      let mut d = 8
+      while d < m {
+        data_buf.push(lit[d])
+        d = d + 1
+      }
+    }
+    pats.push(TeddyPat::{
+      pat_idx: i,
+      b0,
+      b1,
+      aoff,
+      lit_off,
+      lit_len: m,
+      end_rel,
+      exact_len: ex_len,
+      instant_exact,
+      data_off,
+      q0,
+      q1,
+    })
+    i = i + 1
+  }
+  let lits_data = Bytes::new(data_buf.length())
+  i = 0
+  while i < data_buf.length() {
+    lits_data[i] = data_buf[i].to_byte()
+    i = i + 1
+  }
+  // CSR layout grouped by bucket; insertion order keeps `pat_idx` strictly ascending per bucket.
+  let bucket_offs : Array[Int] = Array::new()
+  let mut acc = 0
+  let mut bk = 0
+  while bk < 8 {
+    bucket_offs.push(acc)
+    acc = acc + b_counts[bk]
+    bk = bk + 1
+  }
+  bucket_offs.push(acc)
+  let bucket_pats : Array[Int] = Array::new()
+  let cursor : Array[Int] = Array::new()
+  bk = 0
+  while bk < 8 {
+    cursor.push(bucket_offs[bk])
+    bk = bk + 1
+  }
+  i = 0
+  while i < nlits {
+    bucket_pats.push(0)
+    i = i + 1
+  }
+  i = 0
+  while i < nlits {
+    let b = bucket_of[i]
+    let dst = cursor[b]
+    bucket_pats[dst] = i
+    cursor[b] = dst + 1
+    i = i + 1
+  }
+  Option::Some(TeddyPrefilter::{
+    is_2b,
+    masks,
+    lits_data,
+    pats,
+    bucket_offs,
+    bucket_pats,
+    nlits,
+    all_exact,
+    same_aoff: min_aoff == max_aoff,
+    min_aoff,
+    max_aoff,
+    min_tail_after,
+    min_len,
+    max_len,
+  })
+}
+
 fn build_packed_pair(
   lits : Array[Array[Int]],
   offs : Array[Int],
@@ -1048,8 +1438,16 @@ fn build_packed_pair(
   max_off : Int,
   exact_alt : Bool,
   exact_lens : Array[Int],
+  full_lits : Array[Array[Int]],
+  teddy_exact_lens : Array[Int],
+  is_1to1 : Bool,
 ) -> PackedPairPrefilter {
   let nlits = lits.length()
+  let teddy = build_teddy_prefilter(full_lits, offs, teddy_exact_lens, exact_alt, is_1to1)
+  let has_teddy = match teddy {
+    Some(_) => true
+    None => false
+  }
   let mut min_len = lits[0].length()
   let mut max_len = 0
   let mut i = 0
@@ -1231,6 +1629,7 @@ fn build_packed_pair(
       l1.exact_len >= 0 ||
       (nlits >= 3 && l2.exact_len >= 0) ||
       (nlits >= 4 && l3.exact_len >= 0)
+      let teddy_active = has_teddy && split_idx >= 0
       return PackedPairPrefilter::{
         wm_shift: Bytes::new(0),
         pair_ok: fb_pair_ok,
@@ -1263,6 +1662,8 @@ fn build_packed_pair(
         lit1: l1,
         lit2: l2,
         lit3: l3,
+        teddy,
+        teddy_active,
       }
     }
   }
@@ -1350,7 +1751,353 @@ fn build_packed_pair(
     lit1: empty_anchor_lit(),
     lit2: empty_anchor_lit(),
     lit3: empty_anchor_lit(),
+    teddy,
+    teddy_active: has_teddy,
   }
+}
+
+unsafe fn teddy_lit_eq(p : Ptr, lp : Ptr, tp : TeddyPat, is_2b : Bool, at : Int) -> Bool {
+  let len = tp.lit_len
+  if len == 1 {
+    return !is_2b
+  }
+  if len == 2 && is_2b {
+    return true
+  }
+  let at64 = at.to_int64()
+  if len == 8 {
+    return ptr_read_i64(p, at64) == tp.q0
+  }
+  if len >= 4 && len < 8 {
+    if ptr_read_i32(p, at64) != tp.q0.to_int() {
+      return false
+    }
+    return len == 4 || ptr_read_i32(p, at64 + (len - 4).to_int64()) == tp.q1.to_int()
+  }
+  if len < 4 {
+    let q = tp.q0.to_int()
+    if ptr_read_u8(p, at64) != (q & 255) {
+      return false
+    }
+    if ptr_read_u8(p, at64 + 1L) != ((q >> 8) & 255) {
+      return false
+    }
+    return len == 2 || ptr_read_u8(p, at64 + 2L) == ((q >> 16) & 255)
+  }
+  if ptr_read_i64(p, at64) != tp.q0 {
+    return false
+  }
+  let mut k = 8
+  let doff = tp.data_off.to_int64() - 8L
+  while k + 8 <= len {
+    let k64 = k.to_int64()
+    if ptr_read_i64(p, at64 + k64) != ptr_read_i64(lp, doff + k64) {
+      return false
+    }
+    k = k + 8
+  }
+  while k < len {
+    let k64 = k.to_int64()
+    if ptr_read_u8(p, at64 + k64) != ptr_read_u8(lp, doff + k64) {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+unsafe fn teddy_find_scalar(p : Ptr, mp : Ptr, is_2b : Bool, sc_in : Int, lim : Int) -> Int {
+  let mut sc = sc_in
+  if is_2b {
+    while sc + 1 < lim {
+      let sc64 = sc.to_int64()
+      let b0 = ptr_read_u8(p, sc64)
+      let b1 = ptr_read_u8(p, sc64 + 1L)
+      let bm = ptr_read_u8(mp, (b0 & 15).to_int64()) &
+      ptr_read_u8(mp, (16 + (b0 >> 4)).to_int64()) &
+      ptr_read_u8(mp, (32 + (b1 & 15)).to_int64()) &
+      ptr_read_u8(mp, (48 + (b1 >> 4)).to_int64())
+      if bm != 0 {
+        return sc
+      }
+      sc = sc + 1
+    }
+  } else {
+    while sc < lim {
+      let b0 = ptr_read_u8(p, sc.to_int64())
+      let bm = ptr_read_u8(mp, (b0 & 15).to_int64()) &
+      ptr_read_u8(mp, (16 + (b0 >> 4)).to_int64())
+      if bm != 0 {
+        return sc
+      }
+      sc = sc + 1
+    }
+  }
+  -1
+}
+
+///| Next candidate anchor offset in `[sc_in, lim)` with `pos + width <= lim`, or `-1`.
+///| Uses `simd_teddy_find{1,2}_bytes` zero-copy on `Bytes`, and a cached L1-hot chunk
+///| buffer (scalar for `< 16`/`< 17` B tails) on `String`.
+unsafe fn hay_teddy_find_next(
+  tf : TeddyPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  ch : TeddyChunk,
+  sc_in : Int,
+  lim : Int,
+  end_pos : Int,
+) -> Int {
+  let is_2b = tf.is_2b
+  let width = if is_2b { 2 } else { 1 }
+  if sc_in + width > lim {
+    return -1
+  }
+  if b.length() > 0 {
+    if is_2b {
+      return simd_teddy_find2_bytes(b, sc_in, lim, tf.masks)
+    }
+    return simd_teddy_find1_bytes(b, sc_in, lim, tf.masks)
+  }
+  let min_simd = if is_2b { 17 } else { 16 }
+  let mp = bytes_data_ptr(tf.masks)
+  if lim - sc_in < min_simd {
+    return teddy_find_scalar(p, mp, is_2b, sc_in, lim)
+  }
+  let mut sc = sc_in
+  while sc + width <= lim {
+    if ch.lo <= sc && sc + width <= ch.hi {
+      let win_hi = if lim < ch.hi { lim } else { ch.hi }
+      let rel = if is_2b {
+        simd_teddy_find2_bytes(ch.buf, sc - ch.lo, win_hi - ch.lo, tf.masks)
+      } else {
+        simd_teddy_find1_bytes(ch.buf, sc - ch.lo, win_hi - ch.lo, tf.masks)
+      }
+      if rel >= 0 {
+        return ch.lo + rel
+      }
+      if ch.hi >= lim {
+        return -1
+      }
+      sc = ch.hi - (width - 1)
+      if ch.progressive && ch.cap < 32768 {
+        ch.cap = if ch.cap < 4096 { 4096 } else { 32768 }
+      }
+    } else {
+      if lim - sc < min_simd {
+        return teddy_find_scalar(p, mp, is_2b, sc, lim)
+      }
+      if ch.buf.length() < ch.cap {
+        ch.buf = Bytes::new(ch.cap)
+      }
+      let avail = end_pos - sc
+      let want = if ch.cap < avail { ch.cap } else { avail }
+      if want < width {
+        return -1
+      }
+      ch.buf.copy_from_string(0, s, sc, want)
+      ch.lo = sc
+      ch.hi = sc + want
+    }
+  }
+  -1
+}
+
+///| Collect all non-overlapping matches for an `all_exact` Teddy prefilter with hoisted
+///| tables and direct `simd_teddy_find{1,2}_bytes` dispatch on `Bytes` haystacks.
+unsafe fn hay_teddy_exact_spans(
+  tf : TeddyPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  ch : TeddyChunk,
+  lo : Int,
+  hi : Int,
+  out_s : Array[Int],
+  out_e : Array[Int],
+  out_inter : Array[Int],
+  inter_mode : Bool,
+) -> Unit {
+  let is_2b = tf.is_2b
+  let width = if is_2b { 2 } else { 1 }
+  let scan_hi = hi - tf.min_tail_after
+  let min_aoff = tf.min_aoff
+  let max_aoff = tf.max_aoff
+  let same_aoff = tf.same_aoff
+  let is_bytes = b.length() > 0
+  let masks = tf.masks
+  let mp = bytes_data_ptr(masks)
+  let lp = bytes_data_ptr(tf.lits_data)
+  let boffs = tf.bucket_offs
+  let bpats = tf.bucket_pats
+  let pats = tf.pats
+  let mut from = lo
+  while from < hi {
+    let mut sc = from + min_aoff
+    if sc + width > scan_hi {
+      return
+    }
+    let mut look_lim = scan_hi
+    let mut best_start = -1
+    let mut best_end = -1
+    let mut best_pat = 1000000
+    while sc + width <= look_lim {
+      let h = if is_bytes {
+        if is_2b {
+          simd_teddy_find2_bytes(b, sc, look_lim, masks)
+        } else {
+          simd_teddy_find1_bytes(b, sc, look_lim, masks)
+        }
+      } else {
+        hay_teddy_find_next(tf, s, b, p, ch, sc, look_lim, hi)
+      }
+      if h < 0 {
+        break
+      }
+      let h64 = h.to_int64()
+      let b0 = ptr_read_u8(p, h64)
+      let b1 = if is_2b { ptr_read_u8(p, h64 + 1L) } else { 0 }
+      let mut bm = if is_2b {
+        ptr_read_u8(mp, (b0 & 15).to_int64()) &
+        ptr_read_u8(mp, (16 + (b0 >> 4)).to_int64()) &
+        ptr_read_u8(mp, (32 + (b1 & 15)).to_int64()) &
+        ptr_read_u8(mp, (48 + (b1 >> 4)).to_int64())
+      } else {
+        ptr_read_u8(mp, (b0 & 15).to_int64()) &
+        ptr_read_u8(mp, (16 + (b0 >> 4)).to_int64())
+      }
+      while bm != 0 {
+        let bk = bm.trailing_zeros()
+        bm = bm & (bm - 1)
+        let mut bi = boffs[bk]
+        let be = boffs[bk + 1]
+        while bi < be {
+          let tp = pats[bpats[bi]]
+          if tp.b0 == b0 && (!is_2b || tp.b1 == b1) {
+            let cand = h - tp.aoff
+            if cand >= from && cand + tp.end_rel <= hi {
+              if best_start < 0 ||
+              cand < best_start ||
+              (cand == best_start && tp.pat_idx < best_pat) {
+                if teddy_lit_eq(p, lp, tp, is_2b, cand + tp.lit_off) {
+                  best_start = cand
+                  best_end = cand + tp.exact_len
+                  best_pat = tp.pat_idx
+                  if !same_aoff {
+                    let nl = best_start + max_aoff + width
+                    if nl < look_lim {
+                      look_lim = nl
+                    }
+                  } else {
+                    break
+                  }
+                }
+              }
+            }
+          }
+          bi = bi + 1
+        }
+      }
+      if same_aoff && best_start >= 0 {
+        break
+      }
+      sc = h + 1
+    }
+    if best_start < 0 {
+      return
+    }
+    if inter_mode {
+      out_inter.push(best_start)
+      out_inter.push(best_end)
+    } else {
+      out_s.push(best_start)
+      out_e.push(best_end)
+    }
+    from = if best_end > best_start { best_end } else { best_start + 1 }
+  }
+}
+
+///| Exact LeftmostFirst match `(start, end)` for an `all_exact` Teddy prefilter, or `(-1, -1)`.
+unsafe fn hay_teddy_exact_next(
+  tf : TeddyPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  ch : TeddyChunk,
+  from : Int,
+  end_pos : Int,
+) -> (Int, Int) {
+  let is_2b = tf.is_2b
+  let width = if is_2b { 2 } else { 1 }
+  let scan_hi = end_pos - tf.min_tail_after
+  let mut sc = from + tf.min_aoff
+  if sc + width > scan_hi {
+    return (-1, -1)
+  }
+  let mp = bytes_data_ptr(tf.masks)
+  let lp = bytes_data_ptr(tf.lits_data)
+  let same_aoff = tf.same_aoff
+  let max_aoff = tf.max_aoff
+  let mut look_lim = scan_hi
+  let mut best_start = -1
+  let mut best_end = -1
+  let mut best_pat = 1000000
+  while sc + width <= look_lim {
+    let h = hay_teddy_find_next(tf, s, b, p, ch, sc, look_lim, end_pos)
+    if h < 0 {
+      break
+    }
+    let h64 = h.to_int64()
+    let b0 = ptr_read_u8(p, h64)
+    let b1 = if is_2b { ptr_read_u8(p, h64 + 1L) } else { 0 }
+    let mut bm = if is_2b {
+      ptr_read_u8(mp, (b0 & 15).to_int64()) &
+      ptr_read_u8(mp, (16 + (b0 >> 4)).to_int64()) &
+      ptr_read_u8(mp, (32 + (b1 & 15)).to_int64()) &
+      ptr_read_u8(mp, (48 + (b1 >> 4)).to_int64())
+    } else {
+      ptr_read_u8(mp, (b0 & 15).to_int64()) &
+      ptr_read_u8(mp, (16 + (b0 >> 4)).to_int64())
+    }
+    while bm != 0 {
+      let bk = bm.trailing_zeros()
+      bm = bm & (bm - 1)
+      let mut bi = tf.bucket_offs[bk]
+      let be = tf.bucket_offs[bk + 1]
+      while bi < be {
+        let tp = tf.pats[tf.bucket_pats[bi]]
+        if tp.b0 == b0 && (!is_2b || tp.b1 == b1) {
+          let cand = h - tp.aoff
+          if cand >= from && cand + tp.end_rel <= end_pos {
+            if best_start < 0 ||
+            cand < best_start ||
+            (cand == best_start && tp.pat_idx < best_pat) {
+              if teddy_lit_eq(p, lp, tp, is_2b, cand + tp.lit_off) {
+                best_start = cand
+                best_end = cand + tp.exact_len
+                best_pat = tp.pat_idx
+                if !same_aoff {
+                  let nl = best_start + max_aoff + width
+                  if nl < look_lim {
+                    look_lim = nl
+                  }
+                } else {
+                  break
+                }
+              }
+            }
+          }
+        }
+        bi = bi + 1
+      }
+    }
+    if same_aoff && best_start >= 0 {
+      return (best_start, best_end)
+    }
+    sc = h + 1
+  }
+  (best_start, best_end)
 }
 
 unsafe fn anchor_lit_eq(
@@ -2365,6 +3112,7 @@ fn extract_branch_fixed_lits(
   branch : Hir,
   base_off : Int,
   out_lits : Array[Array[Int]],
+  out_full : Array[Array[Int]],
   out_offs : Array[Int],
 ) -> Bool {
   let items : Array[Hir] = Array::new()
@@ -2380,7 +3128,7 @@ fn extract_branch_fixed_lits(
       }
       let mut i = 0
       while i < sub_branches.length() {
-        if !extract_branch_fixed_lits(sub_branches[i], base_off, out_lits, out_offs) {
+        if !extract_branch_fixed_lits(sub_branches[i], base_off, out_lits, out_full, out_offs) {
           return false
         }
         if out_lits.length() > 64 {
@@ -2514,6 +3262,7 @@ fn extract_branch_fixed_lits(
       return false
     }
     out_lits.push(slice_bytes_cap(best_lit, 8))
+    out_full.push(slice_bytes_cap(best_lit, 32))
     out_offs.push(best_off)
     return true
   }
@@ -2526,6 +3275,7 @@ fn extract_branch_fixed_lits(
         [expand_class[k], expand_byte]
       }
       out_lits.push(pair)
+      out_full.push(pair)
       out_offs.push(expand_off)
       k = k + 1
     }
@@ -2591,10 +3341,10 @@ fn extract_exact_alt_packed_pair(
     offs.push(0)
     i = i + 1
   }
-  let pp = build_packed_pair(lits, offs, 0, 0, true, exact_lens)
-  if !pp.anchor_mode && pp.first_n == 0 && pp.min_len < 3 {
-    // For min_len <= 2 with >4 distinct first bytes, LazyDfa's 2-load-per-byte transition
-    // table outperforms byte-by-byte multi-literal scanning.
+  let pp = build_packed_pair(lits, offs, 0, 0, true, exact_lens, lits, exact_lens, true)
+  if !pp.teddy_active && !pp.anchor_mode && pp.first_n == 0 && pp.min_len < 3 {
+    // For min_len <= 2 with >4 distinct first bytes without Teddy, LazyDfa's 2-load-per-byte
+    // transition table outperforms byte-by-byte multi-literal scanning.
     return Option::None
   }
   Option::Some(pp)
@@ -2620,10 +3370,11 @@ fn extract_packed_pair(
     return Option::None
   }
   let lits : Array[Array[Int]] = Array::new()
+  let full_lits : Array[Array[Int]] = Array::new()
   let offs : Array[Int] = Array::new()
   let mut i = 0
   while i < branches.length() {
-    if !extract_branch_fixed_lits(branches[i], 0, lits, offs) {
+    if !extract_branch_fixed_lits(branches[i], 0, lits, full_lits, offs) {
       return Option::None
     }
     i = i + 1
@@ -2633,8 +3384,8 @@ fn extract_packed_pair(
   }
   // Ensure every extracted anchor literal is pure ASCII (rejects e.g. Unicode literals).
   i = 0
-  while i < lits.length() {
-    let lit = lits[i]
+  while i < full_lits.length() {
+    let lit = full_lits[i]
     let mut k = 0
     while k < lit.length() {
       if lit[k] < 0 || lit[k] >= 128 {
@@ -2658,29 +3409,33 @@ fn extract_packed_pair(
     i = i + 1
   }
   let exact_lens : Array[Int] = Array::new()
+  let teddy_exact_lens : Array[Int] = Array::new()
   let is_1to1 = branches.length() == lits.length()
   i = 0
   while i < lits.length() {
-    if is_1to1 && lits.length() <= 4 {
+    if is_1to1 {
       let full : Array[Int] = Array::new()
-      if extract_pure_ascii_literal(branches[i], full) && full.length() > 0 && full.length() == lits[i].length() {
-        exact_lens.push(full.length())
+      if extract_pure_ascii_literal(branches[i], full) && full.length() > 0 {
+        exact_lens.push(if lits.length() <= 4 && full.length() == lits[i].length() { full.length() } else { -1 })
+        teddy_exact_lens.push(if full.length() == full_lits[i].length() { full.length() } else { -1 })
       } else {
         exact_lens.push(-1)
+        teddy_exact_lens.push(-1)
       }
     } else {
       exact_lens.push(-1)
+      teddy_exact_lens.push(-1)
     }
     i = i + 1
   }
-  let pp = build_packed_pair(lits, offs, min_off, max_off, false, exact_lens)
+  let pp = build_packed_pair(lits, offs, min_off, max_off, false, exact_lens, full_lits, teddy_exact_lens, is_1to1)
   // Avoid overriding FirstBytes(1..=4) for single-branch patterns like `(?:fa|fb)c`.
   if branches.length() == 1 && pp.first_n > 0 {
     return Option::None
   }
-  if !pp.anchor_mode && pp.first_n == 0 && pp.min_len < 8 {
+  if !(branches.length() >= 2 && pp.teddy_active) && !pp.anchor_mode && pp.first_n == 0 && pp.min_len < 8 {
     // Non-exact-alt patterns still invoke the LazyDfa; require >= 8-byte anchors for
-    // Wu-Manber (>4 distinct first bytes) so short keyword+suffix patterns do not regress.
+    // Wu-Manber (>4 distinct first bytes) when Teddy is inactive.
     return Option::None
   }
   Option::Some(pp)
