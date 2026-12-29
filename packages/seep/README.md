@@ -5,6 +5,11 @@ byte streams or through a passive object store. Use `SeepEngine::step` to drive
 synchronization and `RelayCore::step` to drive a rendezvous relay. Both accept values,
 return effects, and use a host-supplied monotonic clock.
 
+## Changes in 0.6.0
+
+Use `SeepAppProfile::new(app_id, major_version, invite_prefix)` to construct
+profiles. Malformed invites report `InvalidInvite`.
+
 ## Cryptographic suite
 
 | Use | Primitive |
@@ -168,14 +173,9 @@ connections require mutual Ed25519 RPK TLS 1.3 with `X25519MLKEM768` and no resu
     victim device to rejoin with a fresh device identity. Removal cannot recall
     plaintext already read, keys already delivered or cloud credentials already
     obtained.
-- **Invitation.** The profile's four-character `invite_prefix` (for example
-  `EXM3`) starts every code; `legacy_invite_prefixes` (older protocol versions) are
-  rejected with `LegacyInvite`. The remaining 95 characters encode 71 bytes using
-  unpadded base64url. Byte 0 holds the endpoint kind and bytes 1–32 hold the
-  secret. Kinds 1 and 2 carry an IPv4 or IPv6 address followed by a big-endian
-  port. Kind 3 carries a relay slot in bytes 33–64. Unused bytes in kinds 1–3 are
-  zero. Kind 4 carries a relay slot in bytes 33–64, a nonzero IPv4 address in bytes
-  65–68, and a big-endian port in bytes 69–70. `PairingSession` authenticates both
+- **Invitation.** A short code has 20 letters, including an application-domain
+  check letter. It can be entered directly or carried in a join URI. Malformed
+  codes return `InvalidInvite`. `PairingSession` authenticates both
   raw public keys, then the initiator commits with its card; the responder answers
   with its commit and the Pre-SAS binding `group_id || issuer_grant`, which is mixed
   into its commitment and the six-digit code. The invitation id binds domain,
