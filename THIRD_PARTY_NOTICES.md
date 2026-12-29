@@ -539,6 +539,7 @@ granted, provided that this notice is preserved.
 
 - `data/pinyin_basic.bin` and `data/pinyin_ext.bin` derive from [mozillazg/pinyin-data 0.15.0](https://github.com/mozillazg/pinyin-data/tree/fa9761fff402f8560196b1ba085c437c52b56d7c), Copyright (c) 2016 mozillazg, [MIT](packages/pinyin/LICENSE). The [pinned source file](https://raw.githubusercontent.com/mozillazg/pinyin-data/fa9761fff402f8560196b1ba085c437c52b56d7c/pinyin.txt) has SHA-256 `6170ab4ff7c9740fe765b1d35e6d3ad43554dd02874199388db513c44dcddf9d`.
 - The pinned upstream merge includes Unicode 16.0.0 Unihan readings. Copyright © 1991–2026 Unicode, Inc., [Unicode-3.0](packages/pinyin/data/Unicode-3.0.txt).
+- `data/pinyin_han_latin_basic.bin` and supplemental spellings derive from the single-character rules in [Unicode CLDR 48 Han-Latin](https://github.com/unicode-org/cldr/blob/acd6d88ae493633240e19a87a721076a8a75c310/common/transforms/Han-Latin.xml), SHA-256 `27134a2b2bd1f5287237c749f92c987b61047714a3f3050fa8af39aee46f353a`. Copyright © 1991–2025 Unicode, Inc., [Unicode-3.0](packages/pinyin/data/Unicode-3.0.txt).
 - `testdata/rust-pinyin/` and the heteronym vectors in `pinyin_test.pion` come from [rust-pinyin 0.11.0](https://github.com/mozillazg/rust-pinyin/tree/76fc7d30de40c85f4cc7e8e138da677a172a78b4/tests), Copyright (c) 2016 mozillazg, [MIT](packages/pinyin/LICENSE).
 
 ### QuickJS `libregexp` and ECMA-262 Unicode property tables (`packages/ecma_regex/`)

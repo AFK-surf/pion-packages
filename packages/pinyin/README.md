@@ -16,8 +16,20 @@ let basic = pinyin::to_pinyin_string_basic("一𠀀", separator=" ") // "yi 𠀀
 ```
 
 - `to_pinyin` and `to_pinyin_multi` return `None` for an unlisted scalar.
-- `Pinyin` exposes `plain()`, `with_tone()`, `with_tone_num()`, `with_tone_num_end()`, `first_letter()` and `tone()`. For `zhōng`, the numeric forms are `zho1ng` and `zhong1`. Neutral readings have tone 0 and no suffix. Unmarked spellings preserve `ü` and `ê`. Applications that accept ASCII `v` for `ü` can apply that convention at the input boundary.
+- `Pinyin` exposes `plain()`, `ascii()`, `with_tone()`, `with_tone_num()`, `with_tone_num_end()`, `first_letter()` and `tone()`. For `zhōng`, the numeric forms are `zho1ng` and `zhong1`. Neutral readings have tone 0 and no suffix. `plain()` preserves `ü` and `ê`.
 - The string helpers use the primary reading per scalar. They keep unlisted scalars by default, or skip them with `keep_unmapped=false`. `to_pinyin_string` joins the resulting pieces with `separator` (default `""`). This package performs no phrase disambiguation.
+
+## CLDR Han-Latin readings
+
+`to_pinyin_han_latin_basic` selects the CLDR 48 Han-Latin reading for an individual
+character in U+4E00..U+9FFF. It returns `None` for unlisted characters and scalars
+outside that block. CLDR supplies a preferred reading for context-free
+romanization. The CLDR reading for `埔` is `bù`, giving it the initial `b`. The
+default table reads it as `pǔ`. The lookup uses only the single-character rules. Phrase
+rules and contextual surname readings require application-level disambiguation.
+
+`Pinyin::ascii()` returns the unmarked spelling with `ü` as `v` and `ê` as `e`.
+For example, the reading for `女` yields `nv`. Use `plain()` to keep `nü`.
 
 ## Plain readings in 0.2.2
 
