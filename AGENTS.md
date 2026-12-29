@@ -64,6 +64,7 @@
 
 ### 1.6 原生代码边界
 - `packages/crypto_accel` 是唯一允许链接 C 源码的包。无状态 SIMD 内核只能列在具体受支持的原生 `[link.<target>]` 节中。通用链接节和 Wasm32 使用纯 Pion 路径。
+- Publicly exported protocols and modules (e.g., `share-2`, `BlindReplica`, `seep_mailbox`) have external consumers; never remove them solely because they have no in-repo callers.
 
 ### 1.7 Folio 包组（`packages/folio*` 及 `jpeg` / `jpeg2000` / `ccitt` / `jbig2` / `sparse_strip`）
 - **`red/` 目录**：`packages/<name>/red/` 是不属于根 workspace 的独立包（依赖 `..`），存放实现前必须 **FAIL** 的 Red 测试；根目录 `pionc test` 不运行它，`pionc fmt --check .` 仍覆盖它。
