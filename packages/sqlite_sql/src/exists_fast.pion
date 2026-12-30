@@ -75,6 +75,13 @@ struct CompiledExistsProbe {
   limit_expr : Option[Expr]
   offset_expr : Option[Expr]
   base_inner_ctx : EvalCtx
+  found_flag : FixedArray[Bool]
+  visitor_no_tick : (Row) -> Result[Bool, SqlError]
+}
+
+fn new_exists_found_visitor() -> (FixedArray[Bool], (Row) -> Result[Bool, SqlError]) {
+  let flag = FixedArray::make(1, false)
+  (flag, fn(_r : Row) { flag[0] = true; Ok(false) })
 }
 
 enum CompiledExistsPlan {
@@ -270,6 +277,7 @@ fn compile_correlated_exists[C : ReadCatalog](
             skip[ci] = true
             let bound_res = bind_opt_expr(combine_conjuncts_and(conjuncts, skip), inner_cols)
             let needs_outer = match bound_res { Some(br) => expr_has_unresolved_column(br); None => false }
+            let (found_flag, visitor_no_tick) = new_exists_found_visitor()
             return Ok(Ready(CompiledExistsProbe::{
               table_name: schema.name,
               alias,
@@ -281,6 +289,8 @@ fn compile_correlated_exists[C : ReadCatalog](
               limit_expr: bind_opt_expr(sub.limit, cols),
               offset_expr: bind_opt_expr(sub.offset, cols),
               base_inner_ctx,
+              found_flag,
+              visitor_no_tick,
             }))
           }
         }
@@ -462,6 +472,7 @@ fn compile_correlated_exists[C : ReadCatalog](
         } else {
           ExistsIndexPrefix(ix.name, eq_keys, needed_mask, LazyIndexProbe::{ hits: 0, handle: None }, Array::make(eq_keys.length(), Null), FixedArray::make(1, false))
         }
+        let (found_flag, visitor_no_tick) = new_exists_found_visitor()
         best_probe = Some(CompiledExistsProbe::{
           table_name: schema.name,
           alias,
@@ -473,6 +484,8 @@ fn compile_correlated_exists[C : ReadCatalog](
           limit_expr: bind_opt_expr(sub.limit, cols),
           offset_expr: bind_opt_expr(sub.offset, cols),
           base_inner_ctx,
+          found_flag,
+          visitor_no_tick,
         })
       }
     }
@@ -510,6 +523,7 @@ fn compile_correlated_exists[C : ReadCatalog](
         Some(GuardedRangePromo::{ failed: false, compiled: None, eq_keys: None, conjuncts, outer_cols: cols, ext_prep_probe: prep })
         _ => None
       }
+      let (found_flag, visitor_no_tick) = new_exists_found_visitor()
       Ok(Ready(CompiledExistsProbe::{
         table_name: schema.name,
         alias,
@@ -521,6 +535,8 @@ fn compile_correlated_exists[C : ReadCatalog](
         limit_expr: bind_opt_expr(sub.limit, cols),
         offset_expr: bind_opt_expr(sub.offset, cols),
         base_inner_ctx,
+        found_flag,
+        visitor_no_tick,
       }))
     }
     None => Ok(Fallback)
@@ -754,6 +770,60 @@ fn eval_exists_in_probe[C : ReadCatalog](
   Ok(Some(bool_to_value(if negated { !found } else { found })))
 }
 
+fn run_exists_index_probe[C : ReadCatalog](
+  catalog : C, index_name : String, eq_prefix : Array[Value], lo : Option[(Value, Bool)], hi : Option[(Value, Bool)],
+  handle : Option[IndexProbeHandle], mask : Option[Array[Bool]],
+  visitor : (Row) -> Result[Bool, SqlError], base_ctx : EvalCtx, ctx : EvalCtx,
+) -> Result[Unit, SqlError] {
+  match (handle, ctx.ext.seek_index_covering, mask) {
+    (Some(pf), _, _) => (pf.run)(eq_prefix, lo, hi, visitor)
+    (None, Some(cf), Some(m)) => cf(index_name, eq_prefix, lo, hi, m, visitor)
+    _ => if lo is Some(_) || hi is Some(_) {
+      match ctx.ext.seek_index_range {
+        Some(sf) => sf(index_name, eq_prefix, lo, hi, visitor)
+        None => default_seek_index_range(catalog, index_name, eq_prefix, lo, hi, visitor, base_ctx)
+      }
+    } else { catalog.seek_index(index_name, eq_prefix, visitor) }
+  }
+}
+
+fn eval_exists_probe_slow[C : ReadCatalog](
+  catalog : C, probe : CompiledExistsProbe, index_name : String, eq_prefix : Array[Value],
+  lo : Option[(Value, Bool)], hi : Option[(Value, Bool)], handle : Option[IndexProbeHandle],
+  mask : Option[Array[Bool]], lo_fb : Option[(ExistsRangeBound, Value)], hi_fb : Option[(ExistsRangeBound, Value)],
+  residual_ctx_opt : Option[EvalCtx], skip_n : Int, params : QueryParams, ctx : EvalCtx,
+) -> Result[Bool, SqlError] {
+  let mut matched = 0; let mut found = false
+  let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+    tick_vm_step(ctx.ext)?
+    let mut keep = true
+    if lo_fb is Some((rb, rv)) { keep = eval_range_fallback_cmp(r, rb, rv, true, ctx.ext.text_encoding) }
+    if keep && hi_fb is Some((rb, rv)) { keep = eval_range_fallback_cmp(r, rb, rv, false, ctx.ext.text_encoding) }
+    if keep && probe.residual is Some(filter) && residual_ctx_opt is Some(rctx) {
+      let er = EvalRow::{ values: r.values, table_rowids: [(probe.alias, probe.has_rid, r.rowid)] }
+      keep = filter.test(catalog, er, params, rctx)?
+    }
+    if keep { matched = matched + 1; if matched > skip_n { found = true; return Ok(false) } }
+    Ok(true)
+  }
+  run_exists_index_probe(catalog, index_name, eq_prefix, lo, hi, handle, mask, visitor, probe.base_inner_ctx, ctx)?
+  Ok(found)
+}
+
+fn eval_exists_index_probe[C : ReadCatalog](
+  catalog : C, probe : CompiledExistsProbe, index_name : String, eq_prefix : Array[Value],
+  lo : Option[(Value, Bool)], hi : Option[(Value, Bool)], handle : Option[IndexProbeHandle],
+  mask : Option[Array[Bool]], lo_fb : Option[(ExistsRangeBound, Value)], hi_fb : Option[(ExistsRangeBound, Value)],
+  residual_ctx_opt : Option[EvalCtx], skip_n : Int, fast : Bool, params : QueryParams, ctx : EvalCtx,
+) -> Result[Bool, SqlError] {
+  if fast {
+    probe.found_flag[0] = false
+    run_exists_index_probe(catalog, index_name, eq_prefix, lo, hi, handle, mask, probe.visitor_no_tick, probe.base_inner_ctx, ctx)?
+    return Ok(probe.found_flag[0])
+  }
+  eval_exists_probe_slow(catalog, probe, index_name, eq_prefix, lo, hi, handle, mask, lo_fb, hi_fb, residual_ctx_opt, skip_n, params, ctx)
+}
+
 fn eval_compiled_exists_probe[C : ReadCatalog](
   catalog : C,
   probe : CompiledExistsProbe,
@@ -843,30 +913,13 @@ fn eval_compiled_exists_probe[C : ReadCatalog](
         }
       }
       if lazy_probe.hits < 2 { lazy_probe.hits = lazy_probe.hits + 1 }
-      let mut matched = 0
-      let mut found = false
-      let visitor = fn(r : Row) -> Result[Bool, SqlError] {
-        tick_vm_step(ctx.ext)?
-        let keep = match (probe.residual, residual_ctx_opt) {
-          (Some(filter), Some(rctx)) => {
-            let er = EvalRow::{ values: r.values, table_rowids: [(probe.alias, probe.has_rid, r.rowid)] }
-            filter.test(catalog, er, params, rctx)?
-          }
-          _ => true
-        }
-        if keep {
-          matched = matched + 1
-          if matched > skip_n { found = true; return Ok(false) }
-        }
-        Ok(true)
-      }
-      let res = match (lazy_probe.handle, ctx.ext.seek_index_covering, needed_mask) {
-        (Some(pf), _, _) => (pf.run)(eq_prefix, None, None, visitor)
-        (None, Some(cf), Some(mask)) => cf(index_name, eq_prefix, None, None, mask, visitor)
-        _ => catalog.seek_index(index_name, eq_prefix, visitor)
-      }
+      let fast = use_buf && probe.residual is None && skip_n == 0 && ctx.ext.on_vm_step is None
+      let res = eval_exists_index_probe(
+        catalog, probe, index_name, eq_prefix, None, None, lazy_probe.handle,
+        needed_mask, None, None, residual_ctx_opt, skip_n, fast, params, ctx,
+      )
       if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }
-      res?
+      let found = res?
       Ok(Some(bool_to_value(if negated { !found } else { found })))
     }
     ExistsIndexPrefixRange(index_name, eq_keys, lower_bound, upper_bound, needed_mask, lazy_probe, fallback_probe, eq_buf, eq_busy) => {
@@ -932,28 +985,13 @@ fn eval_compiled_exists_probe[C : ReadCatalog](
         if prep(ctx.ext, index_name, active_mask, false, false, true) is Some(f) { active_probe.handle = Some(IndexProbeHandle::{ run: f }) }
       }
       if active_probe.hits < 2 { active_probe.hits = active_probe.hits + 1 }
-      let mut matched = 0; let mut found = false
-      let visitor = fn(r : Row) -> Result[Bool, SqlError] {
-        tick_vm_step(ctx.ext)?
-        let mut keep = true
-        if lo_fb is Some((rb, rv)) { keep = eval_range_fallback_cmp(r, rb, rv, true, ctx.ext.text_encoding) }
-        if keep && hi_fb is Some((rb, rv)) { keep = eval_range_fallback_cmp(r, rb, rv, false, ctx.ext.text_encoding) }
-        if keep && probe.residual is Some(filter) && residual_ctx_opt is Some(rctx) {
-          let er = EvalRow::{ values: r.values, table_rowids: [(probe.alias, probe.has_rid, r.rowid)] }
-          keep = filter.test(catalog, er, params, rctx)?
-        }
-        if keep { matched = matched + 1; if matched > skip_n { found = true; return Ok(false) } }
-        Ok(true)
-      }
-      let res = match (active_probe.handle, ctx.ext.seek_index_covering, active_mask) {
-        (Some(pf), _, _) => (pf.run)(eq_prefix, lower_arg, upper_arg, visitor)
-        (None, Some(cf), Some(mask)) => cf(index_name, eq_prefix, lower_arg, upper_arg, mask, visitor)
-        _ => if lower_arg is Some(_) || upper_arg is Some(_) {
-          match ctx.ext.seek_index_range { Some(sf) => sf(index_name, eq_prefix, lower_arg, upper_arg, visitor); None => default_seek_index_range(catalog, index_name, eq_prefix, lower_arg, upper_arg, visitor, probe.base_inner_ctx) }
-        } else { catalog.seek_index(index_name, eq_prefix, visitor) }
-      }
+      let fast = use_buf && lo_fb is None && hi_fb is None && probe.residual is None && skip_n == 0 && ctx.ext.on_vm_step is None
+      let res = eval_exists_index_probe(
+        catalog, probe, index_name, eq_prefix, lower_arg, upper_arg, active_probe.handle,
+        active_mask, lo_fb, hi_fb, residual_ctx_opt, skip_n, fast, params, ctx,
+      )
       if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }
-      res?
+      let found = res?
       Ok(Some(bool_to_value(if negated { !found } else { found })))
     }
     ExistsIndexPrefixIn(index_name, eq_keys, in_keys, in_slot, needed_mask, lazy_probe, fallback_probe, eq_buf, in_buf, eq_busy) => {
