@@ -346,3 +346,273 @@ test "track12: preserve_pk guard, schema invalidation ubuf_bound reset, split pr
   }
   must_db(db.close())
 }
+
+fn s3_assert_probe_state_cleared(st : PersistentProbeState, calls : Array[Int], label : String) -> Unit {
+  guard st.v_cat is None && st.v_r is None && st.v_pager is None && st.v_cur is None && !st.row_busy else {
+    panic(label + ": PersistentProbeState transient refs or row_busy not cleared")
+  }
+  let before = calls[0]
+  let dummy = sqlite_sql::Row::{ rowid: Some(999L), values: [] }
+  guard (st.v_fn)(dummy) is Ok(false) else {
+    panic(label + ": v_fn was not reset to noop_row_visit")
+  }
+  guard calls[0] == before else {
+    panic(label + ": stale visitor closure was still invoked after scan returned")
+  }
+}
+
+test "track12: clearvisit whitebox - scan_unboxed_rows_reuse clears PersistentProbeState and resets v_fn" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE cv_t(id INTEGER PRIMARY KEY, k1 TEXT, v INT);
+    #|INSERT INTO cv_t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 30);
+    #|CREATE INDEX idx_cv ON cv_t(k1);
+  ))
+  guard db.catalog.find_index_root("idx_cv") is Some((index, root)) else { panic("find_index_root failed") }
+  let read_plan = match db.catalog.index_read_plan(index) { Ok(p) => p; Err(_) => panic("index_read_plan failed") }
+  let needed = [false, true, true]
+  let phys_needed = physical_needed_mask(read_plan.table, [], needed)
+  let r = PersistentProbeResolved::{
+    plan_epoch: db.catalog.plan_epoch,
+    objects_version: db.catalog.objects.version,
+    temp_version: db.catalog.temp_schema_version,
+    index,
+    root,
+    read_plan,
+    cov_plan: None,
+    phys_needed: Some(phys_needed),
+    active_cols: Some([0, 1, 2]),
+    zero_col_min_cols: 0,
+    empty_vals: [],
+  }
+  let state = PersistentProbeState::new(0, "idx_cv", Some(needed), false, false, true)
+  let pager = db.catalog.pager()
+  let enc = page_encoding(pager)
+  let cursor = match sqlite_storage::IndexCursor::open(pager, root) { Ok(c) => c; Err(_) => panic("open cursor") }
+  let ubuf = sqlite_storage::UnboxedProbeBuf::new()
+  ubuf.bind_terms(read_plan.terms)
+
+  // 1) Hit + scan to end
+  let calls1 = [0]
+  let _ = match fill_unboxed_probe_buf(ubuf, index, read_plan, [sqlite_sql::Value::Text("a")], None, None, enc, false, prebound=true) {
+    Ok(s) => s
+    Err(_) => panic("fill ubuf hit")
+  }
+  let res1 = db.catalog.scan_unboxed_rows_reuse(state, r, cursor, ubuf, false, pager, enc, fn(_row) {
+    calls1[0] = calls1[0] + 1
+    Ok(true)
+  })
+  guard res1 is Ok(_) && calls1[0] == 2 else { panic("clearvisit hit expected 2 rows") }
+  s3_assert_probe_state_cleared(state, calls1, "hit-full")
+
+  // 2) Hit + early stop
+  let calls2 = [0]
+  guard cursor.rebind_same_root(pager, root) else { panic("rebind early-stop") }
+  let _ = match fill_unboxed_probe_buf(ubuf, index, read_plan, [sqlite_sql::Value::Text("a")], None, None, enc, false, prebound=true) {
+    Ok(s) => s
+    Err(_) => panic("fill ubuf early-stop")
+  }
+  let res2 = db.catalog.scan_unboxed_rows_reuse(state, r, cursor, ubuf, false, pager, enc, fn(_row) {
+    calls2[0] = calls2[0] + 1
+    Ok(false)
+  })
+  guard res2 is Ok(_) && calls2[0] == 1 else { panic("clearvisit early-stop expected 1 row") }
+  s3_assert_probe_state_cleared(state, calls2, "hit-early-stop")
+
+  // 3) Miss (0 rows)
+  let calls3 = [0]
+  guard cursor.rebind_same_root(pager, root) else { panic("rebind miss") }
+  let _ = match fill_unboxed_probe_buf(ubuf, index, read_plan, [sqlite_sql::Value::Text("zzz")], None, None, enc, false, prebound=true) {
+    Ok(s) => s
+    Err(_) => panic("fill ubuf miss")
+  }
+  let res3 = db.catalog.scan_unboxed_rows_reuse(state, r, cursor, ubuf, false, pager, enc, fn(_row) {
+    calls3[0] = calls3[0] + 1
+    Ok(true)
+  })
+  guard res3 is Ok(_) && calls3[0] == 0 else { panic("clearvisit miss expected 0 rows") }
+  s3_assert_probe_state_cleared(state, calls3, "miss")
+
+  // 4) Visitor returns Err
+  let calls4 = [0]
+  guard cursor.rebind_same_root(pager, root) else { panic("rebind err") }
+  let _ = match fill_unboxed_probe_buf(ubuf, index, read_plan, [sqlite_sql::Value::Text("a")], None, None, enc, false, prebound=true) {
+    Ok(s) => s
+    Err(_) => panic("fill ubuf err")
+  }
+  let res4 = db.catalog.scan_unboxed_rows_reuse(state, r, cursor, ubuf, false, pager, enc, fn(_row) {
+    calls4[0] = calls4[0] + 1
+    Err(sqlite_sql::SqlError::Runtime("stop-err"))
+  })
+  guard res4 is Err(Runtime(_)) && calls4[0] == 1 else { panic("clearvisit err expected Runtime error") }
+  s3_assert_probe_state_cleared(state, calls4, "visitor-err")
+
+  ubuf.clear_refs()
+  cursor.park()
+  must_db(db.close())
+}
+
+test "track12: vmstep - exists_fast eq-prefix and range tick on_vm_step inside inner visitor" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE vm_items(id INTEGER PRIMARY KEY, k1 TEXT, k2 INT);
+    #|CREATE TABLE vm_outer_hit(id INTEGER PRIMARY KEY, k1 TEXT, k2 INT, lo INT, hi INT);
+    #|CREATE TABLE vm_outer_miss(id INTEGER PRIMARY KEY, k1 TEXT, k2 INT, lo INT, hi INT);
+    #|INSERT INTO vm_items VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 30);
+    #|INSERT INTO vm_outer_hit VALUES (1, 'a', 10, 5, 15), (2, 'a', 20, 15, 25), (3, 'b', 30, 25, 35);
+    #|INSERT INTO vm_outer_miss VALUES (1, 'z', 99, 50, 60), (2, 'z', 99, 50, 60), (3, 'z', 99, 50, 60);
+    #|CREATE UNIQUE INDEX idx_vm_items ON vm_items(k1, k2);
+  ))
+  let pairs = [
+    (
+      "eq-prefix",
+      "SELECT o.id, EXISTS (SELECT 1 FROM vm_items i WHERE i.k1 = o.k1 AND i.k2 = o.k2) FROM vm_outer_hit o",
+      "SELECT o.id, EXISTS (SELECT 1 FROM vm_items i WHERE i.k1 = o.k1 AND i.k2 = o.k2) FROM vm_outer_miss o",
+    ),
+    (
+      "range",
+      "SELECT o.id, EXISTS (SELECT 1 FROM vm_items i WHERE i.k1 = o.k1 AND i.k2 >= o.lo AND i.k2 <= o.hi) FROM vm_outer_hit o",
+      "SELECT o.id, EXISTS (SELECT 1 FROM vm_items i WHERE i.k1 = o.k1 AND i.k2 >= o.lo AND i.k2 <= o.hi) FROM vm_outer_miss o",
+    ),
+  ]
+  for pair in pairs {
+    let (label, hit_sql, miss_sql) = pair
+    let mut miss_ticks = 0
+    db.set_progress_handler(1, Some(fn() { miss_ticks = miss_ticks + 1; false }))
+    let miss_rows = s3_query_rows(db, miss_sql)
+    db.set_progress_handler(0, None)
+    guard miss_rows == ["I:1|I:0", "I:2|I:0", "I:3|I:0"] else { panic(label + ": unexpected miss rows") }
+
+    let mut hit_ticks = 0
+    db.set_progress_handler(1, Some(fn() { hit_ticks = hit_ticks + 1; false }))
+    let hit_rows = s3_query_rows(db, hit_sql)
+    db.set_progress_handler(0, None)
+    guard hit_rows == ["I:1|I:1", "I:2|I:1", "I:3|I:1"] else { panic(label + ": unexpected hit rows") }
+    guard hit_ticks >= miss_ticks + 3 else {
+      let msg = label + ": inner EXISTS bypassed on_vm_step (hit=" + hit_ticks.to_string() + ", miss=" + miss_ticks.to_string() + ")"
+      panic(msg)
+    }
+
+    let limit = miss_ticks + 1
+    let mut miss_steps = 0
+    db.set_progress_handler(1, Some(fn() { miss_steps = miss_steps + 1; miss_steps >= limit }))
+    let miss_ok = s3_query_rows(db, miss_sql)
+    db.set_progress_handler(0, None)
+    guard miss_ok.length() == 3 else { panic(label + ": miss query should complete under limit") }
+
+    let mut hit_steps = 0
+    db.set_progress_handler(1, Some(fn() { hit_steps = hit_steps + 1; hit_steps >= limit }))
+    let stmt = must_db(db.prepare(hit_sql))
+    let mut interrupted = false
+    while true {
+      match stmt.step() {
+        Ok(Row) => ()
+        Ok(Done) => break
+        Err(_) => { interrupted = true; break }
+      }
+    }
+    let _ = stmt.finalize()
+    db.set_progress_handler(0, None)
+    guard interrupted else { panic(label + ": inner EXISTS visitor failed to interrupt at miss_ticks+1") }
+  }
+  must_db(db.close())
+}
+
+test "track12: minrec0 - zero-col EXISTS shortcut rejects short-tail malformed index record" {
+  let setup =
+  "CREATE TABLE m0_outer(id INTEGER PRIMARY KEY, k INT);" +
+  "INSERT INTO m0_outer VALUES (1, 999), (2, 1);" +
+  "CREATE TABLE m0_t(id INTEGER PRIMARY KEY, k INT, v TEXT);" +
+  "CREATE INDEX idx_m0 ON m0_t(k, v);" +
+  "INSERT INTO m0_t VALUES (1, 1, 'aaaa');"
+  // Original index cell for (k=1, v='aaaa', rowid=1): payload_len=8, header=[4, 9, 0x15, 9], body='aaaa'.
+  // Tamper to 2-col record (k=1, rowid=1): payload_len=3, header=[3, 9, 9], missing column v (2 < min_rec_cols=3).
+  assert_corrupt_malformed(
+    setup,
+    [8, 4, 9, 0x15, 9, 0x61, 0x61, 0x61, 0x61],
+    [3, 3, 9, 9, 0, 0, 0, 0, 0],
+    "SELECT o.id FROM m0_outer o WHERE EXISTS (SELECT 1 FROM m0_t t WHERE t.k = o.k) ORDER BY o.id",
+  )
+}
+
+test "track12: splitbound - prepare_index_probe_split binds NOCASE and DESC terms across rounds" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE sb_t(id INTEGER PRIMARY KEY, k1 TEXT COLLATE NOCASE, k2 INT, v INT, extra TEXT);
+    #|INSERT INTO sb_t VALUES
+    #|  (1, 'Alpha', 10, 100, 'e1'),
+    #|  (2, 'Alpha', 20, 200, 'e2'),
+    #|  (3, 'Beta', 10, 300, 'e3'),
+    #|  (4, 'Beta', 20, 400, 'e4');
+    #|CREATE UNIQUE INDEX idx_sb ON sb_t(k1 COLLATE NOCASE, k2 DESC);
+  ))
+  let first_mask = [false, false, false, true, false]
+  let full_mask = Some([false, false, false, true, true])
+  guard db.catalog.prepare_index_probe_split("idx_sb", first_mask, full_mask) is Some(sp) else {
+    panic("expected split probe for idx_sb")
+  }
+  let got : Array[String] = []
+  let run = (sp.bind)(fn(_r) { Ok(true) }, fn(r) {
+    let vs = match r.values[3] { Integer(i) => i.to_string(); _ => "bad" }
+    let es = match r.values[4] { Text(s) => s; _ => "bad" }
+    got.push(vs + ":" + es)
+    Ok(())
+  })
+  let cases = [
+    ("alpha", 20L, "200:e2"),
+    ("ALPHA", 10L, "100:e1"),
+    ("beta", 20L, "400:e4"),
+    ("BETA", 10L, "300:e3"),
+    ("AlPhA", 20L, "200:e2"),
+  ]
+  for c in cases {
+    let (k1, k2, want) = c
+    let prev_len = got.length()
+    guard run([sqlite_sql::Value::Text(k1), sqlite_sql::Value::Integer(k2)]) is Ok(true) else {
+      panic("splitbound probe failed for " + k1)
+    }
+    guard got.length() == prev_len + 1 && got[prev_len] == want else {
+      panic("splitbound mismatch for " + k1 + "/" + k2.to_string() + ": expected " + want)
+    }
+  }
+  let before_miss = got.length()
+  guard run([sqlite_sql::Value::Text("alpha"), sqlite_sql::Value::Integer(99L)]) is Ok(true) && got.length() == before_miss else {
+    panic("splitbound miss should emit 0 rows")
+  }
+  must_db(db.close())
+}
+
+test "track12: splitenc - prepare_index_probe_split preserves UTF-16le/be cursor_enc across reuse" {
+  for enc_name in ["UTF-16le", "UTF-16be"] {
+    let db = must_db(Db::open_in_memory())
+    must_db(db.exec("PRAGMA encoding = '" + enc_name + "'"))
+    must_db(db.exec_all(
+      #|CREATE TABLE se_t(id INTEGER PRIMARY KEY, k1 TEXT, v INT, extra TEXT);
+      #|INSERT INTO se_t VALUES (1, 'Alpha', 100, 'hello-utf16'), (2, 'Beta', 200, 'world-utf16');
+      #|CREATE UNIQUE INDEX idx_se ON se_t(k1);
+    ))
+    guard db.catalog.prepare_index_probe_split("idx_se", [false, false, true, false], Some([false, false, true, true])) is Some(sp) else {
+      panic("expected split probe for " + enc_name)
+    }
+    let got : Array[String] = []
+    let run = (sp.bind)(fn(_r) { Ok(true) }, fn(r) {
+      let vs = match r.values[2] { Integer(i) => i.to_string(); _ => "bad" }
+      let es = match r.values[3] { Text(s) => s; _ => "bad" }
+      got.push(vs + ":" + es)
+      Ok(())
+    })
+    // Round 1 opens cursor; Round 2 & 3 hit rebind_same_root and rely on state.cursor_enc.
+    let rounds = [("Alpha", "100:hello-utf16"), ("Beta", "200:world-utf16"), ("Alpha", "100:hello-utf16")]
+    for rd in rounds {
+      let (k1, want) = rd
+      let prev_len = got.length()
+      guard run([sqlite_sql::Value::Text(k1)]) is Ok(true) else {
+        panic("splitenc probe failed on " + enc_name + " for " + k1)
+      }
+      guard got.length() == prev_len + 1 && got[prev_len] == want else {
+        panic("splitenc mismatch on " + enc_name + " for " + k1 + ": expected " + want)
+      }
+    }
+    must_db(db.close())
+  }
+}
