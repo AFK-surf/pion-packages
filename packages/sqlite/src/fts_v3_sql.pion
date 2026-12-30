@@ -14,6 +14,7 @@ fn fts_v3_owns_shadow(def : sqlite_sql::SchemaObject, name : String) -> Bool {
 struct FtsV3SqlTable {
   columns : Array[(String, Bool)]
   writer : FtsV3Writer
+  mut writing : Bool
 }
 
 fn fts_v3_sql_error(message : String = "unsupported FTS v3 SQL") -> SqliteError { sqlite_error(SQLITE_ERROR, message) }
@@ -92,7 +93,7 @@ fn Db::fts_v3_reload(self : Db) -> Result[Unit, SqliteError] {
     if state.tables.get(key) is Some(table) && table.writer.tables.base == obj.name { next[key] = table; continue }
     let columns = fts_v3_sql_columns(obj.name, args)?
     let writer = FtsV3Writer::new(FtsV3Tables::open(self, obj.name)?)?
-    next[key] = FtsV3SqlTable::{ columns, writer }
+    next[key] = FtsV3SqlTable::{ columns, writer, writing: false }
   }
   state.definitions = disk
   state.tables = next
@@ -164,11 +165,16 @@ fn FtsV3SqlTable::next_id(self : FtsV3SqlTable) -> Result[Int64, SqliteError] {
   Ok(id)
 }
 
+fn fts_v3_insert_values(ins : sqlite_sql::InsertStmt) -> Result[Array[Array[sqlite_sql::Expr]], SqliteError] {
+  guard ins.source is Values(values) && ins.with_clause is None && ins.or_action is None &&
+  ins.on_conflict.length() == 0 && ins.returning.length() == 0 else { return Err(fts_v3_sql_error()) }
+  Ok(values)
+}
+
 fn FtsV3SqlTable::insert(
   self : FtsV3SqlTable, ins : sqlite_sql::InsertStmt, args : sqlite_sql::QueryParams,
 ) -> Result[(Int64, Int64), SqliteError] {
-  guard ins.source is Values(values) && ins.with_clause is None && ins.or_action is None &&
-  ins.on_conflict.length() == 0 && ins.returning.length() == 0 else { return Err(fts_v3_sql_error()) }
+  let values = fts_v3_insert_values(ins)?
   let writer = self.writer
   let db = writer.tables.db
   let cols : Array[Int] = []
@@ -345,18 +351,66 @@ fn StorageCatalog::fts_v3_preserve_counts[T](self : StorageCatalog, action : () 
   result
 }
 
+fn Db::fts_v3_with_step[T](
+  self : Db, state : FtsV3SqlState, counter : Option[StepCounter], progress : Option[() -> Bool],
+  writing : Option[FtsV3SqlTable], action : (() -> Result[Unit, SqliteError]) -> Result[T, SqliteError],
+) -> Result[T, SqliteError] {
+  let noop = fn() -> Result[Unit, SqliteError] { Ok(()) }
+  guard vm_step_hook(counter, self.progress_n_ops, progress) is Some(step) else { return action(noop) }
+  let previous = state.check
+  if writing is Some(table) { table.writing = true }
+  let paused = if writing is Some(_) { Some(noop) } else { None }
+  let cat = self.catalog
+  let check = fn() {
+    let active = state.check
+    state.check = paused
+    cat.fts_v3_internal = false
+    let result = sql_result(step())
+    cat.fts_v3_internal = true
+    state.check = active
+    result
+  }
+  state.check = Some(check)
+  let result = action(check)
+  state.check = previous
+  if writing is Some(table) { table.writing = false }
+  result
+}
+
 fn Db::fts_v3_execute(
   self : Db, stmt : sqlite_sql::Stmt, args : sqlite_sql::QueryParams,
   counter : Option[StepCounter], progress : Option[() -> Bool],
 ) -> Result[Option[sqlite_sql::ExecResult], SqliteError] {
   let cat = self.catalog
+  if self.fts_v3 is Some(state) && state.check is Some(_) &&
+  (!stmt_is_readonly(stmt) || stmt is BeginTx(_) || stmt is CommitTx || stmt is RollbackTx(_) ||
+    stmt is Savepoint(_) || stmt is Release(_) || stmt is Pragma(_, Some(_))) &&
+  slices::any(state.tables.keys(), fn(key) { state.tables[key].writing }) {
+    return Err(sqlite_error(SQLITE_LOCKED, "database table is locked"))
+  }
   cat.fts_v3_preserve_counts(fn() { self.fts_v3_reload() })?
   if self.fts_v3 is Some(state) && cat.deferred_fk == 0L &&
   (stmt is CommitTx || (stmt is Release(name) && cat.would_release_end_tx(name) is Ok(true))) {
-    cat.fts_v3_preserve_counts(fn() -> Result[Unit, SqliteError] {
-      for key in state.tables.keys() { state.tables[key].writer.flush()? }
-      Ok(())
-    })?
+    let pending : Array[(FtsV3SqlTable, FtsV3Pending)] = []
+    for key in state.tables.keys() {
+      let table = state.tables[key]
+      if table.writer.pending.docs.length() > 0 { pending.push((table, table.writer.pending)) }
+    }
+    if pending.length() > 0 {
+      let result = self.fts_v3_with_step(state, counter, progress, Some(pending[0].0), fn(check) {
+        cat.fts_v3_preserve_counts(fn() {
+          self.savepoint("pion_fts5_v3_commit_flush", fn(_) {
+            check()?
+            for item in pending { item.0.writer.flush()? }
+            Ok(())
+          })
+        })
+      })
+      if result is Err(error) {
+        for item in pending { item.0.writer.pending = item.1 }
+        return Err(error)
+      }
+    }
   }
   if stmt is CreateVirtualTable(name, if_not_exists, module, args, _) && sqlite_sql::ascii_eq_ignore_case(module, "fts5") &&
   fts_v3_sql_options(args)? is Some(spec) {
@@ -367,21 +421,8 @@ fn Db::fts_v3_execute(
     cat.fts_v3_preserve_counts(fn() { self.fts_v3_ddl(name, [], None) })?
     if !cat.has_fts_v3 && !cat.in_transaction() { self.fts_v3 = None }
   } else if stmt is Select(sel) && self.fts_v3 is Some(state) && self.fts_v3_select_table(sel.from) is Some(table) {
-    let hook = vm_step_hook(counter, self.progress_n_ops, progress)
-    let check = fn() {
-      let active = state.check
-      state.check = None
-      cat.fts_v3_internal = false
-      let result = if hook is Some(step) { sql_result(step()) } else { Ok(()) }
-      cat.fts_v3_internal = true
-      state.check = active
-      result
-    }
-    let previous = state.check
-    state.check = Some(check)
-    let result = table.search(sel, args, check)
-    state.check = previous
-    return Ok(Some(result?))
+    let result = self.fts_v3_with_step(state, counter, progress, None, fn(check) { table.search(sel, args, check) })?
+    return Ok(Some(result))
   } else {
     let target = match stmt {
       Insert(ins) => ins.table_name,
@@ -389,37 +430,54 @@ fn Db::fts_v3_execute(
       Update(upd) => upd.table_name,
       _ => return Ok(None),
     }
-    guard self.fts_v3_find(target) is Some(table) else { return Ok(None) }
+    guard self.fts_v3 is Some(state) && self.fts_v3_find(target) is Some(table) else { return Ok(None) }
     if self.is_readonly() { return Err(readonly_error()) }
     if stmt is Update(_) { return Err(fts_v3_sql_error("cannot UPDATE a contentless_delete=1 fts5 table")) }
     let writer = table.writer
+    let mut optimize = false
+    if stmt is Insert(ins) && ins.columns is Some(names) && names.length() == 1 &&
+    sqlite_sql::ascii_eq_ignore_case(names[0], writer.tables.base) {
+      let values = fts_v3_insert_values(ins)?
+      guard values.length() == 1 && values[0].length() == 1 && fts_v3_value(self, values[0][0], args)? is Text("optimize")
+      else { return Err(fts_v3_sql_error("unsupported FTS v3 control command")) }
+      optimize = true
+    }
     let autocommit = !cat.in_transaction()
     let ids = if stmt is Delete(del) { fts_v3_delete_ids(self, del, args)? } else { [] }
     // A single append in an existing transaction restores its own watermarks on failure.
-    let copy_pending = if stmt is Insert(ins) { autocommit || !(ins.source is Values(rows) && rows.length() == 1) }
+    let copy_pending = if stmt is Insert(ins) { optimize || autocommit || !(ins.source is Values(rows) && rows.length() == 1) }
     else { slices::any(writer.pending.docs, fn(doc) { slices::any(ids, fn(id) { id == doc.0 }) }) }
     let mark = if copy_pending { Some(writer.mark()) } else { None }
-    let change = cat.fts_v3_preserve_counts(fn() {
-      self.savepoint("pion_fts5_v3_change", fn(_) {
-        let _ = sql_result(cat.ensure_txn())?
-        if stmt is Insert(ins) {
-          let (count, id) = table.insert(ins, args)?
-          if autocommit { writer.flush()? }
-          return Ok((count, Some(id)))
-        }
-        let mut count = 0L
-        for id in ids { if writer.delete_doc(id)? { count = count + 1L } }
-        Ok((count, None))
+    let change = self.fts_v3_with_step(state, counter, progress, Some(table), fn(check) {
+      cat.fts_v3_preserve_counts(fn() {
+        self.savepoint("pion_fts5_v3_change", fn(_) {
+          let _ = sql_result(cat.ensure_txn())?
+          check()?
+          if optimize {
+            writer.flush()?
+            writer.tables.optimize(page_size=writer.page_size, stride=writer.stride)?
+            return Ok(None)
+          }
+          if stmt is Insert(ins) {
+            let (count, id) = table.insert(ins, args)?
+            if autocommit { writer.flush()? }
+            return Ok(Some((count, Some(id))))
+          }
+          let mut count = 0L
+          for id in ids { if writer.delete_doc(id)? { count = count + 1L } }
+          Ok(Some((count, None)))
+        })
       })
     })
     if change is Err(error) {
       if mark is Some(pending) { writer.rollback_to(pending) }
       return Err(error)
     }
-    let (count, id) = change?
-    cat.changed = count
-    cat.changed_total = cat.changed_total + count
-    if id is Some(rowid) { cat.last_rowid = rowid }
+    if change? is Some((count, id)) {
+      cat.changed = count
+      cat.changed_total = cat.changed_total + count
+      if id is Some(rowid) { cat.last_rowid = rowid }
+    }
   }
   Ok(Some(sqlite_sql::ExecResult::empty(cat.changed, cat.last_rowid)))
 }

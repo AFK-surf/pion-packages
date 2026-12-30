@@ -85,14 +85,16 @@ struct FtsV3Writer {
   budget_bytes : Int
   page_size : Int
   stride : Int
+  merge_fanout : Int
   tokenizer : sqlite_ext::CjkU61
   mut pending : FtsV3Pending
 }
 fn FtsV3Writer::new(
   tables : FtsV3Tables, budget_bytes~ : Int = 4194304, page_size~ : Int = 4096,
-  stride~ : Int = sqlite_ext::fts_v3_default_skip_stride,
+  stride~ : Int = sqlite_ext::fts_v3_default_skip_stride, merge_fanout~ : Int = fts_v3_default_merge_fanout,
 ) -> Result[FtsV3Writer, SqliteError] {
-  Ok({ tables: tables, budget_bytes: budget_bytes, page_size: page_size, stride: stride,
+  if merge_fanout < 2 { return Err(sqlite_error(SQLITE_MISMATCH, "invalid FTS v3 merge fanout")) }
+  Ok({ tables: tables, budget_bytes: budget_bytes, page_size: page_size, stride: stride, merge_fanout: merge_fanout,
     tokenizer: tables.tokenizer()?, pending: { pool: [], entries: [], docs: [], approx_bytes: 0 } })
 }
 
@@ -131,6 +133,7 @@ fn FtsV3Writer::add_tokens(self : FtsV3Writer, doc_id : Int64, lengths : Array[I
   if self.tables.get_docsize(doc_id)? is Some(_) { return Err(sqlite_error(SQLITE_CONSTRAINT, "duplicate FTS v3 document")) }
   for n in lengths { if n < 0 { return Err(sqlite_error(SQLITE_MISMATCH, "negative FTS v3 column length")) } }
   // Account for the document record, column lengths, flat entries and token bytes.
+  let has_token = Array::make(lengths.length(), false)
   let mut cost = 40L + 4L * lengths.length().to_int64()
   for token in tokens {
     let (term, col, pos) = token
@@ -142,7 +145,11 @@ fn FtsV3Writer::add_tokens(self : FtsV3Writer, doc_id : Int64, lengths : Array[I
     col < 0 || col >= lengths.length() || pos < 0 || pos >= lengths[col] {
       return Err(sqlite_error(SQLITE_MISMATCH, "invalid FTS v3 term, column or position"))
     }
+    has_token[col] = true
     cost = cost + 28L + term.length().to_int64()
+  }
+  for col, n in lengths {
+    if n > 0 && !has_token[col] { return Err(sqlite_error(SQLITE_MISMATCH, "FTS v3 column length without tokens")) }
   }
   if cost + p.approx_bytes.to_int64() > 2147483647L { return Err(sqlite_error(SQLITE_TOOBIG, "FTS v3 pending segment too large")) }
   let (bytes, entries) = (p.pool.length(), p.entries.length())
@@ -231,6 +238,7 @@ fn FtsV3Writer::write_doc_stats(self : FtsV3Writer) -> Result[(Int64, Int64), Sq
   let n = self.pending.docs.length().to_int64()
   if n > 9223372036854775807L - count { return Err(sqlite_error(SQLITE_FULL, "FTS v3 document count exhausted")) }
   for doc in self.pending.docs {
+    if t.db.fts_v3 is Some(state) && state.check is Some(check) { check()? }
     if t.get_docsize(doc.0)? is Some(_) { return Err(sqlite_error(SQLITE_CONSTRAINT, "duplicate FTS v3 document")) }
     let _ = t.put_docsize(doc.0, doc.1)?
     for col, length in doc.1 {
@@ -243,42 +251,79 @@ fn FtsV3Writer::write_doc_stats(self : FtsV3Writer) -> Result[(Int64, Int64), Sq
   t.put_doc_stats(count + n, totals)?
   Ok((first, first + (n - 1L)))
 }
+fn FtsV3Tables::next_segment_id(self : FtsV3Tables, segments : Array[FtsV3SegmentMeta]) -> Result[Int64, SqliteError] {
+  guard self.get_config("next_seg_id")? is Integer(id) else { return Err(fts_v3_table_error("invalid next_seg_id")) }
+  if id >= (1L << 28) { return Err(sqlite_error(SQLITE_FULL, "FTS v3 segment IDs exhausted")) }
+  for m in segments { if m.seg_id == id { return Err(fts_v3_table_error("segment ID already in use")) } }
+  Ok(id)
+}
+
+fn fts_v3_write_result[T](result : Result[T, SqliteError], errors : Array[SqliteError]) -> Result[T, sqlite_sql::SqlError] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(error) => { errors.push(error); Err(sqlite_sql::SqlError::Runtime(error.message)) }
+  }
+}
+
+struct FtsV3SegmentSink {
+  leaf : sqlite_ext::FtsV3LeafWriter
+  errors : Array[SqliteError]
+  skips : Array[UInt]
+}
+
+fn fts_v3_segment_sink(t : FtsV3Tables, id : Int64, page_size : Int, stride : Int) -> Result[FtsV3SegmentSink, SqliteError] {
+  let errors : Array[SqliteError] = []
+  let head = [Bytes::new(0)]
+  let skips = [0U]
+  let fetch = fn(pg : UInt) {
+    fts_v3_write_result(t.get_block(sqlite_ext::FtsV3DataKey::SegmentLeaf(id, pg.to_int64())), errors)
+  }
+  let writer = sqlite_ext::FtsV3LeafWriter::new(id.to_int().to_uint(), page_size, fn(key, page) {
+    if page[0].to_int() == 1 { head[0] = page }
+    fts_v3_write_result(t.put_block(sqlite_ext::FtsV3DataKey::SegmentLeaf(id, key & 0xffffffffL), page), errors)
+  }, fn(dir) {
+    fts_v3_write_result(t.put_dir(id, dir), errors)?
+    let entries = sqlite_ext::fts_v3_decode_leaf_page(head[0])?
+    let tail = entries[entries.length() - 1]
+    if tail.inline_payload.length() < tail.total_len {
+      let skip = sqlite_ext::fts_v3_build_skip_entries(dir.pgno, tail, fetch, stride)?
+      let data = sqlite_ext::fts_v3_encode_skip_table(skip)?
+      fts_v3_write_result(t.put_block(sqlite_ext::FtsV3DataKey::SegmentSkip(id, dir.pgno.to_int64()), data), errors)?
+      skips[0] = skips[0] + 1U
+    }
+    Ok(())
+  })
+  Ok({ leaf: fts_v3_read_result(writer, errors=errors)?, errors, skips })
+}
+
+fn FtsV3SegmentSink::finish(self : FtsV3SegmentSink) -> Result[(UInt, UInt), SqliteError] {
+  Ok((fts_v3_read_result(self.leaf.finish(), errors=self.errors)?, self.skips[0]))
+}
+
 fn FtsV3Writer::flush(self : FtsV3Writer) -> Result[Unit, SqliteError] {
   if self.pending.docs.length() == 0 { return Ok(()) }
   let t = self.tables
-  let write = fn(_ : Db) -> Result[Unit, SqliteError] {
+  t.db.savepoint("pion_fts5_v3_flush", fn(_) {
     let (first, last) = self.write_doc_stats()?
-    // Tokenless documents only affect docsize and statistics.
-    if self.pending.entries.length() == 0 { return Ok(()) }
-    guard t.get_config("next_seg_id")? is Integer(id) else { return Err(fts_v3_table_error("invalid next_seg_id")) }
-    if id >= (1L << 28) { return Err(sqlite_error(SQLITE_FULL, "FTS v3 segment IDs exhausted")) }
-    t.set_config("next_seg_id", sqlite_sql::Value::Integer(id + 1L))?
-    let built = sql_result(sqlite_ext::fts_v3_build_leaf_pages(id.to_int().to_uint(), self.pending.leaf_inputs()?, self.page_size))?
-    let fetch = fn(pg : UInt) -> Result[Option[Bytes], sqlite_sql::SqlError] {
-      Ok(if pg == 0U || pg > built.last_page { None } else { Some(built.pages[pg.to_int() - 1].1) })
-    }
-    for page in built.pages { t.put_block(sqlite_ext::FtsV3DataKey::SegmentLeaf(id, page.0 & 0xffffffffL), page.1)? }
-    let mut skips = 0U
-    for dir in built.directory {
-      t.put_dir(id, dir)?
-      let entries = sql_result(sqlite_ext::fts_v3_decode_leaf_page(built.pages[dir.pgno.to_int() - 1].1))?
-      let tail = entries[entries.length() - 1]
-      if tail.inline_payload.length() < tail.total_len {
-        let skip = sql_result(sqlite_ext::fts_v3_build_skip_entries(dir.pgno, tail, fetch, self.stride))?
-        let encoded = sql_result(sqlite_ext::fts_v3_encode_skip_table(skip))?
-        t.put_block(sqlite_ext::FtsV3DataKey::SegmentSkip(id, dir.pgno.to_int64()), encoded)?
-        skips = skips + 1U
+    if self.pending.entries.length() > 0 {
+      let segments = t.manifest()?
+      let id = t.next_segment_id(segments)?
+      let sink = fts_v3_segment_sink(t, id, self.page_size, self.stride)?
+      for input in self.pending.leaf_inputs()? {
+        fts_v3_read_result(sink.leaf.push(input.term, input.payload), errors=sink.errors)?
       }
+      let (pages, skips) = sink.finish()?
+      t.set_config("next_seg_id", sqlite_sql::Value::Integer(id + 1L))?
+      let mut indexed = 0L
+      for doc in self.pending.docs { if slices::any(doc.1, fn(n) { n > 0 }) { indexed = indexed + 1L } }
+      segments.push({
+        seg_id: id, level: 0U, min_origin: first, max_origin: last, doc_count: indexed,
+        leaf_pages: pages, skip_pages: skips, tombstone_count: 0L,
+      })
+      t.put_manifest(segments)?
     }
-    let segments = t.manifest()?
-    for m in segments { if m.seg_id == id { return Err(fts_v3_table_error("segment ID already in use")) } }
-    segments.push({
-      seg_id: id, level: 0U, min_origin: first, max_origin: last, doc_count: self.pending.docs.length().to_int64(),
-      leaf_pages: built.last_page, skip_pages: skips, tombstone_count: 0L,
-    })
-    t.put_manifest(segments)
-  }
-  t.db.savepoint("pion_fts5_v3_flush", write)?
+    self.compact_leveled()
+  })?
   self.clear()
   Ok(())
 }
