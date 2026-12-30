@@ -26,11 +26,11 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 处理 PDF 时，安装 `folio` 可使用打开、查询、文本提取和渲染的完整接口。只提取文本的项目可以直接安装 `folio_text`。
 
 <!-- docs:begin:readme -->
-共 235 个注册包。
+共 236 个注册包。
 
-### 结构化数据与序列化（18）
+### 结构化数据与序列化（19）
 
-[`asn1`](packages/asn1) · [`avro`](packages/avro) · [`bson`](packages/bson) · [`cbor`](packages/cbor) · [`charset_sniff`](packages/charset_sniff) · [`csv`](packages/csv) · [`encoding`](packages/encoding) · [`hcl`](packages/hcl) · [`json`](packages/json) · [`json5`](packages/json5) · [`kdl`](packages/kdl) · [`msgpack`](packages/msgpack) · [`protobuf`](packages/protobuf) · [`sqlite_storage`](packages/sqlite_storage) · [`sqlite_verify_core`](packages/sqlite_verify_core) · [`toml`](packages/toml) · [`xml`](packages/xml) · [`yaml`](packages/yaml)
+[`asn1`](packages/asn1) · [`avro`](packages/avro) · [`bplist`](packages/bplist) · [`bson`](packages/bson) · [`cbor`](packages/cbor) · [`charset_sniff`](packages/charset_sniff) · [`csv`](packages/csv) · [`encoding`](packages/encoding) · [`hcl`](packages/hcl) · [`json`](packages/json) · [`json5`](packages/json5) · [`kdl`](packages/kdl) · [`msgpack`](packages/msgpack) · [`protobuf`](packages/protobuf) · [`sqlite_storage`](packages/sqlite_storage) · [`sqlite_verify_core`](packages/sqlite_verify_core) · [`toml`](packages/toml) · [`xml`](packages/xml) · [`yaml`](packages/yaml)
 
 ### 压缩与归档（7）
 
