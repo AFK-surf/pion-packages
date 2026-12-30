@@ -1,0 +1,199 @@
+import "slices"
+import "sqlite_ext"
+import "sqlite_sql"
+
+let fts_v3_default_merge_fanout : Int = 8
+
+struct FtsV3MergeInput {
+  tables : FtsV3Tables
+  segment : FtsV3SegmentMeta
+  tombstones : Option[Map[Int64, Bool]]
+  mut dir_key : Bytes
+  mut page : UInt
+  mut entries : Array[sqlite_ext::FtsV3LeafEntry]
+  mut at : Int
+  mut next_page : Int64
+}
+
+fn FtsV3MergeInput::advance(self : FtsV3MergeInput) -> Result[Unit, SqliteError] {
+  self.at = self.at + 1
+  if self.at < self.entries.length() { return Ok(()) }
+  let id = self.segment.seg_id
+  // Keyset traversal keeps one directory row live while allowing writes on this connection.
+  let args = [sqlite_sql::Value::Integer(id)]
+  let bound = if self.page == 0U { "" } else {
+    args.push(sqlite_sql::Value::Blob(self.dir_key.to_imm()))
+    " AND term>?"
+  }
+  let sql = "SELECT term,pgno FROM " + self.tables.table("_idx") + " WHERE segid=?" + bound + " ORDER BY term LIMIT 1"
+  let dir = fts_v3_dir_entries(id, self.tables.rows(sql, args)?)?
+  if dir.length() == 0 {
+    if self.next_page != self.segment.leaf_pages.to_int64() + 1L { return Err(fts_v3_table_error("incomplete segment directory")) }
+    self.entries = []
+    return Ok(())
+  }
+  let entry = dir[0]
+  if entry.pgno.to_int64() != self.next_page { return Err(fts_v3_table_error("unexpected segment leaf page")) }
+  guard self.fetch(entry.pgno)? is Some(data) else { return Err(fts_v3_table_error("missing segment leaf")) }
+  let entries = fts_v3_read_result(sqlite_ext::fts_v3_decode_leaf_page(data))?
+  if entries[0].term != entry.term || (self.entries.length() > 0 &&
+    sqlite_ext::fts_v3_compare_term_keys(self.entries[self.at - 1].term, entry.term) >= 0) {
+    return Err(fts_v3_table_error("misordered segment directory"))
+  }
+  self.dir_key = entry.term
+  self.page = entry.pgno
+  self.entries = entries
+  self.at = 0
+  Ok(())
+}
+
+fn FtsV3MergeInput::fetch(self : FtsV3MergeInput, page : UInt) -> Result[Option[Bytes], SqliteError] {
+  if page == 0U || page > self.segment.leaf_pages { return Err(fts_v3_table_error("segment leaf page out of range")) }
+  self.tables.get_block(sqlite_ext::FtsV3DataKey::SegmentLeaf(self.segment.seg_id, page.to_int64()))
+}
+
+struct FtsV3MergePosting {
+  input : FtsV3MergeInput
+  cursor : FtsV3SegmentCursor
+  mut head : Option[sqlite_ext::FtsV3DocPosting]
+}
+
+fn FtsV3MergePosting::advance(self : FtsV3MergePosting) -> Result[Unit, SqliteError] {
+  let cursor = self.cursor
+  while fts_v3_read_result(cursor.posting.next(), errors=cursor.errors)? is Some(doc) {
+    if !(self.input.tombstones is Some(ids) && ids.contains(doc.doc_id)) {
+      self.head = Some(doc)
+      return Ok(())
+    }
+  }
+  self.head = None
+  self.input.next_page = cursor.posting.last_read_page() + 1L
+  Ok(())
+}
+
+fn fts_v3_merge_next(streams : Array[FtsV3MergePosting]) -> Result[Option[sqlite_ext::FtsV3DocPosting], SqliteError] {
+  let mut found : Option[sqlite_ext::FtsV3DocPosting] = None
+  let mut index = 0
+  for i, stream in streams {
+    guard stream.head is Some(doc) else { continue }
+    if found is Some(best) && doc.doc_id >= best.doc_id { continue }
+    found = Some(doc)
+    index = i
+  }
+  if found is Some(_) { streams[index].advance()? }
+  Ok(found)
+}
+
+fn fts_v3_merge_terms(t : FtsV3Tables, group : Array[FtsV3SegmentMeta], sink : FtsV3SegmentSink)
+-> Result[Unit, SqliteError] {
+  let inputs : Array[FtsV3MergeInput] = []
+  for segment in group {
+    let tombstones = if segment.tombstone_count > 0L { Some(t.load_tombstones(segment)?) } else { None }
+    let input = FtsV3MergeInput::{ tables: t, segment, tombstones, dir_key: Bytes::new(0),
+      page: 0U, entries: [], at: -1, next_page: 1L }
+    input.advance()?
+    inputs.push(input)
+  }
+  while true {
+    let mut smallest : Option[Bytes] = None
+    for input in inputs {
+      if input.at >= input.entries.length() { continue }
+      let term = input.entries[input.at].term
+      if smallest is Some(key) && sqlite_ext::fts_v3_compare_term_keys(term, key) >= 0 { continue }
+      smallest = Some(term)
+    }
+    guard smallest is Some(term) else { break }
+    let streams : Array[FtsV3MergePosting] = []
+    for input in inputs {
+      if input.at >= input.entries.length() || input.entries[input.at].term != term { continue }
+      let cursor = t.open_segment_posting(input.segment.seg_id, input.page, input.entries[input.at], fn(pg) { input.fetch(pg) })?
+      let stream = FtsV3MergePosting::{ input, cursor, head: None }
+      stream.advance()?
+      streams.push(stream)
+    }
+    fts_v3_read_result(sink.leaf.push_postings(term, fn() {
+      fts_v3_write_result(fts_v3_merge_next(streams), sink.errors)
+    }), errors=sink.errors)?
+    for stream in streams { stream.input.advance()? }
+  }
+  Ok(())
+}
+
+fn fts_v3_order_origins(a : FtsV3SegmentMeta, b : FtsV3SegmentMeta) -> Int {
+  if a.min_origin == b.min_origin { fts_v3_compare_docs(a.seg_id, b.seg_id) }
+  else { fts_v3_compare_docs(a.min_origin, b.min_origin) }
+}
+
+// The caller's savepoint covers publication, segment writes and retirement.
+fn FtsV3Tables::merge_segments(
+  self : FtsV3Tables, segments : Array[FtsV3SegmentMeta], group : Array[FtsV3SegmentMeta], level : UInt,
+  page_size : Int, stride : Int,
+) -> Result[Unit, SqliteError] {
+  let ids : Map[Int64, Bool] = Map::new()
+  let first = group[0].min_origin
+  let last = group[group.length() - 1].max_origin
+  let mut n = 0L
+  for i, segment in group {
+    if i > 0 && group[i - 1].max_origin >= segment.min_origin { return Err(fts_v3_table_error("overlapping merge origins")) }
+    ids[segment.seg_id] = true
+    let live = segment.doc_count - segment.tombstone_count
+    if live > fts_v3_max_id - n { return Err(fts_v3_table_error("merge document count overflow")) }
+    n = n + live
+  }
+  let remaining : Array[FtsV3SegmentMeta] = []
+  for segment in segments {
+    if ids.contains(segment.seg_id) { continue }
+    if segment.min_origin <= last && segment.max_origin >= first { return Err(fts_v3_table_error("overlapping merge origins")) }
+    remaining.push(segment)
+  }
+  let id = self.next_segment_id(segments)?
+  let sink = fts_v3_segment_sink(self, id, page_size, stride)?
+  fts_v3_merge_terms(self, group, sink)?
+  let (pages, skips) = sink.finish()?
+  if pages > 0U {
+    if n == 0L { return Err(fts_v3_table_error("postings in a fully deleted merge group")) }
+    if level == 0xffffffffU { return Err(sqlite_error(SQLITE_FULL, "FTS v3 segment levels exhausted")) }
+    self.set_config("next_seg_id", sqlite_sql::Value::Integer(id + 1L))?
+    remaining.push({ seg_id: id, level: level + 1U, min_origin: first, max_origin: last,
+      doc_count: n, leaf_pages: pages, skip_pages: skips, tombstone_count: 0L })
+    slices::sort_unstable_by(remaining, fts_v3_order_origins)
+  }
+  for segment in group { self.delete_segment(segment.seg_id)? }
+  self.put_manifest(remaining)
+}
+
+fn FtsV3Writer::compact_leveled(self : FtsV3Writer) -> Result[Unit, SqliteError] {
+  let t = self.tables
+  let fanout = self.merge_fanout
+  while true {
+    let segments = t.manifest()?
+    if segments.length() < fanout { break }
+    slices::sort_unstable_by(segments, fn(a, b) {
+      if a.level == b.level { fts_v3_order_origins(a, b) }
+      else { fts_v3_compare_docs(a.level.to_int64(), b.level.to_int64()) }
+    })
+    let limit = segments.length() - fanout
+    let mut start = 0
+    while start <= limit && segments[start].level != segments[start + fanout - 1].level {
+      start = start + 1
+    }
+    if start > limit { break }
+    let group : Array[FtsV3SegmentMeta] = []
+    for i in start..<(start + fanout) { group.push(segments[i]) }
+    t.merge_segments(segments, group, group[0].level, self.page_size, self.stride)?
+  }
+  Ok(())
+}
+
+fn FtsV3Tables::optimize(self : FtsV3Tables, page_size~ : Int, stride~ : Int) -> Result[Unit, SqliteError] {
+  if self.db.is_readonly() { return Err(readonly_error()) }
+  if page_size < 64 || stride < 1 { return Err(sqlite_error(SQLITE_MISMATCH, "invalid FTS v3 optimize options")) }
+  self.db.savepoint("pion_fts5_v3_optimize", fn(_) {
+    let group = self.manifest()?
+    if group.length() == 0 || (group.length() == 1 && group[0].tombstone_count == 0L) { return Ok(()) }
+    slices::sort_unstable_by(group, fts_v3_order_origins)
+    let mut level = 0U
+    for segment in group { if segment.level > level { level = segment.level } }
+    self.merge_segments(group, group, level, page_size, stride)
+  })
+}
