@@ -26,7 +26,7 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 处理 PDF 时，安装 `folio` 可使用打开、查询、文本提取和渲染的完整接口。只提取文本的项目可以直接安装 `folio_text`。
 
 <!-- docs:begin:readme -->
-共 236 个注册包。
+共 237 个注册包。
 
 ### 结构化数据与序列化（19）
 
