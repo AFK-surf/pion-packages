@@ -16,16 +16,26 @@ struct PreparedRangeBound {
 }
 
 struct PreparedTableAccess {
-  table_name : String; alias : String; has_rid : Bool; template : IndexPlan
+  table_name : String; alias : String; schema : TableSchema; has_rid : Bool; template : IndexPlan
   all_where_safe : Bool; safe_conjuncts : Array[Expr]; eq_keys : Array[PreparedEqKey]
   lower_bound : Option[PreparedRangeBound]; upper_bound : Option[PreparedRangeBound]
   bound_residual : Option[Expr]; residual_prog : ProgSlot; needed_mask : Option[Array[Bool]]
+  uncov_cnt : Int; uncov_bits : UInt64; uncov_hi : Option[Array[Int]]; can_direct_probe : Bool
+  mut probe_handle : Option[(IndexProbeHandle, (CatalogExtHooks) -> Bool)]
+  key_buf : Array[Value]; mut key_buf_busy : Bool; mut top_probe_warmed : Bool
   all_bound_cols : Bool; proj_slots : Array[Int]; can_stream_top : Bool
   compiled_has_limit : Bool; compiled_order_by : Array[OrderByItem]; uses_outer : Bool; compiled_outer_cols : Array[Array[BoundCol]]
 }
 
 fn PreparedTableAccess::clone_fresh_runtime(self : PreparedTableAccess) -> PreparedTableAccess { // defensive reset
-  PreparedTableAccess::{ ..self, residual_prog: ProgSlot::new() }
+  PreparedTableAccess::{
+    ..self,
+    residual_prog: ProgSlot::new(),
+    probe_handle: None,
+    key_buf: Array::make(self.eq_keys.length(), Value::Null),
+    key_buf_busy: false,
+    top_probe_warmed: false,
+  }
 }
 
 enum MaterializedAccess { AccessFallback; AccessEmpty; AccessReady(IndexPlan) }
@@ -87,6 +97,7 @@ fn build_prepared_table_access[C : ReadCatalog](
   hint_where : Option[Expr] = None,
   base_needed : Option[Array[Bool]] = None,
   use_select_for_covering : Bool = true,
+  uncond_join_expr : Option[Expr] = None,
 ) -> Option[PreparedTableAccess] {
   if is_agg || has_window || stmt.distinct || resolved_group_by.length() > 0 || resolved_having is Some(_) { return None }
   guard stmt.from is Some(RefTable(None, table_name, alias_opt, hint)) && !(hint is NotIndexed) else { return None }
@@ -330,11 +341,36 @@ fn build_prepared_table_access[C : ReadCatalog](
   }
   let compiled_outer_cols : Array[Array[BoundCol]] = []
   if uses_outer { for m in outer_meta { compiled_outer_cols.push(m.cols) } }
+  let mut uncov_cnt = 0; let mut uncov_bits = 0UL; let mut uncov_hi : Option[Array[Int]] = None
+  if !(schema.without_rowid && plan.is_primary_key) {
+    for i in 0..<schema_cols.length() {
+      let need_i = match needed_mask { Some(m) => if i < m.length() { m[i] } else { true }; None => true }
+      if need_i && !index_covers_col(schema, ix, schema_cols, i) {
+        uncov_cnt = uncov_cnt + 1
+        if i < 64 { uncov_bits = uncov_bits | (1UL << i) }
+        else { match uncov_hi { Some(a) => a.push(i); None => uncov_hi = Some([i]) } }
+      }
+    }
+  }
+  let can_direct_probe = if uncov_cnt == 0 { true } else if uncov_hi is None {
+    match bound_residual {
+      Some(res) => {
+        let st = ScanBits::{ u: 0UL, a: 0UL, ov: false }; deferred_scan_where_bits(res, schema_cols, true, st)
+        if (uncov_bits & (st.u ^ 0xffffffffffffffffUL)) == 0UL {
+          let fst = ScanBits::{ u: 0UL, a: 0UL, ov: false }; deferred_scan_where_bits(first_and_conjunct(res), schema_cols, true, fst)
+          (fst.u & uncov_bits) != 0UL
+        } else { false }
+      }
+      None => match uncond_join_expr { Some(on_e) => (uncov_bits & uncond_left_cols_mask(on_e, schema_cols)) == uncov_bits; None => false }
+    }
+  } else { false }
   Some(PreparedTableAccess::{
-    table_name: schema.name, alias, has_rid: !schema.without_rowid,
+    table_name: schema.name, alias, schema, has_rid: !schema.without_rowid,
     template: IndexPlan::{ ..plan, all_where_consumed: plan.all_where_consumed || all_consumed },
     all_where_safe, safe_conjuncts, eq_keys, lower_bound, upper_bound, bound_residual,
-    residual_prog: ProgSlot::new(), needed_mask, all_bound_cols, proj_slots, can_stream_top,
+    residual_prog: ProgSlot::new(), needed_mask, uncov_cnt, uncov_bits, uncov_hi, can_direct_probe,
+    probe_handle: None, key_buf: Array::make(eq_keys.length(), Value::Null), key_buf_busy: false, top_probe_warmed: false,
+    all_bound_cols, proj_slots, can_stream_top,
     compiled_has_limit: written_has_limit, compiled_order_by, uses_outer, compiled_outer_cols,
   })
 }
@@ -348,40 +384,6 @@ fn eval_range_bound[C : ReadCatalog](
   guard res is Ok(v) else { return None }
   if v.is_null() { return if rb.trailing_keys_infallible { Some(None) } else { None } }
   match exact_index_seek_value(v, rb.col_aff, rb.rhs_aff, rb.qcoll) { Some(cv) => Some(Some((cv, rb.inclusive))); None => None }
-}
-
-fn materialize_table_access[C : ReadCatalog](
-  catalog : C, table_cols : Array[BoundCol], ta : PreparedTableAccess, params : QueryParams, ctx : EvalCtx,
-) -> Result[MaterializedAccess, SqlError] {
-  let eq_prefix : Array[Value] = Array::with_capacity(ta.eq_keys.length())
-  for key in ta.eq_keys {
-    let (bound_val, outer_bound) = match key.source {
-      KeySimple => (eval_simple_sarg_value(catalog, key.expr, params, ctx), false)
-      KeyOuterCol => match bound_outer_column_value(strip_outer_collate(key.expr), table_cols, ctx) { Some(v) => (Ok(v), true); None => (eval_expr_ctx(catalog, key.expr, [], EvalRow::empty(), None, params, ctx), false) }
-      KeyOuterExpr => { if !key.facts.allows(Infallible, shape_json | shape_cast | shape_char | shape_residual_only) && !predicate_can_seek_after_prefix(catalog, ta.safe_conjuncts, key.conjunct_idx, table_cols, params, ctx, false) { return Ok(AccessFallback) }; (eval_index_probe(catalog, key.expr, params, ctx), true) }
-      KeyRowFree => { if !predicate_can_seek_after_prefix(catalog, ta.safe_conjuncts, key.conjunct_idx, table_cols, params, ctx, false) { return Ok(AccessFallback) }; (eval_index_probe(catalog, key.expr, params, ctx), false) }
-      KeyScalar(_) => { if !ta.all_where_safe { return Ok(AccessFallback) }; (eval_expr_ctx(catalog, key.expr, [], EvalRow::empty(), None, params, ctx), false) }
-      KeyJoinExpr => return Ok(AccessFallback)
-    }
-    if key.source is KeyScalar(_) && bound_val is Err(Runtime("interrupted")) { return Err(Runtime("interrupted")) }
-    guard bound_val is Ok(v) else { return Ok(AccessFallback) }
-    if v.is_null() {
-      if key.op is SargIs && key.key_can_be_null { eq_prefix.push(Null); continue }
-      return Ok(if key.trailing_keys_infallible { AccessEmpty } else { AccessFallback })
-    }
-    guard safe_index_seek_value(v, key.col_aff) is Some(sv) else { return Ok(AccessFallback) }
-    if outer_bound && !values_equal(sv, apply_comparison_affinities(Null, key.col_aff, v, key.rhs_aff).1, key.qcoll) { return Ok(AccessFallback) }
-    eq_prefix.push(sv)
-  }
-  let lower = match ta.lower_bound {
-    Some(rb) => match eval_range_bound(catalog, ta, rb, table_cols, params, ctx) { Some(Some(b)) => Some(b); Some(None) => return Ok(AccessEmpty); None => return Ok(AccessFallback) }
-    None => None
-  }
-  let upper = match ta.upper_bound {
-    Some(rb) => match eval_range_bound(catalog, ta, rb, table_cols, params, ctx) { Some(Some(b)) => Some(b); Some(None) => return Ok(AccessEmpty); None => return Ok(AccessFallback) }
-    None => None
-  }
-  Ok(AccessReady(IndexPlan::{ ..ta.template, eq_prefix, lower, upper, lower_tuple: None, upper_tuple: None }))
 }
 
 fn resolve_prepared_table_access[C : ReadCatalog](
@@ -405,6 +407,153 @@ fn resolve_prepared_table_access[C : ReadCatalog](
   built
 }
 
+enum KeyMat { MatFallback; MatEmpty; MatReady(Option[(Value, Bool)], Option[(Value, Bool)]) }
+
+fn first_and_conjunct(expr : Expr) -> Expr {
+  let mut cur = expr; while cur is Binary(And, a, _) { cur = a }; cur
+}
+
+fn uncond_left_cols_mask(expr : Expr, cols : Array[BoundCol]) -> UInt64 {
+  if expr is BoundColumn(i) { return if i >= 0 && i < 64 { 1UL << i } else { 0UL } }
+  if expr is ColumnSlot(i, _, _) { return if i >= 0 && i < 64 { 1UL << i } else { 0UL } }
+  if expr is Column(q, n) { return if resolve_column_index(cols, q, n) is Ok(Some(i)) && i >= 0 && i < 64 { 1UL << i } else { 0UL } }
+  if expr is Binary(op, a, b) && !(op is Or) { return uncond_left_cols_mask(a, cols) | uncond_left_cols_mask(b, cols) }
+  if expr is Unary(_, e) { return uncond_left_cols_mask(e, cols) }
+  if expr is IsNull(e, _) { return uncond_left_cols_mask(e, cols) }
+  if expr is Cast(e, _) { return uncond_left_cols_mask(e, cols) }
+  if expr is Collate(e, _) { return uncond_left_cols_mask(e, cols) }
+  0UL
+}
+
+fn ta_get_or_open_probe(ta : PreparedTableAccess, ext : CatalogExtHooks) -> Option[IndexProbeHandle] {
+  guard ext.prepare_index_probe is Some(prep) else { return None }
+  match ext.prepare_index_probe_valid {
+    Some(valid) => {
+      if ta.probe_handle is Some((h, sv)) && physical_equal(sv, valid) && valid(ext) { return Some(h) }
+      if !valid(ext) { return None }
+      guard prep(ext, ta.template.index_name, ta.needed_mask, false, ta.template.reverse, false) is Some(run) else { return None }
+      let h = IndexProbeHandle::{ run }; ta.probe_handle = Some((h, valid)); Some(h)
+    }
+    None => {
+      ta.probe_handle = None
+      match prep(ext, ta.template.index_name, ta.needed_mask, false, ta.template.reverse, false) {
+        Some(run) => Some(IndexProbeHandle::{ run }); None => None
+      }
+    }
+  }
+}
+
+fn materialize_direct_keys[C : ReadCatalog](
+  cat : C, cols : Array[BoundCol], ta : PreparedTableAccess, eq_buf : Array[Value], ps : QueryParams, ctx : EvalCtx,
+) -> Result[KeyMat, SqlError] {
+  for i, key in ta.eq_keys {
+    let (bv, ob) = match key.source {
+      KeySimple => (eval_simple_sarg_value(cat, key.expr, ps, ctx), false)
+      KeyOuterCol => match bound_outer_column_value(strip_outer_collate(key.expr), cols, ctx) {
+        Some(v) => (Ok(v), true); None => (eval_expr_ctx(cat, key.expr, [], EvalRow::empty(), None, ps, ctx), false)
+      }
+      KeyOuterExpr => {
+        if !key.facts.allows(Infallible, shape_json | shape_cast | shape_char | shape_residual_only) &&
+        !predicate_can_seek_after_prefix(cat, ta.safe_conjuncts, key.conjunct_idx, cols, ps, ctx, false) {
+          return Ok(MatFallback)
+        }
+        (eval_index_probe(cat, key.expr, ps, ctx), true)
+      }
+      KeyRowFree => {
+        if !predicate_can_seek_after_prefix(cat, ta.safe_conjuncts, key.conjunct_idx, cols, ps, ctx, false) {
+          return Ok(MatFallback)
+        }
+        (eval_index_probe(cat, key.expr, ps, ctx), false)
+      }
+      KeyScalar(_) => {
+        if !ta.all_where_safe { return Ok(MatFallback) }
+        (eval_expr_ctx(cat, key.expr, [], EvalRow::empty(), None, ps, ctx), false)
+      }
+      KeyJoinExpr => return Ok(MatFallback)
+    }
+    if key.source is KeyScalar(_) && bv is Err(Runtime("interrupted")) { return Err(Runtime("interrupted")) }
+    guard bv is Ok(v) else { return Ok(MatFallback) }
+    if v.is_null() {
+      if key.op is SargIs && key.key_can_be_null { eq_buf[i] = Null; continue }
+      return Ok(if key.trailing_keys_infallible { MatEmpty } else { MatFallback })
+    }
+    guard safe_index_seek_value(v, key.col_aff) is Some(sv) else { return Ok(MatFallback) }
+    if ob && !values_equal(sv, apply_comparison_affinities(Null, key.col_aff, v, key.rhs_aff).1, key.qcoll) {
+      return Ok(MatFallback)
+    }
+    eq_buf[i] = sv
+  }
+  let lo = match ta.lower_bound {
+    Some(rb) => match eval_range_bound(cat, ta, rb, cols, ps, ctx) {
+      Some(Some(b)) => Some(b); Some(None) => return Ok(MatEmpty); None => return Ok(MatFallback)
+    }
+    None => None
+  }
+  let hi = match ta.upper_bound {
+    Some(rb) => match eval_range_bound(cat, ta, rb, cols, ps, ctx) {
+      Some(Some(b)) => Some(b); Some(None) => return Ok(MatEmpty); None => return Ok(MatFallback)
+    }
+    None => None
+  }
+  Ok(MatReady(lo, hi))
+}
+
+fn materialize_table_access[C : ReadCatalog](
+  cat : C, cols : Array[BoundCol], ta : PreparedTableAccess, ps : QueryParams, ctx : EvalCtx,
+) -> Result[MaterializedAccess, SqlError] {
+  let eq_prefix = Array::make(ta.eq_keys.length(), Value::Null)
+  match materialize_direct_keys(cat, cols, ta, eq_prefix, ps, ctx)? {
+    MatFallback => Ok(AccessFallback); MatEmpty => Ok(AccessEmpty)
+    MatReady(lower, upper) =>
+    Ok(AccessReady(IndexPlan::{ ..ta.template, eq_prefix, lower, upper, lower_tuple: None, upper_tuple: None }))
+  }
+}
+
+fn run_direct_probe[C : ReadCatalog](
+  cat : C, ta : PreparedTableAccess, cols : Array[BoundCol], eq_buf : Array[Value],
+  lim : Option[Int64], h : IndexProbeHandle, ps : QueryParams, ctx : EvalCtx,
+) -> Result[Option[Array[EvalRow]], SqlError] {
+  match materialize_direct_keys(cat, cols, ta, eq_buf, ps, ctx)? {
+    MatFallback => Ok(None); MatEmpty => Ok(Some([]))
+    MatReady(lo, hi) => {
+      let out : Array[EvalRow] = []
+      let flt = WhereFilter::from_opt(ta.bound_residual, cols, slot=Some(ta.residual_prog))
+      let (alias, has_rid) = (ta.alias, ta.has_rid)
+      let vis = fn(r : Row) -> Result[Bool, SqlError] {
+        if lim is Some(n) && out.length().to_int64() >= n { return Ok(false) }
+        tick_vm_step(ctx.ext)?
+        let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+        if (match flt { Some(f) => f.test(cat, er, ps, ctx)?; None => true }) { out.push(er) }
+        match lim { Some(n) => Ok(out.length().to_int64() < n); None => Ok(true) }
+      }
+      (h.run)(eq_buf, lo, hi, vis)?; Ok(Some(out))
+    }
+  }
+}
+
+fn exec_prepared_table_access_rows[C : ReadCatalog](
+  cat : C, ta : PreparedTableAccess, cols : Array[BoundCol], ac : Option[Map[String, Int]],
+  lim : Option[Int64], ps : QueryParams, ctx : EvalCtx,
+) -> Result[Option[Array[EvalRow]], SqlError] {
+  if ta.can_direct_probe && ta.template.lower_tuple is None && ta.template.upper_tuple is None {
+    if ta_get_or_open_probe(ta, ctx.ext) is Some(h) {
+      let ub = !ta.key_buf_busy
+      let eb = if ub { ta.key_buf_busy = true; ta.key_buf } else { Array::make(ta.eq_keys.length(), Value::Null) }
+      let res = run_direct_probe(cat, ta, cols, eb, lim, h, ps, ctx)
+      if ub { for i in 0..<eb.length() { eb[i] = Value::Null }; ta.key_buf_busy = false }
+      return res
+    }
+  }
+  match materialize_table_access(cat, cols, ta, ps, ctx)? {
+    AccessFallback => Ok(None); AccessEmpty => Ok(Some([]))
+    AccessReady(plan) => Ok(Some(scan_index_plan_rows(
+      cat, ta.schema, ta.alias, ta.has_rid, cols, plan, ta.needed_mask, ac, lim,
+      ta.bound_residual, Some(ta.residual_prog), ps, ctx,
+      precomputed_uncov=Some((ta.uncov_cnt, ta.uncov_bits, ta.uncov_hi)),
+    )?))
+  }
+}
+
 fn try_execute_prepared_table_source[C : ReadCatalog](
   catalog : C, stmt : SelectStmt, tref : TableRef, core : PreparedSelectCore,
   cols : Array[BoundCol], flags : Array[(String, Bool)], resolved_where : Option[Expr],
@@ -415,14 +564,13 @@ fn try_execute_prepared_table_source[C : ReadCatalog](
   guard tref is RefTable(None, _, _, _) && same_opt_expr(resolved_where, core.resolved_where) else { return Ok(None) }
   guard resolve_prepared_table_access(catalog, stmt, core, ctx, plan_order_by, plan_has_limit) is Some(ta) else { return Ok(None) }
   if !check_access_cache_valid(core, ta, stmt, cols, resolved_where, is_agg, has_window, resolved_group_by, resolved_having, plan_has_limit, plan_order_by, ctx) { return Ok(None) }
-  guard catalog.get_table(ta.table_name) is Some(schema) else { return Ok(None) }
-  match materialize_table_access(catalog, core.schema_cols, ta, params, ctx)? {
-    AccessFallback => Ok(None)
-    AccessEmpty => { order_by_satisfied_box[0] = ta.template.order_by_satisfied; Ok(Some((BoundSource::{ cols, table_rowid_flags: flags, rows: [], row_subtypes: [] }, true))) }
-    AccessReady(plan) => {
-      order_by_satisfied_box[0] = plan.order_by_satisfied
-      let eff_limit = if plan.order_by_satisfied { match early_stop_limit { Some(l) => Some(l); None => order_by_limit } } else { early_stop_limit }
-      let rows = scan_index_plan_rows(catalog, schema, ta.alias, ta.has_rid, cols, plan, ta.needed_mask, None, eff_limit, ta.bound_residual, Some(ta.residual_prog), params, ctx)?
+  let eff_limit = if ta.template.order_by_satisfied {
+    match early_stop_limit { Some(l) => Some(l); None => order_by_limit }
+  } else { early_stop_limit }
+  match exec_prepared_table_access_rows(catalog, ta, cols, None, eff_limit, params, ctx)? {
+    None => Ok(None)
+    Some(rows) => {
+      order_by_satisfied_box[0] = ta.template.order_by_satisfied
       Ok(Some((BoundSource::{ cols, table_rowid_flags: flags, rows, row_subtypes: [] }, true)))
     }
   }
@@ -463,14 +611,33 @@ fn try_execute_prepared_table_top[C : ReadCatalog](
   guard resolve_prepared_table_access(catalog, stmt, core, eval_ctx, stmt.order_by, limit_opt is Some(_)) is Some(ta) else { return Ok(None) }
   if !ta.can_stream_top || (ta.template.reverse && ext.seek_index_range_reverse is None) { return Ok(None) }
   if !check_access_cache_valid(core, ta, stmt, core.schema_cols, runtime_where, core.is_agg, core.has_window, core.resolved_group_by, core.resolved_having, limit_opt is Some(_), stmt.order_by, eval_ctx) { return Ok(None) }
-  let iplan_opt = match materialize_table_access(catalog, core.schema_cols, ta, params, eval_ctx)? { AccessFallback => return Ok(None); AccessEmpty => None; AccessReady(p) => Some(p) }
-  tick_vm_step(ext)?
-  if limit_opt is Some(0) { return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] })) }
-  let offset_n = eval_select_offset_n(catalog, stmt.offset, params, eval_ctx)?
-  guard iplan_opt is Some(iplan) else { return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] })) }
-  match stream_prepared_index_rows(
-    catalog, core, ta.alias, ta.has_rid, iplan.index_name, iplan.is_range, iplan.reverse, false,
-    iplan.eq_prefix, iplan.lower, iplan.upper, None, None, ta.bound_residual, ta.residual_prog,
-    ta.needed_mask, ta.all_bound_cols, ta.proj_slots, limit_opt, offset_n, params, eval_ctx,
-  )? { Some(rows) => Ok(Some(QueryResult::{ columns: core.out_names, rows })); None => Ok(None) }
+  let h_opt = if ta.can_direct_probe && ta.template.lower_tuple is None && ta.template.upper_tuple is None {
+    if !ta.top_probe_warmed { ta.top_probe_warmed = true; None } else { ta_get_or_open_probe(ta, ext) }
+  } else { None }
+  let ub = h_opt is Some(_) && !ta.key_buf_busy
+  let eb = if ub { ta.key_buf_busy = true; ta.key_buf } else { Array::make(ta.eq_keys.length(), Value::Null) }
+  let res = match materialize_direct_keys(catalog, core.schema_cols, ta, eb, params, eval_ctx) {
+    Err(e) => Err(e)
+    Ok(MatFallback) => Ok(None)
+    Ok(km) => match tick_vm_step(ext) {
+      Err(e) => Err(e)
+      Ok(_) => if limit_opt is Some(0) { Ok(Some(QueryResult::{ columns: core.out_names, rows: [] })) }
+      else {
+        match eval_select_offset_n(catalog, stmt.offset, params, eval_ctx) {
+          Err(e) => Err(e)
+          Ok(off) => match km {
+            MatEmpty => Ok(Some(QueryResult::{ columns: core.out_names, rows: [] }))
+            MatFallback => Ok(None)
+            MatReady(lo, hi) => match stream_prepared_index_rows(
+              catalog, core, ta.alias, ta.has_rid, ta.template.index_name, ta.template.is_range, ta.template.reverse,
+              false, eb, lo, hi, None, None, ta.bound_residual, ta.residual_prog, ta.needed_mask, ta.all_bound_cols,
+              ta.proj_slots, limit_opt, off, params, eval_ctx, probe_handle=h_opt,
+            ) { Ok(Some(rows)) => Ok(Some(QueryResult::{ columns: core.out_names, rows })); Ok(None) => Ok(None); Err(e) => Err(e) }
+          }
+        }
+      }
+    }
+  }
+  if ub { for i in 0..<eb.length() { eb[i] = Value::Null }; ta.key_buf_busy = false }
+  res
 }
