@@ -1,0 +1,1150 @@
+///| Compiled probe fast-path for correlated `EXISTS` / `NOT EXISTS` subqueries.
+///| Compiles single-table correlated `EXISTS` subqueries once per enclosing query
+///| execution (lazily on the first outer row, preserving outer-0-row and side-effect
+///| semantics) and probes the chosen index, `WITHOUT ROWID` primary key, or `rowid`
+///| directly on each outer row without re-validating, re-binding, or re-planning.
+
+import "sqlite_verify_core"
+
+enum ExistsKeySource {
+  OuterSlot(Int)
+  ParamVal(ParamRef)
+  ConstVal(Value)
+  OuterExpr(Expr)
+}
+
+struct ExistsEqKey {
+  source : ExistsKeySource
+  col_aff : Affinity
+  rhs_aff : Affinity
+  qcoll : sqlite_verify_core::Collation
+}
+
+struct ExistsRangeBound {
+  source : ExistsKeySource; col_aff : Affinity; rhs_aff : Affinity
+  qcoll : sqlite_verify_core::Collation; inclusive : Bool; rc_slot : Int
+}
+
+enum ExistsRangeEval { RangeNone; RangeBound(Value, Bool); RangeEmpty; RangeFallback }
+
+struct IndexProbeHandle {
+  run : (Array[Value], Option[(Value, Bool)], Option[(Value, Bool)], (Row) -> Result[Bool, SqlError]) -> Result[Unit, SqlError]
+}
+
+struct LazyIndexProbe {
+  mut hits : Int
+  mut handle : Option[IndexProbeHandle]
+}
+
+struct ExistsGuardedEqKey {
+  slot : Int; col_aff : Affinity; rhs_aff : Affinity; qcoll : sqlite_verify_core::Collation; trailing_infallible : Bool
+}
+
+struct ExistsGuardedRange {
+  outer_cols : Array[BoundCol]; eq_keys : Array[ExistsGuardedEqKey]; range_prog : ProbeExprProgram
+  col_aff : Affinity; rhs_aff : Affinity; qcoll : sqlite_verify_core::Collation
+  inclusive : Bool; is_lower : Bool; probe_fn : IndexProbeHandle
+  ext_prep_probe : (CatalogExtHooks, String, Option[Array[Bool]], Bool, Bool, Bool) -> Option[(Array[Value], Option[(Value, Bool)], Option[(Value, Bool)], (Row) -> Result[Bool, SqlError]) -> Result[Unit, SqlError]]
+  eq_buf : Array[Value]; eq_busy : FixedArray[Bool]
+  found_flag : FixedArray[Bool]; visitor_no_tick : (Row) -> Result[Bool, SqlError]
+  mut last_matched_cols : Option[Array[BoundCol]]
+}
+
+struct GuardedRangePromo {
+  mut failed : Bool; mut compiled : Option[ExistsGuardedRange]; mut eq_keys : Option[Array[ExistsGuardedEqKey]]
+  conjuncts : Array[Expr]; outer_cols : Array[BoundCol]
+  ext_prep_probe : (CatalogExtHooks, String, Option[Array[Bool]], Bool, Bool, Bool) -> Option[(Array[Value], Option[(Value, Bool)], Option[(Value, Bool)], (Row) -> Result[Bool, SqlError]) -> Result[Unit, SqlError]]
+}
+
+enum ExistsSeekKind {
+  ExistsIndexPrefix(String, Array[ExistsEqKey], Option[Array[Bool]], LazyIndexProbe, Array[Value], FixedArray[Bool])
+  ExistsIndexPrefixRange(String, Array[ExistsEqKey], Option[ExistsRangeBound], Option[ExistsRangeBound], Option[Array[Bool]], LazyIndexProbe, LazyIndexProbe, Array[Value], FixedArray[Bool])
+  ExistsIndexPrefixIn(String, Array[ExistsEqKey], Array[ExistsEqKey], Int, Option[Array[Bool]], LazyIndexProbe, LazyIndexProbe, Array[Value], Array[Value], FixedArray[Bool])
+  ExistsRowidEq(ExistsKeySource)
+  ExistsPreparedAccess(PreparedTableAccess, Option[WhereFilter], Option[IndexProbeHandle], Option[GuardedRangePromo])
+}
+
+struct CompiledExistsProbe {
+  table_name : String
+  alias : String
+  has_rid : Bool
+  inner_cols : Array[BoundCol]
+  seek : ExistsSeekKind
+  residual : Option[WhereFilter]
+  residual_needs_outer : Bool
+  limit_expr : Option[Expr]
+  offset_expr : Option[Expr]
+  base_inner_ctx : EvalCtx
+  found_flag : FixedArray[Bool]
+  visitor_no_tick : (Row) -> Result[Bool, SqlError]
+}
+
+fn new_exists_found_visitor() -> (FixedArray[Bool], (Row) -> Result[Bool, SqlError]) {
+  let flag = FixedArray::make(1, false)
+  (flag, fn(_r : Row) { flag[0] = true; Ok(false) })
+}
+
+enum CompiledExistsPlan {
+  Ready(CompiledExistsProbe)
+  DeferPreparedAccess
+  Fallback
+}
+
+struct CompiledExistsEntry {
+  sub : SelectStmt
+  outer_depth : Int
+  outer_col_count : Int
+  ctes_count : Int
+  plan_epoch : Int64
+  plan : CompiledExistsPlan
+}
+
+fn classify_exists_key_source(expr : Expr, outer_cols : Array[BoundCol]) -> ExistsKeySource {
+  match strip_outer_collate(expr) {
+    NullLit => ConstVal(Null)
+    IntLit(i) => ConstVal(Integer(i))
+    RealLit(d) => ConstVal(Value::from_double(d))
+    StringLit(s) => ConstVal(Text(s))
+    BlobLit(b) => ConstVal(Blob(b))
+    BoolLit(b) => ConstVal(bool_to_value(b))
+    Unary(Minus, IntLit(i)) if i != -9223372036854775807L - 1L => ConstVal(Integer(-i))
+    Unary(Minus, RealLit(d)) => ConstVal(Value::from_double(-d))
+    Param(p) => ParamVal(p)
+    Column(tbl, name) if !is_synthetic_extreme_col(tbl, name) =>
+    match resolve_column_index(outer_cols, tbl, name) {
+      Ok(Some(idx)) => OuterSlot(idx)
+      _ => OuterExpr(bind_expr_columns(expr, outer_cols))
+    }
+    _ => OuterExpr(bind_expr_columns(expr, outer_cols))
+  }
+}
+
+fn eval_exists_key_source[C : ReadCatalog](
+  catalog : C,
+  src : ExistsKeySource,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  match src {
+    OuterSlot(idx) => deferred_get_value(ctx.deferred_rows, cols, row, idx)
+    ParamVal(Anonymous(idx)) | ParamVal(Indexed(idx)) => Ok(params.get_positional(idx))
+    ParamVal(Named(name)) => Ok(params.get_named(name))
+    ConstVal(v) => Ok(v)
+    OuterExpr(e) => eval_expr_ctx(catalog, e, cols, row, group_rows, params, ctx)
+  }
+}
+
+fn expr_has_unresolved_column(expr : Expr) -> Bool {
+  match expr {
+    Column(_, _) | Subquery(_) | Exists(_, _) | InSubquery(_, _, _) | WindowCall(_, _, _, _, _, _, _) => true
+    Unary(_, a) | IsNull(a, _) | IsBool(a, _, _) | Cast(a, _) | Collate(a, _) => expr_has_unresolved_column(a)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) =>
+    expr_has_unresolved_column(a) || expr_has_unresolved_column(b)
+    Between(a, b, c, _) =>
+    expr_has_unresolved_column(a) || expr_has_unresolved_column(b) || expr_has_unresolved_column(c)
+    Like(a, b, esc, _) =>
+    expr_has_unresolved_column(a) || expr_has_unresolved_column(b) ||
+    (match esc { Some(e) => expr_has_unresolved_column(e); None => false })
+    InList(a, items, _) => {
+      if expr_has_unresolved_column(a) { return true }
+      for it in items { if expr_has_unresolved_column(it) { return true } }
+      false
+    }
+    RowValue(items) => {
+      for it in items { if expr_has_unresolved_column(it) { return true } }
+      false
+    }
+    Case(base, whens, els) => {
+      if base is Some(b) && expr_has_unresolved_column(b) { return true }
+      for pair in whens {
+        if expr_has_unresolved_column(pair.0) || expr_has_unresolved_column(pair.1) { return true }
+      }
+      match els { Some(e) => expr_has_unresolved_column(e); None => false }
+    }
+    Call(_, _, args, _) => {
+      for a in args { if expr_has_unresolved_column(a) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+fn rowid_eq_key_value(v : Value) -> Option[Int64] {
+  match v {
+    Integer(i) => Some(i)
+    Real(d) => double_to_exact_i64(d)
+    Text(_) =>
+    match apply_affinity(v, AffNumeric) {
+      Integer(i) => Some(i)
+      Real(d) => double_to_exact_i64(d)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn combine_conjuncts_and(conjuncts : Array[Expr], skip_mask : Array[Bool]) -> Option[Expr] {
+  let mut acc : Option[Expr] = None
+  let mut i = 0
+  while i < conjuncts.length() {
+    if !skip_mask[i] {
+      acc = match acc {
+        None => Some(conjuncts[i])
+        Some(prev) => Some(Binary(And, prev, conjuncts[i]))
+      }
+    }
+    i = i + 1
+  }
+  acc
+}
+
+fn compile_correlated_exists[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  ctx : EvalCtx,
+  allow_prepared_access : Bool = false,
+) -> Result[CompiledExistsPlan, SqlError] {
+  if sub.with_clause is Some(_) || sub.compound_terms.length() != 0 || sub.values_rows is Some(_) ||
+  sub.group_by.length() != 0 || sub.having is Some(_) || sub.order_by.length() != 0 ||
+  sub.windows.length() != 0 || (sub.distinct && sub.offset is Some(_)) ||
+  select_list_has_agg_or_window(sub.columns, ctx.ext) {
+    return Ok(Fallback)
+  }
+  if (match sub.limit { Some(le) => !predicate_is_pure_infallible(le, ctx.ext); None => false }) ||
+  (match sub.offset { Some(oe) => !predicate_is_pure_infallible(oe, ctx.ext); None => false }) {
+    return Ok(Fallback)
+  }
+  guard sub.from is Some(RefTable(None, table_name, alias_opt, hint)) && !(hint is NotIndexed) else { return Ok(Fallback) }
+  if !allow_prepared_access && hint is IndexedBy(_) { return Ok(DeferPreparedAccess) }
+  guard sub.where_clause is Some(raw_where) else { return Ok(Fallback) }
+  if find_cte_in_list(ctx.ctes, table_name) is Some(_) || ext_is_vtab(ctx.ext, table_name) {
+    return Ok(Fallback)
+  }
+  guard catalog.get_table(table_name) is Some(schema) else { return Ok(Fallback) }
+
+  let sub_ctx = ctx.push_outer_with_group(cols, row, group_rows)
+  let (inner_cols, resolved_where) = match ctx.prepared_plan {
+    Some(sp) if planned_core_for(sub, sp) is Some(core) && core.schema_cols.length() == schema.columns.length() => match core.resolved_where {
+      Some(rw) => (core.schema_cols, rw)
+      None => return Ok(Fallback)
+    }
+    _ => {
+      let outer_meta : Array[OuterMeta] = []
+      for os in sub_ctx.outer_scopes {
+        let flags : Array[(String, Bool)] = []
+        for tr in os.row.table_rowids { flags.push((tr.0, tr.1)) }
+        outer_meta.push(OuterMeta::{ cols: os.cols, rowid_flags: flags })
+      }
+      validate_select_ctx(catalog, sub, outer_meta, sub_ctx.ctes, [], ctx.ext)?
+      let (ic, _) = bind_from_schema_ctx(catalog, sub.from, outer_meta, sub_ctx.ctes, [], ctx.ext)?
+      let (_, _, aliases) = expand_select_list(sub.columns, ic)?
+      (ic, substitute_aliases(raw_where, ic, aliases))
+    }
+  }
+  if expr_has_subquery(resolved_where) || where_needs_match_prep(resolved_where) {
+    return Ok(Fallback)
+  }
+
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(resolved_where, conjuncts)
+  if conjuncts.length() == 0 {
+    return Ok(Fallback)
+  }
+
+  let alias = match alias_opt { Some(a) => a; None => table_name }
+  let has_rid = !schema.without_rowid
+  let base_inner_ctx = EvalCtx::empty().with_ext(ctx.ext).with_table_aliases([(alias, schema.name)])
+
+  if hint is NoIndexHint && predicate_all_pure_infallible(conjuncts, ctx.ext) {
+    // 1. Direct ROWID / INTEGER PRIMARY KEY equality seek.
+    if has_rid {
+      let mut ci = 0
+      while ci < conjuncts.length() {
+        if conjuncts[ci] is Binary(Eq, lhs, rhs) {
+          let rhs_opt = if is_rowid_target_expr(schema, alias, lhs) && !expr_refs_current_table(rhs, inner_cols) {
+            Some(rhs)
+          } else if is_rowid_target_expr(schema, alias, rhs) && !expr_refs_current_table(lhs, inner_cols) {
+            Some(lhs)
+          } else { None }
+          if rhs_opt is Some(re) && !has_explicit_collate(lhs) && !has_explicit_collate(rhs) {
+            let skip : Array[Bool] = Array::make(conjuncts.length(), false)
+            skip[ci] = true
+            let bound_res = bind_opt_expr(combine_conjuncts_and(conjuncts, skip), inner_cols)
+            let needs_outer = match bound_res { Some(br) => expr_has_unresolved_column(br); None => false }
+            let (found_flag, visitor_no_tick) = new_exists_found_visitor()
+            return Ok(Ready(CompiledExistsProbe::{
+              table_name: schema.name,
+              alias,
+              has_rid,
+              inner_cols,
+              seek: ExistsRowidEq(classify_exists_key_source(re, cols)),
+              residual: WhereFilter::from_opt(bound_res, inner_cols, slot=Some(ProgSlot::new())),
+              residual_needs_outer: needs_outer,
+              limit_expr: bind_opt_expr(sub.limit, cols),
+              offset_expr: bind_opt_expr(sub.offset, cols),
+              base_inner_ctx,
+              found_flag,
+              visitor_no_tick,
+            }))
+          }
+        }
+        ci = ci + 1
+      }
+    }
+
+    // 2. Score non-partial plain-column indexes (including WITHOUT ROWID primary keys).
+    let mut has_range_conjunct = false
+    let mut in_ci0 = -1; let mut in_name0 = ""
+    let mut in_extra : Option[Array[(Int, String)]] = None
+    for ci in 0..<conjuncts.length() {
+      match conjuncts[ci] {
+        Binary(op, _, _) if op is Gt || op is Ge || op is Lt || op is Le => has_range_conjunct = true
+        Between(_, _, _, false) => has_range_conjunct = true
+        InList(target, items, false) if items.length() > 0 && items.length() <= 8 =>
+        if strip_outer_collate(target) is Column(_, c) {
+          if in_ci0 < 0 { in_ci0 = ci; in_name0 = c }
+          else { match in_extra { Some(cs) => cs.push((ci, c)); None => in_extra = Some([(ci, c)]) } }
+        }
+        _ => ()
+      }
+    }
+    let mut best_score = -1
+    let mut best_probe : Option[CompiledExistsProbe] = None
+    for ix in catalog.list_indexes(schema.name) {
+      if ix.where_clause is Some(_) || ix.columns.length() == 0 { continue }
+      let mut plain_cols = true
+      for ic in ix.columns {
+        if !(strip_outer_collate(ic.expr) is Column(_, _)) { plain_cols = false; break }
+      }
+      if !plain_cols { continue }
+
+      let eq_keys : Array[ExistsEqKey] = []
+      let consumed : Array[Bool] = Array::make(conjuncts.length(), false)
+      let mut ki = 0
+      while ki < ix.columns.length() {
+        let ic = ix.columns[ki]
+        let col_aff = expr_affinity(ic.expr, inner_cols)
+        let verify_col_aff = affinity_to_verify_index_aff(col_aff)
+        guard index_order_collation(ic, inner_cols) is Some(ix_coll) else { break }
+        let mut found_ci = -1
+        let mut found_key : Option[ExistsEqKey] = None
+        let mut ci = 0
+        while ci < conjuncts.length() {
+          if !consumed[ci] && conjuncts[ci] is Binary(Eq, lhs, rhs) {
+            let rhs_opt = if expr_matches_index_key(lhs, ic.expr, alias, inner_cols) && !expr_refs_current_table(rhs, inner_cols) {
+              Some(rhs)
+            } else if expr_matches_index_key(rhs, ic.expr, alias, inner_cols) && !expr_refs_current_table(lhs, inner_cols) {
+              Some(lhs)
+            } else { None }
+            if rhs_opt is Some(re) && pick_comparison_collation_ctx(lhs, rhs, inner_cols, sub_ctx) is Ok(qcoll) {
+              let raw_rhs_aff = expr_affinity_ctx(catalog, re, inner_cols, sub_ctx)
+              let rhs_aff = affinity_to_verify_index_aff(raw_rhs_aff)
+              if sqlite_verify_core::index_usable(
+                verify_col_aff, ix_coll, qcoll,
+                sqlite_verify_core::IndexPredicate::IndexEq, rhs_aff, false, true,
+              ) {
+                found_ci = ci
+                found_key = Some(ExistsEqKey::{
+                  source: classify_exists_key_source(re, cols), col_aff, rhs_aff: raw_rhs_aff, qcoll,
+                })
+                break
+              }
+            }
+          }
+          ci = ci + 1
+        }
+        if found_key is Some(ek) {
+          consumed[found_ci] = true
+          eq_keys.push(ek)
+          ki = ki + 1
+        } else { break }
+      }
+      let mut lower_bound : Option[ExistsRangeBound] = None
+      let mut upper_bound : Option[ExistsRangeBound] = None
+      if has_range_conjunct && ki < ix.columns.length() && index_order_collation(ix.columns[ki], inner_cols) is Some(r_ix_coll) {
+        let rc = ix.columns[ki]
+        let r_col_aff = expr_affinity(rc.expr, inner_cols)
+        let r_verify_aff = affinity_to_verify_index_aff(r_col_aff)
+        let rc_slot = match strip_outer_collate(rc.expr) {
+          Column(t, c) => match resolve_column_index(inner_cols, t, c) { Ok(Some(s)) => s; _ => -1 }
+          _ => -1
+        }
+        let mut ci = 0
+        while ci < conjuncts.length() {
+          if !consumed[ci] {
+            match conjuncts[ci] {
+              Binary(op, lhs, rhs) if op is Gt || op is Ge || op is Lt || op is Le => {
+                let (mop_opt, rhs_opt) = if expr_matches_index_key(lhs, rc.expr, alias, inner_cols) && !expr_refs_current_table(rhs, inner_cols) { (Some(op), Some(rhs)) }
+                else if expr_matches_index_key(rhs, rc.expr, alias, inner_cols) && !expr_refs_current_table(lhs, inner_cols) { (flip_cmp_op(op), Some(lhs)) }
+                else { (None, None) }
+                if mop_opt is Some(mop) && rhs_opt is Some(re) && pick_comparison_collation_ctx(lhs, rhs, inner_cols, sub_ctx) is Ok(qcoll) {
+                  let raw_rhs_aff = expr_affinity_ctx(catalog, re, inner_cols, sub_ctx)
+                  if sqlite_verify_core::index_usable(r_verify_aff, r_ix_coll, qcoll, binop_to_index_pred(mop), affinity_to_verify_index_aff(raw_rhs_aff), false, true) {
+                    let rb = ExistsRangeBound::{ source: classify_exists_key_source(re, cols), col_aff: r_col_aff, rhs_aff: raw_rhs_aff, qcoll, inclusive: mop is Ge || mop is Le, rc_slot }
+                    if mop is Gt || mop is Ge { if lower_bound is None { lower_bound = Some(rb); consumed[ci] = true } }
+                    else if upper_bound is None { upper_bound = Some(rb); consumed[ci] = true }
+                  }
+                }
+              }
+              Between(val_e, lo_e, hi_e, false) if lower_bound is None && upper_bound is None &&
+              expr_matches_index_key(val_e, rc.expr, alias, inner_cols) && !expr_refs_current_table(lo_e, inner_cols) && !expr_refs_current_table(hi_e, inner_cols) =>
+              if pick_comparison_collation_ctx(val_e, lo_e, inner_cols, sub_ctx) is Ok(ql) && pick_comparison_collation_ctx(val_e, hi_e, inner_cols, sub_ctx) is Ok(qh) {
+                let (la, ha) = (expr_affinity_ctx(catalog, lo_e, inner_cols, sub_ctx), expr_affinity_ctx(catalog, hi_e, inner_cols, sub_ctx))
+                if sqlite_verify_core::index_usable(r_verify_aff, r_ix_coll, ql, sqlite_verify_core::IndexPredicate::IndexGe, affinity_to_verify_index_aff(la), false, true) &&
+                sqlite_verify_core::index_usable(r_verify_aff, r_ix_coll, qh, sqlite_verify_core::IndexPredicate::IndexLe, affinity_to_verify_index_aff(ha), false, true) {
+                  lower_bound = Some(ExistsRangeBound::{ source: classify_exists_key_source(lo_e, cols), col_aff: r_col_aff, rhs_aff: la, qcoll: ql, inclusive: true, rc_slot })
+                  upper_bound = Some(ExistsRangeBound::{ source: classify_exists_key_source(hi_e, cols), col_aff: r_col_aff, rhs_aff: ha, qcoll: qh, inclusive: true, rc_slot })
+                  consumed[ci] = true
+                }
+              }
+              _ => ()
+            }
+          }
+          ci = ci + 1
+        }
+      }
+      let has_range_bound = lower_bound is Some(_) || upper_bound is Some(_)
+      let mut in_keys : Option[Array[ExistsEqKey]] = None; let mut in_slot = -1
+      if in_ci0 >= 0 && !has_range_bound && ki < ix.columns.length() && strip_outer_collate(ix.columns[ki].expr) is Column(_, ic_name) {
+        let mut match_ci = -1
+        if !consumed[in_ci0] && ascii_eq_ignore_case(ic_name, in_name0) { match_ci = in_ci0 }
+        else if in_extra is Some(extra) {
+          for cand in extra { if !consumed[cand.0] && ascii_eq_ignore_case(ic_name, cand.1) { match_ci = cand.0; break } }
+        }
+        if match_ci >= 0 {
+          let inc = ix.columns[ki]
+          if index_order_collation(inc, inner_cols) is Some(in_ix_coll) && conjuncts[match_ci] is InList(target, items, false) &&
+          expr_matches_index_key(target, inc.expr, alias, inner_cols) && pick_comparison_collation_ctx(target, NullLit, inner_cols, sub_ctx) is Ok(qcoll) {
+            let in_col_aff = expr_affinity(inc.expr, inner_cols)
+            if sqlite_verify_core::index_usable(affinity_to_verify_index_aff(in_col_aff), in_ix_coll, qcoll, sqlite_verify_core::IndexPredicate::IndexEq, affinity_to_verify_index_aff(AffNone), false, true) {
+              let ks : Array[ExistsEqKey] = []; let mut ok = true
+              for it in items {
+                if it is RowValue(_) || expr_refs_current_table(it, inner_cols) { ok = false; break }
+                ks.push(ExistsEqKey::{ source: classify_exists_key_source(it, cols), col_aff: in_col_aff, rhs_aff: AffNone, qcoll })
+              }
+              if ok {
+                in_slot = match strip_outer_collate(inc.expr) { Column(t, c) => match resolve_column_index(inner_cols, t, c) { Ok(Some(s)) => s; _ => -1 }; _ => -1 }
+                in_keys = Some(ks); consumed[match_ci] = true
+              }
+            }
+          }
+        }
+      }
+      if eq_keys.length() == 0 && !has_range_bound && in_keys is None { continue }
+
+      let rem = combine_conjuncts_and(conjuncts, consumed)
+      let bound_res = bind_opt_expr(rem, inner_cols)
+      let needs_outer = match bound_res { Some(br) => expr_has_unresolved_column(br); None => false }
+      let cov_mask = index_covered_col_mask(schema, ix, inner_cols)
+      let needed_mask : Option[Array[Bool]] = match rem {
+        None => Some(Array::make(inner_cols.length(), false))
+        Some(rw) => collect_where_needed_cols(inner_cols, rw)
+      }
+      let mut is_covering = false
+      if needed_mask is Some(nm) && nm.length() == cov_mask.length() {
+        is_covering = true
+        let mut mi = 0
+        while mi < nm.length() {
+          if nm[mi] && !cov_mask[mi] { is_covering = false; break }
+          mi = mi + 1
+        }
+      }
+      let is_pk = is_without_rowid_pk(schema, ix)
+      let is_unique_full = ix.unique && eq_keys.length() == ix.columns.length()
+      let score =
+      (if is_unique_full { 10000 } else { 0 }) +
+      eq_keys.length() * 100 +
+      (if has_range_bound || in_keys is Some(_) { 50 } else { 0 }) +
+      (if is_pk { 40 } else { 0 }) +
+      (if is_covering { 20 } else { 0 })
+      if score > best_score {
+        best_score = score
+        let seek = if has_range_bound {
+          ExistsIndexPrefixRange(ix.name, eq_keys, lower_bound, upper_bound, needed_mask, LazyIndexProbe::{ hits: 0, handle: None }, LazyIndexProbe::{ hits: 0, handle: None }, Array::make(eq_keys.length(), Null), FixedArray::make(1, false))
+        } else if in_keys is Some(iks) {
+          ExistsIndexPrefixIn(ix.name, eq_keys, iks, in_slot, needed_mask, LazyIndexProbe::{ hits: 0, handle: None }, LazyIndexProbe::{ hits: 0, handle: None }, Array::make(eq_keys.length() + 1, Null), Array::make(iks.length() * 2, Null), FixedArray::make(1, false))
+        } else {
+          ExistsIndexPrefix(ix.name, eq_keys, needed_mask, LazyIndexProbe::{ hits: 0, handle: None }, Array::make(eq_keys.length(), Null), FixedArray::make(1, false))
+        }
+        let (found_flag, visitor_no_tick) = new_exists_found_visitor()
+        best_probe = Some(CompiledExistsProbe::{
+          table_name: schema.name,
+          alias,
+          has_rid,
+          inner_cols,
+          seek,
+          residual: WhereFilter::from_opt(bound_res, inner_cols, slot=Some(ProgSlot::new())),
+          residual_needs_outer: needs_outer,
+          limit_expr: bind_opt_expr(sub.limit, cols),
+          offset_expr: bind_opt_expr(sub.offset, cols),
+          base_inner_ctx,
+          found_flag,
+          visitor_no_tick,
+        })
+      }
+    }
+    if best_probe is Some(p) { return Ok(Ready(p)) }
+  }
+  // 3. Fallback to PreparedTableAccess (supports INDEXED BY, partial/expression indexes, and outer range bounds).
+  // 2-Hit lazy compilation gate: defer PreparedTableAccess checks & compilation until the 2nd outer row so N=1
+  // queries pay zero compilation overhead while N>=2 queries amortize compilation across rows 2..N.
+  if !allow_prepared_access {
+    return Ok(DeferPreparedAccess)
+  }
+  // Skip conjuncts with genuinely fallible (non-speculative) expressions such as `abs(col)` so they never pay
+  // PreparedTableAccess compilation overhead only to fall back.
+  for c in conjuncts {
+    if !expr_facts(c, Some(ctx.ext), fn(_) { ColRead::Local(0) }).allows(Speculative, 0) {
+      return Ok(Fallback)
+    }
+  }
+  let probe_stmt = SelectStmt::{ ..sub, columns: [SelectItem::Expr(IntLit(1L), None, "1")], order_by: [] }
+  match build_prepared_table_access(
+    catalog, probe_stmt, probe_stmt, sub_ctx, inner_cols, [IntLit(1L)], Some(resolved_where),
+    [], None, false, false, false, [], [], true,
+    base_needed=Some(Array::make(inner_cols.length(), false)), use_select_for_covering=false,
+  ) {
+    Some(ta) => {
+      let res_filter = WhereFilter::from_opt(ta.bound_residual, inner_cols, slot=Some(ta.residual_prog))
+      let probe_fn = match ctx.ext.prepare_index_probe {
+        Some(prep) => match prep(ctx.ext, ta.template.index_name, ta.needed_mask, false, ta.template.reverse, true) {
+          Some(f) => Some(IndexProbeHandle::{ run: f }); None => None
+        }
+        None => None
+      }
+      let promo : Option[GuardedRangePromo] = match (probe_fn, ctx.ext.prepare_index_probe) {
+        (Some(_), Some(prep)) if guarded_range_eligible(schema, sub, hint, conjuncts, ta) =>
+        Some(GuardedRangePromo::{ failed: false, compiled: None, eq_keys: None, conjuncts, outer_cols: cols, ext_prep_probe: prep })
+        _ => None
+      }
+      let (found_flag, visitor_no_tick) = new_exists_found_visitor()
+      Ok(Ready(CompiledExistsProbe::{
+        table_name: schema.name,
+        alias,
+        has_rid,
+        inner_cols,
+        seek: ExistsPreparedAccess(ta, res_filter, probe_fn, promo),
+        residual: None,
+        residual_needs_outer: false,
+        limit_expr: bind_opt_expr(sub.limit, cols),
+        offset_expr: bind_opt_expr(sub.offset, cols),
+        base_inner_ctx,
+        found_flag,
+        visitor_no_tick,
+      }))
+    }
+    None => Ok(Fallback)
+  }
+}
+
+fn guarded_range_eligible(
+  schema : TableSchema, sub : SelectStmt, hint : IndexHint,
+  conjuncts : Array[Expr], ta : PreparedTableAccess,
+) -> Bool {
+  if !schema.without_rowid || !(hint is NoIndexHint) || sub.limit is Some(_) || sub.offset is Some(_) ||
+  !ta.template.is_primary_key || ta.template.reverse || !ta.template.is_range ||
+  ta.eq_keys.length() + 1 != conjuncts.length() || ta.safe_conjuncts.length() != conjuncts.length() { return false }
+  let rb = match (ta.lower_bound, ta.upper_bound) { (Some(lb), None) => lb; (None, Some(ub)) => ub; (None, None) | (Some(_), Some(_)) => return false }
+  rb.is_outer_probe && !rb.is_synthetic_not_null &&
+  strip_outer_collate(rb.expr) is Call(_, false, args, false) && args.length() == 2
+}
+
+fn resolve_guarded_eq_keys(
+  inner_cols : Array[BoundCol], conjuncts : Array[Expr], cols : Array[BoundCol],
+  ctx : EvalCtx, ta : PreparedTableAccess,
+) -> Option[Array[ExistsGuardedEqKey]] {
+  if ctx.covering_expressions is Some(_) || (ctx.deferred_rows is Some(store) && store.tables.length() > 0) ||
+  ta.eq_keys.length() + 1 != conjuncts.length() || ta.safe_conjuncts.length() != conjuncts.length() { return None }
+  let rb = match (ta.lower_bound, ta.upper_bound) { (Some(lb), None) => lb; (None, Some(ub)) => ub; _ => return None }
+  let used = Array::make(conjuncts.length(), false)
+  let mut used_count = 0
+  let eq_keys : Array[ExistsGuardedEqKey] = []
+  for ek in ta.eq_keys {
+    if !(ek.op is SargEq) || !(ek.source is KeyOuterCol) ||
+    ek.conjunct_idx < 0 || ek.conjunct_idx >= used.length() || used[ek.conjunct_idx] ||
+    !ek.facts.allows(Infallible, 0) { return None }
+    used[ek.conjunct_idx] = true; used_count = used_count + 1
+    guard strip_outer_collate(ek.expr) is Column(tbl, name) && !is_synthetic_extreme_col(tbl, name) && !is_rowid_alias_name(name) else { return None }
+    guard resolve_column_index(cols, tbl, name) is Ok(Some(slot)) && slot >= 0 && slot < cols.length() && !is_rowid_alias_name(cols[slot].col_name) else { return None }
+    eq_keys.push(ExistsGuardedEqKey::{ slot, col_aff: ek.col_aff, rhs_aff: ek.rhs_aff, qcoll: ek.qcoll, trailing_infallible: ek.trailing_keys_infallible })
+  }
+  if rb.conjunct_idx < 0 || rb.conjunct_idx >= used.length() || used[rb.conjunct_idx] { return None }
+  used[rb.conjunct_idx] = true; used_count = used_count + 1
+  if used_count != conjuncts.length() { return None }
+  for col in inner_cols { if is_rowid_alias_name(col.col_name) { return None } }
+  for i in 0..<conjuncts.length() { if !physical_equal(ta.safe_conjuncts[i], conjuncts[i]) { return None } }
+  Some(eq_keys)
+}
+
+fn compile_guarded_exists_range[C : ReadCatalog](
+  catalog : C, eq_keys : Array[ExistsGuardedEqKey], cols : Array[BoundCol],
+  ctx : EvalCtx, ta : PreparedTableAccess, probe_fn : IndexProbeHandle,
+  prep : (CatalogExtHooks, String, Option[Array[Bool]], Bool, Bool, Bool) -> Option[(Array[Value], Option[(Value, Bool)], Option[(Value, Bool)], (Row) -> Result[Bool, SqlError]) -> Result[Unit, SqlError]],
+) -> Option[ExistsGuardedRange] {
+  let (rb, is_lower) = match (ta.lower_bound, ta.upper_bound) { (Some(lb), None) => (lb, true); (None, Some(ub)) => (ub, false); _ => return None }
+  guard strip_outer_collate(rb.expr) is Call(fn_name, false, raw_args, false) && raw_args.length() == 2 else { return None }
+  let bargs : Array[Expr] = []
+  for a in raw_args {
+    match a {
+      Column(tbl, name) if !is_synthetic_extreme_col(tbl, name) && !is_rowid_alias_name(name) =>
+      match resolve_column_index(cols, tbl, name) {
+        Ok(Some(slot)) if slot >= 0 && slot < cols.length() && !is_rowid_alias_name(cols[slot].col_name) => bargs.push(BoundColumn(slot))
+        _ => return None
+      }
+      Column(_, _) => return None
+      _ => bargs.push(a)
+    }
+  }
+  guard compile_probe_expr(catalog, Call(fn_name, false, bargs, false), cols, ctx) is Some(range_prog) else { return None }
+  let found_flag = FixedArray::make(1, false)
+  let visitor_no_tick = fn(_r : Row) -> Result[Bool, SqlError] { found_flag[0] = true; Ok(false) }
+  Some(ExistsGuardedRange::{
+    outer_cols: cols, eq_keys, range_prog, col_aff: rb.col_aff, rhs_aff: rb.rhs_aff, qcoll: rb.qcoll,
+    inclusive: rb.inclusive, is_lower, probe_fn, ext_prep_probe: prep,
+    eq_buf: Array::make(eq_keys.length(), Null), eq_busy: FixedArray::make(1, false),
+    found_flag, visitor_no_tick, last_matched_cols: None,
+  })
+}
+
+fn outer_cols_match_cached(gr : ExistsGuardedRange, cols : Array[BoundCol]) -> Bool {
+  if physical_equal(cols, gr.outer_cols) { return true }
+  if gr.last_matched_cols is Some(prev) && physical_equal(cols, prev) { return true }
+  if !outer_cols_match(cols, gr.outer_cols) { return false }
+  gr.last_matched_cols = Some(cols)
+  true
+}
+
+fn outer_cols_match(cols : Array[BoundCol], expected : Array[BoundCol]) -> Bool {
+  if physical_equal(cols, expected) { return true }
+  if cols.length() != expected.length() { return false }
+  for k in 0..<cols.length() {
+    if !ascii_eq_ignore_case(cols[k].table_alias, expected[k].table_alias) ||
+    !ascii_eq_ignore_case(cols[k].col_name, expected[k].col_name) { return false }
+  }
+  true
+}
+
+fn release_eq_buf(use_buf : Bool, eq_prefix : Array[Value], eq_busy : FixedArray[Bool]) -> Unit {
+  if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }
+}
+
+fn eval_guarded_exists_range(
+  gr : ExistsGuardedRange, negated : Bool, cols : Array[BoundCol],
+  row : EvalRow, params : QueryParams, ctx : EvalCtx,
+) -> Result[Option[Value], SqlError] {
+  if !outer_cols_match_cached(gr, cols) || ctx.covering_expressions is Some(_) ||
+  (ctx.deferred_rows is Some(store) && store.tables.length() > 0) { return Ok(None) }
+  guard ctx.ext.prepare_index_probe is Some(cur_prep) && physical_equal(cur_prep, gr.ext_prep_probe) else { return Ok(None) }
+  guard ctx.ext.scalar_ext_deterministic is Some(det) && det(gr.range_prog.name, 2) else { return Ok(None) }
+  let use_buf = !gr.eq_busy[0]
+  let eq_prefix = if use_buf { gr.eq_busy[0] = true; gr.eq_buf } else { Array::make(gr.eq_keys.length(), Null) }
+  for ki in 0..<gr.eq_keys.length() {
+    let item = gr.eq_keys[ki]
+    if item.slot < 0 || item.slot >= row.values.length() { release_eq_buf(use_buf, eq_prefix, gr.eq_busy); return Ok(None) }
+    let raw_v = row.values[item.slot]
+    if raw_v.is_null() {
+      release_eq_buf(use_buf, eq_prefix, gr.eq_busy)
+      if item.trailing_infallible { tick_vm_step(ctx.ext)?; return Ok(Some(bool_to_value(negated))) }
+      return Ok(None)
+    }
+    guard exact_index_seek_value(raw_v, item.col_aff, item.rhs_aff, item.qcoll) is Some(sv) else { release_eq_buf(use_buf, eq_prefix, gr.eq_busy); return Ok(None) }
+    eq_prefix[ki] = sv
+  }
+  guard gr.range_prog.evaluate(row, params, ctx) is Some(Ok(range_raw)) else { release_eq_buf(use_buf, eq_prefix, gr.eq_busy); return Ok(None) }
+  if range_raw.is_null() { release_eq_buf(use_buf, eq_prefix, gr.eq_busy); tick_vm_step(ctx.ext)?; return Ok(Some(bool_to_value(negated))) }
+  guard exact_index_seek_value(range_raw, gr.col_aff, gr.rhs_aff, gr.qcoll) is Some(range_sv) else { release_eq_buf(use_buf, eq_prefix, gr.eq_busy); return Ok(None) }
+  match tick_vm_step(ctx.ext) { Ok(_) => (); Err(e) => { release_eq_buf(use_buf, eq_prefix, gr.eq_busy); return Err(e) } }
+  let bound = Some((range_sv, gr.inclusive))
+  let mut lo : Option[(Value, Bool)] = None
+  let mut hi : Option[(Value, Bool)] = None
+  if gr.is_lower { lo = bound } else { hi = bound }
+  let found = if use_buf && ctx.ext.on_vm_step is None {
+    gr.found_flag[0] = false
+    let res = (gr.probe_fn.run)(eq_prefix, lo, hi, gr.visitor_no_tick)
+    let f = gr.found_flag[0]
+    release_eq_buf(use_buf, eq_prefix, gr.eq_busy)
+    res?
+    f
+  } else {
+    let mut f = false
+    let visitor = fn(_r : Row) -> Result[Bool, SqlError] { tick_vm_step(ctx.ext)?; f = true; Ok(false) }
+    let res = (gr.probe_fn.run)(eq_prefix, lo, hi, visitor)
+    release_eq_buf(use_buf, eq_prefix, gr.eq_busy)
+    res?
+    f
+  }
+  Ok(Some(bool_to_value(if negated { !found } else { found })))
+}
+
+fn eval_range_fallback_cmp(r : Row, rb : ExistsRangeBound, raw_v : Value, is_lower : Bool, enc : sqlite_verify_core::TextEnc) -> Bool {
+  if rb.rc_slot < 0 || rb.rc_slot >= r.values.length() { return false }
+  let iv = r.values[rb.rc_slot]
+  if iv.is_null() { return false }
+  let cmp = compare_with_affinity(iv, rb.col_aff, raw_v, rb.rhs_aff, rb.qcoll, enc)
+  if is_lower { if rb.inclusive { cmp >= 0 } else { cmp > 0 } } else { if rb.inclusive { cmp <= 0 } else { cmp < 0 } }
+}
+
+fn convert_exists_range_bound(raw_v : Value, rb : ExistsRangeBound) -> ExistsRangeEval {
+  if raw_v.is_null() { return RangeEmpty }
+  if rb.col_aff.eq(AffText) && rb.rhs_aff.eq(AffBlob) && !(raw_v is Text(_)) { return RangeFallback }
+  if rb.col_aff.eq(AffReal) && raw_v is Integer(i) {
+    let d = i.to_double()
+    return match double_to_exact_i64(d) { Some(exact) if exact == i => RangeBound(Real(d), rb.inclusive); _ => RangeFallback }
+  }
+  match exact_index_seek_value(raw_v, rb.col_aff, rb.rhs_aff, rb.qcoll) { Some(sv) => RangeBound(sv, rb.inclusive); None => RangeFallback }
+}
+
+fn build_fallback_mask(needed_mask : Option[Array[Bool]], rc_slot : Int) -> Option[Array[Bool]] {
+  match needed_mask {
+    Some(nm) if rc_slot >= 0 && rc_slot < nm.length() => {
+      let m = Array::make(nm.length(), false)
+      for k in 0..<nm.length() { m[k] = nm[k] }
+      m[rc_slot] = true
+      Some(m)
+    }
+    _ => needed_mask
+  }
+}
+
+fn eval_exists_in_probe[C : ReadCatalog](
+  catalog : C, probe : CompiledExistsProbe, negated : Bool, skip_n : Int, cols : Array[BoundCol], row : EvalRow,
+  group_rows : Option[Array[EvalRow]], params : QueryParams, ctx : EvalCtx, residual_ctx_opt : Option[EvalCtx],
+  index_name : String, eq_keys : Array[ExistsEqKey], in_keys : Array[ExistsEqKey], in_slot : Int,
+  needed_mask : Option[Array[Bool]], lazy_probe : LazyIndexProbe, fallback_probe : LazyIndexProbe,
+  eq_prefix : Array[Value], in_vals : Array[Value],
+) -> Result[Option[Value], SqlError] {
+  let n_eq = eq_keys.length(); let n_in = in_keys.length()
+  for ki in 0..<n_eq {
+    let item = eq_keys[ki]; let raw_v = eval_exists_key_source(catalog, item.source, cols, row, group_rows, params, ctx)?
+    if raw_v.is_null() { tick_vm_step(ctx.ext)?; return Ok(Some(bool_to_value(negated))) }
+    guard exact_index_seek_value(raw_v, item.col_aff, item.rhs_aff, item.qcoll) is Some(sv) else { return Ok(None) }
+    eq_prefix[ki] = sv
+  }
+  let in_col_aff = in_keys[0].col_aff; let in_qcoll = in_keys[0].qcoll; let mut non_null = 0; let mut has_inexact = false
+  for i in 0..<n_in {
+    let raw_v = eval_exists_key_source(catalog, in_keys[i].source, cols, row, group_rows, params, ctx)?; in_vals[i] = raw_v
+    if !raw_v.is_null() {
+      non_null = non_null + 1
+      if !has_inexact { match exact_index_seek_value(raw_v, in_col_aff, AffNone, in_qcoll) { Some(sv) => in_vals[n_in + i] = sv; None => has_inexact = true } }
+    }
+  }
+  tick_vm_step(ctx.ext)?
+  if non_null == 0 { return Ok(Some(bool_to_value(negated))) }
+  if has_inexact && (n_eq == 0 || in_slot < 0) { return Ok(None) }
+  let active = if has_inexact { fallback_probe } else { lazy_probe }
+  let active_mask = if has_inexact && active.handle is None { build_fallback_mask(needed_mask, in_slot) } else { needed_mask }
+  if active.hits == 1 && active.handle is None && ctx.ext.prepare_index_probe is Some(prep) { if prep(ctx.ext, index_name, active_mask, false, false, true) is Some(f) { active.handle = Some(IndexProbeHandle::{ run: f }) } }
+  if active.hits < 2 { active.hits = active.hits + 1 }
+  let mut matched = 0; let mut found = false
+  let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+    tick_vm_step(ctx.ext)?
+    let keep = if probe.residual is Some(f) && residual_ctx_opt is Some(rctx) { f.test(catalog, EvalRow::{ values: r.values, table_rowids: [(probe.alias, probe.has_rid, r.rowid)] }, params, rctx)? } else { true }
+    if keep { matched = matched + 1; if matched > skip_n { found = true; return Ok(false) } }
+    Ok(true)
+  }
+  if has_inexact {
+    let eq_only = Array::make(n_eq, Null); for k in 0..<n_eq { eq_only[k] = eq_prefix[k] }
+    let fb_vis = fn(r : Row) -> Result[Bool, SqlError] {
+      let iv = r.values[in_slot]
+      if !iv.is_null() { for i in 0..<n_in { if !in_vals[i].is_null() && compare_with_affinity(iv, in_col_aff, in_vals[i], AffNone, in_qcoll, ctx.ext.text_encoding) == 0 { return visitor(r) } } }
+      tick_vm_step(ctx.ext)?; Ok(true)
+    }
+    match (active.handle, ctx.ext.seek_index_covering, active_mask) { (Some(pf), _, _) => (pf.run)(eq_only, None, None, fb_vis)?; (None, Some(cf), Some(m)) => cf(index_name, eq_only, None, None, m, fb_vis)?; _ => catalog.seek_index(index_name, eq_only, fb_vis)? }
+    return Ok(Some(bool_to_value(if negated { !found } else { found })))
+  }
+  for i in 0..<n_in {
+    if found { break }
+    if in_vals[i].is_null() { continue }
+    let sv = in_vals[n_in + i]; let mut dup = false
+    for j in 0..<i { if !in_vals[j].is_null() && values_equal(in_vals[n_in + j], sv, in_qcoll) { dup = true; break } }
+    if dup { continue }
+    eq_prefix[n_eq] = sv
+    match (active.handle, ctx.ext.seek_index_covering, active_mask) { (Some(pf), _, _) => (pf.run)(eq_prefix, None, None, visitor)?; (None, Some(cf), Some(mask)) => cf(index_name, eq_prefix, None, None, mask, visitor)?; _ => catalog.seek_index(index_name, eq_prefix, visitor)? }
+  }
+  Ok(Some(bool_to_value(if negated { !found } else { found })))
+}
+
+fn run_exists_index_probe[C : ReadCatalog](
+  catalog : C, index_name : String, eq_prefix : Array[Value], lo : Option[(Value, Bool)], hi : Option[(Value, Bool)],
+  handle : Option[IndexProbeHandle], mask : Option[Array[Bool]],
+  visitor : (Row) -> Result[Bool, SqlError], base_ctx : EvalCtx, ctx : EvalCtx,
+) -> Result[Unit, SqlError] {
+  match (handle, ctx.ext.seek_index_covering, mask) {
+    (Some(pf), _, _) => (pf.run)(eq_prefix, lo, hi, visitor)
+    (None, Some(cf), Some(m)) => cf(index_name, eq_prefix, lo, hi, m, visitor)
+    _ => if lo is Some(_) || hi is Some(_) {
+      match ctx.ext.seek_index_range {
+        Some(sf) => sf(index_name, eq_prefix, lo, hi, visitor)
+        None => default_seek_index_range(catalog, index_name, eq_prefix, lo, hi, visitor, base_ctx)
+      }
+    } else { catalog.seek_index(index_name, eq_prefix, visitor) }
+  }
+}
+
+fn eval_exists_probe_slow[C : ReadCatalog](
+  catalog : C, probe : CompiledExistsProbe, index_name : String, eq_prefix : Array[Value],
+  lo : Option[(Value, Bool)], hi : Option[(Value, Bool)], handle : Option[IndexProbeHandle],
+  mask : Option[Array[Bool]], lo_fb : Option[(ExistsRangeBound, Value)], hi_fb : Option[(ExistsRangeBound, Value)],
+  residual_ctx_opt : Option[EvalCtx], skip_n : Int, params : QueryParams, ctx : EvalCtx,
+) -> Result[Bool, SqlError] {
+  let mut matched = 0; let mut found = false
+  let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+    tick_vm_step(ctx.ext)?
+    let mut keep = true
+    if lo_fb is Some((rb, rv)) { keep = eval_range_fallback_cmp(r, rb, rv, true, ctx.ext.text_encoding) }
+    if keep && hi_fb is Some((rb, rv)) { keep = eval_range_fallback_cmp(r, rb, rv, false, ctx.ext.text_encoding) }
+    if keep && probe.residual is Some(filter) && residual_ctx_opt is Some(rctx) {
+      let er = EvalRow::{ values: r.values, table_rowids: [(probe.alias, probe.has_rid, r.rowid)] }
+      keep = filter.test(catalog, er, params, rctx)?
+    }
+    if keep { matched = matched + 1; if matched > skip_n { found = true; return Ok(false) } }
+    Ok(true)
+  }
+  run_exists_index_probe(catalog, index_name, eq_prefix, lo, hi, handle, mask, visitor, probe.base_inner_ctx, ctx)?
+  Ok(found)
+}
+
+fn eval_exists_index_probe[C : ReadCatalog](
+  catalog : C, probe : CompiledExistsProbe, index_name : String, eq_prefix : Array[Value],
+  lo : Option[(Value, Bool)], hi : Option[(Value, Bool)], handle : Option[IndexProbeHandle],
+  mask : Option[Array[Bool]], lo_fb : Option[(ExistsRangeBound, Value)], hi_fb : Option[(ExistsRangeBound, Value)],
+  residual_ctx_opt : Option[EvalCtx], skip_n : Int, fast : Bool, params : QueryParams, ctx : EvalCtx,
+) -> Result[Bool, SqlError] {
+  if fast {
+    probe.found_flag[0] = false
+    run_exists_index_probe(catalog, index_name, eq_prefix, lo, hi, handle, mask, probe.visitor_no_tick, probe.base_inner_ctx, ctx)?
+    return Ok(probe.found_flag[0])
+  }
+  eval_exists_probe_slow(catalog, probe, index_name, eq_prefix, lo, hi, handle, mask, lo_fb, hi_fb, residual_ctx_opt, skip_n, params, ctx)
+}
+
+fn eval_compiled_exists_probe[C : ReadCatalog](
+  catalog : C,
+  probe : CompiledExistsProbe,
+  negated : Bool,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Option[Value], SqlError] {
+  if probe.limit_expr is Some(le) {
+    let lv = eval_expr_ctx(catalog, le, cols, row, group_rows, params, ctx)?
+    if parse_strict_limit_int(lv)? == 0L { return Ok(Some(bool_to_value(negated))) }
+  }
+  let skip_n : Int = match probe.offset_expr {
+    Some(oe) => {
+      let v = parse_strict_limit_int(eval_expr_ctx(catalog, oe, cols, row, group_rows, params, ctx)?)?
+      if v <= 0L { 0 } else if v > 2147483647L { 2147483647 } else { v.to_int() }
+    }
+    None => 0
+  }
+  let residual_ctx_opt : Option[EvalCtx] = if probe.residual is Some(filter) {
+    filter.restart()
+    Some(if probe.residual_needs_outer {
+      ctx.push_outer_with_group(cols, row, group_rows).with_table_aliases([(probe.alias, probe.table_name)])
+    } else {
+      probe.base_inner_ctx
+    })
+  } else { None }
+
+  match probe.seek {
+    ExistsRowidEq(src) => {
+      tick_vm_step(ctx.ext)?
+      let raw_v = eval_exists_key_source(catalog, src, cols, row, group_rows, params, ctx)?
+      guard rowid_eq_key_value(raw_v) is Some(rid) && skip_n == 0 else {
+        return Ok(Some(bool_to_value(negated)))
+      }
+      let mut found = false
+      if catalog.get_row_by_rowid(probe.table_name, rid)? is Some(r) {
+        tick_vm_step(ctx.ext)?
+        found = match (probe.residual, residual_ctx_opt) {
+          (Some(filter), Some(rctx)) => {
+            let er = EvalRow::{ values: r.values, table_rowids: [(probe.alias, true, r.rowid)] }
+            filter.test(catalog, er, params, rctx)?
+          }
+          _ => true
+        }
+      }
+      Ok(Some(bool_to_value(if negated { !found } else { found })))
+    }
+    ExistsIndexPrefix(index_name, eq_keys, needed_mask, lazy_probe, eq_buf, eq_busy) => {
+      let use_buf = !eq_busy[0]
+      let eq_prefix = if use_buf { eq_busy[0] = true; eq_buf } else { Array::make(eq_keys.length(), Null) }
+      let mut ki = 0
+      while ki < eq_keys.length() {
+        let item = eq_keys[ki]
+        let raw_v = match eval_exists_key_source(catalog, item.source, cols, row, group_rows, params, ctx) {
+          Ok(v) => v
+          Err(e) => { if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }; return Err(e) }
+        }
+        if raw_v.is_null() {
+          if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }
+          tick_vm_step(ctx.ext)?
+          return Ok(Some(bool_to_value(negated)))
+        }
+        guard safe_index_seek_value(raw_v, item.col_aff) is Some(sv) else {
+          if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }
+          return Ok(None)
+        }
+        let compared = apply_comparison_affinities(Null, item.col_aff, raw_v, item.rhs_aff).1
+        if !values_equal(sv, compared, item.qcoll) {
+          if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }
+          return Ok(None)
+        }
+        eq_prefix[ki] = sv
+        ki = ki + 1
+      }
+      match tick_vm_step(ctx.ext) {
+        Ok(_) => ()
+        Err(e) => { if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }; return Err(e) }
+      }
+      if lazy_probe.hits == 1 && lazy_probe.handle is None {
+        if ctx.ext.prepare_index_probe is Some(prep) {
+          if prep(ctx.ext, index_name, needed_mask, false, false, true) is Some(f) {
+            lazy_probe.handle = Some(IndexProbeHandle::{ run: f })
+          }
+        }
+      }
+      if lazy_probe.hits < 2 { lazy_probe.hits = lazy_probe.hits + 1 }
+      let fast = use_buf && probe.residual is None && skip_n == 0 && ctx.ext.on_vm_step is None
+      let res = eval_exists_index_probe(
+        catalog, probe, index_name, eq_prefix, None, None, lazy_probe.handle,
+        needed_mask, None, None, residual_ctx_opt, skip_n, fast, params, ctx,
+      )
+      if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }
+      let found = res?
+      Ok(Some(bool_to_value(if negated { !found } else { found })))
+    }
+    ExistsIndexPrefixRange(index_name, eq_keys, lower_bound, upper_bound, needed_mask, lazy_probe, fallback_probe, eq_buf, eq_busy) => {
+      let use_buf = !eq_busy[0]
+      let eq_prefix = if use_buf { eq_busy[0] = true; eq_buf } else { Array::make(eq_keys.length(), Null) }
+      let mut ki = 0
+      while ki < eq_keys.length() {
+        let item = eq_keys[ki]
+        let raw_v = match eval_exists_key_source(catalog, item.source, cols, row, group_rows, params, ctx) {
+          Ok(v) => v
+          Err(e) => { if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }; return Err(e) }
+        }
+        if raw_v.is_null() {
+          if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }
+          tick_vm_step(ctx.ext)?; return Ok(Some(bool_to_value(negated)))
+        }
+        guard safe_index_seek_value(raw_v, item.col_aff) is Some(sv) && values_equal(sv, apply_comparison_affinities(Null, item.col_aff, raw_v, item.rhs_aff).1, item.qcoll) else {
+          if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }
+          return Ok(None)
+        }
+        eq_prefix[ki] = sv; ki = ki + 1
+      }
+      let mut lower_arg : Option[(Value, Bool)] = None; let mut upper_arg : Option[(Value, Bool)] = None
+      let mut lo_fb : Option[(ExistsRangeBound, Value)] = None; let mut hi_fb : Option[(ExistsRangeBound, Value)] = None
+      if lower_bound is Some(lb) {
+        let raw_v = match eval_exists_key_source(catalog, lb.source, cols, row, group_rows, params, ctx) { Ok(v) => v; Err(e) => { if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }; return Err(e) } }
+        match convert_exists_range_bound(raw_v, lb) {
+          RangeBound(sv, incl) => lower_arg = Some((sv, incl))
+          RangeEmpty => { if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }; tick_vm_step(ctx.ext)?; return Ok(Some(bool_to_value(negated))) }
+          RangeFallback => lo_fb = Some((lb, raw_v))
+          RangeNone => ()
+        }
+      }
+      if upper_bound is Some(ub) {
+        let raw_v = match eval_exists_key_source(catalog, ub.source, cols, row, group_rows, params, ctx) { Ok(v) => v; Err(e) => { if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }; return Err(e) } }
+        match convert_exists_range_bound(raw_v, ub) {
+          RangeBound(sv, incl) => upper_arg = Some((sv, incl))
+          RangeEmpty => { if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }; tick_vm_step(ctx.ext)?; return Ok(Some(bool_to_value(negated))) }
+          RangeFallback => hi_fb = Some((ub, raw_v))
+          RangeNone => ()
+        }
+      }
+      if lower_arg is Some((lv, li)) && upper_arg is Some((uv, ui)) && lower_bound is Some(lb) {
+        let cmp = compare_values(lv, uv, lb.qcoll, ctx.ext.text_encoding)
+        if cmp > 0 || (cmp == 0 && !(li && ui)) {
+          if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }
+          tick_vm_step(ctx.ext)?; return Ok(Some(bool_to_value(negated)))
+        }
+      }
+      let mut active_probe = lazy_probe; let mut active_mask = needed_mask
+      if lo_fb is Some(_) || hi_fb is Some(_) {
+        if eq_keys.length() == 0 && lower_arg is None && upper_arg is None {
+          if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }; return Ok(None)
+        }
+        active_probe = fallback_probe
+        if active_probe.handle is None {
+          let rc_slot = match lo_fb { Some((rb, _)) => rb.rc_slot; None => match hi_fb { Some((rb, _)) => rb.rc_slot; None => -1 } }
+          active_mask = build_fallback_mask(needed_mask, rc_slot)
+        }
+      }
+      match tick_vm_step(ctx.ext) { Ok(_) => (); Err(e) => { if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }; return Err(e) } }
+      if active_probe.hits == 1 && active_probe.handle is None && ctx.ext.prepare_index_probe is Some(prep) {
+        if prep(ctx.ext, index_name, active_mask, false, false, true) is Some(f) { active_probe.handle = Some(IndexProbeHandle::{ run: f }) }
+      }
+      if active_probe.hits < 2 { active_probe.hits = active_probe.hits + 1 }
+      let fast = use_buf && lo_fb is None && hi_fb is None && probe.residual is None && skip_n == 0 && ctx.ext.on_vm_step is None
+      let res = eval_exists_index_probe(
+        catalog, probe, index_name, eq_prefix, lower_arg, upper_arg, active_probe.handle,
+        active_mask, lo_fb, hi_fb, residual_ctx_opt, skip_n, fast, params, ctx,
+      )
+      if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; eq_busy[0] = false }
+      let found = res?
+      Ok(Some(bool_to_value(if negated { !found } else { found })))
+    }
+    ExistsIndexPrefixIn(index_name, eq_keys, in_keys, in_slot, needed_mask, lazy_probe, fallback_probe, eq_buf, in_buf, eq_busy) => {
+      let use_buf = !eq_busy[0]
+      let (eq_prefix, in_vals) = if use_buf { eq_busy[0] = true; (eq_buf, in_buf) } else { (Array::make(eq_keys.length() + 1, Null), Array::make(in_keys.length() * 2, Null)) }
+      let res = eval_exists_in_probe(catalog, probe, negated, skip_n, cols, row, group_rows, params, ctx, residual_ctx_opt, index_name, eq_keys, in_keys, in_slot, needed_mask, lazy_probe, fallback_probe, eq_prefix, in_vals)
+      if use_buf { for k in 0..<eq_prefix.length() { eq_prefix[k] = Null }; for k in 0..<in_vals.length() { in_vals[k] = Null }; eq_busy[0] = false }
+      res
+    }
+    ExistsPreparedAccess(ta, res_filter, probe_fn, promo_opt) => {
+      if promo_opt is Some(promo) {
+        if promo.compiled is Some(gr) {
+          return eval_guarded_exists_range(gr, negated, cols, row, params, ctx)
+        }
+        if !promo.failed && probe_fn is Some(pf) {
+          let eq_keys_opt = match promo.eq_keys {
+            Some(ek) => Some(ek)
+            None => match resolve_guarded_eq_keys(probe.inner_cols, promo.conjuncts, promo.outer_cols, ctx, ta) {
+              Some(ek) => { promo.eq_keys = Some(ek); Some(ek) }
+              None => { promo.failed = true; None }
+            }
+          }
+          if eq_keys_opt is Some(ek) {
+            if !outer_cols_match(cols, promo.outer_cols) || ctx.covering_expressions is Some(_) ||
+            (ctx.deferred_rows is Some(store) && store.tables.length() > 0) {
+              promo.failed = true
+            } else {
+              for k in ek {
+                if k.slot >= row.values.length() { return Ok(None) }
+                if row.values[k.slot].is_null() {
+                  if k.trailing_infallible { tick_vm_step(ctx.ext)?; return Ok(Some(bool_to_value(negated))) }
+                  return Ok(None)
+                }
+              }
+              match compile_guarded_exists_range(catalog, ek, promo.outer_cols, ctx, ta, pf, promo.ext_prep_probe) {
+                Some(gr) => { promo.compiled = Some(gr); return eval_guarded_exists_range(gr, negated, cols, row, params, ctx) }
+                None => promo.failed = true
+              }
+            }
+          }
+        }
+      }
+      let sub_ctx = ctx.push_outer_with_group(cols, row, group_rows).with_table_aliases([(probe.alias, probe.table_name)])
+      match materialize_table_access(catalog, probe.inner_cols, ta, params, sub_ctx)? {
+        AccessFallback => Ok(None)
+        AccessEmpty => {
+          tick_vm_step(ctx.ext)?
+          Ok(Some(bool_to_value(negated)))
+        }
+        AccessReady(iplan) => {
+          if iplan.reverse && ctx.ext.seek_index_range_reverse is None { return Ok(None) }
+          tick_vm_step(ctx.ext)?
+          if res_filter is Some(f) { f.restart() }
+          let mut matched = 0
+          let mut found = false
+          let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+            tick_vm_step(ctx.ext)?
+            let keep = match res_filter {
+              Some(filter) => {
+                let er = EvalRow::{ values: r.values, table_rowids: [(probe.alias, probe.has_rid, r.rowid)] }
+                filter.test(catalog, er, params, sub_ctx)?
+              }
+              None => true
+            }
+            if keep {
+              matched = matched + 1
+              if matched > skip_n { found = true; return Ok(false) }
+            }
+            Ok(true)
+          }
+          if probe_fn is Some(pf) && iplan.index_name == ta.template.index_name && iplan.reverse == ta.template.reverse {
+            let (lo, hi) = if iplan.is_range || iplan.reverse { (iplan.lower, iplan.upper) } else { (None, None) }
+            (pf.run)(iplan.eq_prefix, lo, hi, visitor)?
+          } else if iplan.reverse {
+            guard ctx.ext.seek_index_range_reverse is Some(rf) else { return Ok(None) }
+            rf(iplan.index_name, iplan.eq_prefix, iplan.lower, iplan.upper, ta.needed_mask, visitor)?
+          } else if iplan.is_range {
+            match (ctx.ext.seek_index_covering, ta.needed_mask) {
+              (Some(cf), Some(mask)) => cf(iplan.index_name, iplan.eq_prefix, iplan.lower, iplan.upper, mask, visitor)?
+              _ => match ctx.ext.seek_index_range {
+                Some(sf) => sf(iplan.index_name, iplan.eq_prefix, iplan.lower, iplan.upper, visitor)?
+                None => default_seek_index_range(catalog, iplan.index_name, iplan.eq_prefix, iplan.lower, iplan.upper, visitor, sub_ctx)?
+              }
+            }
+          } else {
+            match (ctx.ext.seek_index_covering, ta.needed_mask) {
+              (Some(cf), Some(mask)) => cf(iplan.index_name, iplan.eq_prefix, None, None, mask, visitor)?
+              _ => catalog.seek_index(iplan.index_name, iplan.eq_prefix, visitor)?
+            }
+          }
+          Ok(Some(bool_to_value(if negated { !found } else { found })))
+        }
+      }
+    }
+  }
+}
+
+fn try_eval_correlated_exists[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  negated : Bool,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Option[Value], SqlError] {
+  guard ctx.update_cache is Some(cache) else { return Ok(None) }
+  let outer_depth = ctx.outer_scopes.length()
+  let outer_col_count = cols.length()
+  let ctes_count = ctx.ctes.length()
+  let cur_epoch = catalog.plan_epoch()
+  let mut i = cache.length() - 1
+  while i >= 0 {
+    if cache[i] is Some(CorrelatedExists(entry)) &&
+    physical_equal(entry.sub, sub) &&
+    entry.outer_depth == outer_depth &&
+    entry.outer_col_count == outer_col_count &&
+    entry.ctes_count == ctes_count {
+      if entry.plan_epoch == cur_epoch {
+        match entry.plan {
+          Ready(probe) => return eval_compiled_exists_probe(catalog, probe, negated, cols, row, group_rows, params, ctx)
+          Fallback => return Ok(None)
+          DeferPreparedAccess => {
+            let plan = compile_correlated_exists(catalog, sub, cols, row, group_rows, ctx, allow_prepared_access=true)?
+            cache[i] = Some(CorrelatedExists(CompiledExistsEntry::{
+              sub, outer_depth, outer_col_count, ctes_count, plan_epoch: cur_epoch, plan,
+            }))
+            return match plan {
+              Ready(probe) => eval_compiled_exists_probe(catalog, probe, negated, cols, row, group_rows, params, ctx)
+              _ => Ok(None)
+            }
+          }
+        }
+      }
+      let allow_pa = !(entry.plan is Fallback)
+      let plan = compile_correlated_exists(catalog, sub, cols, row, group_rows, ctx, allow_prepared_access=allow_pa)?
+      cache[i] = Some(CorrelatedExists(CompiledExistsEntry::{
+        sub, outer_depth, outer_col_count, ctes_count, plan_epoch: cur_epoch, plan,
+      }))
+      return match plan {
+        Ready(probe) => eval_compiled_exists_probe(catalog, probe, negated, cols, row, group_rows, params, ctx)
+        _ => Ok(None)
+      }
+    }
+    i = i - 1
+  }
+  let plan = compile_correlated_exists(catalog, sub, cols, row, group_rows, ctx, allow_prepared_access=false)?
+  cache.push(Some(CorrelatedExists(CompiledExistsEntry::{
+    sub, outer_depth, outer_col_count, ctes_count, plan_epoch: cur_epoch, plan,
+  })))
+  match plan {
+    Ready(probe) => eval_compiled_exists_probe(catalog, probe, negated, cols, row, group_rows, params, ctx)
+    _ => Ok(None)
+  }
+}

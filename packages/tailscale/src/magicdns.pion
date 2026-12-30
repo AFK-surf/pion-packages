@@ -1,0 +1,342 @@
+///| MagicDNS at 100.100.100.100: authoritative A/AAAA/PTR for tailnet names and extra records. PTR asks the
+///| reverse names first; any other type, and a PTR question about a known record name (an empty answer), the
+///| record names; only `handle` (standalone `tsnode`) also answers a bare short name of this tailnet. Names under a
+///| split-DNS route are not forwarded (SERVFAIL, or NXDOMAIN for an empty route); the
+///| rest go to the global resolvers.
+
+import "dns"
+import "netaddr"
+
+pub let magic_dns_ip : UInt = 0x64646464U
+
+///| The most distinct (name, address) pairs one snapshot holds, node records first; extra pairs past it are dropped.
+let max_dns_pairs : Int = 4096
+
+struct DnsRecord {
+  fqdn : String
+  short : String
+  addrs : Array[netaddr::IpAddr]
+}
+
+///| The names MagicDNS answers, as plain data for whoever builds the DNS policy: `forward` for every type but
+///| PTR, `reverse` for PTR. All empty while `accept_dns` is off.
+pub struct MagicNames {
+  ///| The tailnet's MagicDNS suffix (`tail1234.ts.net`); every name under it is MagicDNS's.
+  pub suffix : String
+  ///| Record names outside `suffix`, sorted and deduplicated.
+  pub forward : Array[String]
+  ///| The reverse name of every record address, sorted and deduplicated, inside the reverse zones or not.
+  pub reverse : Array[String]
+  ///| Every other name in the 65 tailnet reverse zones is MagicDNS's too (NXDOMAIN).
+  pub owns_reverse_zones : Bool
+}
+
+pub fn MagicNames::empty() -> MagicNames {
+  MagicNames::{ suffix: "", forward: [], reverse: [], owns_reverse_zones: false }
+}
+
+///| How MagicDNS answers one question.
+pub enum MagicAnswer {
+  ///| Not a MagicDNS name: forward it by the zones.
+  NotOurs
+  ///| A known name's addresses of the asked family (never empty).
+  Addresses(Array[netaddr::IpAddr])
+  ///| A known reverse name's PTR target.
+  Pointer(String)
+  ///| The name exists without records of the asked type.
+  NoData
+  NxDomain
+}
+
+pub struct MagicDns {
+  names : MagicNames
+  records : Array[DnsRecord]
+  by_name : Map[String, Int]
+  by_short : Map[String, Int]
+  by_reverse : Map[String, String]
+  resolvers : Array[String]
+  routes : Array[(String, Array[String])]
+}
+
+pub enum DnsReply {
+  Answer(Bytes)
+  Forward(Array[String])
+}
+
+fn lower_ascii(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    sb.write_byte((if c >= 65 && c <= 90 { c + 32 } else { c }).to_byte())
+    i += 1
+  }
+  sb.to_string()
+}
+
+fn first_label(fqdn : String) -> String {
+  let mut i = 0
+  while i < fqdn.length() {
+    if fqdn.code_unit_at(i) == 46 { return fqdn.slice(0, i) }
+    i += 1
+  }
+  fqdn
+}
+
+fn node_record(n : TailNode, own_domain : String) -> DnsRecord {
+  let fqdn = lower_ascii(trim_dot(n.name.trim()))
+  let addrs : Array[netaddr::IpAddr] = []
+  for p in n.addresses {
+    if is_host_prefix(p) { addrs.push(p.address()) }
+  }
+  let short = if fqdn.length() > 0 && own_domain.length() > 0 && fqdn != own_domain && in_suffix(fqdn, own_domain) {
+    first_label(fqdn)
+  } else {
+    ""
+  }
+  DnsRecord::{ fqdn, short, addrs }
+}
+
+fn reverse_name(a : netaddr::IpAddr) -> String {
+  let (v6, hi, lo) = addr_words(a)
+  if !v6 {
+    let b = lo.to_uint()
+    return (b & 255U).to_string() + "." + ((b >> 8) & 255U).to_string() + "." + ((b >> 16) & 255U).to_string() + "." +
+    ((b >> 24) & 255U).to_string() + ".in-addr.arpa"
+  }
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < 32 {
+    let w = if i < 16 { lo } else { hi }
+    let nib = ((w >> ((i % 16) * 4)) & 15UL).to_int()
+    sb.write_byte(digits.code_unit_at(nib).to_byte())
+    sb.write_byte((46).to_byte())
+    i += 1
+  }
+  sb.to_string() + "ip6.arpa"
+}
+
+let v6_reverse_zone : String = "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa"
+
+///| Inside `64..127.100.in-addr.arpa` or `fd7a:115c:a1e0::/48`'s `ip6.arpa` zone, the 65 zones MagicDNS roots
+///| alongside its suffix.
+fn in_reverse_zones(name : String) -> Bool {
+  if in_suffix(name, v6_reverse_zone) { return true }
+  let v4 = ".100.in-addr.arpa"
+  if name.length() <= v4.length() || name.slice(name.length() - v4.length(), name.length()) != v4 { return false }
+  let head = name.slice(0, name.length() - v4.length())
+  let mut cut = head.length()
+  while cut > 0 && head.code_unit_at(cut - 1) != 46 { cut -= 1 }
+  let label = head.slice(cut, head.length())
+  match parse_decimal(label) {
+    Some(n) => n >= 64 && n <= 127 && n.to_string() == label
+    None => false
+  }
+}
+
+///| Adds at most `room` new (name, address) pairs of `r` and returns how many it added.
+fn MagicDns::add(self : MagicDns, r : DnsRecord, room : Int) -> Int {
+  if r.fqdn.length() == 0 || r.addrs.length() == 0 || room <= 0 { return 0 }
+  let index = match self.by_name.get(r.fqdn) {
+    Some(i) => i
+    None => {
+      self.by_name.set(r.fqdn, self.records.length())
+      if r.short.length() > 0 && !self.by_short.contains(r.short) { self.by_short.set(r.short, self.records.length()) }
+      self.records.push(DnsRecord::{ ..r, addrs: [] })
+      self.records.length() - 1
+    }
+  }
+  let addrs = self.records[index].addrs
+  let mut added = 0
+  for a in r.addrs {
+    let mut known = false
+    for x in addrs { if x.eq(a) { known = true } }
+    if !known && added < room {
+      addrs.push(a)
+      added += 1
+    }
+  }
+  added
+}
+
+pub fn MagicDns::from_netmap(nm : NetMap) -> MagicDns {
+  let suffix = lower_ascii(trim_dot(nm.magic_suffix().trim()))
+  let m = MagicDns::{
+    names: MagicNames::empty(), records: [], by_name: Map::new(), by_short: Map::new(), by_reverse: Map::new(),
+    resolvers: nm.dns.resolvers, routes: nm.dns.routes,
+  }
+  let mut pairs = 0
+  let self_fqdn = match nm.self_node {
+    Some(n) => {
+      pairs += m.add(node_record(n, suffix), max_dns_pairs - pairs)
+      lower_ascii(trim_dot(n.name.trim()))
+    }
+    None => ""
+  }
+  for p in nm.peers { pairs += m.add(node_record(p, suffix), max_dns_pairs - pairs) }
+  for e in nm.dns.extra {
+    let (name, addr) = e
+    pairs += m.add(DnsRecord::{ fqdn: name, short: "", addrs: [addr] }, max_dns_pairs - pairs)
+  }
+  let reverse : Array[String] = []
+  let point = fn(rev : String, target : String) -> Unit {
+    if !m.by_reverse.contains(rev) {
+      m.by_reverse.set(rev, target)
+      reverse.push(rev)
+    }
+  }
+  if self_fqdn.length() > 0 { point(reverse_name(words_addr(false, 0UL, magic_dns_ip.to_uint64())), self_fqdn) }
+  let forward : Array[String] = []
+  for r in m.records {
+    if !in_suffix(r.fqdn, suffix) { forward.push(r.fqdn) }
+    for a in r.addrs { point(reverse_name(a), r.fqdn) }
+  }
+  forward.sort()
+  reverse.sort()
+  MagicDns::{ ..m, names: MagicNames::{ suffix, forward, reverse, owns_reverse_zones: suffix.length() > 0 } }
+}
+
+pub fn MagicDns::names(self : MagicDns) -> MagicNames {
+  self.names
+}
+
+///| Addresses for a short name or FQDN (trailing dot optional), or None when unknown.
+pub fn MagicDns::lookup(self : MagicDns, name : String) -> Option[Array[netaddr::IpAddr]] {
+  let q = lower_ascii(trim_dot(name.trim()))
+  match self.by_name.get(q) {
+    Some(i) => Some(self.records[i].addrs)
+    None => match self.by_short.get(q) { Some(i) => Some(self.records[i].addrs); None => None }
+  }
+}
+
+fn in_suffix(name : String, suffix : String) -> Bool {
+  suffix.length() > 0 && (name == suffix ||
+    (name.length() > suffix.length() + 1 && name.slice(name.length() - suffix.length(), name.length()) == suffix &&
+      name.code_unit_at(name.length() - suffix.length() - 1) == 46))
+}
+
+fn MagicDns::record_answer(self : MagicDns, index : Int, qtype : Int) -> MagicAnswer {
+  let found : Array[netaddr::IpAddr] = []
+  if qtype == dns::type_a || qtype == dns::type_aaaa {
+    for a in self.records[index].addrs {
+      let (v6, _, _) = addr_words(a)
+      if v6 == (qtype == dns::type_aaaa) { found.push(a) }
+    }
+  }
+  if found.length() > 0 { MagicAnswer::Addresses(found) } else { MagicAnswer::NoData }
+}
+
+///| One question of type `qtype` about `name`, a full name: `answer` is not `NotOurs` exactly for the names
+///| `names` exports (bare short names are `handle`'s alone).
+pub fn MagicDns::answer(self : MagicDns, name : String, qtype : Int) -> MagicAnswer {
+  let q = lower_ascii(trim_dot(name.trim()))
+  if q.length() == 0 { return MagicAnswer::NotOurs }
+  let target = self.by_reverse.get(q)
+  if qtype == dns::type_ptr {
+    match target { Some(t) => return MagicAnswer::Pointer(t); None => () }
+  }
+  match self.by_name.get(q) { Some(i) => return self.record_answer(i, qtype); None => () }
+  if in_reverse_zones(q) {
+    if target is Some(_) { return MagicAnswer::NoData }
+    if self.names.owns_reverse_zones { return MagicAnswer::NxDomain }
+  }
+  if in_suffix(q, self.names.suffix) { MagicAnswer::NxDomain } else { MagicAnswer::NotOurs }
+}
+
+fn answer_rdata(a : netaddr::IpAddr) -> (Int, dns::RData) {
+  match a {
+    netaddr::IpAddr::V4(v4) => {
+      let b = v4.bits
+      (dns::type_a, dns::RData::A(dns::Ipv4Addr::new(((b >> 24) & 255U).to_int(), ((b >> 16) & 255U).to_int(), ((b >> 8) & 255U).to_int(), (b & 255U).to_int())))
+    }
+    netaddr::IpAddr::V6(v6) => (dns::type_aaaa, dns::RData::AAAA(dns::Ipv6Addr::{ hi: v6.high, lo: v6.low }))
+  }
+}
+
+fn reply(req : dns::Message, rcode : Int, answers : Array[dns::ResourceRecord]) -> Option[Bytes] {
+  let base = dns::Message::response_for(req, rcode)
+  let msg = dns::Message::{
+    ..base,
+    header: dns::Header::{ ..base.header, aa: true, ra: true, ancount: answers.length() },
+    answers,
+  }
+  match dns::encode_message(msg) {
+    Ok(b) => Some(b)
+    Err(_) => None
+  }
+}
+
+///| Answer a raw DNS query sent to MagicDNS.
+pub fn MagicDns::handle(self : MagicDns, query : Bytes) -> DnsReply {
+  let req = match dns::decode_message(query) {
+    Ok(m) => m
+    Err(_) => return DnsReply::Answer(Bytes::new(0))
+  }
+  if req.questions.length() != 1 {
+    return DnsReply::Answer(reply(req, dns::rcode_formerr, []).unwrap_or(Bytes::new(0)))
+  }
+  let q = req.questions[0]
+  let rr = fn(rtype : Int, rdata : dns::RData) -> dns::ResourceRecord { dns::ResourceRecord::{ name: q.name, rtype, rclass: dns::class_in, ttl: 600L, rdata } }
+  let ours = match self.answer(q.name.to_string(), q.qtype) {
+    MagicAnswer::NotOurs =>
+    match self.by_short.get(lower_ascii(trim_dot(q.name.to_string()))) {
+      Some(i) => self.record_answer(i, q.qtype)
+      None => MagicAnswer::NotOurs
+    }
+    a => a
+  }
+  match ours {
+    MagicAnswer::Addresses(addrs) => {
+      let answers : Array[dns::ResourceRecord] = []
+      for a in addrs {
+        let (rtype, rdata) = answer_rdata(a)
+        answers.push(rr(rtype, rdata))
+      }
+      return DnsReply::Answer(reply(req, dns::rcode_noerror, answers).unwrap_or(Bytes::new(0)))
+    }
+    MagicAnswer::Pointer(target) => {
+      let answers = match dns::Name::parse(target + ".") { Ok(t) => [rr(dns::type_ptr, dns::RData::PTR(t))]; Err(_) => [] }
+      return DnsReply::Answer(reply(req, dns::rcode_noerror, answers).unwrap_or(Bytes::new(0)))
+    }
+    MagicAnswer::NoData => return DnsReply::Answer(reply(req, dns::rcode_noerror, []).unwrap_or(Bytes::new(0)))
+    MagicAnswer::NxDomain => return DnsReply::Answer(reply(req, dns::rcode_nxdomain, []).unwrap_or(Bytes::new(0)))
+    MagicAnswer::NotOurs => ()
+  }
+  let name = lower_ascii(trim_dot(q.name.to_string()))
+  let mut best = -1
+  let mut i = 0
+  while i < self.routes.length() {
+    let (suffix, _) = self.routes[i]
+    if in_suffix(name, suffix) {
+      let (prev, _) = if best >= 0 { self.routes[best] } else { ("", []) }
+      if best < 0 || suffix.length() > prev.length() { best = i }
+    }
+    i += 1
+  }
+  if best >= 0 {
+    let (_, rs) = self.routes[best]
+    // Split-DNS resolvers are private by definition and must be reached through the tailnet;
+    // this client does not tunnel upstream DNS yet, so it never sends them over the host.
+    let rcode = if rs.length() == 0 { dns::rcode_nxdomain } else { dns::rcode_servfail }
+    return DnsReply::Answer(reply(req, rcode, []).unwrap_or(Bytes::new(0)))
+  }
+  if self.resolvers.length() == 0 { return DnsReply::Answer(reply(req, dns::rcode_servfail, []).unwrap_or(Bytes::new(0))) }
+  DnsReply::Forward(self.resolvers)
+}
+
+///| SERVFAIL for a query that could not be forwarded or timed out.
+pub fn dns_servfail(query : Bytes) -> Bytes {
+  match dns::decode_message(query) {
+    Ok(req) => reply(req, dns::rcode_servfail, []).unwrap_or(Bytes::new(0))
+    Err(_) => Bytes::new(0)
+  }
+}
+
+///| REFUSED for a query sent to 100.100.100.100:53 while `accept_dns` is disabled.
+pub fn dns_refused(query : Bytes) -> Bytes {
+  match dns::decode_message(query) {
+    Ok(req) => reply(req, dns::rcode_refused, []).unwrap_or(Bytes::new(0))
+    Err(_) => Bytes::new(0)
+  }
+}

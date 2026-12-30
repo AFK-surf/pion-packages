@@ -1,0 +1,570 @@
+///| End-to-end predicate safety tests covering all fast paths (secondary index
+///| seek/range, rowid range, ordered full index scan, GROUP BY index scan,
+///| IN probes, and DML tuple-IN) on file-backed databases under DELETE and WAL,
+///| across ordinary and WITHOUT ROWID tables.
+
+import "fs"
+
+fn pred_safety_rows(db : Db, sql : String) -> Array[String] {
+  let stmt = must_db(db.prepare(sql))
+  let out : Array[String] = []
+  while must_db(stmt.step()) is Row {
+    out.push(must_db(stmt.column_text(0)))
+  }
+  must_db(stmt.finalize())
+  out
+}
+
+fn pred_safety_run_file_modes(world : World, body : (Db, String) -> Unit) -> Unit {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-pred-") is Ok(dir) else {
+    panic("create temp dir failed")
+  }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/" + mode + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec_all("PRAGMA journal_mode=" + mode + ";"))
+    body(db, mode)
+    must_db(db.close())
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+      let _ = fs::remove_file(world, path + suffix)
+    }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "predicate safety: secondary index seek, guarded CASE, volatile tick, and covering GROUP BY" (world : World) {
+  pred_safety_run_file_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      "CREATE TABLE items(id INTEGER PRIMARY KEY, a INT, b INT, v TEXT);" +
+      "CREATE INDEX idx_ab ON items(a, b);" +
+      "INSERT INTO items VALUES (1,1,1,'x'),(2,1,2,'y'),(3,2,1,'z'),(4,2,2,'w');" +
+      "CREATE TABLE wr(a INT, b INT, v TEXT, PRIMARY KEY(a, b)) WITHOUT ROWID;" +
+      "INSERT INTO wr VALUES (1,1,'x'),(1,2,'y'),(2,1,'z'),(2,2,'w');" +
+      "CREATE TABLE sel_ord(a INT, b INT);" +
+      "CREATE INDEX idx_sel_ord ON sel_ord(a, b);" +
+      "INSERT INTO sel_ord VALUES (1,2),(2,1);" +
+      "CREATE TABLE sel_wr(a INT, b INT, PRIMARY KEY(a, b)) WITHOUT ROWID;" +
+      "INSERT INTO sel_wr VALUES (1,2),(2,1);",
+    ))
+    let calls = [0]
+    must_db(db.register_scalar(TickFunc::{ calls }))
+
+    for tbl in ["items", "wr"] {
+      // 1. Leading unconditional constant fallible predicates must NOT be
+      //    skipped even when the trailing index key matches 0 rows.
+      for err_pred in ["abs(-9223372036854775808)", "json_extract('bad','$')"] {
+        for tail in ["a = 999", "a > 999", "a BETWEEN 100 AND 200"] {
+          let sql = "SELECT v FROM " + tbl + " WHERE " + err_pred + " AND " + tail
+          guard db.exec(sql) is Err(_) else {
+            panic(mode + " " + sql + ": expected error, not empty seek")
+          }
+          let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+          guard plan == ["SCAN " + tbl] else {
+            panic(mode + " " + sql + ": expected SCAN, got " + plan.join(" | "))
+          }
+        }
+      }
+
+      // 2. Volatile RHS inside equality/range key must never be evaluated during
+      //    planning (zero speculative ticks; once per scanned row).
+      for rhs_sql in [
+        "SELECT v FROM " + tbl + " WHERE a = tick(0)",
+        "SELECT v FROM " + tbl + " WHERE a > tick(0)",
+      ] {
+        calls[0] = 0
+        let _ = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + rhs_sql)
+        guard calls[0] == 0 else { panic(mode + " EXPLAIN evaluated volatile RHS: " + rhs_sql) }
+        let _ = pred_safety_rows(db, rhs_sql)
+        guard calls[0] == 4 else {
+          panic(mode + " expected 4 ticks for " + rhs_sql + ", got " + calls[0].to_string())
+        }
+      }
+
+      // 3. Positive plan preserved when pure index key precedes volatile/fallible
+      //    residual; residual is never dropped even with ORDER BY!
+      let pos_tick = "SELECT v FROM " + tbl + " WHERE a = 1 AND tick(0) ORDER BY b"
+      let pos_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + pos_tick)
+      guard pos_plan.length() == 1 && pos_plan[0].contains("SEARCH " + tbl) && pos_plan[0].contains("(a=?)") else {
+        panic(mode + " pos_tick plan: " + pos_plan.join(" | "))
+      }
+      calls[0] = 0
+      let got = pred_safety_rows(db, pos_tick)
+      guard got == ["x"] && calls[0] == 2 else {
+        panic(mode + " pos_tick got=" + got.join(",") + " calls=" + calls[0].to_string())
+      }
+      for err_pred in ["abs(-9223372036854775808)", "json_extract('bad','$')"] {
+        let pos_err = "SELECT v FROM " + tbl + " WHERE a = 1 AND " + err_pred + " ORDER BY b"
+        guard db.exec(pos_err) is Err(_) else {
+          panic(mode + " pos_err did not propagate: " + pos_err)
+        }
+      }
+    }
+
+    // 4. SQLite 3.55.0 parity on selective secondary index seek & covering GROUP BY:
+    //    - per-row guarded CASE errors must NOT fall back to SCAN
+    //    - leading tick(0) AND a=1 must seek on a=1 (1 tick, returns [2])
+    //    - WHERE tick(0) GROUP BY a must use covering index (returns [1])
+    //    - WHERE a=(SELECT coalesce(?1,'')) GROUP BY a ORDER BY a must use covering index
+    for tbl in ["sel_ord", "sel_wr"] {
+      for err_expr in ["abs(-9223372036854775808)", "json_extract('bad','$')"] {
+        let case_sql = "SELECT b FROM " + tbl + " WHERE CASE WHEN a=2 THEN " + err_expr + " ELSE 1 END AND a=1"
+        let case_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + case_sql)
+        guard case_plan.length() == 1 && case_plan[0].contains("SEARCH " + tbl) && case_plan[0].contains("(a=?)") else {
+          panic(mode + " " + tbl + " case_plan: " + case_plan.join(" | "))
+        }
+        guard pred_safety_rows(db, case_sql) == ["2"] else {
+          panic(mode + " " + tbl + " case_sql failed")
+        }
+      }
+
+      calls[0] = 0
+      let tick_eq = "SELECT b FROM " + tbl + " WHERE tick(0) AND a=1"
+      let tick_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + tick_eq)
+      guard tick_plan.length() == 1 && tick_plan[0].contains("SEARCH " + tbl) && tick_plan[0].contains("(a=?)") else {
+        panic(mode + " " + tbl + " tick_plan: " + tick_plan.join(" | "))
+      }
+      guard pred_safety_rows(db, tick_eq) == ["2"] && calls[0] == 1 else {
+        panic(mode + " " + tbl + " tick_eq calls=" + calls[0].to_string())
+      }
+
+      calls[0] = 0
+      let tick_gb = "SELECT a FROM " + tbl + " WHERE tick(0) GROUP BY a"
+      let gb_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + tick_gb)
+      guard gb_plan.length() == 1 && !gb_plan[0].contains("TEMP B-TREE") else {
+        panic(mode + " " + tbl + " gb_plan: " + gb_plan.join(" | "))
+      }
+      guard pred_safety_rows(db, tick_gb) == ["1"] && calls[0] == 2 else {
+        panic(mode + " " + tbl + " tick_gb calls=" + calls[0].to_string())
+      }
+
+      let subq_gb = "SELECT a FROM " + tbl + " WHERE a=(SELECT coalesce(?1,'')) GROUP BY a ORDER BY a"
+      let subq_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + subq_gb)
+      let joined = subq_plan.join(" | ")
+      guard !joined.contains("TEMP B-TREE") else {
+        panic(mode + " " + tbl + " subq_gb used TEMP B-TREE: " + joined)
+      }
+      let stmt = must_db(db.prepare(subq_gb))
+      must_db(stmt.bind_int64(1, 1L))
+      let subq_rows : Array[Int64] = []
+      while must_db(stmt.step()) is Row { subq_rows.push(must_db(stmt.column_int64(0))) }
+      must_db(stmt.finalize())
+      guard subq_rows == [1L] else { panic(mode + " " + tbl + " subq_gb rows") }
+    }
+  })
+}
+
+test "predicate safety: rowid range, ordered full scan, and IN probes respect safe prefix" (world : World) {
+  pred_safety_run_file_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);" +
+      "CREATE INDEX idx_ab ON t(a, b);" +
+      "INSERT INTO t VALUES (1,2,10),(2,1,20),(3,2,30),(4,1,40);",
+    ))
+    let calls = [0]
+    must_db(db.register_scalar(TickFunc::{ calls }))
+
+    // 1. Rowid range stops before volatile / fallible predicates.
+    for lead in ["abs(-9223372036854775808)", "json_extract('bad','$')"] {
+      let sql = "SELECT id FROM t WHERE " + lead + " AND id > 100"
+      guard db.exec(sql) is Err(_) else { panic(mode + " rowid range hid error: " + sql) }
+      let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+      guard plan == ["SCAN t"] else { panic(mode + " rowid range plan: " + plan.join(" | ")) }
+    }
+    calls[0] = 0
+    let rid_tick = "SELECT id FROM t WHERE tick(0) AND id > 100"
+    guard pred_safety_rows(db, rid_tick).length() == 0 && calls[0] == 4 else {
+      panic(mode + " rid_tick calls=" + calls[0].to_string())
+    }
+
+    // 2. Unhinted full index scan for ORDER BY (no LIMIT) must not reorder
+    //    volatile WHERE evaluation.
+    calls[0] = 0
+    let ob_sql = "SELECT id FROM t WHERE tick(0) ORDER BY a, b"
+    let ob_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + ob_sql)
+    guard ob_plan == ["SCAN t", "USE TEMP B-TREE FOR ORDER BY"] else {
+      panic(mode + " ob_plan: " + ob_plan.join(" | "))
+    }
+    guard pred_safety_rows(db, ob_sql) == ["1", "3"] && calls[0] == 4 else {
+      panic(mode + " ob_sql wrong order/ticks: " + calls[0].to_string())
+    }
+
+    // 3. IN list and IN subquery stop before leading errors and volatile ticks.
+    for in_pred in ["a IN (98, 99)", "a IN (SELECT 99)"] {
+      for lead in ["abs(-9223372036854775808)", "json_extract('bad','$')"] {
+        let sql = "SELECT id FROM t WHERE " + lead + " AND " + in_pred
+        guard db.exec(sql) is Err(_) else { panic(mode + " IN hid error: " + sql) }
+      }
+      calls[0] = 0
+      let sql = "SELECT id FROM t WHERE tick(0) AND " + in_pred
+      guard pred_safety_rows(db, sql).length() == 0 && calls[0] == 4 else {
+        panic(mode + " IN tick calls=" + calls[0].to_string())
+      }
+    }
+  })
+}
+
+test "predicate safety: DML index seek, IN, and tuple-IN preserve errors, ticks, RETURNING, and EQP" (world : World) {
+  pred_safety_run_file_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      "CREATE TABLE d_ord(id INTEGER PRIMARY KEY, a INT, b INT, c INT, v INT);" +
+      "CREATE UNIQUE INDEX idx_d_ord ON d_ord(a, b, c);" +
+      "INSERT INTO d_ord VALUES (1,1,1,1,10),(2,1,2,1,20),(3,2,1,1,30),(4,2,2,1,40);" +
+      "CREATE TABLE d_wr(a INT, b INT, c INT, v INT, PRIMARY KEY(a, b, c)) WITHOUT ROWID;" +
+      "INSERT INTO d_wr VALUES (1,1,1,10),(1,2,1,20),(2,1,1,30),(2,2,1,40);",
+    ))
+    let calls = [0]
+    must_db(db.register_scalar(TickFunc::{ calls }))
+
+    for tbl in ["d_ord", "d_wr"] {
+      // 1. EQP consistency: trailing `AND c = 1` past an unsafe predicate must
+      //    NOT appear in the DML tuple-IN index search description.
+      let eqp_sql = "DELETE FROM " + tbl + " WHERE (a, b) IN (VALUES (1, 1)) AND abs(-9223372036854775808) AND c = 1"
+      let eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + eqp_sql)
+      guard eqp.length() >= 1 && eqp[0].contains("(a=? AND b=?)") && !eqp[0].contains("c=?") else {
+        panic(mode + " " + tbl + " EQP leaked unsafe suffix c=?: " + eqp.join(" | "))
+      }
+
+      // 2. Leading erroring predicates fail atomically with 0 mutations across
+      //    index seek, IN probe, and tuple-IN (both DELETE and UPDATE RETURNING).
+      for err_pred in ["abs(-9223372036854775808)", "json_extract('bad','$')"] {
+        for base in [
+          "a = 9 AND b = 9",
+          "a IN (98, 99)",
+          "(a, b) IN (VALUES (9, 9))",
+        ] {
+          let del_sql = "DELETE FROM " + tbl + " WHERE " + err_pred + " AND " + base + " RETURNING a, b"
+          let upd_sql = "UPDATE " + tbl + " SET v = v + 1 WHERE " + err_pred + " AND " + base + " RETURNING a, b"
+          guard db.exec(del_sql) is Err(_) else { panic(mode + " " + del_sql) }
+          guard db.exec(upd_sql) is Err(_) else { panic(mode + " " + upd_sql) }
+        }
+        // Trailing error after matching tuple-IN also fails atomically.
+        let post_del = "DELETE FROM " + tbl + " WHERE (a, b) IN (VALUES (1, 1)) AND " + err_pred + " RETURNING a, b"
+        guard db.exec(post_del) is Err(_) else { panic(mode + " " + post_del) }
+      }
+      guard query_int(db, "SELECT count(*) FROM " + tbl) == 4L &&
+      query_int(db, "SELECT sum(v) FROM " + tbl) == 100L else {
+        panic(mode + " " + tbl + " mutated on erroring DML")
+      }
+
+      // 3. Leading tick(0) on miss visits all 4 rows; trailing tick(0) on
+      //    matching tuple-IN visits only the 2 matched rows and updates 1.
+      calls[0] = 0
+      let miss_del = "DELETE FROM " + tbl + " WHERE tick(0) AND (a, b) IN (VALUES (9, 9)) RETURNING a"
+      guard pred_safety_rows(db, miss_del).length() == 0 && calls[0] == 4 else {
+        panic(mode + " " + tbl + " miss_del calls=" + calls[0].to_string())
+      }
+      calls[0] = 0
+      let hit_upd = "UPDATE " + tbl + " SET v = v + 100 WHERE (a, b) IN (VALUES (1, 1), (1, 2)) AND tick(0) RETURNING v"
+      let ret = pred_safety_rows(db, hit_upd)
+      guard ret == ["110"] && calls[0] == 2 else {
+        panic(mode + " " + tbl + " hit_upd ret=" + ret.join(",") + " calls=" + calls[0].to_string())
+      }
+    }
+  })
+}
+
+test "predicate safety: outer json arrow predicates preserve CROSS JOIN and correlated EXISTS index seeks" (world : World) {
+  pred_safety_run_file_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      "CREATE TABLE span(k TEXT NOT NULL, tid INTEGER NOT NULL, max_n INTEGER, PRIMARY KEY(k, tid)) WITHOUT ROWID;" +
+      "CREATE TABLE item(k TEXT NOT NULL, tid INTEGER NOT NULL, kind TEXT, PRIMARY KEY(k, tid));" +
+      "CREATE TABLE ev(k TEXT NOT NULL, tid INTEGER NOT NULL, n INTEGER NOT NULL, doc TEXT, PRIMARY KEY(k, tid, n)) WITHOUT ROWID;" +
+      "CREATE INDEX ev_p ON ev(k, tid, n) WHERE json_extract(doc, '$.a') = 'm' AND json_extract(doc, '$.b') = 'p';" +
+      "INSERT INTO span VALUES ('k1', 1, 5), ('k2', 2, NULL);" +
+      "INSERT INTO item VALUES ('k1', 1, 'c'), ('k2', 2, 'c'), ('k3', 3, 'x');" +
+      "INSERT INTO ev VALUES ('k1', 1, 10, '{\"a\":\"m\",\"b\":\"p\"}'), ('k2', 2, 1, '{\"a\":\"m\",\"b\":\"p\"}');",
+    ))
+
+    let query =
+    "SELECT j.key " +
+    "FROM json_each(?1) j " +
+    "CROSS JOIN span s ON s.k IS (j.value ->> 0) AND s.tid IS (j.value ->> 1) " +
+    "CROSS JOIN item t ON t.k = s.k AND t.tid = s.tid " +
+    "WHERE t.kind = 'c' " +
+    "  AND (s.max_n IS NULL OR s.max_n > j.value ->> 2) " +
+    "  AND EXISTS (" +
+    "    SELECT 1 FROM ev e INDEXED BY ev_p " +
+    "    WHERE e.k = s.k AND e.tid = s.tid AND e.n > j.value ->> 2 " +
+    "      AND json_extract(e.doc, '$.a') = 'm' " +
+    "      AND json_extract(e.doc, '$.b') = 'p'" +
+    "  )"
+
+    let eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + query)
+    let joined = eqp.join(" | ")
+    guard joined.contains("SEARCH t USING INDEX sqlite_autoindex_item_1 (k=? AND tid=?)") else {
+      panic(mode + " item t regressed: " + joined)
+    }
+    guard joined.contains("SEARCH e USING COVERING INDEX ev_p (k=? AND tid=? AND n>?)") else {
+      panic(mode + " correlated ev e regressed: " + joined)
+    }
+
+    // Valid JSON execution returns matching key.
+    let stmt = must_db(db.prepare(query))
+    must_db(stmt.bind_text(1, "[[\"k1\",1,3],[\"k2\",2,5]]"))
+    let keys : Array[String] = []
+    while must_db(stmt.step()) is Row {
+      keys.push(must_db(stmt.column_text(0)))
+    }
+    must_db(stmt.finalize())
+    guard keys == ["0"] else {
+      panic(mode + " valid json keys=" + keys.join(","))
+    }
+
+    // Malformed outer JSON in j.value must still report an error (never swallowed).
+    let bad_stmt = must_db(db.prepare(query))
+    must_db(bad_stmt.bind_text(1, "[\"bad\"]"))
+    guard bad_stmt.step() is Err(_) else {
+      panic(mode + " malformed outer JSON in j.value did not fail")
+    }
+    let _ = bad_stmt.finalize()
+
+    // Same predicates placed in WHERE before join equality keys still preserve
+    // index seek on t when the outer JSON path is valid.
+    let where_join_query =
+    "SELECT j.key " +
+    "FROM json_each(?1) j " +
+    "CROSS JOIN span s ON s.k IS (j.value ->> 0) AND s.tid IS (j.value ->> 1) " +
+    "CROSS JOIN item t " +
+    "WHERE t.kind = 'c' " +
+    "  AND (s.max_n IS NULL OR s.max_n > j.value ->> 2) " +
+    "  AND t.k = s.k AND t.tid = s.tid"
+    let wj_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + where_join_query).join(" | ")
+    guard wj_eqp.contains("SEARCH t USING INDEX sqlite_autoindex_item_1 (k=? AND tid=?)") else {
+      panic(mode + " WHERE-ordered join regressed: " + wj_eqp)
+    }
+
+    // Correlated EXISTS with outer table column using json_extract and BETWEEN.
+    must_db(db.exec_all(
+      "CREATE TABLE probe(id INT PRIMARY KEY, k TEXT, tid INT, payload TEXT);" +
+      "INSERT INTO probe VALUES (1, 'k1', 1, '{\"lo\":5,\"hi\":15}'), (2, 'k1', 1, 'bad');",
+    ))
+    let corr_je =
+    "SELECT p.id FROM probe p WHERE p.id = 1 AND EXISTS (" +
+    "  SELECT 1 FROM ev e INDEXED BY ev_p " +
+    "  WHERE e.k = p.k AND e.tid = p.tid " +
+    "    AND e.n > json_extract(p.payload, '$.lo') " +
+    "    AND json_extract(e.doc, '$.a') = 'm' AND json_extract(e.doc, '$.b') = 'p'" +
+    ")"
+    let corr_je_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + corr_je).join(" | ")
+    guard corr_je_eqp.contains("SEARCH e USING COVERING INDEX ev_p (k=? AND tid=? AND n>?)") else {
+      panic(mode + " correlated json_extract range regressed: " + corr_je_eqp)
+    }
+    guard pred_safety_rows(db, corr_je) == ["1"] else {
+      panic(mode + " correlated json_extract result mismatch")
+    }
+
+    let corr_btw =
+    "SELECT p.id FROM probe p WHERE p.id = 1 AND EXISTS (" +
+    "  SELECT 1 FROM ev e INDEXED BY ev_p " +
+    "  WHERE e.k = p.k AND e.tid = p.tid " +
+    "    AND e.n BETWEEN p.payload ->> '$.lo' AND p.payload ->> '$.hi' " +
+    "    AND json_extract(e.doc, '$.a') = 'm' AND json_extract(e.doc, '$.b') = 'p'" +
+    ")"
+    let corr_btw_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + corr_btw).join(" | ")
+    guard corr_btw_eqp.contains("SEARCH e USING COVERING INDEX ev_p (k=? AND tid=? AND n>? AND n<?)") else {
+      panic(mode + " correlated BETWEEN arrow regressed: " + corr_btw_eqp)
+    }
+    guard pred_safety_rows(db, corr_btw) == ["1"] else {
+      panic(mode + " correlated BETWEEN arrow result mismatch")
+    }
+
+    // Malformed outer column JSON in correlated EXISTS must still fail.
+    let corr_bad =
+    "SELECT p.id FROM probe p WHERE p.id = 2 AND EXISTS (" +
+    "  SELECT 1 FROM ev e INDEXED BY ev_p " +
+    "  WHERE e.k = p.k AND e.tid = p.tid " +
+    "    AND e.n > json_extract(p.payload, '$.lo') " +
+    "    AND json_extract(e.doc, '$.a') = 'm' AND json_extract(e.doc, '$.b') = 'p'" +
+    ")"
+    guard db.exec(corr_bad) is Err(_) else {
+      panic(mode + " malformed outer column JSON did not fail")
+    }
+
+    // Invalid JSON path literal on outer column must stay blocked and error.
+    let bad_path =
+    "SELECT p.id FROM probe p WHERE p.id = 1 AND EXISTS (" +
+    "  SELECT 1 FROM ev e INDEXED BY ev_p " +
+    "  WHERE e.k = p.k AND e.tid = p.tid " +
+    "    AND e.n > (p.payload ->> '$.') " +
+    "    AND json_extract(e.doc, '$.a') = 'm' AND json_extract(e.doc, '$.b') = 'p'" +
+    ")"
+    let bad_path_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + bad_path).join(" | ")
+    guard !bad_path_eqp.contains("n>?") else {
+      panic(mode + " invalid JSON path leaked into range seek: " + bad_path_eqp)
+    }
+    guard db.exec(bad_path) is Err(_) else {
+      panic(mode + " invalid JSON path did not fail")
+    }
+
+    // Constant invalid JSON arrow still blocks index seek and errors.
+    for bad_const in ["'bad' ->> '$'", "'bad' -> 0"] {
+      let sql = "SELECT kind FROM item WHERE " + bad_const + " AND k = 'missing' AND tid = 999"
+      guard db.exec(sql) is Err(_) else {
+        panic(mode + " constant malformed arrow hid error: " + sql)
+      }
+      let bad_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+      guard bad_plan == ["SCAN item"] else {
+        panic(mode + " constant malformed arrow plan: " + bad_plan.join(" | "))
+      }
+    }
+  })
+}
+
+test "predicate safety: volatile tick prefix blocks outer JSON range and BETWEEN seeks" (world : World) {
+  pred_safety_run_file_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      "CREATE TABLE p(id INTEGER PRIMARY KEY, k INT, j TEXT);" +
+      "INSERT INTO p VALUES (1, 1, '2'), (2, 1, '0');" +
+      "CREATE TABLE e_ord(k INT, n INT);" +
+      "CREATE INDEX ix_ord ON e_ord(k, n);" +
+      "INSERT INTO e_ord VALUES (1, 1);" +
+      "CREATE TABLE e_wr(k INT, n INT, PRIMARY KEY(k, n)) WITHOUT ROWID;" +
+      "CREATE INDEX ix_wr ON e_wr(k, n);" +
+      "INSERT INTO e_wr VALUES (1, 1);" +
+      "CREATE TABLE sink(id INT);",
+    ))
+    let calls = [0]
+    must_db(db.register_scalar(TickFunc::{ calls }))
+
+    let targets = [("e_ord", "ix_ord"), ("e_wr", "ix_wr")]
+    let preds = [
+      "e.n > (p.j ->> '$')",
+      "e.n > (p.j -> '$')",
+      "e.n > json_extract(p.j, '$')",
+      "e.n BETWEEN (p.j ->> '$') AND 10",
+    ]
+
+    for target in targets {
+      let (tbl, ix) = target
+      for pred in preds {
+        let sel_sql =
+        "SELECT p.id FROM p WHERE EXISTS (" +
+        "  SELECT 1 FROM " + tbl + " e INDEXED BY " + ix +
+        "  WHERE tick(0) AND e.k = p.k AND " + pred +
+        ")"
+        let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sel_sql).join(" | ")
+        guard plan.contains("(k=?)") && !plan.contains("n>?") && !plan.contains("n<?") else {
+          panic(mode + " " + tbl + " " + pred + " leaked range seek past tick(0): " + plan)
+        }
+
+        calls[0] = 0
+        let rows = pred_safety_rows(db, sel_sql)
+        guard rows.length() == 0 && calls[0] == 2 else {
+          panic(
+            mode + " " + tbl + " " + pred + " SELECT got=[" + rows.join(",") +
+            "] calls=" + calls[0].to_string(),
+          )
+        }
+
+        must_db(db.exec_all("DELETE FROM sink;"))
+        calls[0] = 0
+        must_db(db.exec_all("INSERT INTO sink " + sel_sql + ";"))
+        let sink_rows = pred_safety_rows(db, "SELECT id FROM sink")
+        guard sink_rows.length() == 0 && calls[0] == 2 else {
+          panic(
+            mode + " " + tbl + " " + pred + " INSERT sink=[" + sink_rows.join(",") +
+            "] calls=" + calls[0].to_string(),
+          )
+        }
+      }
+    }
+  })
+}
+
+struct PredBoomFunc {
+  calls : Array[Int]
+}
+
+impl sqlite_ext::ScalarFunction for PredBoomFunc {
+  fn name(self : PredBoomFunc) -> String { let _ = self; "pred_boom" }
+  fn arity(self : PredBoomFunc) -> Int { let _ = self; 1 }
+  fn deterministic(self : PredBoomFunc) -> Bool { let _ = self; true }
+  fn call(self : PredBoomFunc, _args : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    self.calls[0] = self.calls[0] + 1
+    Err(sqlite_sql::SqlError::Runtime("pred_boom triggered"))
+  }
+  fn call_subtype(self : PredBoomFunc, _args : Array[sqlite_ext::JsonArgument]) -> Result[sqlite_ext::JsonResult, sqlite_sql::SqlError] {
+    self.calls[0] = self.calls[0] + 1
+    Err(sqlite_sql::SqlError::Runtime("pred_boom triggered"))
+  }
+}
+
+test "predicate safety: UNION ALL merge and JOIN key whitelist parity (DELETE + WAL)" (world : World) {
+  pred_safety_run_file_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      #|CREATE TABLE m1(id INTEGER PRIMARY KEY, v INT, s TEXT);
+      #|CREATE TABLE m2(id INTEGER PRIMARY KEY, v INT, s TEXT);
+      #|INSERT INTO m1 VALUES (1, 10, '1'), (2, 20, '2');
+      #|INSERT INTO m2 VALUES (1, 30, '3'), (2, -9223372036854775808, 'bad');
+      #|CREATE TABLE t_a(id INT, val INT, txt TEXT);
+      #|CREATE TABLE t_b(id INT, a_id INT);
+      #|CREATE TABLE t_c(id INT, b_id INT);
+      #|INSERT INTO t_a VALUES (1, -9223372036854775808, 'bad');
+      #|INSERT INTO t_b VALUES (1, 1);
+    ))
+    let tick_calls = [0]
+    let boom_calls = [0]
+    must_db(db.register_scalar(TickFunc::{ calls: tick_calls }))
+    must_db(db.register_scalar(PredBoomFunc::{ calls: boom_calls }))
+
+    // 1. UNION ALL merge must fall back to COMPOUND QUERY on fallible / non-pure
+    //    expressions (abs, json, CAST, LIKE, UDFs).
+    let merge_fallbacks = [
+      "SELECT id, abs(v) FROM m1 WHERE id > 0 UNION ALL SELECT id, abs(v) FROM m2 WHERE id > 0 ORDER BY 1 LIMIT 2",
+      "SELECT id, json(s) FROM m1 WHERE id > 0 UNION ALL SELECT id, json(s) FROM m2 WHERE id > 0 ORDER BY 1 LIMIT 2",
+      "SELECT id, pred_boom(v) FROM m1 WHERE id > 0 UNION ALL SELECT id, pred_boom(v) FROM m2 WHERE id > 0 ORDER BY 1 LIMIT 2",
+      "SELECT id, tick(v) FROM m1 WHERE id > 0 UNION ALL SELECT id, tick(v) FROM m2 WHERE id > 0 ORDER BY 1 LIMIT 2",
+      "SELECT id, CAST(v AS TEXT) FROM m1 WHERE id > 0 UNION ALL SELECT id, CAST(v AS TEXT) FROM m2 WHERE id > 0 ORDER BY 1 LIMIT 2",
+      "SELECT id, s LIKE 'a%' FROM m1 WHERE id > 0 UNION ALL SELECT id, s LIKE 'a%' FROM m2 WHERE id > 0 ORDER BY 1 LIMIT 2",
+    ]
+    for q in merge_fallbacks {
+      let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + q)
+      guard plan.length() > 0 && plan[0] == "COMPOUND QUERY" else {
+        panic(mode + " expected COMPOUND QUERY fallback for: " + q + " got: " + plan.join(" | "))
+      }
+    }
+    // Arithmetic cannot fail, so the branches merge as in C SQLite 3.55.0.
+    let merge_sum = "SELECT id, v + 1 FROM m1 WHERE id > 0 UNION ALL SELECT id, v + 1 FROM m2 WHERE id > 0 ORDER BY 1 LIMIT 2"
+    guard collect_eqp_details(db, "EXPLAIN QUERY PLAN " + merge_sum)[0] == "MERGE (UNION ALL)" else {
+      panic(mode + " expected MERGE for: " + merge_sum)
+    }
+    // Verify error propagation matches C SQLite 3.55.0 on fallible UNION ALL branches.
+    guard db.exec(merge_fallbacks[0]) is Err(_) else {
+      panic(mode + " expected abs overflow error in UNION ALL")
+    }
+    guard db.exec(merge_fallbacks[1]) is Err(_) else {
+      panic(mode + " expected malformed JSON error in UNION ALL")
+    }
+    boom_calls[0] = 0
+    guard db.exec(merge_fallbacks[2]) is Err(_) && boom_calls[0] >= 1 else {
+      panic(mode + " expected pred_boom error in UNION ALL")
+    }
+    // Side-effecting UDF must evaluate all rows across both branches before ORDER BY LIMIT.
+    tick_calls[0] = 0
+    let tick_rows = pred_safety_rows(db, merge_fallbacks[3])
+    guard tick_rows.length() == 2 && tick_calls[0] == 4 else {
+      panic(mode + " expected 4 tick calls in UNION ALL, got " + tick_calls[0].to_string())
+    }
+
+    // 2. 3-way JOIN with empty t_c must NOT push fallible / UDF predicates on t_a
+    //    past the empty join (matches C SQLite 3.55.0 returning 0 rows, 0 errors, 0 calls).
+    let join_preds = [
+      "abs(a.val) = 1",
+      "json(a.txt) = '1'",
+      "pred_boom(a.val) = 1",
+      "tick(a.val) = 1",
+    ]
+    for pred in join_preds {
+      tick_calls[0] = 0
+      boom_calls[0] = 0
+      let q = "SELECT a.id FROM t_a AS a JOIN t_b AS b ON b.a_id = a.id JOIN t_c AS c ON c.b_id = b.id WHERE c.id = 1 AND " + pred
+      let rows = pred_safety_rows(db, q)
+      guard rows == [] && tick_calls[0] == 0 && boom_calls[0] == 0 else {
+        panic(
+          mode + " 3-way JOIN pushed unsafe predicate " + pred + ": rows=" + rows.join(",") +
+          " tick=" + tick_calls[0].to_string() + " boom=" + boom_calls[0].to_string(),
+        )
+      }
+    }
+  })
+}

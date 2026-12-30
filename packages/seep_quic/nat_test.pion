@@ -1,0 +1,986 @@
+///| Two peers in a simulated internet: NATs that map and filter as real ones do, the relay of this
+///| package on message channels that break when a node changes networks, an address probe responder,
+///| delays and a virtual clock. All the while both peers send each other blocks: whatever happens to
+///| the paths, every block arrives whole, and none that was confirmed is sent again.
+import "netaddr"
+import "quic"
+
+#derive(Eq)
+enum NatKind {
+  /// Any host may send to a mapped port.
+  FullCone
+  /// Only an address and port the mapping has sent to.
+  PortRestricted
+  /// As `PortRestricted`, with another mapping for every destination.
+  Symmetric
+}
+
+struct NatMapping {
+  public : netaddr::SocketAddr
+  /// What a symmetric mapping is for.
+  dst : Option[netaddr::SocketAddr]
+  /// Whom it has sent to.
+  sent_to : Array[netaddr::SocketAddr]
+  mut used_us : Int64
+}
+
+///| One peer with its NAT, its relay connection and its transfers.
+struct NetNode {
+  ep : Endpoint
+  key : SecretKey
+  kind : NatKind
+  /// Whether mappings die after this long without use.
+  mapping_us : Int64
+  index : Int
+  /// Counts its networks: each has other addresses.
+  mut network : Int
+  mut next_port : Int
+  mut mappings : Array[NatMapping]
+  /// The network carries no UDP.
+  mut udp_blocked : Bool
+  mut client : RelayClient
+  /// The relay's name for the channel, 0 until it is open there.
+  mut channel : UInt64
+  /// Which of its channels it listens to.
+  mut attempt : Int
+  /// It reads what the relay sends.
+  mut reads_relay : Bool
+  /// Up, and used for new blocks.
+  mut conn : Option[UInt64]
+  mut connected : Int
+  mut superseded : Int
+  mut closed : Array[String]
+  /// Path changes: when, and to what.
+  paths : Array[(Int64, PathKind)]
+  flow : Flow
+  /// Streams of the peer not complete yet.
+  incoming : Map[(UInt64, UInt64), StringBuilder]
+}
+
+///| The blocks one peer sends the other, each on a stream of its own, confirmed on its reverse side.
+struct Flow {
+  mut total : Int
+  /// Blocks under way: (block, connection, stream, bytes written).
+  mut open : Array[(Int, UInt64, UInt64, Int)]
+  /// Blocks to send (again).
+  mut todo : Array[Int]
+  confirmed : Array[Bool]
+  /// How often each was sent, and arrived.
+  sent : Array[Int]
+  arrived : Array[Int]
+  mut done : Int
+  /// Arrivals: the last one, and the longest wait since `reset_gap`.
+  mut last_us : Int64
+  mut gap_us : Int64
+}
+
+enum NetItem {
+  /// `Udp(source, destination, payload)`: public addresses.
+  Udp(netaddr::SocketAddr, netaddr::SocketAddr, Bytes)
+  /// `Open(node, attempt)`: a channel to the relay.
+  Open(Int, Int)
+  /// `ToRelay(node, attempt, message)`.
+  ToRelay(Int, Int, Bytes)
+  /// `FromRelay(node, attempt, message)`.
+  FromRelay(Int, Int, Bytes)
+}
+
+///| Packets that take the same time: they arrive in the order they left.
+struct NetLane {
+  delay_us : Int64
+  mut items : Array[(Int64, NetItem)]
+  mut head : Int
+}
+
+struct Net {
+  nodes : Array[NetNode]
+  relay : RelayServer
+  /// The node and attempt of each channel.
+  channels : Map[UInt64, (Int, Int)]
+  direct : NetLane
+  relayed : NetLane
+  mut now : Int64
+  /// The probe responder does not answer.
+  mut probe_dead : Bool
+  mut probes : Int
+  /// UDP datagrams that left a node.
+  mut udp_sent : Int
+  /// Small datagrams on their way to this node (-1: none) come from `net_victim` first.
+  mut hijack : Int
+  mut hijacked : Int
+  /// The connection ID the last of them went to.
+  mut hijack_cid : Bytes
+  /// Bytes sent to `net_victim`.
+  mut victim_bytes : Int
+}
+
+let net_relay : String = "https://relay.example/"
+
+let net_block : Int = 8192
+
+///| One way between two peers, and between a peer and the relay.
+let net_direct_us : Int64 = 15000L
+
+let net_relayed_us : Int64 = 20000L
+
+fn net_probe() -> netaddr::SocketAddr {
+  sim_sa("198.51.100.1:3478")
+}
+
+fn NetLane::new(delay_us : Int64) -> NetLane {
+  NetLane::{ delay_us: delay_us, items: [], head: 0 }
+}
+
+fn NetLane::push(self : NetLane, now : Int64, item : NetItem) -> Unit {
+  self.items.push((now + self.delay_us, item))
+}
+
+///| What arrives by `now`.
+fn NetLane::pop(self : NetLane, now : Int64) -> Option[NetItem] {
+  if self.head == self.items.length() { return None }
+  let (at, item) = self.items[self.head]
+  if at > now { return None }
+  self.head = self.head + 1
+  if self.head == self.items.length() {
+    self.items = []
+    self.head = 0
+  }
+  Some(item)
+}
+
+fn NetLane::next(self : NetLane) -> Int64 {
+  if self.head == self.items.length() { return -1L }
+  let (at, _) = self.items[self.head]
+  at
+}
+
+fn Flow::new() -> Flow {
+  Flow::{ total: 0, open: [], todo: [], confirmed: [], sent: [], arrived: [], done: 0, last_us: 0L, gap_us: 0L }
+}
+
+fn net_config(tag : Int) -> EndpointConfig {
+  EndpointConfig::{ ..EndpointConfig::new(sim_key(tag), [sim_alpn]), relay_url: Some(net_relay), probe_servers: [net_probe()] }
+}
+
+fn NetNode::local(self : NetNode) -> netaddr::SocketAddr {
+  sim_sa("10." + self.index.to_string() + "." + self.network.to_string() + ".2:5000")
+}
+
+///| Peers with keys of these tags, in the order of `tags`, each behind a NAT of this kind.
+fn net_new(tags : Array[Int], kinds : Array[NatKind]) -> Net {
+  let relay = rt_server(rt_config())
+  let net = Net::{
+    nodes: [], relay: relay, channels: Map::new(), direct: NetLane::new(net_direct_us), relayed: NetLane::new(net_relayed_us), now: 1000000L,
+    probe_dead: false, probes: 0, udp_sent: 0, hijack: -1, hijacked: 0, hijack_cid: Bytes::new(0), victim_bytes: 0,
+  }
+  for i, tag in tags {
+    let ep = match Endpoint::new(net_config(tag), SimEntropy::{ seed: sim_seed(300 + tag), counter: 0UL }) {
+      Ok(e) => e
+      Err(e) => panic(e.to_string())
+    }
+    let node = NetNode::{
+      ep: ep, key: sim_key(tag), kind: kinds[i], mapping_us: 30000000L, index: i + 1, network: 1, next_port: 20000 + i * 1000, mappings: [], udp_blocked: false,
+      client: RelayClient::new(sim_key(tag), net.now, 1UL), channel: 0UL, attempt: 0, reads_relay: true, conn: None, connected: 0, superseded: 0, closed: [],
+      paths: [], flow: Flow::new(), incoming: Map::new(),
+    }
+    net.nodes.push(node)
+    ep.set_local_addrs(net.now, [node.local()])
+    net.join_relay(node)
+  }
+  net
+}
+
+fn Net::join_relay(self : Net, n : NetNode) -> Unit {
+  n.attempt = n.attempt + 1
+  n.channel = 0UL
+  n.client = RelayClient::new(n.key, self.now, n.attempt.to_int64().to_uint64())
+  self.relayed.push(self.now, NetItem::Open(n.index - 1, n.attempt))
+}
+
+///| `n` finds itself in another network: another address, no NAT mapping, its channel to the relay dead.
+fn Net::move_node(self : Net, i : Int) -> Unit {
+  let n = self.nodes[i]
+  n.network = n.network + 1
+  n.mappings = []
+  n.ep.set_local_addrs(self.now, [n.local()])
+  n.ep.on_network_change(self.now)
+  self.join_relay(n)
+}
+
+///| The NAT of `n` forgets its mappings, and nobody tells `n`: the next packets come from other ports.
+fn Net::rebind(self : Net, i : Int) -> Unit {
+  self.nodes[i].mappings = []
+}
+
+///| The NAT of `n` lets a datagram out: the source others see.
+fn NetNode::outbound(self : NetNode, now : Int64, dst : netaddr::SocketAddr) -> netaddr::SocketAddr {
+  let live : Array[NatMapping] = []
+  for m in self.mappings { if now - m.used_us <= self.mapping_us { live.push(m) } }
+  self.mappings = live
+  for m in live {
+    if m.dst is Some(d) && !sa_eq(d, dst) { continue }
+    m.used_us = now
+    push_unique(m.sent_to, dst)
+    return m.public
+  }
+  self.next_port = self.next_port + 7
+  let public = sim_sa("203.0." + self.network.to_string() + "." + self.index.to_string() + ":" + self.next_port.to_string())
+  self.mappings.push(NatMapping::{ public: public, dst: if self.kind == NatKind::Symmetric { Some(dst) } else { None }, sent_to: [dst], used_us: now })
+  public
+}
+
+///| Whether the NAT of `n` lets a datagram in.
+fn NetNode::inbound(self : NetNode, now : Int64, src : netaddr::SocketAddr, dst : netaddr::SocketAddr) -> Bool {
+  for m in self.mappings {
+    if sa_eq(m.public, dst) && now - m.used_us <= self.mapping_us { return self.kind == NatKind::FullCone || has_addr(m.sent_to, src) }
+  }
+  false
+}
+
+///| Somebody who has nothing to do with it.
+fn net_victim() -> netaddr::SocketAddr {
+  sim_sa("192.0.2.77:9")
+}
+
+fn Net::arrive(self : Net, item : NetItem) -> Unit {
+  match item {
+    NetItem::Udp(src, dst, data) => {
+      if sa_eq(dst, net_probe()) {
+        if self.probe_dead { return }
+        self.probes = self.probes + 1
+        match probe_reply(data, src) {
+          Some(reply) => self.direct.push(self.now, NetItem::Udp(dst, src, reply))
+          None => ()
+        }
+        return
+      }
+      for i, n in self.nodes {
+        if !n.udp_blocked && n.inbound(self.now, src, dst) {
+          if self.hijack == i && data.length() <= 230 && (data[0].to_int() & 0xc0) == 0x40 {
+            self.hijack_cid = data.slice(1, 9)
+            self.hijacked = self.hijacked + data.length()
+            n.ep.handle_udp(self.now, net_victim(), 0, data.slice(0, data.length()))
+          }
+          n.ep.handle_udp(self.now, src, 0, data)
+          return
+        }
+      }
+    }
+    NetItem::Open(i, attempt) => {
+      let n = self.nodes[i]
+      if n.attempt != attempt { return }
+      n.channel = rt_accept(self.relay, self.now)
+      self.channels.set(n.channel, (i, attempt))
+    }
+    NetItem::ToRelay(i, attempt, m) => if self.nodes[i].attempt == attempt { self.relay.handle_message(self.now, self.nodes[i].channel, m) }
+    NetItem::FromRelay(i, attempt, m) => {
+      let n = self.nodes[i]
+      if n.attempt != attempt { return }
+      n.client.handle_message(self.now, m)
+      for e in n.client.drain_events() {
+        match e {
+          RelayClientEvent::Received(src, data) => n.ep.handle_relay(self.now, net_relay, src, data)
+          RelayClientEvent::Closed(_) => self.join_relay(n)
+          _ => ()
+        }
+      }
+    }
+  }
+}
+
+///| Carries out everything the endpoints, the relay and its clients have to say.
+fn Net::pump(self : Net) -> Unit {
+  for _ in 0..<1000 {
+    let mut quiet = true
+    for i, n in self.nodes {
+      self.feed(i)
+      while n.ep.poll_output() is Some(o) {
+        quiet = false
+        match o {
+          Output::Udp(dst, _, data) => {
+            self.udp_sent = self.udp_sent + 1
+            if sa_eq(dst, net_victim()) { self.victim_bytes = self.victim_bytes + data.length() }
+            if !n.udp_blocked {
+              let src = n.outbound(self.now, dst)
+              self.direct.push(self.now, NetItem::Udp(src, dst, data))
+            }
+          }
+          Output::Relay(_, dst, data) => { let _ = n.client.send(self.now, dst, data) }
+          Output::Event(e) => self.on_event(i, e)
+        }
+      }
+      if n.channel != 0UL {
+        while n.client.poll_transmit(self.now) is Some(m) { self.relayed.push(self.now, NetItem::ToRelay(i, n.attempt, m)) }
+      }
+    }
+    for conn in self.channels.keys() {
+      guard self.channels.get(conn) is Some((i, attempt)) else { continue }
+      if self.nodes[i].attempt == attempt && !self.nodes[i].reads_relay { continue }
+      while self.relay.poll_transmit(self.now, conn) is Some(m) { self.relayed.push(self.now, NetItem::FromRelay(i, attempt, m)) }
+    }
+    for e in self.relay.drain_events() { if e is RelayServerEvent::Closed(conn, _) { self.channels.remove(conn) } }
+    if quiet { return }
+  }
+  panic("the network never went quiet")
+}
+
+///| Lets time pass, `us` of it.
+fn Net::run(self : Net, us : Int64) -> Unit {
+  let until = self.now + us
+  self.pump()
+  for _ in 0..<10000000 {
+    let mut next = until
+    let due = [self.direct.next(), self.relayed.next(), self.relay.next_timeout_us().unwrap_or(-1L)]
+    for n in self.nodes {
+      due.push(n.ep.next_timeout_us().unwrap_or(-1L))
+      due.push(n.client.next_timeout_us().unwrap_or(-1L))
+    }
+    for t in due { if t >= 0L && t < next { next = t } }
+    if next > self.now { self.now = next }
+    while self.direct.pop(self.now) is Some(item) { self.arrive(item) }
+    while self.relayed.pop(self.now) is Some(item) { self.arrive(item) }
+    self.relay.handle_timeout(self.now)
+    for n in self.nodes {
+      n.client.handle_timeout(self.now)
+      if n.ep.next_timeout_us() is Some(t) && t <= self.now { n.ep.handle_timeout(self.now) }
+    }
+    self.pump()
+    if self.now >= until { return }
+  }
+  panic("time stands still")
+}
+
+fn net_block_bytes(from : Int, block : Int) -> Bytes {
+  let b = sim_pattern(net_block, from * 1000 + block)
+  b[0] = (block >> 8).to_byte()
+  b[1] = (block & 255).to_byte()
+  b
+}
+
+fn NetNode::up(self : NetNode, h : UInt64) -> Unit {
+  self.conn = Some(h)
+}
+
+///| Connection `h` is gone: its blocks not confirmed go again.
+fn NetNode::lost(self : NetNode, h : UInt64) -> Unit {
+  if self.conn == Some(h) { self.conn = None }
+  let left : Array[(Int, UInt64, UInt64, Int)] = []
+  for o in self.flow.open {
+    let (block, conn, _, _) = o
+    if conn == h { self.flow.todo.push(block) } else { left.push(o) }
+  }
+  self.flow.open = left
+}
+
+fn Net::on_event(self : Net, i : Int, e : Event) -> Unit {
+  let n = self.nodes[i]
+  match e {
+    Event::Connected(h, _, _) => {
+      n.connected = n.connected + 1
+      n.up(h)
+    }
+    Event::Superseded(h, by) => {
+      n.superseded = n.superseded + 1
+      n.lost(h)
+      n.up(by)
+    }
+    Event::Closed(h, code, reason) => {
+      n.closed.push(code.to_string() + " " + reason)
+      n.lost(h)
+    }
+    Event::ConnectFailed(_, reason) => n.closed.push("dial: " + reason)
+    Event::ConnectionPath(_, p) => n.paths.push((self.now, p))
+    Event::StreamData(h, stream, data, fin) => self.on_stream(i, h, stream, data, fin)
+    _ => ()
+  }
+}
+
+fn Net::on_stream(self : Net, i : Int, h : UInt64, stream : UInt64, data : Bytes, fin : Bool) -> Unit {
+  let n = self.nodes[i]
+  for k in 0..<n.flow.open.length() {
+    let (block, conn, id, _) = n.flow.open[k]
+    if conn != h || id != stream { continue }
+    if !fin { return }
+    if n.flow.confirmed[block] { panic("a block confirmed twice") }
+    n.flow.confirmed[block] = true
+    n.flow.done = n.flow.done + 1
+    let _ = n.flow.open.remove(k)
+    return
+  }
+  let key = (h, stream)
+  if !n.incoming.contains(key) { n.incoming.set(key, StringBuilder::new()) }
+  guard n.incoming.get(key) is Some(sb) else { return }
+  sb.write_bytes(data)
+  // The peer whose flow this is: there are two that talk.
+  let from = 1 - i
+  let flow = self.nodes[from].flow
+  if self.now - flow.last_us > flow.gap_us { flow.gap_us = self.now - flow.last_us }
+  flow.last_us = self.now
+  if !fin { return }
+  n.incoming.remove(key)
+  let got = sb.to_bytes()
+  if got.length() != net_block { panic("a block cut short") }
+  let block = got[0].to_int() * 256 + got[1].to_int()
+  if got != net_block_bytes(from, block) { panic("a block changed on its way") }
+  flow.arrived[block] = flow.arrived[block] + 1
+  if !(n.ep.write_stream(h, stream, "ok".to_bytes(), true) == Ok(2)) { panic("confirm") }
+  n.ep.flush(self.now)
+}
+
+///| Puts the next blocks of node `i` on its connection, two at a time.
+fn Net::feed(self : Net, i : Int) -> Unit {
+  let n = self.nodes[i]
+  let f = n.flow
+  let mut wrote = false
+  if n.conn is Some(h) {
+    while f.open.length() < 2 && f.todo.length() > 0 {
+      guard n.ep.open_stream(h, true) is Ok(id) else { break }
+      let block = f.todo.remove(0)
+      if f.confirmed[block] { panic("a confirmed block to send") }
+      f.sent[block] = f.sent[block] + 1
+      f.open.push((block, h, id, 0))
+    }
+  }
+  for k in 0..<f.open.length() {
+    let (block, conn, id, off) = f.open[k]
+    if off == net_block { continue }
+    match n.ep.write_stream(conn, id, net_block_bytes(i, block).slice(off, net_block), true) {
+      Ok(taken) => {
+        f.open[k] = (block, conn, id, off + taken)
+        wrote = wrote || taken > 0
+      }
+      Err(e) => panic("write: " + e.to_string())
+    }
+  }
+  if wrote { n.ep.flush(self.now) }
+}
+
+///| Gives both peers this many more blocks to send.
+fn Net::load(self : Net, blocks : Int) -> Unit {
+  for i in [0, 1] {
+    let f = self.nodes[i].flow
+    for _ in 0..<blocks {
+      f.todo.push(f.total)
+      f.confirmed.push(false)
+      f.sent.push(0)
+      f.arrived.push(0)
+      f.total = f.total + 1
+    }
+    f.last_us = self.now
+  }
+}
+
+fn Net::reset_gap(self : Net) -> Unit {
+  for i in [0, 1] {
+    self.nodes[i].flow.gap_us = 0L
+    self.nodes[i].flow.last_us = self.now
+  }
+}
+
+///| The longest silence at either end since `reset_gap`, the one under way included.
+fn Net::gap(self : Net) -> Int64 {
+  let mut most = 0L
+  for i in [0, 1] {
+    let f = self.nodes[i].flow
+    if f.gap_us > most { most = f.gap_us }
+    if f.done < f.total && self.now - f.last_us > most { most = self.now - f.last_us }
+  }
+  most
+}
+
+///| Runs until every block is confirmed.
+fn Net::finish(self : Net, most_us : Int64) -> Unit {
+  let until = self.now + most_us
+  while self.now < until && !(self.nodes[0].flow.done == self.nodes[0].flow.total && self.nodes[1].flow.done == self.nodes[1].flow.total) {
+    self.run(20000L)
+  }
+  self.check_blocks()
+}
+
+///| Every block arrived; unless a connection was given up on the way, once, sent once.
+fn Net::check_blocks(self : Net) -> Unit {
+  for i in [0, 1] {
+    let n = self.nodes[i]
+    let f = n.flow
+    if f.done != f.total { panic("node " + i.to_string() + ": " + f.done.to_string() + " of " + f.total.to_string() + " blocks confirmed; " + self.report()) }
+    for b in 0..<f.total {
+      if !f.confirmed[b] || f.arrived[b] < 1 { panic("block lost") }
+      if self.nodes[0].superseded + self.nodes[1].superseded == 0 && !(f.arrived[b] == 1 && f.sent[b] == 1) { panic("block sent again") }
+    }
+    if n.closed.length() > 0 { panic("closed: " + n.closed[0] + "; " + self.report()) }
+  }
+}
+
+fn Net::report(self : Net) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("udp " + self.udp_sent.to_string() + " probes " + self.probes.to_string() + "\n")
+  for i, n in self.nodes {
+    sb.write_string("node " + i.to_string() + " at " + (self.now / 1000L).to_string() + " ms, gap " + (n.flow.gap_us / 1000L).to_string() + " ms, blocks " + n.flow.done.to_string() + "/" + n.flow.total.to_string() + "\n")
+    for a in n.ep.local_candidates() { sb.write_string("  at " + a.to_string() + "\n") }
+    for q in self.nodes { for a in n.ep.peer_addrs(q.ep.id()) { sb.write_string("  peer at " + a.to_string() + "\n") } }
+    for p in n.paths {
+      let (at, kind) = p
+      sb.write_string("  " + (at / 1000L).to_string() + " " + kind.to_string() + "\n")
+    }
+    if n.conn is Some(h) {
+      for p in n.ep.connection_paths(h) {
+        let (kind, valid, status, rtt) = p
+        sb.write_string("  now " + kind.to_string() + (if valid { " validated" } else { " new" }) + (if status == quic::PathStatus::Available { " available " } else { " backup " }) + (rtt / 1000L).to_string() + " ms\n")
+      }
+    }
+    for c in n.closed { sb.write_string("  closed " + c + "\n") }
+  }
+  sb.to_string()
+}
+
+fn Net::on_direct(self : Net, i : Int) -> Bool {
+  match self.nodes[i].conn {
+    Some(h) => sim_is_direct_opt(self.nodes[i].ep.connection_path(h))
+    None => false
+  }
+}
+
+fn Net::on_relay(self : Net, i : Int) -> Bool {
+  match self.nodes[i].conn {
+    Some(h) => sim_is_relay_opt(self.nodes[i].ep.connection_path(h))
+    None => false
+  }
+}
+
+///| Runs until both peers send directly; how long it took.
+fn Net::until_direct(self : Net, most_us : Int64) -> Int64 {
+  let from = self.now
+  while self.now - from < most_us && !(self.on_direct(0) && self.on_direct(1)) { self.run(5000L) }
+  if !(self.on_direct(0) && self.on_direct(1)) { panic("no direct path after " + (most_us / 1000L).to_string() + " ms\n" + self.report()) }
+  self.now - from
+}
+
+fn Net::until_relay(self : Net, most_us : Int64) -> Int64 {
+  let from = self.now
+  while self.now - from < most_us && !(self.on_relay(0) && self.on_relay(1)) { self.run(5000L) }
+  if !(self.on_relay(0) && self.on_relay(1)) { panic("not on the relay after " + (most_us / 1000L).to_string() + " ms\n" + self.report()) }
+  self.now - from
+}
+
+fn Net::expect_gap(self : Net, most_ms : Int64, what : String) -> Unit {
+  if self.gap() > most_ms * 1000L { panic(what + ": " + (self.gap() / 1000L).to_string() + " ms without data, over " + most_ms.to_string() + "\n" + self.report()) }
+}
+
+fn Net::dial(self : Net, from : Int, to : Int) -> Unit {
+  match self.nodes[from].ep.connect(self.now, EndpointAddr::new(self.nodes[to].ep.id()).with_relay(net_relay), sim_alpn) {
+    Ok(_) => ()
+    Err(e) => panic("dial: " + e.to_string())
+  }
+}
+
+///| Node 0 has dialed node 1 through the relay, and blocks run on a direct path.
+fn net_direct(kinds : Array[NatKind]) -> Net {
+  let net = net_new([1, 2], kinds)
+  net.run(200000L)
+  net.dial(0, 1)
+  net.load(20)
+  let _ = net.until_direct(3000000L)
+  net.load(1000)
+  net.run(300000L)
+  net.reset_gap()
+  net
+}
+
+///| Stops the transfers and checks them.
+fn Net::drain(self : Net) -> Unit {
+  for i in [0, 1] {
+    let f = self.nodes[i].flow
+    f.total = f.total - f.todo.length()
+    f.todo = []
+  }
+  self.finish(10000000L)
+}
+
+test "NAT: peers behind any two NATs connect over the relay and go direct where that is possible" {
+  let kinds = [NatKind::FullCone, NatKind::PortRestricted, NatKind::Symmetric]
+  for a in kinds {
+    for b in kinds {
+      let net = net_new([1, 2], [a, b])
+      net.run(200000L)
+      net.dial(0, 1)
+      net.load(300)
+      // Only a mapping per destination on one side and a filter by port on the other keep them apart.
+      let hard = (a == NatKind::Symmetric && b != NatKind::FullCone) || (b == NatKind::Symmetric && a != NatKind::FullCone)
+      if hard {
+        net.run(5000000L)
+        if !(net.on_relay(0) && net.on_relay(1)) { panic("on the relay") }
+      } else {
+        let _ = net.until_direct(2000000L)
+      }
+      net.drain()
+    }
+  }
+}
+
+// The nine cases every change to paths must pass.
+
+test "NAT case 1: the dialing side changes networks 25 times without running out of path IDs" {
+  // Slowly enough to be back on a direct path each time.
+  let net = net_direct([NatKind::PortRestricted, NatKind::PortRestricted])
+  for i in 0..<25 {
+    net.reset_gap()
+    net.move_node(0)
+    let _ = net.until_direct(3000000L)
+    net.run(500000L)
+    net.expect_gap(600L, "change " + i.to_string())
+  }
+  net.drain()
+  // And faster than any path opens.
+  let net = net_direct([NatKind::PortRestricted, NatKind::PortRestricted])
+  for _ in 0..<25 {
+    net.move_node(0)
+    net.run(120000L)
+  }
+  let _ = net.until_direct(5000000L)
+  net.drain()
+  if !(net.nodes[0].connected == 1 && net.nodes[1].connected == 1) { panic("the first connection all the way") }
+}
+
+test "NAT case 2: the accepting side changes networks again and again, and data never stops for seconds" {
+  let net = net_direct([NatKind::PortRestricted, NatKind::PortRestricted])
+  for i in 0..<25 {
+    net.reset_gap()
+    net.move_node(1)
+    let _ = net.until_direct(3000000L)
+    net.run(500000L)
+    net.expect_gap(600L, "change " + i.to_string())
+  }
+  net.drain()
+  let net = net_direct([NatKind::PortRestricted, NatKind::PortRestricted])
+  for _ in 0..<25 {
+    net.move_node(1)
+    net.run(120000L)
+  }
+  let _ = net.until_direct(5000000L)
+  net.drain()
+  if !(net.nodes[0].connected == 1 && net.nodes[1].connected == 1) { panic("the first connection all the way") }
+}
+
+test "NAT case 3: both dial each other at once and keep the same connection" {
+  // The lesser key is once the one, once the other.
+  for tags in [[1, 2], [2, 1]] {
+    for ahead_us in [0L, 1000L, 10000L, 20000L, 30000L, 40000L, 50000L, 60000L, 70000L, 80000L, 90000L, 100000L, 120000L, 150000L, 200000L] {
+      let net = net_new(tags, [NatKind::PortRestricted, NatKind::PortRestricted])
+      net.run(200000L)
+      net.load(100)
+      net.dial(0, 1)
+      net.run(ahead_us)
+      net.dial(1, 0)
+      net.run(3000000L)
+      let what = ", the second dial " + (ahead_us / 1000L).to_string() + " ms later\n" + net.report()
+      let handles : Array[UInt64] = []
+      for n in net.nodes {
+        if n.ep.connection_count() != 1 { panic(n.ep.connection_count().to_string() + " connections" + what) }
+        handles.push(n.ep.conns.keys()[0])
+        if n.conn != Some(handles[handles.length() - 1]) { panic("the owner has another one" + what) }
+      }
+      // Dialed handles are odd. One dialed it, the other accepted it, and both export the same secret.
+      if !((handles[0] & 1UL) != (handles[1] & 1UL)) { panic("not the same connection" + what) }
+      let secret = fn(i : Int) -> Bytes {
+        match net.nodes[i].ep.export_keying_material(handles[i], "EXPORTER-test".to_bytes(), None, 32) {
+          Ok(b) => b
+          Err(_) => panic("exporter")
+        }
+      }
+      if secret(0) != secret(1) { panic("two connections" + what) }
+      // When both dialed before either heard of the other, it is the one the lesser key dialed.
+      let lesser = if net.nodes[0].ep.id().less(net.nodes[1].ep.id()) { 0 } else { 1 }
+      if ahead_us <= 30000L && (handles[lesser] & 1UL) != 1UL { panic("the wrong one" + what) }
+      net.finish(10000000L)
+      let _ = net.until_direct(3000000L)
+      if !(net.nodes[0].ep.connection_count() == 1 && net.nodes[1].ep.connection_count() == 1) { panic("still one" + what) }
+    }
+  }
+}
+
+test "NAT case 4: a NAT assigns another port and the other one lets it in: nothing breaks" {
+  for side in [0, 1] {
+    let kinds = if side == 0 { [NatKind::PortRestricted, NatKind::FullCone] } else { [NatKind::FullCone, NatKind::PortRestricted] }
+    let net = net_direct(kinds)
+    for _ in 0..<5 {
+      net.reset_gap()
+      net.rebind(side)
+      net.run(6000000L)
+      net.expect_gap(1000L, "side " + side.to_string())
+    }
+    let _ = net.until_direct(1000L)
+    net.drain()
+  }
+}
+
+test "NAT case 5: a NAT assigns another port, both filter and nobody notices: the relay after 3 s, then direct again" {
+  for side in [0, 1] {
+    let net = net_direct([NatKind::PortRestricted, NatKind::PortRestricted])
+    for _ in 0..<3 {
+      net.reset_gap()
+      let probes = net.probes
+      net.rebind(side)
+      let _ = net.until_relay(4000000L)
+      let _ = net.until_direct(5000000L)
+      if net.probes == probes { panic("nobody asked for the new address") }
+      net.run(500000L)
+      net.expect_gap(3500L, "side " + side.to_string())
+    }
+    net.drain()
+  }
+}
+
+test "NAT case 6: a side that knows of its new network goes to the relay at once, then direct" {
+  for side in [0, 1] {
+    let net = net_direct([NatKind::PortRestricted, NatKind::PortRestricted])
+    net.move_node(side)
+    let relay = net.until_relay(400000L)
+    let direct = net.until_direct(3000000L)
+    net.run(500000L)
+    net.expect_gap(600L, "side " + side.to_string() + ", relay after " + (relay / 1000L).to_string() + ", direct after " + (direct / 1000L).to_string())
+    net.drain()
+  }
+}
+
+test "NAT case 7: the direct path dies, the relay carries on, and it comes back when it can" {
+  for side in [0, 1] {
+    let net = net_direct([NatKind::PortRestricted, NatKind::PortRestricted])
+    net.nodes[side].udp_blocked = true
+    let _ = net.until_relay(4000000L)
+    // (what was on its way there is sent again when the path is given up)
+    net.run(3000000L)
+    net.expect_gap(3500L, "side " + side.to_string())
+    net.reset_gap()
+    // It stays there without a break for as long as it takes.
+    net.run(20000000L)
+    net.expect_gap(300L, "on the relay")
+    net.nodes[side].udp_blocked = false
+    let _ = net.until_direct(8000000L)
+    net.run(1000000L)
+    net.expect_gap(300L, "back on the direct path")
+    net.drain()
+  }
+}
+
+test "NAT case 8: with both NATs symmetric the relay stays, without a flicker" {
+  let net = net_new([1, 2], [NatKind::Symmetric, NatKind::Symmetric])
+  net.run(200000L)
+  net.dial(0, 1)
+  net.run(1000000L)
+  net.load(3000)
+  net.reset_gap()
+  let udp = net.udp_sent
+  let changes = net.nodes[0].paths.length() + net.nodes[1].paths.length()
+  net.run(60000000L)
+  if !(net.on_relay(0) && net.on_relay(1)) { panic("on the relay") }
+  if net.nodes[0].paths.length() + net.nodes[1].paths.length() != changes { panic("the path changed\n" + net.report()) }
+  net.expect_gap(300L, "on the relay")
+  // What a minute of trying costs.
+  if net.udp_sent - udp > 1500 { panic((net.udp_sent - udp).to_string() + " UDP datagrams in vain") }
+  net.drain()
+}
+
+test "NAT case 9: a client that does not read loses its own datagrams at the relay, the others none" {
+  let net = net_new([1, 2, 3], [NatKind::Symmetric, NatKind::Symmetric, NatKind::Symmetric])
+  net.run(200000L)
+  net.dial(0, 1)
+  net.dial(0, 2)
+  net.run(1000000L)
+  let slow = net.nodes[2]
+  if !(slow.connected == 1 && net.nodes[0].connected == 2) { panic("three peers") }
+  net.nodes[0].conn = None
+  net.nodes[1].conn = None
+  for i in [0, 1] { net.nodes[i].conn = Some(net_handle_to(net, i, 1 - i)) }
+  let to_slow = net_handle_to(net, 0, 2)
+  net.load(4000)
+  net.reset_gap()
+  slow.reads_relay = false
+  let before = net.relay.stats().queue_full + net.relay.stats().aged
+  for _ in 0..<2000 {
+    let _ = net.nodes[0].ep.send_datagram(to_slow, Bytes::new(1000))
+    net.nodes[0].ep.flush(net.now)
+    // A flood besides, straight into the relay.
+    net.pump()
+    let _ = net.nodes[0].client.send(net.now, slow.ep.id(), Bytes::new(1200))
+    net.run(200L)
+  }
+  if net.relay.stats().queue_full + net.relay.stats().aged - before < 1000L { panic("its queue overflows") }
+  if !(net.relay.connection_count() == 3) { panic("nobody is thrown out") }
+  net.expect_gap(300L, "the other two")
+  slow.reads_relay = true
+  net.run(3000000L)
+  net.expect_gap(300L, "the other two afterwards")
+  // The slow one is back as well: its connection survived.
+  if !(slow.ep.connection_count() == 1 && slow.closed.length() == 0) { panic("the slow one's connection") }
+  net.drain()
+}
+
+///| The connection of node `i` with node `j`.
+fn net_handle_to(net : Net, i : Int, j : Int) -> UInt64 {
+  let ep = net.nodes[i].ep
+  for h in ep.conns.keys() { if ep.remote_id(h) == Some(net.nodes[j].ep.id()) { return h } }
+  panic("no connection")
+}
+
+///| Bytes an endpoint has sent to `dst`, taking its outputs.
+fn net_bytes_to(ep : Endpoint, dst : netaddr::SocketAddr) -> Int {
+  let mut n = 0
+  while ep.poll_output() is Some(o) { if o is Output::Udp(a, _, data) && sa_eq(a, dst) { n = n + data.length() } }
+  n
+}
+
+test "NAT case 10: an address nobody has proved gets at most three times what it sent" {
+  let victim = net_victim()
+  // A first flight with a forged source, cut after each of its datagrams, and no answer ever.
+  for most in [1, 2] {
+    let s = sim_new([sim_config(1, false), sim_config(2, false)])
+    let _ = sim_dial(s, 0, 1, false, true)
+    let mut received = 0
+    let mut n = 0
+    while s.eps[0].poll_output() is Some(o) {
+      if o is Output::Udp(_, _, data) && n < most {
+        n = n + 1
+        received = received + data.length()
+        s.eps[1].handle_udp(s.now, victim, 0, data)
+      }
+    }
+    if n != most { panic("a first flight of " + n.to_string()) }
+    let mut sent = net_bytes_to(s.eps[1], victim)
+    if most == 2 && sent == 0 { panic("it answers") }
+    for _ in 0..<200 {
+      guard s.eps[1].next_timeout_us() is Some(t) else { break }
+      if t > s.now { s.now = t }
+      s.eps[1].handle_timeout(s.now)
+      sent = sent + net_bytes_to(s.eps[1], victim)
+    }
+    if sent > 3 * received { panic(sent.to_string() + " bytes for " + received.to_string()) }
+    if s.eps[1].connection_count() != 0 { panic("given up") }
+  }
+  // A packet of a live connection, taken off the wire and sent again from another address first.
+  let s = sim_new([sim_config(1, false), sim_config(2, false)])
+  let h = sim_dial(s, 0, 1, false, true)
+  sim_advance(s, 500000L)
+  let hb = sim_connected(s, 1)
+  if !(s.eps[0].send_datagram(h, Bytes::new(200)) == Ok(())) { panic("datagram") }
+  s.eps[0].flush(s.now)
+  let mut received = 0
+  while s.eps[0].poll_output() is Some(o) {
+    if o is Output::Udp(_, _, data) {
+      received = received + data.length()
+      s.eps[1].handle_udp(s.now, victim, 0, data)
+    }
+  }
+  if received == 0 { panic("a packet") }
+  if !(s.eps[1].open_stream(hb, true) is Ok(id) && s.eps[1].write_stream(hb, id, Bytes::new(100000), true) is Ok(_)) { panic("write") }
+  s.eps[1].flush(s.now)
+  let mut sent = net_bytes_to(s.eps[1], victim)
+  let until = s.now + 10000000L
+  while s.now < until && s.eps[1].next_timeout_us() is Some(t) {
+    if t > s.now { s.now = t }
+    s.eps[1].handle_timeout(s.now)
+    sent = sent + net_bytes_to(s.eps[1], victim)
+  }
+  if sent > 3 * received { panic("after a forged move " + sent.to_string() + " bytes for " + received.to_string()) }
+}
+
+///| How many more direct paths the dialing side may try.
+fn net_trials(net : Net) -> Int {
+  match net.nodes[0].conn {
+    Some(h) => match net.nodes[0].ep.conns.get(h) {
+      Some(c) => c.trials_left
+      None => panic("no connection")
+    }
+    None => panic("no connection")
+  }
+}
+
+///| After an attack: nothing is used up, and both sides still find new direct paths.
+fn net_unharmed(net : Net, trials : Int, what : String) -> Unit {
+  if net_trials(net) != trials { panic(what + ": " + net_trials(net).to_string() + " trials left of " + trials.to_string()) }
+  for side in [0, 1] {
+    net.move_node(side)
+    let _ = net.until_direct(3000000L)
+  }
+  net.drain()
+  if !(net.nodes[0].connected == 1 && net.nodes[1].connected == 1) { panic(what + ": the first connection all the way") }
+}
+
+test "NAT case 11: packets that do not authenticate have nothing sent to their source, on either side" {
+  for side in [0, 1] {
+    let net = net_direct([NatKind::FullCone, NatKind::FullCone])
+    let trials = net_trials(net)
+    // A connection ID in use, seen on the wire.
+    net.hijack = side
+    net.run(200000L)
+    net.hijack = -1
+    net.run(3000000L)
+    if net.hijack_cid.length() != 8 { panic("no small packet") }
+    net.victim_bytes = 0
+    for n in 0..<20 {
+      let forged = Bytes::new(if n % 2 == 0 { 9 } else { 40 })
+      forged[0] = (0x40).to_byte()
+      net.hijack_cid.blit_to(forged, 0, 1, 8)
+      net.nodes[side].ep.handle_udp(net.now, net_victim(), 0, forged)
+      net.run(1200000L)
+      if net.victim_bytes != 0 { panic("side " + side.to_string() + ": " + net.victim_bytes.to_string() + " bytes for a forged one") }
+    }
+    net_unharmed(net, trials, "side " + side.to_string())
+  }
+}
+
+test "NAT case 12: small packets of the peer sent again from elsewhere have at most three times as much sent there" {
+  for side in [0, 1] {
+    // While data flows, and while the peer looks for paths: its small packets are probes then.
+    for moving in [false, true] {
+      let net = net_direct([NatKind::FullCone, NatKind::FullCone])
+      let trials = net_trials(net)
+      let what = "side " + side.to_string() + (if moving { ", moving" } else { "" })
+      net.hijack = side
+      for n in 0..<100 {
+        if moving && n % 40 == 0 { net.move_node(1 - side) }
+        net.run(20000L)
+        if net.victim_bytes > 3 * net.hijacked { panic(what + ": " + net.victim_bytes.to_string() + " bytes for " + net.hijacked.to_string()) }
+      }
+      if net.hijacked == 0 { panic(what + ": no small packet") }
+      net.hijack = -1
+      for _ in 0..<100 {
+        net.run(50000L)
+        if net.victim_bytes > 3 * net.hijacked { panic(what + ", afterwards: " + net.victim_bytes.to_string() + " bytes for " + net.hijacked.to_string()) }
+      }
+      net_unharmed(net, trials, what)
+    }
+  }
+}
+
+test "NAT case 13: one small packet of the peer sent again from elsewhere first" {
+  for side in [0, 1] {
+    let s = sim_new([sim_config(1, false), sim_config(2, false)])
+    let h = sim_dial(s, 0, 1, false, true)
+    sim_advance(s, 500000L)
+    let from = 1 - side
+    let handle = if from == 0 { h } else { sim_connected(s, 1) }
+    let trials = match s.eps[0].conns.get(h) {
+      Some(c) => c.trials_left
+      None => panic("connection")
+    }
+    if !(s.eps[from].send_datagram(handle, Bytes::new(20)) == Ok(())) { panic("datagram") }
+    s.eps[from].flush(s.now)
+    let mut received = 0
+    while s.eps[from].poll_output() is Some(o) {
+      if o is Output::Udp(_, _, data) {
+        received = received + data.length()
+        s.eps[side].handle_udp(s.now, net_victim(), 0, data)
+      }
+    }
+    if received == 0 || received > 100 { panic("a small packet: " + received.to_string()) }
+    let mut sent = net_bytes_to(s.eps[side], net_victim())
+    let until = s.now + 10000000L
+    while s.now < until && s.eps[side].next_timeout_us() is Some(t) {
+      if t > s.now { s.now = t }
+      s.eps[side].handle_timeout(s.now)
+      sent = sent + net_bytes_to(s.eps[side], net_victim())
+    }
+    if sent > 3 * received { panic("side " + side.to_string() + ": " + sent.to_string() + " bytes for " + received.to_string()) }
+    if side == 0 && !(s.eps[0].conns.get(h) is Some(c) && c.trials_left == trials) { panic("trials used up") }
+  }
+}

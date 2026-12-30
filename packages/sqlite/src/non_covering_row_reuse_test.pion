@@ -1,0 +1,345 @@
+///| Tests for non-covering index probe row-buffer reuse (`reuse_row=true`) and
+///| `derived_stream` 2-touch `prepare_index_probe(reuse_row=true)` integration.
+
+test "non_covering_row_reuse: buffer reuse, active_cols clear on exit/limit/err, and AffReal" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE wide(" +
+      "  id INTEGER PRIMARY KEY, g INT, ord INT, tag TEXT, score REAL, " +
+      "  c5 TEXT, c6 TEXT, c7 TEXT, c8 TEXT, c9 TEXT, c10 TEXT, c11 TEXT, c12 TEXT" +
+      ");" +
+      "CREATE INDEX idx_wide_g_ord ON wide(g, ord DESC);",
+    ),
+  )
+  // Insert raw integer values into REAL column `score` (compact int-in-REAL record format)
+  must_db(db.exec_all("BEGIN;"))
+  for row_spec in [(1L, 10L, "t1", 10L), (2L, 20L, "t2", 20L), (3L, 30L, "t3", 30L)] {
+    let vals : Array[sqlite_sql::Value] = [
+      sqlite_sql::Value::Integer(row_spec.0),
+      sqlite_sql::Value::Integer(1L),
+      sqlite_sql::Value::Integer(row_spec.1),
+      sqlite_sql::Value::Text(row_spec.2),
+      sqlite_sql::Value::Integer(row_spec.3),
+      sqlite_sql::Value::Text("p5"),
+      sqlite_sql::Value::Text("p6"),
+      sqlite_sql::Value::Text("p7"),
+      sqlite_sql::Value::Text("p8"),
+      sqlite_sql::Value::Text("p9"),
+      sqlite_sql::Value::Text("p10"),
+      sqlite_sql::Value::Text("p11"),
+      sqlite_sql::Value::Text("p12"),
+    ]
+    guard db.catalog.insert_row_raw("wide", Some(row_spec.0), vals) is Ok(_) else {
+      panic("insert_row_raw failed")
+    }
+  }
+  must_db(db.exec_all("COMMIT;"))
+  // needed: id(0), ord(2), tag(3), score(4) -> non-covering (needs tag & score), includes AffReal
+  let needed = Array::make(13, false)
+  needed[0] = true; needed[2] = true; needed[3] = true; needed[4] = true
+  let probe = db.catalog.prepare_index_probe("idx_wide_g_ord", Some(needed), false, false, true)
+  let seen : Array[String] = []
+  let mut first_buf : Option[Array[sqlite_sql::Value]] = None
+  let mut reused_count = 0
+  guard probe([sqlite_sql::Value::Integer(1L)], None, None, fn(r) {
+    match first_buf {
+      None => first_buf = Some(r.values)
+      Some(b) => if physical_equal(b, r.values) { reused_count = reused_count + 1 }
+    }
+    // score column (col 4, AffReal) must be Real, not Integer
+    guard r.values[4] is sqlite_sql::Value::Real(f) else {
+      panic("expected Real for AffReal col 4, got non-Real")
+    }
+    let id_s = match r.values[0] { sqlite_sql::Value::Integer(v) => v.to_string(); _ => "bad" }
+    let tag_s = match r.values[3] { sqlite_sql::Value::Text(s) => s; _ => "bad" }
+    seen.push(id_s + ":" + tag_s + ":" + f.to_int64().to_string())
+    Ok(true)
+  }) is Ok(_) else { panic("probe scan failed") }
+  guard seen == ["3:t3:30", "2:t2:20", "1:t1:10"] else {
+    panic("unexpected rows: " + seen.join(","))
+  }
+  guard reused_count == 2 else {
+    panic("expected scratch_row buffer reused 2 times, got " + reused_count.to_string())
+  }
+  // After exit, all active_cols must be cleared to Null (no retained refs)
+  guard first_buf is Some(buf) else { panic("missing captured buf") }
+  for ci in [0, 2, 3, 4] {
+    guard buf[ci].is_null() else { panic("active col " + ci.to_string() + " not cleared after full scan") }
+  }
+
+  // Early exit via Ok(false) (LIMIT) must also clear active_cols and reset row_busy
+  let lim_seen : Array[String] = []
+  guard probe([sqlite_sql::Value::Integer(1L)], None, None, fn(r) {
+    let tag_s = match r.values[3] { sqlite_sql::Value::Text(s) => s; _ => "bad" }
+    lim_seen.push(tag_s)
+    Ok(false)
+  }) is Ok(_) else { panic("limit probe failed") }
+  guard lim_seen == ["t3"] else { panic("limit probe mismatch") }
+  for ci in [0, 2, 3, 4] {
+    guard buf[ci].is_null() else { panic("active col " + ci.to_string() + " not cleared after early stop") }
+  }
+
+  // Mid-scan Err must also clear active_cols and reset row_busy
+  match probe([sqlite_sql::Value::Integer(1L)], None, None, fn(_r) {
+    Err(sqlite_sql::SqlError::Runtime("abort_mid_scan"))
+  }) {
+    Err(_) => ()
+    Ok(_) => panic("expected Err from aborting callback")
+  }
+  for ci in [0, 2, 3, 4] {
+    guard buf[ci].is_null() else { panic("active col " + ci.to_string() + " not cleared after Err") }
+  }
+  // Subsequent call must still reuse the scratch buffer (row_busy was reset)
+  let mut reused_after_err = false
+  guard probe([sqlite_sql::Value::Integer(1L)], None, None, fn(r) {
+    if physical_equal(buf, r.values) { reused_after_err = true }
+    Ok(false)
+  }) is Ok(_) else { panic("post-err probe failed") }
+  guard reused_after_err else { panic("row_busy was not reset after Err") }
+}
+
+test "non_covering_row_reuse: long row followed by ALTER TABLE ADD COLUMN short row" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_alt(id INTEGER PRIMARY KEY, g INT, ord INT, a TEXT);" +
+      "CREATE INDEX idx_alt ON t_alt(g, ord DESC);" +
+      "INSERT INTO t_alt VALUES (1, 1, 10, 'short_row');" +
+      "ALTER TABLE t_alt ADD COLUMN d TEXT DEFAULT 'def_val';" +
+      "ALTER TABLE t_alt ADD COLUMN e INT;" +
+      "INSERT INTO t_alt VALUES (2, 1, 20, 'long_row', 'explicit_d', 777);",
+    ),
+  )
+  // Scan DESC: row 2 (long record: 6 cols) comes FIRST, row 1 (short record: 4 cols) comes SECOND.
+  let needed = [true, false, true, true, true, true]
+  let probe = db.catalog.prepare_index_probe("idx_alt", Some(needed), false, false, true)
+  let rows : Array[String] = []
+  guard probe([sqlite_sql::Value::Integer(1L)], None, None, fn(r) {
+    let a = match r.values[3] { sqlite_sql::Value::Text(s) => s; _ => "bad" }
+    let d = match r.values[4] { sqlite_sql::Value::Text(s) => s; _ => "bad" }
+    let e = match r.values[5] {
+      sqlite_sql::Value::Null => "NULL"
+      sqlite_sql::Value::Integer(v) => v.to_string()
+      _ => "bad"
+    }
+    rows.push(a + "|" + d + "|" + e)
+    Ok(true)
+  }) is Ok(_) else { panic("alter probe failed") }
+  guard rows == ["long_row|explicit_d|777", "short_row|def_val|NULL"] else {
+    panic("short row leaked previous row values: " + rows.join(", "))
+  }
+}
+
+test "non_covering_row_reuse: reentrant callback isolates outer buffer via row_busy" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_re(id INTEGER PRIMARY KEY, g INT, ord INT, tag TEXT, pad TEXT);" +
+      "CREATE INDEX idx_re ON t_re(g, ord ASC);" +
+      "INSERT INTO t_re VALUES (1, 1, 1, 'outer1', 'p1');" +
+      "INSERT INTO t_re VALUES (2, 1, 2, 'outer2', 'p2');" +
+      "INSERT INTO t_re VALUES (3, 2, 1, 'innerA', 'p3');",
+    ),
+  )
+  let needed = [true, false, false, true, false]
+  let probe = db.catalog.prepare_index_probe("idx_re", Some(needed), false, false, true)
+  let mut pairs : Array[String] = []
+  let mut inner_aliased = false
+  guard probe([sqlite_sql::Value::Integer(1L)], None, None, fn(outer_r) {
+    let before = match outer_r.values[3] { sqlite_sql::Value::Text(s) => s; _ => "bad" }
+    let mut inner_tag = ""
+    probe([sqlite_sql::Value::Integer(2L)], None, None, fn(inner_r) {
+      if physical_equal(outer_r.values, inner_r.values) { inner_aliased = true }
+      inner_tag = match inner_r.values[3] { sqlite_sql::Value::Text(s) => s; _ => "bad" }
+      Ok(true)
+    })?
+    let after = match outer_r.values[3] { sqlite_sql::Value::Text(s) => s; _ => "bad" }
+    if before != after { panic("outer buffer clobbered by reentrant probe: " + before + " -> " + after) }
+    pairs.push(before + "/" + inner_tag)
+    Ok(true)
+  }) is Ok(_) else { panic("reentrant probe failed") }
+  guard !inner_aliased else { panic("reentrant probe must not alias outer scratch_row") }
+  guard pairs == ["outer1/innerA", "outer2/innerA"] else {
+    panic("unexpected reentrant pairs: " + pairs.join(","))
+  }
+}
+
+test "non_covering_row_reuse: derived_stream hot reuse, alternating filter, and temp table" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE items(" +
+      "  id INTEGER PRIMARY KEY, archived INT, pinned_at INT, last_active INT, " +
+      "  hidden INT, led INT, hub TEXT, title TEXT, " +
+      "  p0 TEXT, p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT, p5 TEXT" +
+      ");" +
+      "CREATE INDEX idx_items_list ON items(archived, pinned_at DESC, last_active DESC);",
+    ),
+  )
+  for i in 1..<41 {
+    let hidden = if i % 4 == 0 { 0 } else { 1 }
+    let sql =
+    "INSERT INTO items VALUES (" + i.to_string() + ", 0, " + (100 - i).to_string() + ", " +
+    (200 - i).to_string() + ", " + hidden.to_string() + ", 0, 'h1', 'title_" + i.to_string() +
+    "', 'a', 'b', 'c', 'd', 'e', 'f');"
+    must_db(db.exec_all(sql))
+  }
+  let q =
+  "SELECT id, title, pinned_at FROM (" +
+  "  SELECT id, archived, pinned_at, last_active, hidden, led, hub, title " +
+  "  FROM items INDEXED BY idx_items_list " +
+  "  WHERE archived = ?1 ORDER BY pinned_at DESC, last_active DESC LIMIT 40" +
+  ") WHERE hidden = 0 AND led = 0 AND hub = 'h1' LIMIT 6"
+  let stmt = must_db(db.prepare(q))
+  let mut expected : Array[String] = []
+  // Run 5 times: run 0 is cold 1-shot, runs 1..4 use prepared non-covering reuse_row probe
+  for iter in 0..<5 {
+    must_db(stmt.reset())
+    must_db(stmt.bind_int64(1, 0L))
+    let got : Array[String] = []
+    while true {
+      match must_db(stmt.step()) {
+        StepResult::Row => {
+          let id = must_db(stmt.column_int64(0)).to_string()
+          let title = must_db(stmt.column_text(1))
+          got.push(id + ":" + title)
+        }
+        StepResult::Done => break
+      }
+    }
+    if iter == 0 {
+      expected = got
+      guard got == ["4:title_4", "8:title_8", "12:title_12", "16:title_16", "20:title_20", "24:title_24"] else {
+        panic("unexpected cold derived_stream rows: " + got.join(","))
+      }
+    } else if got != expected {
+      panic("warm derived_stream mismatch at iter " + iter.to_string() + ": " + got.join(","))
+    }
+  }
+  must_db(stmt.finalize())
+
+  // Temp table + index through derived_stream warm reuse
+  must_db(
+    db.exec_all(
+      "CREATE TEMP TABLE t_tmp(id INTEGER PRIMARY KEY, archived INT, ord INT, tag TEXT, pad TEXT);" +
+      "CREATE INDEX temp.idx_tmp ON t_tmp(archived, ord DESC);" +
+      "INSERT INTO temp.t_tmp VALUES (1, 0, 10, 'a', 'x'), (2, 0, 20, 'b', 'y');",
+    ),
+  )
+  let tstmt = must_db(
+    db.prepare(
+      "SELECT id, tag FROM (SELECT id, archived, ord, tag FROM t_tmp INDEXED BY idx_tmp WHERE archived = 0 ORDER BY ord DESC LIMIT 5) LIMIT 2",
+    ),
+  )
+  for iter in 0..<3 {
+    must_db(tstmt.reset())
+    let got : Array[String] = []
+    while true {
+      match must_db(tstmt.step()) {
+        StepResult::Row => {
+          let id = must_db(tstmt.column_int64(0)).to_string()
+          let tag = must_db(tstmt.column_text(1))
+          got.push(id + ":" + tag)
+        }
+        StepResult::Done => break
+      }
+    }
+    guard got == ["2:b", "1:a"] else {
+      panic("temp derived_stream mismatch at iter " + iter.to_string() + ": " + got.join(","))
+    }
+  }
+  must_db(tstmt.finalize())
+}
+
+test "non_covering_row_reuse: temp eq/range/reverse, lazy active_cols + 1st-row err clear, and EXISTS hot reuse" {
+  let db = must_db(Db::open_in_memory())
+  // (a) TEMP equality, range, and reverse probes
+  must_db(
+    db.exec_all(
+      "CREATE TEMP TABLE tt(id INTEGER PRIMARY KEY, k INT, s INT, tag TEXT, pad TEXT);" +
+      "CREATE INDEX temp.ix_tt ON tt(k, s DESC);" +
+      "INSERT INTO temp.tt VALUES (1, 1, 10, 't10', 'p'), (2, 1, 20, 't20', 'p'), (3, 1, 30, 't30', 'p'), (4, 2, 40, 't40', 'p');",
+    ),
+  )
+  let tprobe = db.catalog.prepare_index_probe("ix_tt", None, false, false, true)
+  let tprobe_ns = db.catalog.prepare_index_probe(temp_name_prefix + "ix_tt", None, false, false, true)
+  let tprobe_rev = db.catalog.prepare_index_probe("ix_tt", None, false, true, true)
+  // Equality (fast path -> temp_db.seek_index)
+  let eq_got : Array[String] = []
+  guard tprobe([sqlite_sql::Value::Integer(1L)], None, None, fn(r) {
+    eq_got.push(match r.values[3] { sqlite_sql::Value::Text(s) => s; _ => "bad" })
+    Ok(true)
+  }) is Ok(_) else { panic("temp eq probe failed") }
+  guard eq_got == ["t30", "t20", "t10"] else { panic("temp eq mismatch: " + eq_got.join(",")) }
+  let eq_ns_got : Array[String] = []
+  guard tprobe_ns([sqlite_sql::Value::Integer(1L)], None, None, fn(r) {
+    eq_ns_got.push(match r.values[3] { sqlite_sql::Value::Text(s) => s; _ => "bad" })
+    Ok(true)
+  }) is Ok(_) else { panic("temp ns eq probe failed") }
+  guard eq_ns_got == ["t30", "t20", "t10"] else { panic("temp ns eq mismatch: " + eq_ns_got.join(",")) }
+  // Range (lower/upper -> temp_db.seek_index_range)
+  let rng_got : Array[String] = []
+  guard tprobe([sqlite_sql::Value::Integer(1L)], Some((sqlite_sql::Value::Integer(15L), true)), Some((sqlite_sql::Value::Integer(25L), true)), fn(r) {
+    rng_got.push(match r.values[3] { sqlite_sql::Value::Text(s) => s; _ => "bad" })
+    Ok(true)
+  }) is Ok(_) else { panic("temp range probe failed") }
+  guard rng_got == ["t20"] else { panic("temp range mismatch: " + rng_got.join(",")) }
+  // Reverse (state.reverse=true -> temp_db.seek_index_range_reverse)
+  let rev_got : Array[String] = []
+  guard tprobe_rev([sqlite_sql::Value::Integer(1L)], None, None, fn(r) {
+    rev_got.push(match r.values[3] { sqlite_sql::Value::Text(s) => s; _ => "bad" })
+    Ok(true)
+  }) is Ok(_) else { panic("temp rev probe failed") }
+  guard rev_got == ["t10", "t20", "t30"] else { panic("temp rev mismatch: " + rev_got.join(",")) }
+
+  // (b) Lazy active_cols init: 0-hit first, then 1st-row Err must still clear scratch_row and reset row_busy
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_lazy(id INTEGER PRIMARY KEY, k INT, s INT, tag TEXT, pad TEXT);" +
+      "CREATE INDEX ix_lazy ON t_lazy(k, s DESC);" +
+      "INSERT INTO t_lazy VALUES (1, 1, 10, 'v1', 'p'), (2, 1, 20, 'v2', 'p');",
+    ),
+  )
+  let needed = [true, false, false, true, false]
+  let lprobe = db.catalog.prepare_index_probe("ix_lazy", Some(needed), false, false, true)
+  // 0-hit call before any hit
+  let mut zero_hits = 0
+  guard lprobe([sqlite_sql::Value::Integer(99L)], None, None, fn(_r) { zero_hits = zero_hits + 1; Ok(true) }) is Ok(_) else {
+    panic("0-hit probe failed")
+  }
+  guard zero_hits == 0 else { panic("expected 0 hits") }
+  // Very first hit aborts with Err inside visit -> active_cols must be initialized and scratch_row cleared
+  let mut captured : Option[Array[sqlite_sql::Value]] = None
+  match lprobe([sqlite_sql::Value::Integer(1L)], None, None, fn(r) {
+    captured = Some(r.values)
+    Err(sqlite_sql::SqlError::Runtime("first_row_err"))
+  }) {
+    Err(_) => ()
+    Ok(_) => panic("expected Err on first row")
+  }
+  guard captured is Some(cbuf) else { panic("missing captured buffer on first-row err") }
+  guard cbuf[0].is_null() && cbuf[3].is_null() else {
+    panic("first-row Err did not clear lazily initialized active_cols")
+  }
+  // Next call must still reuse the same buffer (row_busy reset)
+  let mut reused = false
+  guard lprobe([sqlite_sql::Value::Integer(1L)], None, None, fn(r) {
+    if physical_equal(cbuf, r.values) { reused = true }
+    Ok(false)
+  }) is Ok(_) else { panic("post first-row err probe failed") }
+  guard reused else { panic("row_busy not reset after first-row Err") }
+
+  // (c) Non-covering EXISTS 0-row / 1-row / multi-row hot reuse
+  let estmt = must_db(db.prepare("SELECT EXISTS(SELECT 1 FROM t_lazy INDEXED BY ix_lazy WHERE k = ?1 AND tag = ?2)"))
+  for iter in 0..<6 {
+    let (k, tag, want) = if iter % 3 == 0 { (99L, "v1", 0L) } else if iter % 3 == 1 { (1L, "v2", 1L) } else { (1L, "v1", 1L) }
+    must_db(estmt.reset())
+    must_db(estmt.bind_int64(1, k))
+    must_db(estmt.bind_text(2, tag))
+    guard must_db(estmt.step()) is StepResult::Row else { panic("expected EXISTS row") }
+    let got = must_db(estmt.column_int64(0))
+    guard got == want else { panic("EXISTS mismatch at iter " + iter.to_string()) }
+  }
+  must_db(estmt.finalize())
+}

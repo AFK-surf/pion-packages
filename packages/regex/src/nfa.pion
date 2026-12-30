@@ -1,0 +1,3940 @@
+///| Thompson NFA compiler (forward + reverse), UTF-8 byte-range trie builder,
+///| O(N + 256) ByteClassSet equivalence-class compressor, and prefilter analyzer.
+
+///| Byte-level NFA transition kind.
+pub enum NfaKind {
+  Byte(Int) // exact byte 0..255
+  ByteRange(Int, Int) // inclusive byte range [lo, hi]
+  ByteClass(Int64, Int64, Int64, Int64) // 256-bit bitmap
+  Sparse(Array[Int]) // sorted disjoint triples [lo, hi, dst, ...] for compact UTF-8 tries
+  Split // ordered epsilon split: out1 (preferred) then out2
+  Capture(Int) // record byte offset into capture slot `slot`, then epsilon to out1
+  Look(LookKind) // zero-width assertion, then epsilon to out1
+  Match(Int) // accepting state for pattern `pat_id`
+}
+
+///| Single NFA state.
+pub struct NfaState {
+  pub kind : NfaKind
+  pub mut out1 : Int // -1 if none
+  pub mut out2 : Int // -1 if none (only for Split)
+}
+
+///| Precomputed rarest-byte anchor and inline literal comparison data for 2..=4 literals.
+val struct AnchorLit {
+  anchor_b : Int
+  aoff : Int // anchor byte offset from branch match start
+  lit_off : Int // extracted literal start offset from branch match start
+  lit_len : Int // extracted literal length (>= 1)
+  end_rel : Int // lit_off + lit_len
+  exact_len : Int // full branch exact literal length, or -1 if non-exact
+  data_off : Int // offset in `lits_data` for bytes past index 7
+  q0 : Int64 // little-endian bytes 0..min(8, lit_len)
+  q1 : Int64 // little-endian bytes (lit_len - 4)..lit_len when 4 <= lit_len <= 7
+}
+
+fn empty_anchor_lit() -> AnchorLit {
+  AnchorLit::{
+    anchor_b: 0,
+    aoff: 0,
+    lit_off: 0,
+    lit_len: 0,
+    end_rel: 0,
+    exact_len: -1,
+    data_off: 0,
+    q0: 0L,
+    q1: 0L,
+  }
+}
+
+///| Multi-literal prefilter (2..=64 fixed-offset ASCII literals).
+///| For 2..=4 literals (`anchor_mode = true`), scans either a shared rare byte,
+///| each literal's rarest ASCII byte with `simd_find_byte`/`any{2,3,4}`, or (when
+///| one long literal has a substantially more common rarest byte) splits that
+///| literal onto a paired `simd_find_str`/`simd_find_bytes` cursor; verifies the
+///| full extracted literal inline and checks overlapping earlier offsets for
+///| strict leftmost-first order.
+///| For 5..=64 literals, uses `simd_find_byte`/`any{2,3,4}` for `1..=4` distinct first
+///| bytes or a 4-lane parallel 4 KB Wu-Manber B=2 shift table for `>4` first bytes
+///| with `min_len >= 3`, plus a 4 KB 2-byte `pair_ok` filter.
+struct PackedPairPrefilter {
+  priv wm_shift : Bytes // 4096 bytes when !anchor_mode && first_n == 0 && min_len >= 3, else len 0
+  priv pair_ok : Bytes // 4096 bytes when min_len >= 2 (also retained for anchor_mode fallback)
+  priv lits_data : Bytes // packed full literals for anchor_mode entries longer than 8 bytes
+  priv min_off : Int
+  priv max_off : Int
+  priv min_len : Int
+  priv max_len : Int
+  priv first_n : Int // 1..=4: byte-anchor/first bytes fit in first0..first3; 0: more
+  priv first0 : Int
+  priv first1 : Int
+  priv first2 : Int
+  priv first3 : Int
+  priv fb_first_n : Int // 1..=4: baseline first-byte fallback for anchor_mode
+  priv fb_first0 : Int
+  priv fb_first1 : Int
+  priv fb_first2 : Int
+  priv fb_first3 : Int
+  priv exact_alt : Bool
+  priv anchor_mode : Bool
+  priv has_exact_branch : Bool
+  priv lit_count : Int // 2..=4 when anchor_mode, else 0
+  priv min_aoff : Int // min anchor offset across byte-group literals
+  priv max_byte_aoff : Int // max anchor offset across byte-group literals
+  priv min_tail_after : Int // min(end_rel - aoff - 1) across byte-group literals
+  priv split_idx : Int // -1 when single-cursor, else 0..lit_count-1 searched via simd_find_lit
+  priv split_s : String
+  priv split_b : ImmBytes
+  priv lit0 : AnchorLit
+  priv lit1 : AnchorLit
+  priv lit2 : AnchorLit
+  priv lit3 : AnchorLit
+  priv teddy : Option[TeddyPrefilter]
+  priv teddy_active : Bool
+}
+
+///| Precomputed anchor, bucket metadata, and inline literal bytes for one Teddy pattern.
+val struct TeddyPat {
+  pat_idx : Int // original alternation branch order (0..nlits-1)
+  b0 : Int // anchor byte 0
+  b1 : Int // anchor byte 1 (0 for 1-byte Teddy)
+  aoff : Int // anchor byte offset from branch match start
+  lit_off : Int // extracted literal start offset from branch match start
+  lit_len : Int // extracted literal length (>= 1)
+  end_rel : Int // lit_off + lit_len
+  exact_len : Int // full branch exact literal length, or -1 if non-exact
+  instant_exact : Bool // true iff non-`all_exact` branch can return immediately on hit
+  data_off : Int // offset in `lits_data` for bytes past index 7
+  q0 : Int64 // little-endian bytes 0..min(8, lit_len)
+  q1 : Int64 // little-endian bytes (lit_len - 4)..lit_len when 4 <= lit_len <= 7
+}
+
+///| Slim Teddy 1-byte or 2-byte SIMD prefilter (8 buckets, 2..=64 patterns).
+///| For `all_exact` alternations, verified hits resolve LeftmostFirst spans directly
+///| without falling back to the DFA/NFA. For mixed or prefix patterns, variable anchor
+///| offsets scan through `best_start + max_aoff + width` to preserve LeftmostFirst order.
+struct TeddyPrefilter {
+  priv is_2b : Bool // true: simd_teddy_find2_bytes (masks64); false: find1 (masks32)
+  priv masks : Bytes // 64 B for 2B (lo0|hi0|lo1|hi1), 32 B for 1B (lo0|hi0)
+  priv lits_data : Bytes // packed literal bytes past index 7
+  priv pats : Array[TeddyPat]
+  priv bucket_offs : Array[Int] // len 9 CSR offsets into `bucket_pats`
+  priv bucket_pats : Array[Int] // indices into `pats`, sorted ascending by `pat_idx` per bucket
+  priv nlits : Int
+  priv all_exact : Bool
+  priv same_aoff : Bool
+  priv min_aoff : Int
+  priv max_aoff : Int
+  priv min_tail_after : Int // min(end_rel - aoff - width) across all patterns
+  priv min_len : Int
+  priv max_len : Int
+}
+
+///| Reusable chunk window for scanning `String` haystacks with byte-only Teddy SIMD.
+struct TeddyChunk {
+  mut buf : Bytes
+  mut lo : Int
+  mut hi : Int
+  mut cap : Int
+  progressive : Bool
+}
+
+///| Runtime adaptive reversible state for `anchor_mode` prefilters.
+///| States:
+///| - `!inert && sampling`: cross-call sample window (up to 128 false-positive
+///|   skips) measuring inter-skip byte gaps and modeled baseline candidate cost.
+///| - `!inert && !sampling`: steady anchor hot loop using only a single
+///|   decrementing `budget` skip counter for periodic re-sampling.
+///| - `inert`: baseline `fb_first_n + pair_ok` fallback with a byte `budget`
+///|   that periodically re-probes anchor mode so sparse inputs recover speed.
+pub struct AnchorState {
+  pub mut inert : Bool
+  pub mut sampling : Bool
+  pub mut budget : Int
+  pub mut fp_skips : Int
+  pub mut fp_bytes : Int64
+  pub mut fb_hits : Int
+  pub mut short_skips : Int
+}
+
+pub fn AnchorState::new() -> AnchorState {
+  AnchorState::{
+    inert: false,
+    sampling: true,
+    budget: 0,
+    fp_skips: 0,
+    fp_bytes: 0L,
+    fb_hits: 0,
+    short_skips: 0,
+  }
+}
+
+fn anchor_reset_sample(state : AnchorState) -> Unit {
+  state.inert = false
+  state.sampling = true
+  state.budget = 0
+  state.fp_skips = 0
+  state.fp_bytes = 0L
+  state.fb_hits = 0
+  state.short_skips = 0
+}
+
+///| Unboxed return value for stateful 2-cursor anchor search.
+val struct AnchorHit {
+  cand : Int
+  exact_end : Int
+  p_byte : Int
+  p_split : Int
+}
+
+///| Fast prefilter extracted from HIR for accelerating unanchored search.
+pub enum Prefilter {
+  NoPrefilter
+  ExactLiteral(Array[Int]) // entire regex is an unanchored literal
+  PrefixBytes(Array[Int]) // required literal prefix (>= 1 byte), no leading look
+  LeadingLookPrefix(Array[Int]) // required literal prefix after leading zero-width look (e.g. `\bword\b`)
+  PackedPair(PackedPairPrefilter) // 2..=64 fixed-offset ASCII literals with SIMD / Wu-Manber B=2 prefilter
+  FirstBytes(Array[Int]) // 256-entry lookup table (1 = possible first byte, 0 = skip)
+}
+
+///| Compiled Thompson NFA (byte-level, O(N) size).
+pub struct Nfa {
+  pub states : Array[NfaState]
+  pub start_anchored : Int
+  pub start_unanchored : Int
+  pub num_captures : Int
+  pub capture_names : Array[String]
+  pub byte_classes : Array[Int] // 256 -> class_id
+  pub rep_bytes : Array[Int] // stride -> representative byte
+  pub stride : Int
+  pub has_look : Bool
+  pub has_line_anchor : Bool
+  pub has_word_boundary : Bool
+  pub has_unicode_word_boundary : Bool
+  pub anchored_start : Bool
+  pub prefilter : Prefilter
+}
+
+struct NfaBuilder {
+  states : Array[NfaState]
+  size_limit : Int
+  pattern : String
+  mut has_look : Bool
+  mut has_line_anchor : Bool
+  mut has_word_boundary : Bool
+  mut has_unicode_word_boundary : Bool
+}
+
+fn NfaBuilder::new(pattern : String, size_limit : Int) -> NfaBuilder {
+  NfaBuilder::{
+    states: Array::new(),
+    size_limit,
+    pattern,
+    has_look: false,
+    has_line_anchor: false,
+    has_word_boundary: false,
+    has_unicode_word_boundary: false,
+  }
+}
+
+fn NfaBuilder::add(
+  self : NfaBuilder,
+  kind : NfaKind,
+  out1 : Int,
+  out2 : Int,
+) -> Result[Int, RegexError] {
+  if self.states.length() >= self.size_limit {
+    return Err(RegexError::{
+      kind: RegexErrorKind::CompiledTooBig,
+      pattern: self.pattern,
+      offset: 0,
+      message: "compiled regex exceeds size limit",
+    })
+  }
+  let id = self.states.length()
+  self.states.push(NfaState::{ kind, out1, out2 })
+  Ok(id)
+}
+
+fn set_bit256(w : Array[Int64], b : Int) -> Unit {
+  let idx = b >> 6
+  w[idx] = w[idx] | (1L << (b & 63))
+}
+
+fn get_bit256(w : Array[Int64], b : Int) -> Bool {
+  (w[b >> 6] & (1L << (b & 63))) != 0L
+}
+
+fn mark_class_bound(bounds : Array[Int64], b : Int) -> Unit {
+  if b > 0 && b < 256 {
+    let idx = b >> 6
+    bounds[idx] = bounds[idx] | (1L << (b & 63))
+  }
+}
+
+///| Reverse a zero-width lookaround assertion for reverse-NFA compilation.
+pub fn reverse_look_kind(lk : LookKind) -> LookKind {
+  match lk {
+    LookKind::StartText => LookKind::EndText
+    LookKind::EndText => LookKind::StartText
+    LookKind::StartLine => LookKind::EndLine
+    LookKind::EndLine => LookKind::StartLine
+    other => other
+  }
+}
+
+///| Return true if `lk` is an ASCII or Unicode word-boundary assertion.
+pub fn look_is_word_boundary(lk : LookKind) -> Bool {
+  match lk {
+    LookKind::WordBoundaryAscii
+    | LookKind::NotWordBoundaryAscii
+    | LookKind::WordBoundaryUnicode
+    | LookKind::NotWordBoundaryUnicode => true
+    _ => false
+  }
+}
+
+///| Compile a forward or reverse HIR fragment, transitioning into `next`.
+fn NfaBuilder::compile_hir(
+  self : NfaBuilder,
+  hir : Hir,
+  next : Int,
+  reverse : Bool,
+  include_captures : Bool,
+) -> Result[Int, RegexError] {
+  match hir {
+    Hir::Empty => Ok(next)
+    Hir::Literal(bs) => {
+      let n = bs.length()
+      if n == 0 {
+        return Ok(next)
+      }
+      let mut cur = next
+      if !reverse {
+        let mut i = n - 1
+        while i >= 0 {
+          cur = match self.add(NfaKind::Byte(bs[i]), cur, -1) {
+            Ok(id) => id
+            Err(e) => return Err(e)
+          }
+          i = i - 1
+        }
+      } else {
+        let mut i = 0
+        while i < n {
+          cur = match self.add(NfaKind::Byte(bs[i]), cur, -1) {
+            Ok(id) => id
+            Err(e) => return Err(e)
+          }
+          i = i + 1
+        }
+      }
+      Ok(cur)
+    }
+    Hir::Class(ranges, unicode) => {
+      if ranges.length() == 0 {
+        // Empty class never matches: create an impossible ByteClass(0,0,0,0)
+        return self.add(NfaKind::ByteClass(0L, 0L, 0L, 0L), next, -1)
+      }
+      if !unicode {
+        // Pure byte class 0..255
+        let w : Array[Int64] = [0L, 0L, 0L, 0L]
+        let mut i = 0
+        while i < ranges.length() {
+          let r = ranges[i]
+          let lo = if r.lo < 0 { 0 } else { r.lo }
+          let hi = if r.hi > 255 { 255 } else { r.hi }
+          let mut b = lo
+          while b <= hi {
+            set_bit256(w, b)
+            b = b + 1
+          }
+          i = i + 1
+        }
+        return self.add(NfaKind::ByteClass(w[0], w[1], w[2], w[3]), next, -1)
+      }
+      // Unicode class: compile to UTF-8 byte-range sequences
+      let seqs = compile_utf8_ranges(ranges)
+      if seqs.length() == 0 {
+        return self.add(NfaKind::ByteClass(0L, 0L, 0L, 0L), next, -1)
+      }
+      if !reverse {
+        // Forward NFA: compile into a compact prefix-shared Sparse UTF-8 trie (1 state at entry!)
+        return self.compile_utf8_trie(seqs, 0, 0, seqs.length(), next)
+      }
+      // Reverse NFA: coalesce 1-byte sequences into ByteClass + compile multi-byte sequences
+      let w : Array[Int64] = [0L, 0L, 0L, 0L]
+      let mut has_1b = false
+      let multi : Array[Utf8Seq] = Array::new()
+      let mut i = 0
+      while i < seqs.length() {
+        let sq = seqs[i]
+        if sq.len == 1 {
+          has_1b = true
+          let mut b = sq.b0_lo
+          while b <= sq.b0_hi {
+            set_bit256(w, b)
+            b = b + 1
+          }
+        } else {
+          multi.push(sq)
+        }
+        i = i + 1
+      }
+      let entries : Array[Int] = Array::new()
+      if has_1b {
+        let id = match self.add(NfaKind::ByteClass(w[0], w[1], w[2], w[3]), next, -1) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        entries.push(id)
+      }
+      i = 0
+      while i < multi.length() {
+        let sq = multi[i]
+        let sid = match self.compile_utf8_seq(sq, next, reverse) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        entries.push(sid)
+        i = i + 1
+      }
+      if entries.length() == 1 {
+        Ok(entries[0])
+      } else {
+        let mut cur = entries[entries.length() - 1]
+        let mut j = entries.length() - 2
+        while j >= 0 {
+          cur = match self.add(NfaKind::Split, entries[j], cur) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          j = j - 1
+        }
+        Ok(cur)
+      }
+    }
+    Hir::Look(lk) => {
+      self.has_look = true
+      let eff = if !reverse { lk } else { reverse_look_kind(lk) }
+      match eff {
+        LookKind::StartLine | LookKind::EndLine => self.has_line_anchor = true
+        LookKind::WordBoundaryAscii | LookKind::NotWordBoundaryAscii =>
+        self.has_word_boundary = true
+        LookKind::WordBoundaryUnicode | LookKind::NotWordBoundaryUnicode => {
+          self.has_word_boundary = true
+          self.has_unicode_word_boundary = true
+        }
+        _ => ()
+      }
+      self.add(NfaKind::Look(eff), next, -1)
+    }
+    Hir::Capture(group_idx, inner) => {
+      if !include_captures {
+        return self.compile_hir(inner, next, reverse, false)
+      }
+      let close_slot = group_idx * 2 + 1
+      let open_slot = group_idx * 2
+      let after = match self.add(NfaKind::Capture(close_slot), next, -1) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let body = match self.compile_hir(inner, after, reverse, true) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      self.add(NfaKind::Capture(open_slot), body, -1)
+    }
+    Hir::Concat(items) => {
+      let mut cur = next
+      if !reverse {
+        let mut i = items.length() - 1
+        while i >= 0 {
+          cur = match self.compile_hir(items[i], cur, false, include_captures) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          i = i - 1
+        }
+      } else {
+        let mut i = 0
+        while i < items.length() {
+          cur = match self.compile_hir(items[i], cur, true, include_captures) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          i = i + 1
+        }
+      }
+      Ok(cur)
+    }
+    Hir::Alt(branches) => {
+      if branches.length() == 0 {
+        return Ok(next)
+      }
+      let entries : Array[Int] = Array::new()
+      let mut i = 0
+      while i < branches.length() {
+        let eid = match self.compile_hir(branches[i], next, reverse, include_captures) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        entries.push(eid)
+        i = i + 1
+      }
+      let mut cur = entries[entries.length() - 1]
+      let mut j = entries.length() - 2
+      while j >= 0 {
+        cur = match self.add(NfaKind::Split, entries[j], cur) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        j = j - 1
+      }
+      Ok(cur)
+    }
+    Hir::Repeat(inner, min, max, greedy) => {
+      // Optimizing empty / pure-lookaround repetitions (P2-2)
+      match inner {
+        Hir::Empty => return Ok(next)
+        Hir::Look(_) => {
+          if min >= 1 {
+            return self.compile_hir(inner, next, reverse, include_captures)
+          }
+          let body = match self.compile_hir(inner, next, reverse, include_captures) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          return if greedy {
+            self.add(NfaKind::Split, body, next)
+          } else {
+            self.add(NfaKind::Split, next, body)
+          }
+        }
+        _ => ()
+      }
+      let mut cur = next
+      if max < 0 {
+        // Rust regex-automata exact leftmost-first compilation (P1-3):
+        // - x+ (min >= 1): compiled -> plus_split(compiled, next), preceded by (min - 1) copies
+        // - x* (min == 0): (x+)? = question_split(body -> plus_split(body, next), next)
+        // This ensures nullable loop bodies exit on the first empty iteration with exact
+        // leftmost-first priority and preserve the final empty iteration's capture slots!
+        let plus = match self.add(NfaKind::Split, -1, -1) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        let body = match self.compile_hir(inner, plus, reverse, include_captures) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        if greedy {
+          self.states[plus].out1 = body
+          self.states[plus].out2 = cur
+        } else {
+          self.states[plus].out1 = cur
+          self.states[plus].out2 = body
+        }
+        if min == 0 {
+          cur = if greedy {
+            match self.add(NfaKind::Split, body, cur) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+          } else {
+            match self.add(NfaKind::Split, cur, body) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+          }
+        } else {
+          cur = body
+          let mut req = min - 1
+          while req > 0 {
+            cur = match self.compile_hir(inner, cur, reverse, include_captures) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+            req = req - 1
+          }
+        }
+        return Ok(cur)
+      } else {
+        // Optional copies: (max - min) times
+        let mut opt = max - min
+        while opt > 0 {
+          let body = match self.compile_hir(inner, cur, reverse, include_captures) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          cur = if greedy {
+            match self.add(NfaKind::Split, body, cur) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+          } else {
+            match self.add(NfaKind::Split, cur, body) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+          }
+          opt = opt - 1
+        }
+      }
+      // Mandatory copies: min times
+      let mut req = min
+      while req > 0 {
+        cur = match self.compile_hir(inner, cur, reverse, include_captures) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        req = req - 1
+      }
+      Ok(cur)
+    }
+  }
+}
+
+fn utf8_seq_range_at(sq : Utf8Seq, depth : Int) -> (Int, Int) {
+  if depth == 0 {
+    (sq.b0_lo, sq.b0_hi)
+  } else if depth == 1 {
+    (sq.b1_lo, sq.b1_hi)
+  } else if depth == 2 {
+    (sq.b2_lo, sq.b2_hi)
+  } else {
+    (sq.b3_lo, sq.b3_hi)
+  }
+}
+
+///| Compile sorted disjoint `Utf8Seq`s into a compact prefix-shared `NfaKind::Sparse` trie.
+fn NfaBuilder::compile_utf8_trie(
+  self : NfaBuilder,
+  seqs : Array[Utf8Seq],
+  depth : Int,
+  lo_idx : Int,
+  hi_idx : Int,
+  next : Int,
+) -> Result[Int, RegexError] {
+  let edges : Array[Int] = Array::new()
+  let mut i = lo_idx
+  while i < hi_idx {
+    let (rlo, rhi) = utf8_seq_range_at(seqs[i], depth)
+    let mut j = i + 1
+    while j < hi_idx {
+      let (nlo, nhi) = utf8_seq_range_at(seqs[j], depth)
+      if nlo != rlo || nhi != rhi {
+        break
+      }
+      j = j + 1
+    }
+    let dst = if seqs[i].len == depth + 1 {
+      next
+    } else {
+      match self.compile_utf8_trie(seqs, depth + 1, i, j, next) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+    }
+    // Coalesce adjacent ranges pointing to the exact same destination
+    let elen = edges.length()
+    if elen >= 3 && edges[elen - 1] == dst && edges[elen - 2] + 1 == rlo {
+      edges[elen - 2] = rhi
+    } else {
+      edges.push(rlo)
+      edges.push(rhi)
+      edges.push(dst)
+    }
+    i = j
+  }
+  if edges.length() == 3 {
+    return self.add_byte_range(edges[0], edges[1], edges[2])
+  }
+  self.add(NfaKind::Sparse(edges), -1, -1)
+}
+
+///| Binary search a `Sparse` transition table `[lo, hi, dst, ...]` for byte `b`.
+///| Returns target state ID or `-1` if no range matches.
+pub fn nfa_sparse_next(edges : Array[Int], b : Int) -> Int {
+  let mut lo = 0
+  let mut hi = edges.length() / 3 - 1
+  while lo <= hi {
+    let mid = lo + (hi - lo) / 2
+    let idx = mid * 3
+    let rlo = edges[idx]
+    if b < rlo {
+      hi = mid - 1
+    } else if b > edges[idx + 1] {
+      lo = mid + 1
+    } else {
+      return edges[idx + 2]
+    }
+  }
+  -1
+}
+
+fn NfaBuilder::compile_utf8_seq(
+  self : NfaBuilder,
+  sq : Utf8Seq,
+  next : Int,
+  reverse : Bool,
+) -> Result[Int, RegexError] {
+  let mut cur = next
+  if !reverse {
+    if sq.len == 4 {
+      cur = match self.add_byte_range(sq.b3_lo, sq.b3_hi, cur) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+    }
+    if sq.len >= 3 {
+      cur = match self.add_byte_range(sq.b2_lo, sq.b2_hi, cur) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+    }
+    if sq.len >= 2 {
+      cur = match self.add_byte_range(sq.b1_lo, sq.b1_hi, cur) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+    }
+    self.add_byte_range(sq.b0_lo, sq.b0_hi, cur)
+  } else {
+    cur = match self.add_byte_range(sq.b0_lo, sq.b0_hi, cur) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    if sq.len >= 2 {
+      cur = match self.add_byte_range(sq.b1_lo, sq.b1_hi, cur) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+    }
+    if sq.len >= 3 {
+      cur = match self.add_byte_range(sq.b2_lo, sq.b2_hi, cur) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+    }
+    if sq.len == 4 {
+      cur = match self.add_byte_range(sq.b3_lo, sq.b3_hi, cur) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+    }
+    Ok(cur)
+  }
+}
+
+fn NfaBuilder::add_byte_range(
+  self : NfaBuilder,
+  lo : Int,
+  hi : Int,
+  next : Int,
+) -> Result[Int, RegexError] {
+  if lo == hi {
+    self.add(NfaKind::Byte(lo), next, -1)
+  } else {
+    self.add(NfaKind::ByteRange(lo, hi), next, -1)
+  }
+}
+
+///| Compute O(num_states + 256) byte equivalence classes.
+///| When `has_line_anchor` is true, isolates byte 10 (`\n`) into its own class.
+///| When `has_word_boundary` is true, isolates ASCII word byte ranges and non-ASCII bytes.
+pub fn compute_byte_classes(
+  states : Array[NfaState],
+  has_line_anchor : Bool,
+  has_word_boundary : Bool,
+) -> (Array[Int], Array[Int]) {
+  let bounds : Array[Int64] = [0L, 0L, 0L, 0L]
+  if has_line_anchor {
+    mark_class_bound(bounds, 10)
+    mark_class_bound(bounds, 11)
+  }
+  if has_word_boundary {
+    mark_class_bound(bounds, 48)
+    mark_class_bound(bounds, 58)
+    mark_class_bound(bounds, 65)
+    mark_class_bound(bounds, 91)
+    mark_class_bound(bounds, 95)
+    mark_class_bound(bounds, 96)
+    mark_class_bound(bounds, 97)
+    mark_class_bound(bounds, 123)
+    mark_class_bound(bounds, 128)
+  }
+  let mut i = 0
+  let n = states.length()
+  while i < n {
+    match states[i].kind {
+      NfaKind::Byte(b) => {
+        mark_class_bound(bounds, b)
+        mark_class_bound(bounds, b + 1)
+      }
+      NfaKind::ByteRange(lo, hi) => {
+        mark_class_bound(bounds, lo)
+        mark_class_bound(bounds, hi + 1)
+      }
+      NfaKind::ByteClass(w0, w1, w2, w3) => {
+        let w : Array[Int64] = [w0, w1, w2, w3]
+        let mut prev = get_bit256(w, 0)
+        let mut b = 1
+        while b < 256 {
+          let cur = get_bit256(w, b)
+          if cur != prev {
+            mark_class_bound(bounds, b)
+            prev = cur
+          }
+          b = b + 1
+        }
+      }
+      NfaKind::Sparse(edges) => {
+        let mut k = 0
+        let m = edges.length()
+        while k + 2 < m {
+          mark_class_bound(bounds, edges[k])
+          mark_class_bound(bounds, edges[k + 1] + 1)
+          k = k + 3
+        }
+      }
+      _ => ()
+    }
+    i = i + 1
+  }
+  let byte_classes : Array[Int] = Array::new()
+  let rep_bytes : Array[Int] = Array::new()
+  let mut cls = 0
+  rep_bytes.push(0)
+  byte_classes.push(0)
+  let mut b = 1
+  while b < 256 {
+    if get_bit256(bounds, b) {
+      cls = cls + 1
+      rep_bytes.push(b)
+    }
+    byte_classes.push(cls)
+    b = b + 1
+  }
+  (byte_classes, rep_bytes)
+}
+
+///| Check whether a consuming NFA state matches byte `b`.
+pub fn nfa_state_matches_byte(kind : NfaKind, b : Int) -> Bool {
+  match kind {
+    NfaKind::Byte(x) => b == x
+    NfaKind::ByteRange(lo, hi) => b >= lo && b <= hi
+    NfaKind::ByteClass(w0, w1, w2, w3) => {
+      let idx = b >> 6
+      let mask = 1L << (b & 63)
+      let word = if idx == 0 {
+        w0
+      } else if idx == 1 {
+        w1
+      } else if idx == 2 {
+        w2
+      } else {
+        w3
+      }
+      (word & mask) != 0L
+    }
+    _ => false
+  }
+}
+
+///| Check if an HIR unconditionally starts with `StartText` (`^` without `(?m)`, or `\A`).
+fn hir_is_anchored_start(hir : Hir) -> Bool {
+  match hir {
+    Hir::Look(LookKind::StartText) => true
+    Hir::Capture(_, inner) => hir_is_anchored_start(inner)
+    Hir::Concat(items) =>
+    if items.length() > 0 {
+      hir_is_anchored_start(items[0])
+    } else {
+      false
+    }
+    Hir::Alt(branches) => {
+      if branches.length() == 0 {
+        return false
+      }
+      let mut i = 0
+      while i < branches.length() {
+        if !hir_is_anchored_start(branches[i]) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///| `(count, b0, b1, b2, b3)` of a 256-entry byte table when it holds 1..=4 bytes,
+///| else `(0, 0, 0, 0, 0)` (the bytes in ascending order).
+fn small_byte_set(tbl : Array[Int]) -> (Int, Int, Int, Int, Int) {
+  let mut n = 0
+  let mut b0 = 0
+  let mut b1 = 0
+  let mut b2 = 0
+  let mut b3 = 0
+  let mut i = 0
+  while i < 256 {
+    if tbl[i] != 0 {
+      if n == 0 {
+        b0 = i
+      } else if n == 1 {
+        b1 = i
+      } else if n == 2 {
+        b2 = i
+      } else if n == 3 {
+        b3 = i
+      } else {
+        return (0, 0, 0, 0, 0)
+      }
+      n = n + 1
+    }
+    i = i + 1
+  }
+  if n == 0 {
+    return (0, 0, 0, 0, 0)
+  }
+  (n, b0, b1, b2, b3)
+}
+
+///| Leftmost index of byte `x` in `[from, to)` of the haystack (`b` when it is a
+///| non-empty `Bytes` haystack, else `s`), or `-1`.
+fn hay_find_byte(s : String, b : Bytes, from : Int, to : Int, x : Int) -> Int {
+  if b.length() > 0 {
+    simd_find_byte_bytes(b, from, to, x)
+  } else {
+    simd_find_byte_str(s, from, to, x)
+  }
+}
+
+///| Leftmost index of byte `x` or `y` in `[from, to)` of the haystack, or `-1`.
+fn hay_find_any2(s : String, b : Bytes, from : Int, to : Int, x : Int, y : Int) -> Int {
+  if b.length() > 0 {
+    simd_find_any2_bytes(b, from, to, x, y)
+  } else {
+    simd_find_any2_str(s, from, to, x, y)
+  }
+}
+
+///| Leftmost index of byte `x`, `y`, or `z` in `[from, to)` of the haystack, or `-1`.
+fn hay_find_any3(
+  s : String,
+  b : Bytes,
+  from : Int,
+  to : Int,
+  x : Int,
+  y : Int,
+  z : Int,
+) -> Int {
+  if b.length() > 0 {
+    simd_find_any3_bytes(b, from, to, x, y, z)
+  } else {
+    simd_find_any3_str(s, from, to, x, y, z)
+  }
+}
+
+///| Leftmost index of byte `x`, `y`, `z`, or `w` in `[from, to)` of the haystack, or `-1`.
+fn hay_find_any4(
+  s : String,
+  b : Bytes,
+  from : Int,
+  to : Int,
+  x : Int,
+  y : Int,
+  z : Int,
+  w : Int,
+) -> Int {
+  if b.length() > 0 {
+    simd_find_any4_bytes(b, from, to, x, y, z, w)
+  } else {
+    simd_find_any4_str(s, from, to, x, y, z, w)
+  }
+}
+
+///| Leftmost start of literal `lit` (`lit_s` as text, `lit_b` as bytes) wholly
+///| inside `[from, to)` of the haystack, or `-1`.
+fn hay_find_lit(
+  s : String,
+  b : Bytes,
+  from : Int,
+  to : Int,
+  lit_s : String,
+  lit_b : ImmBytes,
+) -> Int {
+  if b.length() > 0 {
+    simd_find_bytes(b, from, to, lit_b)
+  } else {
+    simd_find_str(s, from, to, lit_s)
+  }
+}
+
+///| Scan the haystack from `start_scan` for the earliest position where any literal
+///| in `pf` matches. Returns the hit position `scan >= start_scan`, or `-1` if no
+///| literal can occur before `end_pos`. When every literal starts with one of
+///| `1..=4` bytes, candidates come from `simd_find_byte_*` / `simd_find_any{2,3,4}_*`.
+fn wm_hash2(b0 : Int, b1 : Int) -> Int {
+  ((b0 << 5) ^ b1) & 4095
+}
+
+///| Compact 128-byte ASCII byte frequency rank table (lower = rarer), derived
+///| from typical English prose, source code, and structured text distributions.
+let ascii_freq_tbl : String = "         al  H                  ~$R*(,:NKK68^egcd`]YVTRPOQ`D@Y@<&K9DCE7;=J)/B@HIA'GJL?15+3%J#J![ yZjl|c`pwFTneuxbCstzhX^L\\AB\"B  "
+
+fn ascii_freq_rank(b : Int) -> Int {
+  if b >= 0 && b < 128 {
+    ascii_freq_tbl.code_unit_at(b)
+  } else {
+    32
+  }
+}
+
+fn anchor_lit_at(
+  l0 : AnchorLit,
+  l1 : AnchorLit,
+  l2 : AnchorLit,
+  l3 : AnchorLit,
+  idx : Int,
+) -> AnchorLit {
+  if idx == 0 {
+    l0
+  } else if idx == 1 {
+    l1
+  } else if idx == 2 {
+    l2
+  } else {
+    l3
+  }
+}
+
+fn pack_le_i64(bs : Array[Int], start : Int, n : Int) -> Int64 {
+  let mut v = 0L
+  let mut i = 0
+  while i < n && start + i < bs.length() {
+    v = v | (bs[start + i].to_int64() << (i * 8))
+    i = i + 1
+  }
+  v
+}
+
+fn build_anchor_lit_with_byte(
+  lit : Array[Int],
+  lit_off : Int,
+  exact_len : Int,
+  data_buf : Array[Int],
+  forced_byte : Int,
+) -> (AnchorLit, Int) {
+  let m = lit.length()
+  let mut best_k = 0
+  let mut best_rank = ascii_freq_rank(lit[0])
+  if forced_byte >= 0 {
+    let mut k = 0
+    while k < m {
+      if lit[k] == forced_byte {
+        best_k = k
+        best_rank = ascii_freq_rank(forced_byte)
+        break
+      }
+      k = k + 1
+    }
+  } else {
+    let mut k = 1
+    while k < m {
+      let r = ascii_freq_rank(lit[k])
+      if r < best_rank {
+        best_rank = r
+        best_k = k
+      }
+      k = k + 1
+    }
+  }
+  let q0 = pack_le_i64(lit, 0, if m < 8 { m } else { 8 })
+  let q1 = if m >= 4 && m < 8 { pack_le_i64(lit, m - 4, 4) } else { 0L }
+  let data_off = data_buf.length()
+  if m > 8 {
+    let mut j = 8
+    while j < m {
+      data_buf.push(lit[j])
+      j = j + 1
+    }
+  }
+  (
+    AnchorLit::{
+      anchor_b: lit[best_k],
+      aoff: lit_off + best_k,
+      lit_off,
+      lit_len: m,
+      end_rel: lit_off + m,
+      exact_len,
+      data_off,
+      q0,
+      q1,
+    },
+    best_rank,
+  )
+}
+
+fn lit_contains_byte(lit : Array[Int], b : Int) -> Bool {
+  let mut i = 0
+  while i < lit.length() {
+    if lit[i] == b {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn ascii_freq_weight(b : Int) -> Int64 {
+  if b < 0 || b >= 128 {
+    return 1L
+  }
+  let r = ascii_freq_rank(b)
+  let d = if r >= 126 { 0 } else { 126 - r }
+  let q = d / 10
+  let rem = d - q * 10
+  if q >= 12 {
+    return 1L
+  }
+  // Strictly monotonic approximation to `4096 * exp(-d / 14)` (`rem = 0..9`, `>> q`).
+  let base = match rem {
+    0 => 4096
+    1 => 3814
+    2 => 3551
+    3 => 3306
+    4 => 3078
+    5 => 2866
+    6 => 2668
+    7 => 2484
+    8 => 2313
+    _ => 2154
+  }
+  let v = base >> q
+  if v > 0 { v.to_int64() } else { 1L }
+}
+
+fn teddy_nib_add_cost(lo_m : Int, hi_m : Int, bl : Int, bh : Int, cur : Int64) -> (Int64, Int, Int) {
+  let lo_bit = 1 << bl
+  let hi_bit = 1 << bh
+  let has_lo = (lo_m & lo_bit) != 0
+  let has_hi = (hi_m & hi_bit) != 0
+  if has_lo && has_hi {
+    return (cur, lo_m, hi_m)
+  }
+  let nlo = lo_m | lo_bit
+  let nhi = hi_m | hi_bit
+  let mut sum = cur
+  if !has_lo {
+    let mut hm = nhi & 255
+    while hm != 0 {
+      let h = hm.trailing_zeros()
+      hm = hm & (hm - 1)
+      sum = sum + ascii_freq_weight((h << 4) | bl)
+    }
+  }
+  if !has_hi && bh < 8 {
+    let mut lm = lo_m
+    while lm != 0 {
+      let l = lm.trailing_zeros()
+      lm = lm & (lm - 1)
+      sum = sum + ascii_freq_weight((bh << 4) | l)
+    }
+  }
+  (sum, nlo, nhi)
+}
+
+fn teddy_pair_score(b0 : Int, b1 : Int) -> Int {
+  ascii_freq_rank(b0) + ascii_freq_rank(b1)
+}
+
+fn lits_mutually_exclusive_at_zero(
+  a : Array[Int],
+  off_a : Int,
+  b : Array[Int],
+  off_b : Int,
+) -> Bool {
+  if off_a != 0 || off_b != 0 {
+    return false
+  }
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  let mut i = 0
+  while i < n {
+    if a[i] != b[i] {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| Build a 1-byte (`min_len == 1`) or 2-byte (`min_len >= 2`) 8-bucket Slim Teddy prefilter.
+fn build_teddy_prefilter(
+  full_lits : Array[Array[Int]],
+  offs : Array[Int],
+  exact_lens : Array[Int],
+  all_exact : Bool,
+  is_1to1 : Bool,
+) -> Option[TeddyPrefilter] {
+  let nlits = full_lits.length()
+  if nlits < 2 || nlits > 64 {
+    return Option::None
+  }
+  let mut min_len = full_lits[0].length()
+  let mut max_len = 0
+  let mut i = 0
+  while i < nlits {
+    let m = full_lits[i].length()
+    if m == 0 {
+      return Option::None
+    }
+    if m < min_len {
+      min_len = m
+    }
+    if m > max_len {
+      max_len = m
+    }
+    i = i + 1
+  }
+  let is_2b = min_len >= 2
+  let width = if is_2b { 2 } else { 1 }
+  let masks = Bytes::new(if is_2b { 64 } else { 32 })
+  let data_buf : Array[Int] = Array::new()
+  let pats : Array[TeddyPat] = Array::new()
+  let bucket_of : Array[Int] = Array::new()
+  let b_loads : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let b_counts : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let b_lo0 : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let b_hi0 : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let b_lo1 : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let b_hi1 : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let b_s0 : Array[Int64] = [0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L]
+  let b_s1 : Array[Int64] = [0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L]
+  let mut min_aoff = 1000000
+  let mut max_aoff = 0
+  let mut min_tail_after = 1000000
+  i = 0
+  while i < nlits {
+    let lit = full_lits[i]
+    let m = lit.length()
+    let lit_off = offs[i]
+    // Pick offset 0 unless an interior anchor is meaningfully rarer (BONUS 24 for 2B, 12 for 1B),
+    // which avoids false positives on shared prefixes such as `status=50` vs `status=200`.
+    let mut best_j = 0
+    if is_2b {
+      let score0 = teddy_pair_score(lit[0], lit[1])
+      let mut best_score = score0
+      let mut j = 1
+      while j + 1 < m {
+        let sc = teddy_pair_score(lit[j], lit[j + 1])
+        if sc < best_score {
+          best_score = sc
+          best_j = j
+        }
+        j = j + 1
+      }
+      if best_j > 0 && best_score + 24 >= score0 {
+        best_j = 0
+      }
+    } else {
+      let score0 = ascii_freq_rank(lit[0])
+      let mut best_score = score0
+      let mut j = 1
+      while j < m {
+        let sc = ascii_freq_rank(lit[j])
+        if sc < best_score {
+          best_score = sc
+          best_j = j
+        }
+        j = j + 1
+      }
+      if best_j > 0 && best_score + 12 >= score0 {
+        best_j = 0
+      }
+    }
+    let b0 = lit[best_j]
+    let b1 = if is_2b { lit[best_j + 1] } else { 0 }
+    let aoff = lit_off + best_j
+    let end_rel = lit_off + m
+    if aoff < min_aoff {
+      min_aoff = aoff
+    }
+    if aoff > max_aoff {
+      max_aoff = aoff
+    }
+    let tail = end_rel - aoff - width
+    if tail < min_tail_after {
+      min_tail_after = tail
+    }
+    // Reuse the existing bucket if an identical anchor already lives there;
+    // otherwise assign to the bucket minimizing marginal expected nibble cross-talk FP.
+    let mut bk = -1
+    let mut j = 0
+    while j < i {
+      if pats[j].b0 == b0 && (!is_2b || pats[j].b1 == b1) {
+        bk = bucket_of[j]
+        break
+      }
+      j = j + 1
+    }
+    if bk < 0 {
+      let bl0 = b0 & 15
+      let bh0 = b0 >> 4
+      let bl1 = b1 & 15
+      let bh1 = b1 >> 4
+      let mut best_delta = 1000000000000000L
+      let mut best_nlo0 = 0
+      let mut best_nhi0 = 0
+      let mut best_nlo1 = 0
+      let mut best_nhi1 = 0
+      let mut best_s0 = 0L
+      let mut best_s1 = 0L
+      bk = 0
+      let mut c = 0
+      while c < 8 {
+        let (ns0, nlo0, nhi0) = teddy_nib_add_cost(b_lo0[c], b_hi0[c], bl0, bh0, b_s0[c])
+        let (ns1, nlo1, nhi1) = if is_2b {
+          teddy_nib_add_cost(b_lo1[c], b_hi1[c], bl1, bh1, b_s1[c])
+        } else {
+          (1L, 0, 0)
+        }
+        let delta = if is_2b {
+          ns0 * ns1 - b_s0[c] * b_s1[c]
+        } else {
+          ns0 - b_s0[c]
+        }
+        // On an exact expected-FP tie (e.g. pairing `40` with `50` adds zero extra
+        // cross-talk), reuse the fuller bucket to keep empty buckets free for disjoint pairs.
+        if delta < best_delta || (delta == best_delta && b_loads[c] > b_loads[bk]) {
+          best_delta = delta
+          bk = c
+          best_nlo0 = nlo0
+          best_nhi0 = nhi0
+          best_nlo1 = nlo1
+          best_nhi1 = nhi1
+          best_s0 = ns0
+          best_s1 = ns1
+        }
+        c = c + 1
+      }
+      b_lo0[bk] = best_nlo0
+      b_hi0[bk] = best_nhi0
+      b_lo1[bk] = best_nlo1
+      b_hi1[bk] = best_nhi1
+      b_s0[bk] = best_s0
+      b_s1[bk] = best_s1
+      let bit = (1 << bk).to_byte()
+      masks[bl0] = (masks[bl0].to_int() | bit.to_int()).to_byte()
+      masks[16 + bh0] = (masks[16 + bh0].to_int() | bit.to_int()).to_byte()
+      if is_2b {
+        masks[32 + bl1] = (masks[32 + bl1].to_int() | bit.to_int()).to_byte()
+        masks[48 + bh1] = (masks[48 + bh1].to_int() | bit.to_int()).to_byte()
+      }
+    }
+    bucket_of.push(bk)
+    b_loads[bk] = b_loads[bk] + 1
+    b_counts[bk] = b_counts[bk] + 1
+    let ex_len = exact_lens[i]
+    let mut instant_exact = false
+    if !all_exact && is_1to1 && ex_len >= 0 && lit_off == 0 {
+      let mut ok = true
+      let mut p = 0
+      while p < i {
+        if !lits_mutually_exclusive_at_zero(full_lits[p], offs[p], lit, lit_off) {
+          ok = false
+          break
+        }
+        p = p + 1
+      }
+      instant_exact = ok
+    }
+    let q0 = pack_le_i64(lit, 0, if m < 8 { m } else { 8 })
+    let q1 = if m >= 4 && m < 8 { pack_le_i64(lit, m - 4, 4) } else { 0L }
+    let data_off = data_buf.length()
+    if m > 8 {
+      let mut d = 8
+      while d < m {
+        data_buf.push(lit[d])
+        d = d + 1
+      }
+    }
+    pats.push(TeddyPat::{
+      pat_idx: i,
+      b0,
+      b1,
+      aoff,
+      lit_off,
+      lit_len: m,
+      end_rel,
+      exact_len: ex_len,
+      instant_exact,
+      data_off,
+      q0,
+      q1,
+    })
+    i = i + 1
+  }
+  let lits_data = Bytes::new(data_buf.length())
+  i = 0
+  while i < data_buf.length() {
+    lits_data[i] = data_buf[i].to_byte()
+    i = i + 1
+  }
+  // CSR layout grouped by bucket; insertion order keeps `pat_idx` strictly ascending per bucket.
+  let bucket_offs : Array[Int] = Array::new()
+  let mut acc = 0
+  let mut bk = 0
+  while bk < 8 {
+    bucket_offs.push(acc)
+    acc = acc + b_counts[bk]
+    bk = bk + 1
+  }
+  bucket_offs.push(acc)
+  let bucket_pats : Array[Int] = Array::new()
+  let cursor : Array[Int] = Array::new()
+  bk = 0
+  while bk < 8 {
+    cursor.push(bucket_offs[bk])
+    bk = bk + 1
+  }
+  i = 0
+  while i < nlits {
+    bucket_pats.push(0)
+    i = i + 1
+  }
+  i = 0
+  while i < nlits {
+    let b = bucket_of[i]
+    let dst = cursor[b]
+    bucket_pats[dst] = i
+    cursor[b] = dst + 1
+    i = i + 1
+  }
+  Option::Some(TeddyPrefilter::{
+    is_2b,
+    masks,
+    lits_data,
+    pats,
+    bucket_offs,
+    bucket_pats,
+    nlits,
+    all_exact,
+    same_aoff: min_aoff == max_aoff,
+    min_aoff,
+    max_aoff,
+    min_tail_after,
+    min_len,
+    max_len,
+  })
+}
+
+fn build_packed_pair(
+  lits : Array[Array[Int]],
+  offs : Array[Int],
+  min_off : Int,
+  max_off : Int,
+  exact_alt : Bool,
+  exact_lens : Array[Int],
+  full_lits : Array[Array[Int]],
+  teddy_exact_lens : Array[Int],
+  is_1to1 : Bool,
+) -> PackedPairPrefilter {
+  let nlits = lits.length()
+  let teddy = build_teddy_prefilter(full_lits, offs, teddy_exact_lens, exact_alt, is_1to1)
+  let has_teddy = match teddy {
+    Some(_) => true
+    None => false
+  }
+  let mut min_len = lits[0].length()
+  let mut max_len = 0
+  let mut i = 0
+  while i < nlits {
+    let m = lits[i].length()
+    if m < min_len {
+      min_len = m
+    }
+    if m > max_len {
+      max_len = m
+    }
+    i = i + 1
+  }
+  if nlits >= 2 && nlits <= 4 {
+    // Prefer a single byte shared by every literal when it is reasonably rare
+    // (avoids multi-byte anchor expansion on prefix-sharing sets like `foo_a|foo_b|foo_c` or `foo7|bar7`).
+    let mut sum_best = 0
+    i = 0
+    while i < nlits {
+      let lit = lits[i]
+      let mut br = ascii_freq_rank(lit[0])
+      let mut k = 1
+      while k < lit.length() {
+        let r = ascii_freq_rank(lit[k])
+        if r < br {
+          br = r
+        }
+        k = k + 1
+      }
+      sum_best = sum_best + br
+      i = i + 1
+    }
+    let avg_best = sum_best / nlits
+    let mut shared_b = -1
+    let mut shared_rank = 1000
+    let l_first = lits[0]
+    i = 0
+    while i < l_first.length() {
+      let cb = l_first[i]
+      let cr = ascii_freq_rank(cb)
+      if cr < shared_rank && cr <= 96 && cr <= avg_best + 20 {
+        let mut all_have = true
+        let mut j = 1
+        while j < nlits {
+          if !lit_contains_byte(lits[j], cb) {
+            all_have = false
+            break
+          }
+          j = j + 1
+        }
+        if all_have {
+          shared_b = cb
+          shared_rank = cr
+        }
+      }
+      i = i + 1
+    }
+    let data_buf : Array[Int] = Array::new()
+    let (l0, r0) = build_anchor_lit_with_byte(lits[0], offs[0], exact_lens[0], data_buf, shared_b)
+    let (l1, r1) = build_anchor_lit_with_byte(lits[1], offs[1], exact_lens[1], data_buf, shared_b)
+    let (l2, r2) = if nlits >= 3 {
+      build_anchor_lit_with_byte(lits[2], offs[2], exact_lens[2], data_buf, shared_b)
+    } else {
+      (empty_anchor_lit(), 0)
+    }
+    let (l3, r3) = if nlits >= 4 {
+      build_anchor_lit_with_byte(lits[3], offs[3], exact_lens[3], data_buf, shared_b)
+    } else {
+      (empty_anchor_lit(), 0)
+    }
+    let lits_data = Bytes::new(data_buf.length())
+    i = 0
+    while i < data_buf.length() {
+      lits_data[i] = data_buf[i].to_byte()
+      i = i + 1
+    }
+    // If no shared byte was picked and exactly one long literal (len >= 4) has a common
+    // rarest byte (rank >= 80) while all other literals are rare (rank < 80), split that
+    // outlier onto a paired `simd_find_lit` cursor so it never floods the single-byte SIMD pass.
+    let mut split_idx = -1
+    if shared_b < 0 {
+      let mut hi_cnt = 0
+      let mut hi_idx = -1
+      let ranks : Array[Int] = [r0, r1, r2, r3]
+      i = 0
+      while i < nlits {
+        if ranks[i] >= 80 {
+          hi_cnt = hi_cnt + 1
+          hi_idx = i
+        }
+        i = i + 1
+      }
+      if hi_cnt == 1 && lits[hi_idx].length() >= 4 {
+        split_idx = hi_idx
+      }
+    }
+    let (split_s, split_b) = if split_idx >= 0 {
+      let sl = lits[split_idx]
+      let sb = Bytes::new(sl.length())
+      i = 0
+      while i < sl.length() {
+        sb[i] = sl[i].to_byte()
+        i = i + 1
+      }
+      (sb.to_string(), sb.to_imm())
+    } else {
+      ("", Bytes::new(0).to_imm())
+    }
+    let mut first_n = 0
+    let mut first0 = 0
+    let mut first1 = 0
+    let mut first2 = 0
+    let mut first3 = 0
+    let mut min_aoff = 1000000
+    let mut max_byte_aoff = 0
+    let mut min_tail_after = 1000000
+    i = 0
+    while i < nlits {
+      if i != split_idx {
+        let al = anchor_lit_at(l0, l1, l2, l3, i)
+        let ab = al.anchor_b
+        let dup = (first_n >= 1 && first0 == ab) ||
+        (first_n >= 2 && first1 == ab) ||
+        (first_n >= 3 && first2 == ab)
+        if !dup {
+          if first_n == 0 {
+            first0 = ab
+          } else if first_n == 1 {
+            first1 = ab
+          } else if first_n == 2 {
+            first2 = ab
+          } else {
+            first3 = ab
+          }
+          first_n = first_n + 1
+        }
+        if al.aoff < min_aoff {
+          min_aoff = al.aoff
+        }
+        if al.aoff > max_byte_aoff {
+          max_byte_aoff = al.aoff
+        }
+        let tail = al.end_rel - al.aoff - 1
+        if tail < min_tail_after {
+          min_tail_after = tail
+        }
+      }
+      i = i + 1
+    }
+    // Same-first-byte groups with no offset/split win (e.g. `E1001|E1002|E1003|E1004`,
+    // `<script|<iframe|<object|<embed`, `<span>|<li>|<td>`) and length-<=2 literal groups
+    // (e.g. `ab|cd`, `ee|tt`, `id|ok`) avoid anchor struct overhead / fanning out up to 4
+    // `anchor_lit_eq` checks per hit by falling through to `first_n` + 4 KB `pair_ok`.
+    if max_len > 2 && !(split_idx < 0 && first_n == 1 && min_aoff == 0 && max_byte_aoff == 0 && min_len >= 2) {
+      let fb_firsts : Array[Int] = Array::new()
+      i = 0
+      while i < 256 {
+        fb_firsts.push(0)
+        i = i + 1
+      }
+      i = 0
+      while i < nlits {
+        fb_firsts[lits[i][0]] = 1
+        i = i + 1
+      }
+      let (fb_first_n, fb_first0, fb_first1, fb_first2, fb_first3) = small_byte_set(fb_firsts)
+      let fb_pair_ok = if min_len >= 2 {
+        let tbl = Bytes::new(4096)
+        i = 0
+        while i < nlits {
+          tbl[wm_hash2(lits[i][0], lits[i][1])] = (1).to_byte()
+          i = i + 1
+        }
+        tbl
+      } else {
+        Bytes::new(0)
+      }
+      let has_exact_branch = l0.exact_len >= 0 ||
+      l1.exact_len >= 0 ||
+      (nlits >= 3 && l2.exact_len >= 0) ||
+      (nlits >= 4 && l3.exact_len >= 0)
+      let teddy_active = has_teddy && split_idx >= 0
+      return PackedPairPrefilter::{
+        wm_shift: Bytes::new(0),
+        pair_ok: fb_pair_ok,
+        lits_data,
+        min_off,
+        max_off,
+        min_len,
+        max_len,
+        first_n,
+        first0,
+        first1,
+        first2,
+        first3,
+        fb_first_n,
+        fb_first0,
+        fb_first1,
+        fb_first2,
+        fb_first3,
+        exact_alt,
+        anchor_mode: true,
+        has_exact_branch,
+        lit_count: nlits,
+        min_aoff,
+        max_byte_aoff,
+        min_tail_after,
+        split_idx,
+        split_s,
+        split_b,
+        lit0: l0,
+        lit1: l1,
+        lit2: l2,
+        lit3: l3,
+        teddy,
+        teddy_active,
+      }
+    }
+  }
+  let firsts : Array[Int] = Array::new()
+  i = 0
+  while i < 256 {
+    firsts.push(0)
+    i = i + 1
+  }
+  i = 0
+  while i < nlits {
+    firsts[lits[i][0]] = 1
+    i = i + 1
+  }
+  let (first_n, first0, first1, first2, first3) = small_byte_set(firsts)
+  // For >4 distinct first bytes and min_len >= 3, build a 4 KB Wu-Manber B=2 shift table
+  // that skips up to min(min_len - 1, 255) bytes per step.
+  let wm_shift = if first_n == 0 && min_len >= 3 {
+    let def_sh = if min_len - 1 > 255 { 255 } else { min_len - 1 }
+    let tbl = Bytes::new(4096)
+    let mut t = 0
+    while t < 4096 {
+      tbl[t] = def_sh.to_byte()
+      t = t + 1
+    }
+    i = 0
+    while i < nlits {
+      let lit = lits[i]
+      let mut j = 0
+      while j + 1 < min_len {
+        let h = wm_hash2(lit[j], lit[j + 1])
+        let raw_sh = (min_len - 2) - j
+        let sh = if raw_sh > 255 { 255 } else { raw_sh }
+        if sh < tbl[h].to_int() {
+          tbl[h] = sh.to_byte()
+        }
+        j = j + 1
+      }
+      i = i + 1
+    }
+    tbl
+  } else {
+    Bytes::new(0)
+  }
+  let pair_ok = if min_len >= 2 {
+    let tbl = Bytes::new(4096)
+    i = 0
+    while i < nlits {
+      tbl[wm_hash2(lits[i][0], lits[i][1])] = (1).to_byte()
+      i = i + 1
+    }
+    tbl
+  } else {
+    Bytes::new(0)
+  }
+  PackedPairPrefilter::{
+    wm_shift,
+    pair_ok,
+    lits_data: Bytes::new(0),
+    min_off,
+    max_off,
+    min_len,
+    max_len,
+    first_n,
+    first0,
+    first1,
+    first2,
+    first3,
+    fb_first_n: first_n,
+    fb_first0: first0,
+    fb_first1: first1,
+    fb_first2: first2,
+    fb_first3: first3,
+    exact_alt,
+    anchor_mode: false,
+    has_exact_branch: false,
+    lit_count: 0,
+    min_aoff: 0,
+    max_byte_aoff: 0,
+    min_tail_after: 0,
+    split_idx: -1,
+    split_s: "",
+    split_b: Bytes::new(0).to_imm(),
+    lit0: empty_anchor_lit(),
+    lit1: empty_anchor_lit(),
+    lit2: empty_anchor_lit(),
+    lit3: empty_anchor_lit(),
+    teddy,
+    teddy_active: has_teddy,
+  }
+}
+
+unsafe fn teddy_lit_eq(p : Ptr, lp : Ptr, tp : TeddyPat, is_2b : Bool, at : Int) -> Bool {
+  let len = tp.lit_len
+  if len == 1 {
+    return !is_2b
+  }
+  if len == 2 && is_2b {
+    return true
+  }
+  let at64 = at.to_int64()
+  if len == 8 {
+    return ptr_read_i64(p, at64) == tp.q0
+  }
+  if len >= 4 && len < 8 {
+    if ptr_read_i32(p, at64) != tp.q0.to_int() {
+      return false
+    }
+    return len == 4 || ptr_read_i32(p, at64 + (len - 4).to_int64()) == tp.q1.to_int()
+  }
+  if len < 4 {
+    let q = tp.q0.to_int()
+    if ptr_read_u8(p, at64) != (q & 255) {
+      return false
+    }
+    if ptr_read_u8(p, at64 + 1L) != ((q >> 8) & 255) {
+      return false
+    }
+    return len == 2 || ptr_read_u8(p, at64 + 2L) == ((q >> 16) & 255)
+  }
+  if ptr_read_i64(p, at64) != tp.q0 {
+    return false
+  }
+  let mut k = 8
+  let doff = tp.data_off.to_int64() - 8L
+  while k + 8 <= len {
+    let k64 = k.to_int64()
+    if ptr_read_i64(p, at64 + k64) != ptr_read_i64(lp, doff + k64) {
+      return false
+    }
+    k = k + 8
+  }
+  while k < len {
+    let k64 = k.to_int64()
+    if ptr_read_u8(p, at64 + k64) != ptr_read_u8(lp, doff + k64) {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+unsafe fn teddy_find_scalar(p : Ptr, mp : Ptr, is_2b : Bool, sc_in : Int, lim : Int) -> Int {
+  let mut sc = sc_in
+  if is_2b {
+    while sc + 1 < lim {
+      let sc64 = sc.to_int64()
+      let b0 = ptr_read_u8(p, sc64)
+      let b1 = ptr_read_u8(p, sc64 + 1L)
+      let bm = ptr_read_u8(mp, (b0 & 15).to_int64()) &
+      ptr_read_u8(mp, (16 + (b0 >> 4)).to_int64()) &
+      ptr_read_u8(mp, (32 + (b1 & 15)).to_int64()) &
+      ptr_read_u8(mp, (48 + (b1 >> 4)).to_int64())
+      if bm != 0 {
+        return sc
+      }
+      sc = sc + 1
+    }
+  } else {
+    while sc < lim {
+      let b0 = ptr_read_u8(p, sc.to_int64())
+      let bm = ptr_read_u8(mp, (b0 & 15).to_int64()) &
+      ptr_read_u8(mp, (16 + (b0 >> 4)).to_int64())
+      if bm != 0 {
+        return sc
+      }
+      sc = sc + 1
+    }
+  }
+  -1
+}
+
+///| Next candidate anchor offset in `[sc_in, lim)` with `pos + width <= lim`, or `-1`.
+///| Uses `simd_teddy_find{1,2}_bytes` zero-copy on `Bytes`, and a cached L1-hot chunk
+///| buffer (scalar for `< 16`/`< 17` B tails) on `String`.
+unsafe fn hay_teddy_find_next(
+  tf : TeddyPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  ch : TeddyChunk,
+  sc_in : Int,
+  lim : Int,
+  end_pos : Int,
+) -> Int {
+  let is_2b = tf.is_2b
+  let width = if is_2b { 2 } else { 1 }
+  if sc_in + width > lim {
+    return -1
+  }
+  if b.length() > 0 {
+    if is_2b {
+      return simd_teddy_find2_bytes(b, sc_in, lim, tf.masks)
+    }
+    return simd_teddy_find1_bytes(b, sc_in, lim, tf.masks)
+  }
+  let min_simd = if is_2b { 17 } else { 16 }
+  let mp = bytes_data_ptr(tf.masks)
+  if lim - sc_in < min_simd {
+    return teddy_find_scalar(p, mp, is_2b, sc_in, lim)
+  }
+  let mut sc = sc_in
+  while sc + width <= lim {
+    if ch.lo <= sc && sc + width <= ch.hi {
+      let win_hi = if lim < ch.hi { lim } else { ch.hi }
+      let rel = if is_2b {
+        simd_teddy_find2_bytes(ch.buf, sc - ch.lo, win_hi - ch.lo, tf.masks)
+      } else {
+        simd_teddy_find1_bytes(ch.buf, sc - ch.lo, win_hi - ch.lo, tf.masks)
+      }
+      if rel >= 0 {
+        return ch.lo + rel
+      }
+      if ch.hi >= lim {
+        return -1
+      }
+      sc = ch.hi - (width - 1)
+      if ch.progressive && ch.cap < 32768 {
+        ch.cap = if ch.cap < 4096 { 4096 } else { 32768 }
+      }
+    } else {
+      if lim - sc < min_simd {
+        return teddy_find_scalar(p, mp, is_2b, sc, lim)
+      }
+      if ch.buf.length() < ch.cap {
+        ch.buf = Bytes::new(ch.cap)
+      }
+      let avail = end_pos - sc
+      let want = if ch.cap < avail { ch.cap } else { avail }
+      if want < width {
+        return -1
+      }
+      ch.buf.copy_from_string(0, s, sc, want)
+      ch.lo = sc
+      ch.hi = sc + want
+    }
+  }
+  -1
+}
+
+///| Collect all non-overlapping matches for an `all_exact` Teddy prefilter with hoisted
+///| tables and direct `simd_teddy_find{1,2}_bytes` dispatch on `Bytes` haystacks.
+unsafe fn hay_teddy_exact_spans(
+  tf : TeddyPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  ch : TeddyChunk,
+  lo : Int,
+  hi : Int,
+  out_s : Array[Int],
+  out_e : Array[Int],
+  out_inter : Array[Int],
+  inter_mode : Bool,
+) -> Unit {
+  let is_2b = tf.is_2b
+  let width = if is_2b { 2 } else { 1 }
+  let scan_hi = hi - tf.min_tail_after
+  let min_aoff = tf.min_aoff
+  let max_aoff = tf.max_aoff
+  let same_aoff = tf.same_aoff
+  let is_bytes = b.length() > 0
+  let masks = tf.masks
+  let mp = bytes_data_ptr(masks)
+  let lp = bytes_data_ptr(tf.lits_data)
+  let boffs = tf.bucket_offs
+  let bpats = tf.bucket_pats
+  let pats = tf.pats
+  let mut from = lo
+  while from < hi {
+    let mut sc = from + min_aoff
+    if sc + width > scan_hi {
+      return
+    }
+    let mut look_lim = scan_hi
+    let mut best_start = -1
+    let mut best_end = -1
+    let mut best_pat = 1000000
+    while sc + width <= look_lim {
+      let h = if is_bytes {
+        if is_2b {
+          simd_teddy_find2_bytes(b, sc, look_lim, masks)
+        } else {
+          simd_teddy_find1_bytes(b, sc, look_lim, masks)
+        }
+      } else {
+        hay_teddy_find_next(tf, s, b, p, ch, sc, look_lim, hi)
+      }
+      if h < 0 {
+        break
+      }
+      let h64 = h.to_int64()
+      let b0 = ptr_read_u8(p, h64)
+      let b1 = if is_2b { ptr_read_u8(p, h64 + 1L) } else { 0 }
+      let mut bm = if is_2b {
+        ptr_read_u8(mp, (b0 & 15).to_int64()) &
+        ptr_read_u8(mp, (16 + (b0 >> 4)).to_int64()) &
+        ptr_read_u8(mp, (32 + (b1 & 15)).to_int64()) &
+        ptr_read_u8(mp, (48 + (b1 >> 4)).to_int64())
+      } else {
+        ptr_read_u8(mp, (b0 & 15).to_int64()) &
+        ptr_read_u8(mp, (16 + (b0 >> 4)).to_int64())
+      }
+      while bm != 0 {
+        let bk = bm.trailing_zeros()
+        bm = bm & (bm - 1)
+        let mut bi = boffs[bk]
+        let be = boffs[bk + 1]
+        while bi < be {
+          let tp = pats[bpats[bi]]
+          if tp.b0 == b0 && (!is_2b || tp.b1 == b1) {
+            let cand = h - tp.aoff
+            if cand >= from && cand + tp.end_rel <= hi {
+              if best_start < 0 ||
+              cand < best_start ||
+              (cand == best_start && tp.pat_idx < best_pat) {
+                if teddy_lit_eq(p, lp, tp, is_2b, cand + tp.lit_off) {
+                  best_start = cand
+                  best_end = cand + tp.exact_len
+                  best_pat = tp.pat_idx
+                  if !same_aoff {
+                    let nl = best_start + max_aoff + width
+                    if nl < look_lim {
+                      look_lim = nl
+                    }
+                  } else {
+                    break
+                  }
+                }
+              }
+            }
+          }
+          bi = bi + 1
+        }
+      }
+      if same_aoff && best_start >= 0 {
+        break
+      }
+      sc = h + 1
+    }
+    if best_start < 0 {
+      return
+    }
+    if inter_mode {
+      out_inter.push(best_start)
+      out_inter.push(best_end)
+    } else {
+      out_s.push(best_start)
+      out_e.push(best_end)
+    }
+    from = if best_end > best_start { best_end } else { best_start + 1 }
+  }
+}
+
+///| Exact LeftmostFirst match `(start, end)` for an `all_exact` Teddy prefilter, or `(-1, -1)`.
+unsafe fn hay_teddy_exact_next(
+  tf : TeddyPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  ch : TeddyChunk,
+  from : Int,
+  end_pos : Int,
+) -> (Int, Int) {
+  let is_2b = tf.is_2b
+  let width = if is_2b { 2 } else { 1 }
+  let scan_hi = end_pos - tf.min_tail_after
+  let mut sc = from + tf.min_aoff
+  if sc + width > scan_hi {
+    return (-1, -1)
+  }
+  let mp = bytes_data_ptr(tf.masks)
+  let lp = bytes_data_ptr(tf.lits_data)
+  let same_aoff = tf.same_aoff
+  let max_aoff = tf.max_aoff
+  let mut look_lim = scan_hi
+  let mut best_start = -1
+  let mut best_end = -1
+  let mut best_pat = 1000000
+  while sc + width <= look_lim {
+    let h = hay_teddy_find_next(tf, s, b, p, ch, sc, look_lim, end_pos)
+    if h < 0 {
+      break
+    }
+    let h64 = h.to_int64()
+    let b0 = ptr_read_u8(p, h64)
+    let b1 = if is_2b { ptr_read_u8(p, h64 + 1L) } else { 0 }
+    let mut bm = if is_2b {
+      ptr_read_u8(mp, (b0 & 15).to_int64()) &
+      ptr_read_u8(mp, (16 + (b0 >> 4)).to_int64()) &
+      ptr_read_u8(mp, (32 + (b1 & 15)).to_int64()) &
+      ptr_read_u8(mp, (48 + (b1 >> 4)).to_int64())
+    } else {
+      ptr_read_u8(mp, (b0 & 15).to_int64()) &
+      ptr_read_u8(mp, (16 + (b0 >> 4)).to_int64())
+    }
+    while bm != 0 {
+      let bk = bm.trailing_zeros()
+      bm = bm & (bm - 1)
+      let mut bi = tf.bucket_offs[bk]
+      let be = tf.bucket_offs[bk + 1]
+      while bi < be {
+        let tp = tf.pats[tf.bucket_pats[bi]]
+        if tp.b0 == b0 && (!is_2b || tp.b1 == b1) {
+          let cand = h - tp.aoff
+          if cand >= from && cand + tp.end_rel <= end_pos {
+            if best_start < 0 ||
+            cand < best_start ||
+            (cand == best_start && tp.pat_idx < best_pat) {
+              if teddy_lit_eq(p, lp, tp, is_2b, cand + tp.lit_off) {
+                best_start = cand
+                best_end = cand + tp.exact_len
+                best_pat = tp.pat_idx
+                if !same_aoff {
+                  let nl = best_start + max_aoff + width
+                  if nl < look_lim {
+                    look_lim = nl
+                  }
+                } else {
+                  break
+                }
+              }
+            }
+          }
+        }
+        bi = bi + 1
+      }
+    }
+    if same_aoff && best_start >= 0 {
+      return (best_start, best_end)
+    }
+    sc = h + 1
+  }
+  (best_start, best_end)
+}
+
+unsafe fn anchor_lit_eq(
+  p : Ptr,
+  lp : Ptr,
+  lit : AnchorLit,
+  at : Int,
+) -> Bool {
+  let len = lit.lit_len
+  let at64 = at.to_int64()
+  if len == 1 {
+    return true
+  }
+  if len == 8 {
+    return ptr_read_i64(p, at64) == lit.q0
+  }
+  if len >= 4 && len < 8 {
+    if ptr_read_i32(p, at64) != lit.q0.to_int() {
+      return false
+    }
+    return len == 4 || ptr_read_i32(p, at64 + (len - 4).to_int64()) == lit.q1.to_int()
+  }
+  if len < 4 {
+    let q = lit.q0.to_int()
+    if ptr_read_u8(p, at64) != (q & 255) {
+      return false
+    }
+    if ptr_read_u8(p, at64 + 1L) != ((q >> 8) & 255) {
+      return false
+    }
+    return len == 2 || ptr_read_u8(p, at64 + 2L) == ((q >> 16) & 255)
+  }
+  if ptr_read_i64(p, at64) != lit.q0 {
+    return false
+  }
+  let mut k = 8
+  let doff = lit.data_off.to_int64() - 8L
+  while k < len {
+    let k64 = k.to_int64()
+    if ptr_read_u8(p, at64 + k64) != ptr_read_u8(lp, doff + k64) {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+unsafe fn anchor_lit_eq_full(
+  p : Ptr,
+  lp : Ptr,
+  lit : AnchorLit,
+  at : Int,
+) -> Bool {
+  if lit.lit_len == 1 {
+    return ptr_read_u8(p, at.to_int64()) == lit.anchor_b
+  }
+  anchor_lit_eq(p, lp, lit, at)
+}
+
+///| Check earlier starts `s` in `[max(from, pos + 1 - lit.aoff), best_cand)` for `lit`.
+unsafe fn anchor_earlier_hit(
+  p : Ptr,
+  lp : Ptr,
+  lit : AnchorLit,
+  from : Int,
+  end_pos : Int,
+  pos : Int,
+  best_cand : Int,
+) -> Int {
+  let mut s = pos + 1 - lit.aoff
+  if s < from {
+    s = from
+  }
+  let hi = best_cand
+  while s < hi {
+    if s + lit.end_rel <= end_pos &&
+    ptr_read_u8(p, (s + lit.aoff).to_int64()) == lit.anchor_b &&
+    anchor_lit_eq(p, lp, lit, s + lit.lit_off) {
+      return s
+    }
+    s = s + 1
+  }
+  best_cand
+}
+
+unsafe fn anchor_find_byte_pos(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  from : Int,
+  to : Int,
+) -> Int {
+  let n = pf.first_n
+  if n == 1 {
+    hay_find_byte(s, b, from, to, pf.first0)
+  } else if n == 2 {
+    hay_find_any2(s, b, from, to, pf.first0, pf.first1)
+  } else if n == 3 {
+    hay_find_any3(s, b, from, to, pf.first0, pf.first1, pf.first2)
+  } else {
+    hay_find_any4(s, b, from, to, pf.first0, pf.first1, pf.first2, pf.first3)
+  }
+}
+
+unsafe fn anchor_exact_end(
+  lp : Ptr,
+  p : Ptr,
+  l0 : AnchorLit,
+  l1 : AnchorLit,
+  l2 : AnchorLit,
+  l3 : AnchorLit,
+  nlits : Int,
+  best : Int,
+  end_pos : Int,
+) -> Int {
+  if best + l0.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l0, best + l0.lit_off) {
+    return if l0.exact_len >= 0 { best + l0.exact_len } else { -1 }
+  }
+  if best + l1.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l1, best + l1.lit_off) {
+    return if l1.exact_len >= 0 { best + l1.exact_len } else { -1 }
+  }
+  if nlits >= 3 && best + l2.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l2, best + l2.lit_off) {
+    return if l2.exact_len >= 0 { best + l2.exact_len } else { -1 }
+  }
+  if nlits >= 4 && best + l3.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l3, best + l3.lit_off) {
+    return if l3.exact_len >= 0 { best + l3.exact_len } else { -1 }
+  }
+  -1
+}
+
+unsafe fn anchor_exact_end_before(
+  lp : Ptr,
+  p : Ptr,
+  l0 : AnchorLit,
+  l1 : AnchorLit,
+  l2 : AnchorLit,
+  l3 : AnchorLit,
+  best_idx : Int,
+  best_ex : Int,
+  best : Int,
+  end_pos : Int,
+) -> Int {
+  if best_idx > 0 && best + l0.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l0, best + l0.lit_off) {
+    return if l0.exact_len >= 0 { best + l0.exact_len } else { -1 }
+  }
+  if best_idx > 1 && best + l1.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l1, best + l1.lit_off) {
+    return if l1.exact_len >= 0 { best + l1.exact_len } else { -1 }
+  }
+  if best_idx > 2 && best + l2.end_rel <= end_pos && anchor_lit_eq_full(p, lp, l2, best + l2.lit_off) {
+    return if l2.exact_len >= 0 { best + l2.exact_len } else { -1 }
+  }
+  if best_ex >= 0 { best + best_ex } else { -1 }
+}
+
+///| Count modeled baseline fallback cost in `[lo, hi)` using the same SIMD
+///| `fb_first_n` search and `pair_ok` filter as `hay_anchor_fb_start`:
+///| each SIMD first-byte stop scores 1, and each `pair_ok` candidate entering
+///| verification scores +4 (total `stops + 4 * cands`).
+unsafe fn anchor_count_fb_score(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  lo : Int,
+  hi : Int,
+  end_pos : Int,
+  need : Int,
+) -> Int {
+  let lim = end_pos - pf.min_len + 1
+  let scan_hi = if hi < lim { hi } else { lim }
+  if need <= 0 || lo < 0 || scan_hi <= lo {
+    return 0
+  }
+  let n = pf.fb_first_n
+  let f0 = pf.fb_first0
+  let f1 = pf.fb_first1
+  let f2 = pf.fb_first2
+  let f3 = pf.fb_first3
+  let has_pair = pf.pair_ok.length() > 0
+  let pok = bytes_data_ptr(pf.pair_ok)
+  let mut score = 0
+  let mut sc = lo
+  while sc < scan_hi {
+    if n == 1 {
+      sc = hay_find_byte(s, b, sc, scan_hi, f0)
+    } else if n == 2 {
+      sc = hay_find_any2(s, b, sc, scan_hi, f0, f1)
+    } else if n == 3 {
+      sc = hay_find_any3(s, b, sc, scan_hi, f0, f1, f2)
+    } else {
+      sc = hay_find_any4(s, b, sc, scan_hi, f0, f1, f2, f3)
+    }
+    if sc < 0 {
+      break
+    }
+    score = score + 1
+    if !has_pair ||
+    ptr_read_u8(
+      pok,
+      wm_hash2(ptr_read_u8(p, sc.to_int64()), ptr_read_u8(p, (sc + 1).to_int64())).to_int64(),
+    ) != 0 {
+      score = score + 4
+    }
+    if score >= need {
+      return score
+    }
+    sc = sc + 1
+  }
+  score
+}
+
+///| Accumulate one sample segment `[lo, hi)` (ending right after the last skip,
+///| never including trailing unmatched tail bytes). Evaluates at `>= 128` skips:
+///| - Always measures modeled baseline `fb_first_n + pair_ok` candidate cost
+///|   (no `< 32 B` average-gap gate, so sparse-but-worse anchors like `=` in
+///|   `?page=` access logs or mixed access/app logs still deactivate).
+///| - Flips `inert = true` (budget 1 MB) if short non-exact unsplit calls dominate
+///|   with `avg_gap < 32 B`, or if `2 * fp_skips > fb_hits` (where `fb_hits` holds
+///|   baseline `stops + 4 * cands` plus `+4` per avoided exact match verification).
+///| - Otherwise keeps anchor (`sampling = false`, budget 4096 skips).
+///| Returns true if `state.inert` just flipped on.
+unsafe fn anchor_record_sample(
+  pf : PackedPairPrefilter,
+  state : AnchorState,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  lo : Int,
+  hi : Int,
+  skips : Int,
+  end_pos : Int,
+  hay_len : Int,
+) -> Bool {
+  state.fp_skips = state.fp_skips + skips
+  if hi > lo {
+    state.fp_bytes = state.fp_bytes + (hi - lo).to_int64()
+    // Cap score search at 384 (covers max 2 * (127 + 64) = 382) so anchor-winning
+    // workloads never spend time scanning the rest of a large sample segment.
+    let cap = if state.fp_skips > 191 { state.fp_skips * 2 + 2 } else { 384 }
+    let need = cap - state.fb_hits
+    if need > 0 {
+      state.fb_hits = state.fb_hits + anchor_count_fb_score(pf, s, b, p, lo, hi, end_pos, need)
+    }
+  }
+  if hay_len < 256 && !pf.exact_alt {
+    state.short_skips = state.short_skips + skips
+  }
+  if state.fp_skips < 128 {
+    return false
+  }
+  let skips64 = state.fp_skips.to_int64()
+  let dense_short = !pf.exact_alt &&
+  pf.split_idx < 0 &&
+  state.short_skips * 2 >= state.fp_skips &&
+  state.fp_bytes < skips64 * 32L
+  let worse_than_fb = state.fp_skips * 2 > state.fb_hits
+  if dense_short || worse_than_fb {
+    state.inert = true
+    state.sampling = false
+    state.budget = 1048576
+    return true
+  }
+  state.inert = false
+  state.sampling = false
+  state.budget = 4096
+  false
+}
+
+///| Baseline `fb_first_n + pair_ok` fallback for an inert/short-split `anchor_mode` prefilter,
+///| returning a safe match-start lower bound `>= from` or `-1`.
+///| Periodically re-probes `anchor_mode` when `state.inert` and `state.budget` expires so
+///| a workload shifting from dense back to sparse automatically recovers anchor speed.
+///| Kept inline (no 11-arg helper call) so fallback matches baseline's tight loop.
+unsafe fn hay_anchor_fb_start(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  from_in : Int,
+  end_pos : Int,
+  state : AnchorState,
+  allow_reprobe : Bool,
+) -> Int {
+  let limit = end_pos - pf.min_len
+  let has_pair = pf.pair_ok.length() > 0
+  let pok = bytes_data_ptr(pf.pair_ok)
+  let first_n = pf.fb_first_n
+  let mut from_cur = from_in
+  let mut scan = from_cur + pf.min_off
+  while scan <= limit {
+    let mut step_limit = limit
+    let mut reprobe_at = -1
+    if allow_reprobe && state.inert {
+      let cur_budget = if state.budget > 0 { state.budget } else { 1048576 }
+      if limit - scan >= cur_budget {
+        let step_end = scan + cur_budget
+        if step_end - pf.max_off > from_cur {
+          step_limit = step_end - 1
+          reprobe_at = step_end - pf.max_off
+        }
+      }
+    }
+    let mut hit = -1
+    let mut sc = scan
+    while sc <= step_limit {
+      if first_n == 1 {
+        sc = hay_find_byte(s, b, sc, step_limit + 1, pf.fb_first0)
+      } else if first_n == 2 {
+        sc = hay_find_any2(s, b, sc, step_limit + 1, pf.fb_first0, pf.fb_first1)
+      } else if first_n == 3 {
+        sc = hay_find_any3(s, b, sc, step_limit + 1, pf.fb_first0, pf.fb_first1, pf.fb_first2)
+      } else {
+        sc = hay_find_any4(s, b, sc, step_limit + 1, pf.fb_first0, pf.fb_first1, pf.fb_first2, pf.fb_first3)
+      }
+      if sc < 0 {
+        break
+      }
+      if !has_pair ||
+      ptr_read_u8(
+        pok,
+        wm_hash2(ptr_read_u8(p, sc.to_int64()), ptr_read_u8(p, (sc + 1).to_int64())).to_int64(),
+      ) != 0 {
+        hit = sc
+        break
+      }
+      sc = sc + 1
+    }
+    if hit >= 0 {
+      if allow_reprobe && state.inert {
+        state.budget = state.budget - (hit - scan)
+        if state.budget <= 0 {
+          anchor_reset_sample(state)
+        }
+      }
+      return if hit - pf.max_off > from_cur { hit - pf.max_off } else { from_cur }
+    }
+    if reprobe_at < 0 {
+      if allow_reprobe && state.inert {
+        state.budget = state.budget - (end_pos - scan)
+        if state.budget <= 0 {
+          anchor_reset_sample(state)
+        }
+      }
+      return -1
+    }
+    // Budget expired mid-scan with no match in `[scan, step_end)`: re-probe anchor.
+    anchor_reset_sample(state)
+    let (ac, _) = hay_anchor_match(pf, s, b, p, reprobe_at, end_pos, state)
+    if ac != -3 {
+      return ac
+    }
+    from_cur = reprobe_at
+    scan = from_cur + pf.min_off
+  }
+  -1
+}
+
+///| Sampling-phase anchor search (`state.sampling == true`). Separated from the
+///| steady hot loop so steady-state scans carry zero tracking variables.
+unsafe fn hay_anchor_match_sample(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  from : Int,
+  end_pos : Int,
+  p_byte_in : Int,
+  p_split_in : Int,
+  state : AnchorState,
+) -> AnchorHit {
+  let lp = bytes_data_ptr(pf.lits_data)
+  let scan_hi = end_pos - pf.min_tail_after
+  let byte_lo = from + pf.min_aoff
+  let hay_len = end_pos - from
+  let nlits = pf.lit_count
+  let sp = pf.split_idx
+  let l0 = pf.lit0
+  let l1 = pf.lit1
+  let l2 = pf.lit2
+  let l3 = pf.lit3
+
+  let mut p_split = p_split_in
+  let mut split_off = 0
+  if sp >= 0 {
+    let sl = anchor_lit_at(l0, l1, l2, l3, sp)
+    split_off = sl.lit_off
+    let s_lo = from + split_off
+    if p_split == -2 || (p_split >= 0 && p_split < s_lo) {
+      p_split = if s_lo < end_pos {
+        hay_find_lit(s, b, s_lo, end_pos, pf.split_s, pf.split_b)
+      } else {
+        -1
+      }
+    }
+  } else {
+    p_split = -1
+  }
+
+  let mut p_byte = p_byte_in
+  if p_byte == -2 || (p_byte >= 0 && p_byte < byte_lo) {
+    p_byte = if byte_lo < scan_hi {
+      anchor_find_byte_pos(pf, s, b, byte_lo, scan_hi)
+    } else {
+      -1
+    }
+  }
+
+  let mut local_skips = 0
+  let mut seg_start = if p_byte_in == -2 {
+    from + pf.min_off
+  } else if p_byte >= 0 {
+    p_byte
+  } else {
+    byte_lo
+  }
+  let mut last_skip_pos = -1
+
+  while p_byte >= 0 || p_split >= 0 {
+    let c_split = if p_split >= 0 { p_split - split_off } else { -1 }
+    if p_split >= 0 && (p_byte < 0 || p_byte - pf.max_byte_aoff >= c_split) {
+      if local_skips > 0 {
+        let _ = anchor_record_sample(pf, state, s, b, p, seg_start, last_skip_pos + 1, local_skips, end_pos, hay_len)
+      }
+      let ex = anchor_exact_end(lp, p, l0, l1, l2, l3, nlits, c_split, end_pos)
+      if ex >= 0 && state.fb_hits < 2048 {
+        state.fb_hits = state.fb_hits + 4
+      }
+      return AnchorHit::{ cand: c_split, exact_end: ex, p_byte, p_split }
+    }
+    let pos = p_byte
+    let ch = ptr_read_u8(p, pos.to_int64())
+    let mut best = -1
+    let mut best_idx = -1
+    let mut best_ex = -1
+    if sp != 0 && ch == l0.anchor_b {
+      let c = pos - l0.aoff
+      if c >= from && c + l0.end_rel <= end_pos && anchor_lit_eq(p, lp, l0, c + l0.lit_off) {
+        best = c
+        best_idx = 0
+        best_ex = l0.exact_len
+      }
+    }
+    if sp != 1 && ch == l1.anchor_b {
+      let c = pos - l1.aoff
+      if c >= from && (best < 0 || c < best) && c + l1.end_rel <= end_pos && anchor_lit_eq(p, lp, l1, c + l1.lit_off) {
+        best = c
+        best_idx = 1
+        best_ex = l1.exact_len
+      }
+    }
+    if nlits >= 3 && sp != 2 && ch == l2.anchor_b {
+      let c = pos - l2.aoff
+      if c >= from && (best < 0 || c < best) && c + l2.end_rel <= end_pos && anchor_lit_eq(p, lp, l2, c + l2.lit_off) {
+        best = c
+        best_idx = 2
+        best_ex = l2.exact_len
+      }
+    }
+    if nlits >= 4 && sp != 3 && ch == l3.anchor_b {
+      let c = pos - l3.aoff
+      if c >= from && (best < 0 || c < best) && c + l3.end_rel <= end_pos && anchor_lit_eq(p, lp, l3, c + l3.lit_off) {
+        best = c
+        best_idx = 3
+        best_ex = l3.exact_len
+      }
+    }
+    if best >= 0 {
+      if local_skips > 0 {
+        let _ = anchor_record_sample(pf, state, s, b, p, seg_start, last_skip_pos + 1, local_skips, end_pos, hay_len)
+      }
+      let span = pos + 1 - best
+      if sp != 0 && l0.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l0, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 0
+          best_ex = l0.exact_len
+        }
+      }
+      if sp != 1 && l1.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l1, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 1
+          best_ex = l1.exact_len
+        }
+      }
+      if nlits >= 3 && sp != 2 && l2.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l2, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 2
+          best_ex = l2.exact_len
+        }
+      }
+      if nlits >= 4 && sp != 3 && l3.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l3, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 3
+          best_ex = l3.exact_len
+        }
+      }
+      if p_split >= 0 && c_split < best {
+        let ex = anchor_exact_end(lp, p, l0, l1, l2, l3, nlits, c_split, end_pos)
+        return AnchorHit::{ cand: c_split, exact_end: ex, p_byte, p_split }
+      }
+      let ex = if best_idx == 0 {
+        if best_ex >= 0 { best + best_ex } else { -1 }
+      } else {
+        anchor_exact_end_before(lp, p, l0, l1, l2, l3, best_idx, best_ex, best, end_pos)
+      }
+      if ex >= 0 && state.fb_hits < 2048 {
+        state.fb_hits = state.fb_hits + 4
+      }
+      return AnchorHit::{ cand: best, exact_end: ex, p_byte, p_split }
+    }
+    if local_skips == 0 && pos - seg_start > 1024 {
+      seg_start = pos
+    }
+    local_skips = local_skips + 1
+    last_skip_pos = pos
+    let next_s = pos + 1
+    p_byte = if next_s < scan_hi {
+      anchor_find_byte_pos(pf, s, b, next_s, scan_hi)
+    } else {
+      -1
+    }
+    if local_skips >= 64 {
+      if anchor_record_sample(pf, state, s, b, p, seg_start, last_skip_pos + 1, local_skips, end_pos, hay_len) {
+        return AnchorHit::{ cand: -3, exact_end: -1, p_byte: -1, p_split: -1 }
+      }
+      local_skips = 0
+      seg_start = next_s
+      last_skip_pos = -1
+      if !state.sampling {
+        return hay_anchor_match_cur(pf, s, b, p, from, end_pos, p_byte, p_split, state)
+      }
+    }
+  }
+  if local_skips > 0 {
+    let _ = anchor_record_sample(pf, state, s, b, p, seg_start, last_skip_pos + 1, local_skips, end_pos, hay_len)
+  }
+  AnchorHit::{ cand: -1, exact_end: -1, p_byte: -1, p_split: -1 }
+}
+
+///| Steady-state hot loop for `anchor_mode` (2..=4 literals).
+///| `p_byte_in` / `p_split_in`: `-2` uninitialized, `-1` exhausted, `>= 0` cached hit.
+///| Dispatches to `hay_anchor_match_sample` only while `state.sampling`; otherwise carries
+///| only one decrementing `rem` skip budget for periodic re-sampling.
+///| Returns `cand == -3` if `state.inert` is on / just flipped on and caller should fall back.
+unsafe fn hay_anchor_match_cur(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  from : Int,
+  end_pos : Int,
+  p_byte_in : Int,
+  p_split_in : Int,
+  state : AnchorState,
+) -> AnchorHit {
+  if state.inert {
+    return AnchorHit::{ cand: -3, exact_end: -1, p_byte: -1, p_split: -1 }
+  }
+  if state.sampling {
+    return hay_anchor_match_sample(pf, s, b, p, from, end_pos, p_byte_in, p_split_in, state)
+  }
+  let lp = bytes_data_ptr(pf.lits_data)
+  let scan_hi = end_pos - pf.min_tail_after
+  let byte_lo = from + pf.min_aoff
+  let nlits = pf.lit_count
+  let sp = pf.split_idx
+  let l0 = pf.lit0
+  let l1 = pf.lit1
+  let l2 = pf.lit2
+  let l3 = pf.lit3
+
+  let mut p_split = p_split_in
+  let mut split_off = 0
+  if sp >= 0 {
+    let sl = anchor_lit_at(l0, l1, l2, l3, sp)
+    split_off = sl.lit_off
+    let s_lo = from + split_off
+    if p_split == -2 || (p_split >= 0 && p_split < s_lo) {
+      p_split = if s_lo < end_pos {
+        hay_find_lit(s, b, s_lo, end_pos, pf.split_s, pf.split_b)
+      } else {
+        -1
+      }
+    }
+  } else {
+    p_split = -1
+  }
+
+  let mut p_byte = p_byte_in
+  if p_byte == -2 || (p_byte >= 0 && p_byte < byte_lo) {
+    p_byte = if byte_lo < scan_hi {
+      anchor_find_byte_pos(pf, s, b, byte_lo, scan_hi)
+    } else {
+      -1
+    }
+  }
+
+  let start_budget = state.budget
+  let mut rem = start_budget
+
+  while p_byte >= 0 || p_split >= 0 {
+    let c_split = if p_split >= 0 { p_split - split_off } else { -1 }
+    if p_split >= 0 && (p_byte < 0 || p_byte - pf.max_byte_aoff >= c_split) {
+      if rem != start_budget {
+        state.budget = rem
+      }
+      let ex = anchor_exact_end(lp, p, l0, l1, l2, l3, nlits, c_split, end_pos)
+      return AnchorHit::{ cand: c_split, exact_end: ex, p_byte, p_split }
+    }
+    let pos = p_byte
+    let ch = ptr_read_u8(p, pos.to_int64())
+    let mut best = -1
+    let mut best_idx = -1
+    let mut best_ex = -1
+    if sp != 0 && ch == l0.anchor_b {
+      let c = pos - l0.aoff
+      if c >= from && c + l0.end_rel <= end_pos && anchor_lit_eq(p, lp, l0, c + l0.lit_off) {
+        best = c
+        best_idx = 0
+        best_ex = l0.exact_len
+      }
+    }
+    if sp != 1 && ch == l1.anchor_b {
+      let c = pos - l1.aoff
+      if c >= from && (best < 0 || c < best) && c + l1.end_rel <= end_pos && anchor_lit_eq(p, lp, l1, c + l1.lit_off) {
+        best = c
+        best_idx = 1
+        best_ex = l1.exact_len
+      }
+    }
+    if nlits >= 3 && sp != 2 && ch == l2.anchor_b {
+      let c = pos - l2.aoff
+      if c >= from && (best < 0 || c < best) && c + l2.end_rel <= end_pos && anchor_lit_eq(p, lp, l2, c + l2.lit_off) {
+        best = c
+        best_idx = 2
+        best_ex = l2.exact_len
+      }
+    }
+    if nlits >= 4 && sp != 3 && ch == l3.anchor_b {
+      let c = pos - l3.aoff
+      if c >= from && (best < 0 || c < best) && c + l3.end_rel <= end_pos && anchor_lit_eq(p, lp, l3, c + l3.lit_off) {
+        best = c
+        best_idx = 3
+        best_ex = l3.exact_len
+      }
+    }
+    if best >= 0 {
+      if rem != start_budget {
+        state.budget = rem
+      }
+      let span = pos + 1 - best
+      if sp != 0 && l0.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l0, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 0
+          best_ex = l0.exact_len
+        }
+      }
+      if sp != 1 && l1.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l1, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 1
+          best_ex = l1.exact_len
+        }
+      }
+      if nlits >= 3 && sp != 2 && l2.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l2, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 2
+          best_ex = l2.exact_len
+        }
+      }
+      if nlits >= 4 && sp != 3 && l3.aoff > span {
+        let nc = anchor_earlier_hit(p, lp, l3, from, end_pos, pos, best)
+        if nc < best {
+          best = nc
+          best_idx = 3
+          best_ex = l3.exact_len
+        }
+      }
+      if p_split >= 0 && c_split < best {
+        let ex = anchor_exact_end(lp, p, l0, l1, l2, l3, nlits, c_split, end_pos)
+        return AnchorHit::{ cand: c_split, exact_end: ex, p_byte, p_split }
+      }
+      let ex = if best_idx == 0 {
+        if best_ex >= 0 { best + best_ex } else { -1 }
+      } else {
+        anchor_exact_end_before(lp, p, l0, l1, l2, l3, best_idx, best_ex, best, end_pos)
+      }
+      return AnchorHit::{ cand: best, exact_end: ex, p_byte, p_split }
+    }
+    let next_s = pos + 1
+    p_byte = if next_s < scan_hi {
+      anchor_find_byte_pos(pf, s, b, next_s, scan_hi)
+    } else {
+      -1
+    }
+    rem = rem - 1
+    if rem <= 0 {
+      anchor_reset_sample(state)
+      return hay_anchor_match_sample(pf, s, b, p, from, end_pos, p_byte, p_split, state)
+    }
+  }
+  if rem != start_budget {
+    state.budget = rem
+  }
+  AnchorHit::{ cand: -1, exact_end: -1, p_byte: -1, p_split: -1 }
+}
+
+unsafe fn hay_anchor_match(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  from : Int,
+  end_pos : Int,
+  state : AnchorState,
+) -> (Int, Int) {
+  let h = hay_anchor_match_cur(pf, s, b, p, from, end_pos, -2, -2, state)
+  (h.cand, h.exact_end)
+}
+
+unsafe fn wm2_pair_ok(p : Ptr, pok : Ptr, back : Int, pi : Int64) -> Bool {
+  let c = (pi + 1L).to_int() - back
+  ptr_read_u8(pok, wm_hash2(ptr_read_u8(p, c.to_int64()), ptr_read_u8(p, (c + 1).to_int64())).to_int64()) != 0
+}
+
+///| Drain one 256-byte Wu-Manber B=2 lane `[pi, ei)` strictly left-to-right.
+unsafe fn wm2_drain_lane(
+  p : Ptr,
+  wp : Ptr,
+  pok : Ptr,
+  back : Int,
+  pi_in : Int64,
+  ei : Int64,
+) -> Int {
+  let mut pi = pi_in
+  while pi < ei {
+    let w = ptr_read_i32(p, pi) & 65535
+    let sh = ptr_read_u8(wp, (((w << 5) ^ (w >> 8)) & 4095).to_int64())
+    if sh > 0 {
+      pi = pi + sh.to_int64()
+      continue
+    }
+    if wm2_pair_ok(p, pok, back, pi) {
+      return (pi + 1L).to_int() - back
+    }
+    pi = pi + 1L
+  }
+  -1
+}
+
+///| Next position in `[from, end_pos - min_len]` where some literal may start.
+///| For `anchor_mode` (stateless callers), returns a safe match-start lower bound
+///| `>= from` via the `fb_first_n + pair_ok` fallback (or `-1`).
+unsafe fn hay_packed_pair_next(
+  pf : PackedPairPrefilter,
+  s : String,
+  b : Bytes,
+  p : Ptr,
+  from : Int,
+  end_pos : Int,
+) -> Int {
+  if pf.anchor_mode {
+    return hay_anchor_fb_start(pf, s, b, p, from, end_pos, AnchorState::new(), false)
+  }
+  let limit = end_pos - pf.min_len
+  let has_pair = pf.pair_ok.length() > 0
+  let pok = bytes_data_ptr(pf.pair_ok)
+  let first_n = pf.first_n
+  if first_n > 0 {
+    let mut scan = from
+    while scan <= limit {
+      if first_n == 1 {
+        scan = hay_find_byte(s, b, scan, limit + 1, pf.first0)
+      } else if first_n == 2 {
+        scan = hay_find_any2(s, b, scan, limit + 1, pf.first0, pf.first1)
+      } else if first_n == 3 {
+        scan = hay_find_any3(s, b, scan, limit + 1, pf.first0, pf.first1, pf.first2)
+      } else {
+        scan = hay_find_any4(s, b, scan, limit + 1, pf.first0, pf.first1, pf.first2, pf.first3)
+      }
+      if scan < 0 {
+        return -1
+      }
+      if !has_pair ||
+      ptr_read_u8(
+        pok,
+        wm_hash2(ptr_read_u8(p, scan.to_int64()), ptr_read_u8(p, (scan + 1).to_int64())).to_int64(),
+      ) != 0 {
+        return scan
+      }
+      scan = scan + 1
+    }
+    return -1
+  }
+  let wp = bytes_data_ptr(pf.wm_shift)
+  let back = pf.min_len - 1
+  let mut end_idx = from + back
+  // 4-lane parallel Wu-Manber B=2 across 256-byte blocks (4 x 64 B) to break the serial
+  // load->hash->table-load->shift latency chain on both Native and Wasm32 while keeping
+  // speculative overshoot tiny on dense matches (e.g. ~1 hit / 150 B in English prose).
+  // False `sh == 0` stops rejected by `pair_ok` advance in place so all 4 lanes stay in lockstep.
+  while end_idx + 258 <= end_pos {
+    let base = (end_idx - 1).to_int64()
+    let mut p0 = base
+    let mut p1 = base + 64L
+    let mut p2 = base + 128L
+    let mut p3 = base + 192L
+    let e0 = p1
+    let e1 = p2
+    let e2 = p3
+    let e3 = base + 256L
+    while p0 < e0 && p1 < e1 && p2 < e2 && p3 < e3 {
+      let w0 = ptr_read_i32(p, p0) & 65535
+      let w1 = ptr_read_i32(p, p1) & 65535
+      let w2 = ptr_read_i32(p, p2) & 65535
+      let w3 = ptr_read_i32(p, p3) & 65535
+      let s0 = ptr_read_u8(wp, (((w0 << 5) ^ (w0 >> 8)) & 4095).to_int64())
+      let s1 = ptr_read_u8(wp, (((w1 << 5) ^ (w1 >> 8)) & 4095).to_int64())
+      let s2 = ptr_read_u8(wp, (((w2 << 5) ^ (w2 >> 8)) & 4095).to_int64())
+      let s3 = ptr_read_u8(wp, (((w3 << 5) ^ (w3 >> 8)) & 4095).to_int64())
+      if ((s0 - 1) | (s1 - 1) | (s2 - 1) | (s3 - 1)) < 0 {
+        if (s0 == 0 && wm2_pair_ok(p, pok, back, p0)) ||
+        (s1 == 0 && wm2_pair_ok(p, pok, back, p1)) ||
+        (s2 == 0 && wm2_pair_ok(p, pok, back, p2)) ||
+        (s3 == 0 && wm2_pair_ok(p, pok, back, p3)) {
+          break
+        }
+        p0 = p0 + (if s0 == 0 { 1L } else { s0.to_int64() })
+        p1 = p1 + (if s1 == 0 { 1L } else { s1.to_int64() })
+        p2 = p2 + (if s2 == 0 { 1L } else { s2.to_int64() })
+        p3 = p3 + (if s3 == 0 { 1L } else { s3.to_int64() })
+      } else {
+        p0 = p0 + s0.to_int64()
+        p1 = p1 + s1.to_int64()
+        p2 = p2 + s2.to_int64()
+        p3 = p3 + s3.to_int64()
+      }
+    }
+    if p0 < e0 {
+      let c0 = wm2_drain_lane(p, wp, pok, back, p0, e0)
+      if c0 >= 0 {
+        return c0
+      }
+    }
+    if p1 < e1 {
+      let c1 = wm2_drain_lane(p, wp, pok, back, p1, e1)
+      if c1 >= 0 {
+        return c1
+      }
+    }
+    if p2 < e2 {
+      let c2 = wm2_drain_lane(p, wp, pok, back, p2, e2)
+      if c2 >= 0 {
+        return c2
+      }
+    }
+    if p3 < e3 {
+      let c3 = wm2_drain_lane(p, wp, pok, back, p3, e3)
+      if c3 >= 0 {
+        return c3
+      }
+    }
+    end_idx = end_idx + 256
+  }
+  while end_idx < end_pos {
+    let h = wm_hash2(ptr_read_u8(p, (end_idx - 1).to_int64()), ptr_read_u8(p, end_idx.to_int64()))
+    let sh = ptr_read_u8(wp, h.to_int64())
+    if sh > 0 {
+      end_idx = end_idx + sh
+      continue
+    }
+    let cand = end_idx - back
+    if ptr_read_u8(
+      pok,
+      wm_hash2(ptr_read_u8(p, cand.to_int64()), ptr_read_u8(p, (cand + 1).to_int64())).to_int64(),
+    ) != 0 {
+      return cand
+    }
+    end_idx = end_idx + 1
+  }
+  -1
+}
+
+///| Return true iff `hir` contains any zero-width lookaround assertion.
+fn hir_has_look(hir : Hir) -> Bool {
+  match hir {
+    Hir::Look(_) => true
+    Hir::Capture(_, inner) => hir_has_look(inner)
+    Hir::Repeat(inner, _, _, _) => hir_has_look(inner)
+    Hir::Concat(items) => {
+      let mut i = 0
+      while i < items.length() {
+        if hir_has_look(items[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    Hir::Alt(branches) => {
+      let mut i = 0
+      while i < branches.length() {
+        if hir_has_look(branches[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn collect_top_alt_branches(hir : Hir, out : Array[Hir]) -> Unit {
+  match hir {
+    Hir::Capture(_, inner) => collect_top_alt_branches(inner, out)
+    Hir::Alt(branches) => {
+      let mut i = 0
+      while i < branches.length() {
+        collect_top_alt_branches(branches[i], out)
+        i = i + 1
+      }
+    }
+    _ => out.push(hir)
+  }
+}
+
+fn flatten_concat_items(hir : Hir, out : Array[Hir]) -> Unit {
+  match hir {
+    Hir::Empty => ()
+    Hir::Capture(_, inner) => flatten_concat_items(inner, out)
+    Hir::Concat(items) => {
+      let mut i = 0
+      while i < items.length() {
+        flatten_concat_items(items[i], out)
+        i = i + 1
+      }
+    }
+    _ => out.push(hir)
+  }
+}
+
+fn class_is_ascii_only(ranges : Array[CharRange]) -> Bool {
+  let mut i = 0
+  while i < ranges.length() {
+    let r = ranges[i]
+    if r.lo < 0 || r.hi >= 128 || r.hi < r.lo {
+      return false
+    }
+    i = i + 1
+  }
+  ranges.length() > 0
+}
+
+fn class_small_ascii_bytes(ranges : Array[CharRange], max_count : Int) -> Option[Array[Int]] {
+  let mut total = 0
+  let mut i = 0
+  while i < ranges.length() {
+    let r = ranges[i]
+    if r.lo < 0 || r.hi >= 128 || r.hi < r.lo {
+      return Option::None
+    }
+    total = total + (r.hi - r.lo + 1)
+    if total > max_count {
+      return Option::None
+    }
+    i = i + 1
+  }
+  if total == 0 {
+    return Option::None
+  }
+  let out : Array[Int] = Array::new()
+  i = 0
+  while i < ranges.length() {
+    let mut b = ranges[i].lo
+    let hi = ranges[i].hi
+    while b <= hi {
+      out.push(b)
+      b = b + 1
+    }
+    i = i + 1
+  }
+  Option::Some(out)
+}
+
+fn slice_bytes_cap(bs : Array[Int], max_len : Int) -> Array[Int] {
+  let n = if bs.length() > max_len { max_len } else { bs.length() }
+  let out : Array[Int] = Array::new()
+  let mut i = 0
+  while i < n {
+    out.push(bs[i])
+    i = i + 1
+  }
+  out
+}
+
+///| Extract fixed-offset literal(s) (length >= 2) for one branch into `(out_lits, out_offs)`.
+///| Returns `false` if this branch cannot yield guaranteed fixed-offset literal(s) (e.g. `a+bc`, empty).
+fn extract_branch_fixed_lits(
+  branch : Hir,
+  base_off : Int,
+  out_lits : Array[Array[Int]],
+  out_full : Array[Array[Int]],
+  out_offs : Array[Int],
+) -> Bool {
+  let items : Array[Hir] = Array::new()
+  flatten_concat_items(branch, items)
+  if items.length() == 0 {
+    return false
+  }
+  // If the first item at base_off is an Alt (e.g. `(?:ERROR|WARN) ...`), expand its sub-branches.
+  match items[0] {
+    Hir::Alt(sub_branches) => {
+      if sub_branches.length() == 0 || sub_branches.length() > 64 {
+        return false
+      }
+      let mut i = 0
+      while i < sub_branches.length() {
+        if !extract_branch_fixed_lits(sub_branches[i], base_off, out_lits, out_full, out_offs) {
+          return false
+        }
+        if out_lits.length() > 64 {
+          return false
+        }
+        i = i + 1
+      }
+      return true
+    }
+    _ => ()
+  }
+
+  let mut cur_off = base_off
+  let mut best_lit : Array[Int] = Array::new()
+  let mut best_off = 0
+  let mut cur_lit : Array[Int] = Array::new()
+  let mut cur_lit_off = base_off
+
+  // Also track adjacent (1-byte literal + small ASCII class) or (small ASCII class + 1-byte literal)
+  let mut has_pair_expand = false
+  let mut expand_lit_first = true
+  let mut expand_byte = 0
+  let mut expand_class : Array[Int] = Array::new()
+  let mut expand_off = 0
+
+  let mut prev_was_small_class = false
+  let mut prev_class_bytes : Array[Int] = Array::new()
+  let mut prev_class_off = 0
+  let mut prev_was_one_lit = false
+  let mut prev_lit_byte = 0
+  let mut prev_lit_off = 0
+
+  let mut i = 0
+  while i < items.length() {
+    match items[i] {
+      Hir::Literal(bs) => {
+        if bs.length() > 0 {
+          if cur_lit.length() == 0 {
+            cur_lit_off = cur_off
+          }
+          let mut k = 0
+          while k < bs.length() {
+            cur_lit.push(bs[k])
+            k = k + 1
+          }
+          if !has_pair_expand && prev_was_small_class && cur_lit.length() == 1 && prev_class_off <= 16 {
+            has_pair_expand = true
+            expand_lit_first = false
+            expand_byte = bs[0]
+            expand_class = prev_class_bytes
+            expand_off = prev_class_off
+          }
+          prev_was_small_class = false
+          if cur_lit.length() == 1 {
+            prev_was_one_lit = true
+            prev_lit_byte = cur_lit[0]
+            prev_lit_off = cur_lit_off
+          } else {
+            prev_was_one_lit = false
+          }
+          cur_off = cur_off + bs.length()
+        }
+      }
+      Hir::Class(ranges, _) => {
+        if cur_lit.length() > best_lit.length() && cur_lit_off <= 16 {
+          best_lit = cur_lit
+          best_off = cur_lit_off
+        }
+        cur_lit = Array::new()
+        let small = class_small_ascii_bytes(ranges, 4)
+        match small {
+          Some(cbytes) => {
+            if !has_pair_expand && prev_was_one_lit && prev_lit_off <= 16 {
+              has_pair_expand = true
+              expand_lit_first = true
+              expand_byte = prev_lit_byte
+              expand_class = cbytes
+              expand_off = prev_lit_off
+            }
+            prev_was_small_class = true
+            prev_class_bytes = cbytes
+            prev_class_off = cur_off
+          }
+          None => {
+            prev_was_small_class = false
+          }
+        }
+        prev_was_one_lit = false
+        if !class_is_ascii_only(ranges) {
+          // A class that may match codepoints >= 128 has variable UTF-8 byte width (1..4 bytes).
+          break
+        }
+        cur_off = cur_off + 1
+      }
+      Hir::Repeat(inner, min, max, _) => {
+        if cur_lit.length() > best_lit.length() && cur_lit_off <= 16 {
+          best_lit = cur_lit
+          best_off = cur_lit_off
+        }
+        cur_lit = Array::new()
+        prev_was_small_class = false
+        prev_was_one_lit = false
+        if min == max && min > 0 {
+          match inner {
+            Hir::Class(ranges, _) =>
+            if class_is_ascii_only(ranges) {
+              cur_off = cur_off + min
+            } else {
+              break
+            }
+            Hir::Literal(bs) => cur_off = cur_off + min * bs.length()
+            _ => break
+          }
+        } else {
+          break
+        }
+      }
+      _ => {
+        // Variable-length or unsupported node: stop advancing fixed offset
+        break
+      }
+    }
+    i = i + 1
+  }
+  if cur_lit.length() > best_lit.length() && cur_lit_off <= 16 {
+    best_lit = cur_lit
+    best_off = cur_lit_off
+  }
+  if best_lit.length() >= 2 && best_off <= 16 {
+    if out_lits.length() + 1 > 64 {
+      return false
+    }
+    out_lits.push(slice_bytes_cap(best_lit, 8))
+    out_full.push(slice_bytes_cap(best_lit, 32))
+    out_offs.push(best_off)
+    return true
+  }
+  if has_pair_expand && expand_off <= 16 && out_lits.length() + expand_class.length() <= 64 {
+    let mut k = 0
+    while k < expand_class.length() {
+      let pair = if expand_lit_first {
+        [expand_byte, expand_class[k]]
+      } else {
+        [expand_class[k], expand_byte]
+      }
+      out_lits.push(pair)
+      out_full.push(pair)
+      out_offs.push(expand_off)
+      k = k + 1
+    }
+    return true
+  }
+  false
+}
+
+fn extract_pure_ascii_literal(hir : Hir, out : Array[Int]) -> Bool {
+  match hir {
+    Hir::Literal(bs) => {
+      let mut i = 0
+      while i < bs.length() {
+        let b = bs[i]
+        if b < 0 || b >= 128 {
+          return false
+        }
+        out.push(b)
+        i = i + 1
+      }
+      true
+    }
+    Hir::Concat(items) => {
+      let mut i = 0
+      while i < items.length() {
+        if !extract_pure_ascii_literal(items[i], out) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn extract_exact_alt_packed_pair(
+  hir : Hir,
+  anchored_start : Bool,
+  has_line : Bool,
+  has_wb : Bool,
+  has_ci : Bool,
+) -> Option[PackedPairPrefilter] {
+  if anchored_start || has_line || has_wb || has_ci || hir_has_look(hir) {
+    return Option::None
+  }
+  let branches : Array[Hir] = Array::new()
+  collect_top_alt_branches(hir, branches)
+  if branches.length() < 2 || branches.length() > 64 {
+    return Option::None
+  }
+  let lits : Array[Array[Int]] = Array::new()
+  let offs : Array[Int] = Array::new()
+  let exact_lens : Array[Int] = Array::new()
+  let mut i = 0
+  while i < branches.length() {
+    let bs : Array[Int] = Array::new()
+    if !extract_pure_ascii_literal(branches[i], bs) || bs.length() == 0 {
+      return Option::None
+    }
+    exact_lens.push(bs.length())
+    lits.push(bs)
+    offs.push(0)
+    i = i + 1
+  }
+  let pp = build_packed_pair(lits, offs, 0, 0, true, exact_lens, lits, exact_lens, true)
+  if !pp.teddy_active && !pp.anchor_mode && pp.first_n == 0 && pp.min_len < 3 {
+    // For min_len <= 2 with >4 distinct first bytes without Teddy, LazyDfa's 2-load-per-byte
+    // transition table outperforms byte-by-byte multi-literal scanning.
+    return Option::None
+  }
+  Option::Some(pp)
+}
+
+fn extract_packed_pair(
+  hir : Hir,
+  anchored_start : Bool,
+  has_line : Bool,
+  has_wb : Bool,
+  has_ci : Bool,
+) -> Option[PackedPairPrefilter] {
+  if anchored_start || has_line || has_wb || has_ci || hir_has_look(hir) {
+    return Option::None
+  }
+  match extract_exact_alt_packed_pair(hir, anchored_start, has_line, has_wb, has_ci) {
+    Some(pp) => return Option::Some(pp)
+    None => ()
+  }
+  let branches : Array[Hir] = Array::new()
+  collect_top_alt_branches(hir, branches)
+  if branches.length() == 0 || branches.length() > 64 {
+    return Option::None
+  }
+  let lits : Array[Array[Int]] = Array::new()
+  let full_lits : Array[Array[Int]] = Array::new()
+  let offs : Array[Int] = Array::new()
+  let mut i = 0
+  while i < branches.length() {
+    if !extract_branch_fixed_lits(branches[i], 0, lits, full_lits, offs) {
+      return Option::None
+    }
+    i = i + 1
+  }
+  if lits.length() < 2 || lits.length() > 64 {
+    return Option::None
+  }
+  // Ensure every extracted anchor literal is pure ASCII (rejects e.g. Unicode literals).
+  i = 0
+  while i < full_lits.length() {
+    let lit = full_lits[i]
+    let mut k = 0
+    while k < lit.length() {
+      if lit[k] < 0 || lit[k] >= 128 {
+        return Option::None
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  let mut min_off = offs[0]
+  let mut max_off = offs[0]
+  i = 1
+  while i < offs.length() {
+    let off = offs[i]
+    if off < min_off {
+      min_off = off
+    }
+    if off > max_off {
+      max_off = off
+    }
+    i = i + 1
+  }
+  let exact_lens : Array[Int] = Array::new()
+  let teddy_exact_lens : Array[Int] = Array::new()
+  let is_1to1 = branches.length() == lits.length()
+  i = 0
+  while i < lits.length() {
+    if is_1to1 {
+      let full : Array[Int] = Array::new()
+      if extract_pure_ascii_literal(branches[i], full) && full.length() > 0 {
+        exact_lens.push(if lits.length() <= 4 && full.length() == lits[i].length() { full.length() } else { -1 })
+        teddy_exact_lens.push(if full.length() == full_lits[i].length() { full.length() } else { -1 })
+      } else {
+        exact_lens.push(-1)
+        teddy_exact_lens.push(-1)
+      }
+    } else {
+      exact_lens.push(-1)
+      teddy_exact_lens.push(-1)
+    }
+    i = i + 1
+  }
+  let pp = build_packed_pair(lits, offs, min_off, max_off, false, exact_lens, full_lits, teddy_exact_lens, is_1to1)
+  // Avoid overriding FirstBytes(1..=4) for single-branch patterns like `(?:fa|fb)c`.
+  if branches.length() == 1 && pp.first_n > 0 {
+    return Option::None
+  }
+  if !(branches.length() >= 2 && pp.teddy_active) && !pp.anchor_mode && pp.first_n == 0 && pp.min_len < 8 {
+    // Non-exact-alt patterns still invoke the LazyDfa; require >= 8-byte anchors for
+    // Wu-Manber (>4 distinct first bytes) when Teddy is inactive.
+    return Option::None
+  }
+  Option::Some(pp)
+}
+
+///| Extract a fast prefilter from HIR (exact literal, literal prefix, packed-pair, or first-byte set).
+fn extract_prefilter(
+  hir : Hir,
+  anchored_start : Bool,
+  has_line : Bool,
+  has_wb : Bool,
+  has_ci : Bool,
+) -> Prefilter {
+  if anchored_start {
+    return Prefilter::NoPrefilter
+  }
+  // Exact literal check
+  match hir {
+    Hir::Literal(bs) =>
+    if bs.length() > 0 {
+      return Prefilter::ExactLiteral(bs)
+    }
+    _ => ()
+  }
+  // Required literal prefix extraction (without leading look)
+  let prefix : Array[Int] = Array::new()
+  collect_literal_prefix(hir, prefix)
+  if prefix.length() >= 2 {
+    return Prefilter::PrefixBytes(prefix)
+  }
+  // Exact pure-ASCII literal alternation (bypasses LazyDfa directly for 2..=64 literals)
+  match extract_exact_alt_packed_pair(hir, anchored_start, has_line, has_wb, has_ci) {
+    Some(pp) => return Prefilter::PackedPair(pp)
+    None => ()
+  }
+  if prefix.length() >= 1 {
+    return Prefilter::PrefixBytes(prefix)
+  }
+  // Required literal prefix after leading zero-width look (e.g. `\bword\b`)
+  let look_prefix : Array[Int] = Array::new()
+  if collect_leading_look_prefix(hir, look_prefix) && look_prefix.length() >= 2 {
+    return Prefilter::LeadingLookPrefix(look_prefix)
+  }
+  // Multi-literal Packed-Pair prefilter (strictly leftmost-first, pure ASCII, no look, no (?i))
+  match extract_packed_pair(hir, anchored_start, has_line, has_wb, has_ci) {
+    Some(pp) => return Prefilter::PackedPair(pp)
+    None => ()
+  }
+  // First-byte set extraction (only useful if <= 128 of 256 bytes can start a match)
+  let first : Array[Int] = Array::new()
+  let mut i = 0
+  while i < 256 {
+    first.push(0)
+    i = i + 1
+  }
+  let ok = collect_first_bytes(hir, first)
+  if ok {
+    let mut cnt = 0
+    i = 0
+    while i < 256 {
+      if first[i] != 0 {
+        cnt = cnt + 1
+      }
+      i = i + 1
+    }
+    if cnt > 0 && cnt <= 128 {
+      return Prefilter::FirstBytes(first)
+    }
+  }
+  Prefilter::NoPrefilter
+}
+
+fn collect_leading_look_prefix(hir : Hir, out : Array[Int]) -> Bool {
+  match hir {
+    Hir::Capture(_, inner) => collect_leading_look_prefix(inner, out)
+    Hir::Concat(items) => {
+      let mut i = 0
+      let mut saw_look = false
+      while i < items.length() {
+        match items[i] {
+          Hir::Empty => ()
+          Hir::Look(_) => saw_look = true
+          Hir::Literal(bs) => {
+            let mut k = 0
+            while k < bs.length() {
+              out.push(bs[k])
+              k = k + 1
+            }
+            // Continue collecting adjacent literals
+            let mut j = i + 1
+            while j < items.length() {
+              match items[j] {
+                Hir::Literal(bs2) => {
+                  let mut m = 0
+                  while m < bs2.length() {
+                    out.push(bs2[m])
+                    m = m + 1
+                  }
+                }
+                _ => break
+              }
+              j = j + 1
+            }
+            return saw_look && out.length() > 0
+          }
+          _ => return false
+        }
+        i = i + 1
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn collect_literal_prefix(hir : Hir, out : Array[Int]) -> Unit {
+  match hir {
+    Hir::Literal(bs) => {
+      let mut i = 0
+      while i < bs.length() {
+        out.push(bs[i])
+        i = i + 1
+      }
+    }
+    Hir::Capture(_, inner) => collect_literal_prefix(inner, out)
+    Hir::Concat(items) => {
+      let mut i = 0
+      while i < items.length() {
+        match items[i] {
+          Hir::Literal(bs) => {
+            let mut k = 0
+            while k < bs.length() {
+              out.push(bs[k])
+              k = k + 1
+            }
+          }
+          Hir::Capture(_, inner) => {
+            collect_literal_prefix(inner, out)
+            break
+          }
+          Hir::Repeat(inner, min, _, _) => {
+            // `x{min,}` of a literal or one-byte ASCII class starts with `min` copies
+            // of it (`fn[ ]+` -> `fn `), kept up to `max_literal_prefix` bytes.
+            if min >= 1 {
+              match repeat_literal_bytes(inner) {
+                Some(bs) => {
+                  let mut c = 0
+                  while c < min && out.length() + bs.length() <= max_literal_prefix {
+                    let mut k = 0
+                    while k < bs.length() {
+                      out.push(bs[k])
+                      k = k + 1
+                    }
+                    c = c + 1
+                  }
+                }
+                None => ()
+              }
+            }
+            break
+          }
+          _ => break
+        }
+        i = i + 1
+      }
+    }
+    _ => ()
+  }
+}
+
+///| Longest literal prefix collected from a repetition (bytes).
+let max_literal_prefix : Int = 256
+
+///| The bytes of a non-empty literal or of a one-byte ASCII class (`[ ]`), else `None`.
+fn repeat_literal_bytes(hir : Hir) -> Option[Array[Int]] {
+  match hir {
+    Hir::Literal(bs) => if bs.length() > 0 { Some(bs) } else { None }
+    Hir::Class(ranges, _) =>
+    if ranges.length() == 1 && ranges[0].lo == ranges[0].hi && ranges[0].lo < 128 {
+      Some([ranges[0].lo])
+    } else {
+      None
+    }
+    _ => None
+  }
+}
+
+///| Returns true if the HIR MUST consume at least one byte from `first` to match.
+fn collect_first_bytes(hir : Hir, first : Array[Int]) -> Bool {
+  match hir {
+    Hir::Empty | Hir::Look(_) => false
+    Hir::Literal(bs) =>
+    if bs.length() > 0 {
+      first[bs[0]] = 1
+      true
+    } else {
+      false
+    }
+    Hir::Class(ranges, unicode) => {
+      if !unicode {
+        let mut i = 0
+        while i < ranges.length() {
+          let r = ranges[i]
+          let mut b = if r.lo < 0 { 0 } else { r.lo }
+          let hi = if r.hi > 255 { 255 } else { r.hi }
+          while b <= hi {
+            first[b] = 1
+            b = b + 1
+          }
+          i = i + 1
+        }
+        return true
+      }
+      let seqs = compile_utf8_ranges(ranges)
+      let mut i = 0
+      while i < seqs.length() {
+        let sq = seqs[i]
+        let mut b = sq.b0_lo
+        while b <= sq.b0_hi {
+          first[b] = 1
+          b = b + 1
+        }
+        i = i + 1
+      }
+      true
+    }
+    Hir::Capture(_, inner) => collect_first_bytes(inner, first)
+    Hir::Concat(items) => {
+      let mut i = 0
+      while i < items.length() {
+        if collect_first_bytes(items[i], first) {
+          return true
+        }
+        // Only skip pure empty or lookaround if we're conservative; bail on nullable
+        match items[i] {
+          Hir::Empty | Hir::Look(_) => ()
+          _ => return false
+        }
+        i = i + 1
+      }
+      false
+    }
+    Hir::Alt(branches) => {
+      if branches.length() == 0 {
+        return false
+      }
+      let mut i = 0
+      while i < branches.length() {
+        if !collect_first_bytes(branches[i], first) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    Hir::Repeat(inner, min, _, _) =>
+    if min >= 1 {
+      collect_first_bytes(inner, first)
+    } else {
+      false
+    }
+  }
+}
+
+///| Compile a single parsed pattern into a forward Thompson NFA.
+pub fn compile_forward_nfa(
+  parsed : ParsedPattern,
+  pattern : String,
+  size_limit : Int,
+) -> Result[Nfa, RegexError] {
+  let b = NfaBuilder::new(pattern, size_limit)
+  let match_st = match b.add(NfaKind::Match(0), -1, -1) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let cap_close = match b.add(NfaKind::Capture(1), match_st, -1) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let body = match b.compile_hir(parsed.hir, cap_close, false, true) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let start_anchored = match b.add(NfaKind::Capture(0), body, -1) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let anchored_start = hir_is_anchored_start(parsed.hir)
+  let start_unanchored = if anchored_start {
+    start_anchored
+  } else {
+    // Unanchored prefix: (?s:.)*? -> start_anchored (lazy! start_anchored is out1!)
+    let any_b = match b.add(NfaKind::ByteRange(0, 255), -1, -1) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    let loop_split = match b.add(NfaKind::Split, start_anchored, any_b) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    b.states[any_b].out1 = loop_split
+    loop_split
+  }
+  let (byte_classes, rep_bytes) = compute_byte_classes(
+    b.states,
+    b.has_line_anchor,
+    b.has_word_boundary,
+  )
+  let prefilter = extract_prefilter(
+    parsed.hir,
+    anchored_start,
+    b.has_line_anchor,
+    b.has_word_boundary,
+    parsed.has_case_insensitive,
+  )
+  Ok(Nfa::{
+    states: b.states,
+    start_anchored,
+    start_unanchored,
+    num_captures: parsed.num_captures,
+    capture_names: parsed.capture_names,
+    byte_classes,
+    rep_bytes,
+    stride: rep_bytes.length(),
+    has_look: b.has_look,
+    has_line_anchor: b.has_line_anchor,
+    has_word_boundary: b.has_word_boundary,
+    has_unicode_word_boundary: b.has_unicode_word_boundary,
+    anchored_start,
+    prefilter,
+  })
+}
+
+///| Compile a reverse Thompson NFA (no captures, anchored at match end) for finding match start.
+pub fn compile_reverse_nfa(
+  parsed : ParsedPattern,
+  pattern : String,
+  size_limit : Int,
+) -> Result[Nfa, RegexError] {
+  let b = NfaBuilder::new(pattern, size_limit)
+  let match_st = match b.add(NfaKind::Match(0), -1, -1) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let start_anchored = match b.compile_hir(parsed.hir, match_st, true, false) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let (byte_classes, rep_bytes) = compute_byte_classes(
+    b.states,
+    b.has_line_anchor,
+    b.has_word_boundary,
+  )
+  Ok(Nfa::{
+    states: b.states,
+    start_anchored,
+    start_unanchored: start_anchored,
+    num_captures: 1,
+    capture_names: [""],
+    byte_classes,
+    rep_bytes,
+    stride: rep_bytes.length(),
+    has_look: b.has_look,
+    has_line_anchor: b.has_line_anchor,
+    has_word_boundary: b.has_word_boundary,
+    has_unicode_word_boundary: b.has_unicode_word_boundary,
+    anchored_start: true,
+    prefilter: Prefilter::NoPrefilter,
+  })
+}
+
+///| Compile multiple parsed patterns into a single multi-pattern NFA for `RegexSet`.
+pub fn compile_set_nfa(
+  parsed_list : Array[ParsedPattern],
+  patterns : Array[String],
+  size_limit : Int,
+) -> Result[Nfa, RegexError] {
+  let pat_label = if patterns.length() > 0 { patterns[0] } else { "" }
+  let b = NfaBuilder::new(pat_label, size_limit)
+  let anchored_entries : Array[Int] = Array::new()
+  let unanchored_entries : Array[Int] = Array::new()
+  let mut i = 0
+  while i < parsed_list.length() {
+    let m = match b.add(NfaKind::Match(i), -1, -1) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    let entry = match b.compile_hir(parsed_list[i].hir, m, false, false) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    if hir_is_anchored_start(parsed_list[i].hir) {
+      anchored_entries.push(entry)
+    } else {
+      unanchored_entries.push(entry)
+    }
+    i = i + 1
+  }
+  let combine = fn(entries : Array[Int]) -> Result[Int, RegexError] {
+    if entries.length() == 0 {
+      return Ok(-1)
+    }
+    let mut cur = entries[entries.length() - 1]
+    let mut j = entries.length() - 2
+    while j >= 0 {
+      cur = match b.add(NfaKind::Split, entries[j], cur) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      j = j - 1
+    }
+    Ok(cur)
+  }
+  let anch_root = match combine(anchored_entries) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let unanch_body = match combine(unanchored_entries) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let unanch_root = if unanch_body >= 0 {
+    let any_b = match b.add(NfaKind::ByteRange(0, 255), -1, -1) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    let split = match b.add(NfaKind::Split, unanch_body, any_b) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    b.states[any_b].out1 = split
+    split
+  } else {
+    -1
+  }
+  let start_unanchored = if anch_root >= 0 && unanch_root >= 0 {
+    match b.add(NfaKind::Split, anch_root, unanch_root) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+  } else if anch_root >= 0 {
+    anch_root
+  } else if unanch_root >= 0 {
+    unanch_root
+  } else {
+    match b.add(NfaKind::ByteClass(0L, 0L, 0L, 0L), -1, -1) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+  }
+  let (byte_classes, rep_bytes) = compute_byte_classes(
+    b.states,
+    b.has_line_anchor,
+    b.has_word_boundary,
+  )
+  Ok(Nfa::{
+    states: b.states,
+    start_anchored: start_unanchored,
+    start_unanchored,
+    num_captures: 0,
+    capture_names: [],
+    byte_classes,
+    rep_bytes,
+    stride: rep_bytes.length(),
+    has_look: b.has_look,
+    has_line_anchor: b.has_line_anchor,
+    has_word_boundary: b.has_word_boundary,
+    has_unicode_word_boundary: b.has_unicode_word_boundary,
+    anchored_start: unanch_root < 0,
+    prefilter: Prefilter::NoPrefilter,
+  })
+}
+
+///| Check whether an HIR contains any word-boundary lookaround (`\b`/`\B`).
+pub fn hir_has_word_boundary(hir : Hir) -> Bool {
+  match hir {
+    Hir::Look(lk) => look_is_word_boundary(lk)
+    Hir::Capture(_, inner) => hir_has_word_boundary(inner)
+    Hir::Repeat(inner, _, _, _) => hir_has_word_boundary(inner)
+    Hir::Concat(items) => {
+      let mut i = 0
+      while i < items.length() {
+        if hir_has_word_boundary(items[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    Hir::Alt(branches) => {
+      let mut i = 0
+      while i < branches.length() {
+        if hir_has_word_boundary(branches[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    _ => false
+  }
+}

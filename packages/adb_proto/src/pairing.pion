@@ -1,0 +1,1161 @@
+///| Android 11+ wireless pairing (`adb pair`, libadb `pairing`, AOSP `pairing_connection` /
+///| `pairing_auth`), Sans-IO.
+///|
+///| 1. TLS 1.3 (run by the caller, e.g. with `tls13`); the caller exports 64 bytes of keying
+///|    material under the label `adb-label\0`.
+///| 2. The password is the six-digit code's ASCII bytes followed by those 64 bytes.
+///| 3. One SPAKE2 message each way, 32 bytes apiece: BoringSSL's SPAKE2 on edwards25519
+///|    (not RFC 9382, not P-256), which is what adbd speaks.
+///| 4. One AES-128-GCM sealed 8192-byte `PeerInfo` each way: the host's public key out, the
+///|    device's GUID back. A wrong code shows only here, as a block that will not open.
+///|
+///| Field arithmetic reuses `crypto`'s Ref10 `Fe` operations; SHA-512, HKDF-SHA256, AES-128-GCM
+///| and the wide scalar reduction mod ℓ come from `crypto` too.
+
+import "crypto"
+
+///| Header length (packed, so six bytes).
+pub let PAIRING_HEADER_LEN : Int = 6
+
+///| The only framing version.
+pub let PAIRING_VERSION : Int = 1
+
+///| Largest payload either side accepts: two `PeerInfo` blocks.
+pub let PAIRING_MAX_PAYLOAD : Int = 16384
+
+///| Size of a `PeerInfo` block, padding included.
+pub let PEER_INFO_SIZE : Int = 8192
+
+///| GCM tag length.
+pub let PAIRING_TAG_LEN : Int = 16
+
+///| TLS exporter label (NUL included).
+pub let PAIRING_EXPORTER_LABEL : String = "adb-label\u{0}"
+
+///| TLS exporter output length.
+pub let PAIRING_EXPORTER_LEN : Int = 64
+
+///| SPAKE2 name of the host (Alice), NUL included: AOSP passes `sizeof`, 16 bytes.
+pub let PAIRING_CLIENT_NAME : String = "adb pair client\u{0}"
+
+///| SPAKE2 name of the device (Bob), NUL included.
+pub let PAIRING_SERVER_NAME : String = "adb pair server\u{0}"
+
+///| HKDF info of the session key (no NUL).
+pub let PAIRING_HKDF_INFO : String = "adb pairing_auth aes-128-gcm key"
+
+///| What a pairing packet carries.
+#derive(Eq)
+pub enum PairingPacketType {
+  ///| One side's SPAKE2 message (32 bytes).
+  Spake2Msg
+  ///| A sealed `PeerInfo`.
+  PeerInfo
+}
+
+///| What a `PeerInfo` carries.
+#derive(Eq)
+pub enum PeerInfoType {
+  ///| The host's ADB public key line.
+  RsaPublicKey
+  ///| The device's GUID (also its mDNS service name).
+  DeviceGuid
+}
+
+///| Pairing failures.
+#derive(Eq)
+pub enum PairingError {
+  FrameVersion(Int)
+  FrameKind(Int)
+  FrameLength(UInt)
+  FrameUnexpected(PairingPacketType, PairingPacketType)
+  Spake2MessageLength(Int)
+  Spake2NotAPoint
+  ///| The device's PeerInfo did not authenticate: the codes differ.
+  WrongCode
+  PeerInfoSize(Int)
+  PeerInfoKind(Int)
+  PeerInfoUnexpected(PeerInfoType)
+  PeerInfoNotUtf8
+  PeerInfoUnterminated
+  PeerInfoTooLong(Int)
+  ///| A bad argument (wrong exporter or random-input length).
+  InvalidInput
+  ///| The call does not fit the exchange's state.
+  InvalidState
+}
+
+///|
+fn packet_type_code(t : PairingPacketType) -> Int {
+  match t {
+    PairingPacketType::Spake2Msg => 0
+    PairingPacketType::PeerInfo => 1
+  }
+}
+
+///| Header + `payload` (version 1, big-endian length).
+pub fn pairing_encode_frame(kind : PairingPacketType, payload : Bytes) -> Bytes {
+  let n = payload.length()
+  let out = Bytes::new(PAIRING_HEADER_LEN + n)
+  out[0] = PAIRING_VERSION.to_byte()
+  out[1] = packet_type_code(kind).to_byte()
+  out[2] = ((n >> 24) & 0xFF).to_byte()
+  out[3] = ((n >> 16) & 0xFF).to_byte()
+  out[4] = ((n >> 8) & 0xFF).to_byte()
+  out[5] = (n & 0xFF).to_byte()
+  if n > 0 {
+    payload.blit_to(out, 0, PAIRING_HEADER_LEN, n)
+  }
+  out
+}
+
+///| Check the header at `h[off..off + 6)` the way the peer checks ours.
+pub fn pairing_decode_header(h : Bytes, off : Int) -> Result[(PairingPacketType, Int), PairingError] {
+  if off < 0 || h.length() < PAIRING_HEADER_LEN || off > h.length() - PAIRING_HEADER_LEN {
+    return Err(PairingError::InvalidInput)
+  }
+  let v = h[off].to_int()
+  if v != PAIRING_VERSION {
+    return Err(PairingError::FrameVersion(v))
+  }
+  let k = h[off + 1].to_int()
+  let kind = if k == 0 {
+    PairingPacketType::Spake2Msg
+  } else if k == 1 {
+    PairingPacketType::PeerInfo
+  } else {
+    return Err(PairingError::FrameKind(k))
+  }
+  let len = (h[off + 2].to_int().to_uint() << 24) |
+  (h[off + 3].to_int().to_uint() << 16) |
+  (h[off + 4].to_int().to_uint() << 8) |
+  h[off + 5].to_int().to_uint()
+  if len == 0U || len > PAIRING_MAX_PAYLOAD.to_uint() {
+    return Err(PairingError::FrameLength(len))
+  }
+  Ok((kind, len.to_int()))
+}
+
+///| A full-size block: type byte, payload, zero padding (the payload is read as a C string, so
+///| one byte stays clear).
+pub fn peer_info_encode(kind : PeerInfoType, payload : Bytes) -> Result[Bytes, PairingError] {
+  if payload.length() > PEER_INFO_SIZE - 2 {
+    return Err(PairingError::PeerInfoTooLong(payload.length()))
+  }
+  let block = Bytes::new(PEER_INFO_SIZE)
+  block[0] = (match kind {
+    PeerInfoType::RsaPublicKey => 0
+    PeerInfoType::DeviceGuid => 1
+  }).to_byte()
+  if payload.length() > 0 {
+    payload.blit_to(block, 0, 1, payload.length())
+  }
+  Ok(block)
+}
+
+///| Read a block as the device reads ours: exactly 8192 bytes, up to the first NUL.
+pub fn peer_info_decode(block : Bytes) -> Result[(PeerInfoType, String), PairingError] {
+  if block.length() != PEER_INFO_SIZE {
+    return Err(PairingError::PeerInfoSize(block.length()))
+  }
+  let k = block[0].to_int()
+  let kind = if k == 0 {
+    PeerInfoType::RsaPublicKey
+  } else if k == 1 {
+    PeerInfoType::DeviceGuid
+  } else {
+    return Err(PairingError::PeerInfoKind(k))
+  }
+  let mut end = 1
+  while end < PEER_INFO_SIZE && block[end].to_int() != 0 {
+    end = end + 1
+  }
+  if end == PEER_INFO_SIZE {
+    return Err(PairingError::PeerInfoUnterminated)
+  }
+  if !is_utf8(block, 1, end) {
+    return Err(PairingError::PeerInfoNotUtf8)
+  }
+  Ok((kind, block.slice(1, end).to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// edwards25519 points (extended coordinates) over crypto's Ref10 field.
+// ---------------------------------------------------------------------------
+
+///|
+val struct EdPoint {
+  x : crypto::Fe
+  y : crypto::Fe
+  z : crypto::Fe
+  t : crypto::Fe
+}
+
+///|
+fn fe_zero() -> crypto::Fe {
+  crypto::Fe::{ h0: 0L, h1: 0L, h2: 0L, h3: 0L, h4: 0L, h5: 0L, h6: 0L, h7: 0L, h8: 0L, h9: 0L }
+}
+
+///|
+fn fe_one() -> crypto::Fe {
+  crypto::Fe::{ h0: 1L, h1: 0L, h2: 0L, h3: 0L, h4: 0L, h5: 0L, h6: 0L, h7: 0L, h8: 0L, h9: 0L }
+}
+
+///| d = -121665/121666.
+fn fe_d() -> crypto::Fe {
+  crypto::Fe::{
+    h0: -10913610L,
+    h1: 13857413L,
+    h2: -15372611L,
+    h3: 6949391L,
+    h4: 114729L,
+    h5: -8787816L,
+    h6: -6275908L,
+    h7: -3247719L,
+    h8: -18696448L,
+    h9: -12055116L,
+  }
+}
+
+///| 2d.
+fn fe_d2() -> crypto::Fe {
+  crypto::Fe::{
+    h0: -21827239L,
+    h1: -5839606L,
+    h2: -30745221L,
+    h3: 13898782L,
+    h4: 229458L,
+    h5: 15978800L,
+    h6: -12551817L,
+    h7: -6495438L,
+    h8: 29715968L,
+    h9: 9444199L,
+  }
+}
+
+///| sqrt(-1).
+fn fe_sqrtm1() -> crypto::Fe {
+  crypto::Fe::{
+    h0: -32595792L,
+    h1: -7943725L,
+    h2: 9377950L,
+    h3: 3500415L,
+    h4: 12389472L,
+    h5: -272473L,
+    h6: -25146209L,
+    h7: -2005654L,
+    h8: 326686L,
+    h9: 11406482L,
+  }
+}
+
+///|
+fn fe_neg(a : crypto::Fe) -> crypto::Fe {
+  crypto::fe_sub(fe_zero(), a)
+}
+
+///|
+fn fe_sq_n(f : crypto::Fe, n : Int) -> crypto::Fe {
+  let mut r = f
+  let mut i = 0
+  while i < n {
+    r = crypto::fe_sq(r)
+    i = i + 1
+  }
+  r
+}
+
+///| z^(p-2).
+fn fe_invert(z : crypto::Fe) -> crypto::Fe {
+  let t0 = crypto::fe_sq(z)
+  let t1 = crypto::fe_sq(crypto::fe_sq(t0))
+  let t1b = crypto::fe_mul(z, t1)
+  let t0b = crypto::fe_mul(t0, t1b)
+  let t2 = crypto::fe_sq(t0b)
+  let t1c = crypto::fe_mul(t1b, t2)
+  let t2b = fe_sq_n(t1c, 5)
+  let t1d = crypto::fe_mul(t2b, t1c)
+  let t2c = fe_sq_n(t1d, 10)
+  let t2d = crypto::fe_mul(t2c, t1d)
+  let t3 = fe_sq_n(t2d, 20)
+  let t2e = crypto::fe_mul(t3, t2d)
+  let t2f = fe_sq_n(t2e, 10)
+  let t1e = crypto::fe_mul(t2f, t1d)
+  let t2g = fe_sq_n(t1e, 50)
+  let t2h = crypto::fe_mul(t2g, t1e)
+  let t3b = fe_sq_n(t2h, 100)
+  let t2i = crypto::fe_mul(t3b, t2h)
+  let t2j = fe_sq_n(t2i, 50)
+  let t1f = crypto::fe_mul(t2j, t1e)
+  let t1g = fe_sq_n(t1f, 5)
+  crypto::fe_mul(t1g, t0b)
+}
+
+///| z^((p-5)/8).
+fn fe_pow22523(z : crypto::Fe) -> crypto::Fe {
+  let t0 = crypto::fe_sq(z)
+  let t1 = crypto::fe_sq(crypto::fe_sq(t0))
+  let t1b = crypto::fe_mul(z, t1)
+  let t0b = crypto::fe_mul(t0, t1b)
+  let t0c = crypto::fe_sq(t0b)
+  let t0d = crypto::fe_mul(t1b, t0c)
+  let t1c = fe_sq_n(t0d, 5)
+  let t0e = crypto::fe_mul(t1c, t0d)
+  let t1d = fe_sq_n(t0e, 10)
+  let t1e = crypto::fe_mul(t1d, t0e)
+  let t2 = fe_sq_n(t1e, 20)
+  let t1f = crypto::fe_mul(t2, t1e)
+  let t1g = fe_sq_n(t1f, 10)
+  let t0f = crypto::fe_mul(t1g, t0e)
+  let t1h = fe_sq_n(t0f, 50)
+  let t1i = crypto::fe_mul(t1h, t0f)
+  let t2b = fe_sq_n(t1i, 100)
+  let t1j = crypto::fe_mul(t2b, t1i)
+  let t1k = fe_sq_n(t1j, 50)
+  let t0g = crypto::fe_mul(t1k, t0f)
+  let t0h = fe_sq_n(t0g, 2)
+  crypto::fe_mul(t0h, z)
+}
+
+///|
+fn load4(s : Bytes, off : Int) -> Int64 {
+  s[off].to_int().to_int64() |
+  (s[off + 1].to_int().to_int64() << 8) |
+  (s[off + 2].to_int().to_int64() << 16) |
+  (s[off + 3].to_int().to_int64() << 24)
+}
+
+///|
+fn load3(s : Bytes, off : Int) -> Int64 {
+  s[off].to_int().to_int64() |
+  (s[off + 1].to_int().to_int64() << 8) |
+  (s[off + 2].to_int().to_int64() << 16)
+}
+
+///| 32 little-endian bytes to a field element, bit 255 ignored (no canonicity check, as in
+///| curve25519-dalek's decompression).
+fn fe_frombytes(s : Bytes) -> crypto::Fe {
+  let mut h0 = load4(s, 0)
+  let mut h1 = load3(s, 4) << 6
+  let mut h2 = load3(s, 7) << 5
+  let mut h3 = load3(s, 10) << 3
+  let mut h4 = load3(s, 13) << 2
+  let mut h5 = load4(s, 16)
+  let mut h6 = load3(s, 20) << 7
+  let mut h7 = load3(s, 23) << 5
+  let mut h8 = load3(s, 26) << 4
+  let mut h9 = (load3(s, 29) & 0x7FFFFFL) << 2
+  let c9 = (h9 + 16777216L) >> 25
+  h0 = h0 + c9 * 19L
+  h9 = h9 - (c9 << 25)
+  let c1 = (h1 + 16777216L) >> 25
+  h2 = h2 + c1
+  h1 = h1 - (c1 << 25)
+  let c3 = (h3 + 16777216L) >> 25
+  h4 = h4 + c3
+  h3 = h3 - (c3 << 25)
+  let c5 = (h5 + 16777216L) >> 25
+  h6 = h6 + c5
+  h5 = h5 - (c5 << 25)
+  let c7 = (h7 + 16777216L) >> 25
+  h8 = h8 + c7
+  h7 = h7 - (c7 << 25)
+  let c0 = (h0 + 33554432L) >> 26
+  h1 = h1 + c0
+  h0 = h0 - (c0 << 26)
+  let c2 = (h2 + 33554432L) >> 26
+  h3 = h3 + c2
+  h2 = h2 - (c2 << 26)
+  let c4 = (h4 + 33554432L) >> 26
+  h5 = h5 + c4
+  h4 = h4 - (c4 << 26)
+  let c6 = (h6 + 33554432L) >> 26
+  h7 = h7 + c6
+  h6 = h6 - (c6 << 26)
+  let c8 = (h8 + 33554432L) >> 26
+  h9 = h9 + c8
+  h8 = h8 - (c8 << 26)
+  crypto::Fe::{ h0: h0, h1: h1, h2: h2, h3: h3, h4: h4, h5: h5, h6: h6, h7: h7, h8: h8, h9: h9 }
+}
+
+///| Canonical 32-byte encoding.
+fn fe_tobytes(f : crypto::Fe) -> Bytes {
+  let mut h0 = f.h0
+  let mut h1 = f.h1
+  let mut h2 = f.h2
+  let mut h3 = f.h3
+  let mut h4 = f.h4
+  let mut h5 = f.h5
+  let mut h6 = f.h6
+  let mut h7 = f.h7
+  let mut h8 = f.h8
+  let mut h9 = f.h9
+  let mut q = (19L * h9 + 16777216L) >> 25
+  q = (h0 + q) >> 26
+  q = (h1 + q) >> 25
+  q = (h2 + q) >> 26
+  q = (h3 + q) >> 25
+  q = (h4 + q) >> 26
+  q = (h5 + q) >> 25
+  q = (h6 + q) >> 26
+  q = (h7 + q) >> 25
+  q = (h8 + q) >> 26
+  q = (h9 + q) >> 25
+  h0 = h0 + 19L * q
+  let c0 = h0 >> 26
+  h1 = h1 + c0
+  h0 = h0 - (c0 << 26)
+  let c1 = h1 >> 25
+  h2 = h2 + c1
+  h1 = h1 - (c1 << 25)
+  let c2 = h2 >> 26
+  h3 = h3 + c2
+  h2 = h2 - (c2 << 26)
+  let c3 = h3 >> 25
+  h4 = h4 + c3
+  h3 = h3 - (c3 << 25)
+  let c4 = h4 >> 26
+  h5 = h5 + c4
+  h4 = h4 - (c4 << 26)
+  let c5 = h5 >> 25
+  h6 = h6 + c5
+  h5 = h5 - (c5 << 25)
+  let c6 = h6 >> 26
+  h7 = h7 + c6
+  h6 = h6 - (c6 << 26)
+  let c7 = h7 >> 25
+  h8 = h8 + c7
+  h7 = h7 - (c7 << 25)
+  let c8 = h8 >> 26
+  h9 = h9 + c8
+  h8 = h8 - (c8 << 26)
+  let c9 = h9 >> 25
+  h9 = h9 - (c9 << 25)
+  let s = Bytes::new(32)
+  s[0] = (h0 & 0xFFL).to_int().to_byte()
+  s[1] = ((h0 >> 8) & 0xFFL).to_int().to_byte()
+  s[2] = ((h0 >> 16) & 0xFFL).to_int().to_byte()
+  s[3] = (((h0 >> 24) | (h1 << 2)) & 0xFFL).to_int().to_byte()
+  s[4] = ((h1 >> 6) & 0xFFL).to_int().to_byte()
+  s[5] = ((h1 >> 14) & 0xFFL).to_int().to_byte()
+  s[6] = (((h1 >> 22) | (h2 << 3)) & 0xFFL).to_int().to_byte()
+  s[7] = ((h2 >> 5) & 0xFFL).to_int().to_byte()
+  s[8] = ((h2 >> 13) & 0xFFL).to_int().to_byte()
+  s[9] = (((h2 >> 21) | (h3 << 5)) & 0xFFL).to_int().to_byte()
+  s[10] = ((h3 >> 3) & 0xFFL).to_int().to_byte()
+  s[11] = ((h3 >> 11) & 0xFFL).to_int().to_byte()
+  s[12] = (((h3 >> 19) | (h4 << 6)) & 0xFFL).to_int().to_byte()
+  s[13] = ((h4 >> 2) & 0xFFL).to_int().to_byte()
+  s[14] = ((h4 >> 10) & 0xFFL).to_int().to_byte()
+  s[15] = ((h4 >> 18) & 0xFFL).to_int().to_byte()
+  s[16] = (h5 & 0xFFL).to_int().to_byte()
+  s[17] = ((h5 >> 8) & 0xFFL).to_int().to_byte()
+  s[18] = ((h5 >> 16) & 0xFFL).to_int().to_byte()
+  s[19] = (((h5 >> 24) | (h6 << 1)) & 0xFFL).to_int().to_byte()
+  s[20] = ((h6 >> 7) & 0xFFL).to_int().to_byte()
+  s[21] = ((h6 >> 15) & 0xFFL).to_int().to_byte()
+  s[22] = (((h6 >> 23) | (h7 << 3)) & 0xFFL).to_int().to_byte()
+  s[23] = ((h7 >> 5) & 0xFFL).to_int().to_byte()
+  s[24] = ((h7 >> 13) & 0xFFL).to_int().to_byte()
+  s[25] = (((h7 >> 21) | (h8 << 4)) & 0xFFL).to_int().to_byte()
+  s[26] = ((h8 >> 4) & 0xFFL).to_int().to_byte()
+  s[27] = ((h8 >> 12) & 0xFFL).to_int().to_byte()
+  s[28] = (((h8 >> 20) | (h9 << 6)) & 0xFFL).to_int().to_byte()
+  s[29] = ((h9 >> 2) & 0xFFL).to_int().to_byte()
+  s[30] = ((h9 >> 10) & 0xFFL).to_int().to_byte()
+  s[31] = ((h9 >> 18) & 0xFFL).to_int().to_byte()
+  s
+}
+
+///| 1L when `a == b` (canonical encodings compared without branching on their bytes).
+fn fe_eq_ct(a : crypto::Fe, b : crypto::Fe) -> Int64 {
+  let x = fe_tobytes(a)
+  let y = fe_tobytes(b)
+  let mut acc = 0
+  let mut i = 0
+  while i < 32 {
+    acc = acc | (x[i].to_int() ^ y[i].to_int())
+    i = i + 1
+  }
+  (((acc - 1) >> 8) & 1).to_int64()
+}
+
+///|
+fn fe_is_negative(f : crypto::Fe) -> Int64 {
+  (fe_tobytes(f)[0].to_int() & 1).to_int64()
+}
+
+///| (was_square, sqrt(u/v)) as curve25519-dalek's `sqrt_ratio_i` computes it: the nonnegative
+///| root of u/v, or of i·u/v when u/v is not a square.
+fn fe_sqrt_ratio_i(u : crypto::Fe, v : crypto::Fe) -> (Int64, crypto::Fe) {
+  let v3 = crypto::fe_mul(crypto::fe_sq(v), v)
+  let v7 = crypto::fe_mul(crypto::fe_sq(v3), v)
+  let mut r = crypto::fe_mul(crypto::fe_mul(u, v3), fe_pow22523(crypto::fe_mul(u, v7)))
+  let check = crypto::fe_mul(v, crypto::fe_sq(r))
+  let neg_u = fe_neg(u)
+  let correct = fe_eq_ct(check, u)
+  let flipped = fe_eq_ct(check, neg_u)
+  let flipped_i = fe_eq_ct(check, crypto::fe_mul(neg_u, fe_sqrtm1()))
+  let r_prime = crypto::fe_mul(fe_sqrtm1(), r)
+  r = crypto::fe_cmov(r, r_prime, flipped | flipped_i)
+  r = crypto::fe_cmov(r, fe_neg(r), fe_is_negative(r))
+  (correct | flipped, r)
+}
+
+///|
+fn ed_identity() -> EdPoint {
+  EdPoint::{ x: fe_zero(), y: fe_one(), z: fe_one(), t: fe_zero() }
+}
+
+///| Strict decompression (RFC 8032 §5.1.3): the 255-bit `y` must be canonical (`< p`) and the
+///| encoding of `x = 0` must not carry the sign bit. Honest peers only ever produce canonical
+///| encodings; the inputs are public, so the checks may branch.
+fn ed_decompress(s : Bytes) -> Option[EdPoint] {
+  if s.length() != 32 {
+    return None
+  }
+  let y = fe_frombytes(s)
+  let canon = fe_tobytes(y)
+  let mut i = 0
+  while i < 31 {
+    if canon[i] != s[i] {
+      return None
+    }
+    i = i + 1
+  }
+  if canon[31].to_int() != (s[31].to_int() & 0x7F) {
+    return None
+  }
+  let one = fe_one()
+  let yy = crypto::fe_sq(y)
+  let u = crypto::fe_sub(yy, one)
+  let v = crypto::fe_add(crypto::fe_mul(yy, fe_d()), one)
+  let (ok, x0) = fe_sqrt_ratio_i(u, v)
+  if ok == 0L {
+    return None
+  }
+  let sign = ((s[31].to_int() >> 7) & 1).to_int64()
+  if sign == 1L && fe_eq_ct(x0, fe_zero()) == 1L {
+    return None
+  }
+  let x = crypto::fe_cmov(x0, fe_neg(x0), sign)
+  Some(EdPoint::{ x: x, y: y, z: one, t: crypto::fe_mul(x, y) })
+}
+
+///|
+fn ed_compress(p : EdPoint) -> Bytes {
+  let recip = fe_invert(p.z)
+  let x = crypto::fe_mul(p.x, recip)
+  let y = crypto::fe_mul(p.y, recip)
+  let s = fe_tobytes(y)
+  s[31] = (s[31].to_int() ^ (fe_is_negative(x).to_int() << 7)).to_byte()
+  s
+}
+
+///| Complete extended-coordinate addition (doubling and the identity need no special case).
+fn ed_add(p : EdPoint, q : EdPoint) -> EdPoint {
+  let a = crypto::fe_mul(crypto::fe_sub(p.y, p.x), crypto::fe_sub(q.y, q.x))
+  let b = crypto::fe_mul(crypto::fe_add(p.y, p.x), crypto::fe_add(q.y, q.x))
+  let c = crypto::fe_mul(crypto::fe_mul(p.t, fe_d2()), q.t)
+  let z1z2 = crypto::fe_mul(p.z, q.z)
+  let d = crypto::fe_add(z1z2, z1z2)
+  let e = crypto::fe_sub(b, a)
+  let f = crypto::fe_sub(d, c)
+  let g = crypto::fe_add(d, c)
+  let h = crypto::fe_add(b, a)
+  EdPoint::{
+    x: crypto::fe_mul(e, f),
+    y: crypto::fe_mul(g, h),
+    z: crypto::fe_mul(f, g),
+    t: crypto::fe_mul(e, h),
+  }
+}
+
+///|
+fn ed_neg(p : EdPoint) -> EdPoint {
+  EdPoint::{ x: fe_neg(p.x), y: p.y, z: p.z, t: fe_neg(p.t) }
+}
+
+///|
+fn ed_select(a : EdPoint, b : EdPoint, flag : Int64) -> EdPoint {
+  EdPoint::{
+    x: crypto::fe_cmov(a.x, b.x, flag),
+    y: crypto::fe_cmov(a.y, b.y, flag),
+    z: crypto::fe_cmov(a.z, b.z, flag),
+    t: crypto::fe_cmov(a.t, b.t, flag),
+  }
+}
+
+///| [k]P for a whole 256-bit little-endian `k`, not reduced mod ℓ: the mask points have
+///| torsion, so reducing would change the answer. Fixed 256-step double-and-add-always ladder
+///| with a masked select (constant time in `k`).
+fn ed_mul_raw(p : EdPoint, k : Bytes) -> EdPoint {
+  let mut acc = ed_identity()
+  let mut i = 31
+  while i >= 0 {
+    let byte = k[i].to_int()
+    let mut bit = 7
+    while bit >= 0 {
+      acc = ed_add(acc, acc)
+      let sum = ed_add(acc, p)
+      acc = ed_select(acc, sum, ((byte >> bit) & 1).to_int64())
+      bit = bit - 1
+    }
+    i = i - 1
+  }
+  acc
+}
+
+///| The edwards25519 basepoint (y = 4/5, x even).
+fn ed_base() -> EdPoint {
+  let s = Bytes::new(32)
+  s[0] = (0x58).to_byte()
+  let mut i = 1
+  while i < 32 {
+    s[i] = (0x66).to_byte()
+    i = i + 1
+  }
+  match ed_decompress(s) {
+    Some(p) => p
+    None => ed_identity()
+  }
+}
+
+///| `SHA256("edwards25519 point generation seed (M)")`: on the curve at the first try.
+pub let SPAKE2_M_HEX : String = "5ada7e4bf6ddd9adb6626d32131c6b5c51a1e347a3478f53cfcf441b88eed12e"
+
+///| `SHA256("edwards25519 point generation seed (N)")`.
+pub let SPAKE2_N_HEX : String = "10e3df0ae37d8e7a99b5fe74b44672103dbddcbd06af680d71329a11693bc778"
+
+///| ℓ, the prime subgroup order, little-endian hex.
+pub let ED25519_ORDER_HEX : String = "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+
+///|
+fn hex32(h : String) -> Bytes {
+  match crypto::hex_to_bytes(h) {
+    Some(b) => b
+    None => Bytes::new(32)
+  }
+}
+
+///|
+fn mask_point(m : Bool) -> EdPoint {
+  match ed_decompress(hex32(if m { SPAKE2_M_HEX } else { SPAKE2_N_HEX })) {
+    Some(p) => p
+    None => ed_identity()
+  }
+}
+
+///| Whether the 32-byte encoding decodes to a curve point.
+pub fn ed25519_is_point(s : Bytes) -> Bool {
+  if s.length() != 32 {
+    return false
+  }
+  match ed_decompress(s) {
+    Some(_) => true
+    None => false
+  }
+}
+
+///| Encoding of [k]P for an encoded point and a raw (unreduced) 256-bit scalar, `None` if `s`
+///| is no point. Exposed for cross-checks (e.g. that M and N have torsion).
+pub fn ed25519_mul_raw_encoded(s : Bytes, k : Bytes) -> Option[Bytes] {
+  if s.length() != 32 || k.length() != 32 {
+    return None
+  }
+  match ed_decompress(s) {
+    Some(p) => Some(ed_compress(ed_mul_raw(p, k)))
+    None => None
+  }
+}
+
+///| Encoding of the identity (y = 1).
+pub fn ed25519_identity_encoded() -> Bytes {
+  ed_compress(ed_identity())
+}
+
+///| Add two 256-bit little-endian numbers, dropping the carry (deliberately unreduced).
+fn add_assign_256(a : Bytes, b : Bytes) -> Unit {
+  let mut carry = 0
+  let mut i = 0
+  while i < 32 {
+    let s = a[i].to_int() + b[i].to_int() + carry
+    a[i] = (s & 0xFF).to_byte()
+    carry = s >> 8
+    i = i + 1
+  }
+}
+
+///| Multiply a 256-bit little-endian number by eight (BoringSSL `left_shift_3`).
+pub fn spake2_left_shift_3(n : Bytes) -> Unit {
+  let mut carry = 0
+  let mut i = 0
+  while i < 32 {
+    let b = n[i].to_int()
+    n[i] = (((b << 3) | carry) & 0xFF).to_byte()
+    carry = b >> 5
+    i = i + 1
+  }
+}
+
+///| 64 bytes reduced mod ℓ (crypto's wide reduction).
+pub fn spake2_reduce_wide(wide : Bytes) -> Bytes {
+  match crypto::ristretto255_scalar_reduce_64(wide) {
+    Ok(s) => s
+    Err(_) => Bytes::new(32)
+  }
+}
+
+///| The password scalar with BoringSSL's cofactor fix: reduce the hash, then clear the low
+///| three bits in turn by adding ℓ, 2ℓ and 4ℓ when the running value has that bit set, without
+///| reducing again (a value that is not a multiple of eight would leak password bits through
+///| the torsion of M and N). Constant time.
+pub fn spake2_password_scalar(password_hash : Bytes) -> Bytes {
+  let scalar = spake2_reduce_wide(password_hash)
+  let order = hex32(ED25519_ORDER_HEX)
+  let mut bit = 0
+  while bit < 3 {
+    let set = (scalar[0].to_int() >> bit) & 1
+    let m = 0 - set
+    let addend = Bytes::new(32)
+    let mut i = 0
+    while i < 32 {
+      addend[i] = (order[i].to_int() & m & 0xFF).to_byte()
+      i = i + 1
+    }
+    add_assign_256(scalar, addend)
+    let o2 = order.slice(0, 32)
+    add_assign_256(order, o2)
+    bit = bit + 1
+  }
+  scalar
+}
+
+///| SPAKE2 side.
+#derive(Eq)
+pub enum Spake2Role {
+  ///| Masks with M, first in the transcript: the host.
+  Alice
+  ///| Masks with N: the device.
+  Bob
+}
+
+///| One side of BoringSSL's SPAKE2 on edwards25519.
+pub struct Spake2 {
+  role : Spake2Role
+  my_name : Bytes
+  their_name : Bytes
+  private_key : Bytes
+  password_hash : Bytes
+  password_scalar : Bytes
+  my_msg : Bytes
+  mut used : Bool
+}
+
+///|
+fn wipe(b : Bytes) -> Unit {
+  let mut i = 0
+  while i < b.length() {
+    b[i] = (0).to_byte()
+    i = i + 1
+  }
+}
+
+///| Start an exchange. `password` goes in whole (for pairing: code + 64 exporter bytes);
+///| names include their NUL (`PAIRING_CLIENT_NAME` / `PAIRING_SERVER_NAME`, own name first);
+///| `random` is 64 bytes of fresh randomness (`InvalidInput` otherwise), reduced mod ℓ and
+///| multiplied by eight into the private scalar.
+pub fn Spake2::new(
+  role : Spake2Role,
+  my_name : Bytes,
+  their_name : Bytes,
+  password : Bytes,
+  random : Bytes,
+) -> Result[Spake2, PairingError] {
+  if random.length() != 64 {
+    return Err(PairingError::InvalidInput)
+  }
+  let private_key = spake2_reduce_wide(random)
+  spake2_left_shift_3(private_key)
+  let password_hash = crypto::sha512(password)
+  let password_scalar = spake2_password_scalar(password_hash)
+  let mask = mask_point(role == Spake2Role::Alice)
+  // The basepoint has prime order, so the unreduced scalar gives the same product.
+  let base = ed_mul_raw(ed_base(), private_key)
+  let my_msg = ed_compress(ed_add(base, ed_mul_raw(mask, password_scalar)))
+  Ok(
+    Spake2::{
+      role: role,
+      my_name: my_name,
+      their_name: their_name,
+      private_key: private_key,
+      password_hash: password_hash,
+      password_scalar: password_scalar,
+      my_msg: my_msg,
+      used: false,
+    },
+  )
+}
+
+///| This side's 32-byte message (a `Spake2Msg` packet).
+pub fn Spake2::message(self : Spake2) -> Bytes {
+  self.my_msg
+}
+
+///| The private scalar (multiple of eight, unreduced); for test vectors.
+pub fn Spake2::private_key(self : Spake2) -> Bytes {
+  self.private_key
+}
+
+///| The password scalar after the cofactor fix; for test vectors.
+pub fn Spake2::password_scalar(self : Spake2) -> Bytes {
+  self.password_scalar
+}
+
+///|
+fn absorb(h : crypto::Sha512, data : Bytes) -> Unit {
+  let n = data.length()
+  let l = Bytes::new(8)
+  l[0] = (n & 0xFF).to_byte()
+  l[1] = ((n >> 8) & 0xFF).to_byte()
+  l[2] = ((n >> 16) & 0xFF).to_byte()
+  l[3] = ((n >> 24) & 0xFF).to_byte()
+  h.update(l)
+  h.update(data)
+}
+
+///| Take the peer's message and derive the 64 bytes both sides share if the passwords match
+///| (nothing here says whether they did). The exchange is used up whatever the outcome, errors
+///| included, and its secrets are wiped.
+pub fn Spake2::finish(self : Spake2, their_msg : Bytes) -> Result[Bytes, PairingError] {
+  if self.used {
+    return Err(PairingError::InvalidState)
+  }
+  self.used = true
+  if their_msg.length() != 32 {
+    self.wipe_secrets()
+    return Err(PairingError::Spake2MessageLength(their_msg.length()))
+  }
+  let masked = match ed_decompress(their_msg) {
+    Some(p) => p
+    None => {
+      self.wipe_secrets()
+      return Err(PairingError::Spake2NotAPoint)
+    }
+  }
+  // No subgroup check, as in BoringSSL: the cofactor-cleared scalar kills the torsion.
+  let peer_mask = mask_point(self.role != Spake2Role::Alice)
+  let unmasked = ed_add(masked, ed_neg(ed_mul_raw(peer_mask, self.password_scalar)))
+  let shared = ed_compress(ed_mul_raw(unmasked, self.private_key))
+  let alice = self.role == Spake2Role::Alice
+  let h = crypto::Sha512::new()
+  absorb(h, if alice { self.my_name } else { self.their_name })
+  absorb(h, if alice { self.their_name } else { self.my_name })
+  absorb(h, if alice { self.my_msg } else { their_msg })
+  absorb(h, if alice { their_msg } else { self.my_msg })
+  absorb(h, shared)
+  absorb(h, self.password_hash)
+  let key = h.finalize()
+  h.wipe()
+  wipe(shared)
+  self.wipe_secrets()
+  Ok(key)
+}
+
+///| Zero the scalars and the password hash; the exchange cannot be used afterwards.
+pub fn Spake2::wipe_secrets(self : Spake2) -> Unit {
+  self.used = true
+  wipe(self.private_key)
+  wipe(self.password_scalar)
+  wipe(self.password_hash)
+}
+
+///| AES-128-GCM over the PeerInfo exchange: key = HKDF-SHA256(salt = none, SPAKE2 output,
+///| `PAIRING_HKDF_INFO`, 16); nonce = per-direction message counter, little-endian, in the first
+///| 8 of 12 bytes. The wire format relies on the surrounding TLS 1.3 session and on each side
+///| sending one `PeerInfo`: the counter nonces never repeat under one key.
+pub struct PairingCipher {
+  key : Bytes
+  mut encrypt_counter : Int64
+  mut decrypt_counter : Int64
+}
+
+///| Largest message number before the counter would wrap.
+let MAX_PAIRING_COUNTER : Int64 = 0x7FFFFFFFFFFFFFFEL
+
+///|
+pub fn PairingCipher::new(key_material : Bytes) -> Result[PairingCipher, PairingError] {
+  match crypto::hkdf_sha256(Bytes::new(0), key_material, PAIRING_HKDF_INFO.to_bytes(), 16) {
+    Ok(k) => Ok(PairingCipher::{ key: k, encrypt_counter: 0L, decrypt_counter: 0L })
+    Err(_) => Err(PairingError::InvalidInput)
+  }
+}
+
+///| The nonce of message number `counter`.
+pub fn pairing_nonce(counter : Int64) -> Bytes {
+  let n = Bytes::new(12)
+  let mut i = 0
+  while i < 8 {
+    n[i] = ((counter >> (i * 8)) & 0xFFL).to_int().to_byte()
+    i = i + 1
+  }
+  n
+}
+
+///| Seal one message (spends a nonce); `InvalidState` once the counter is spent or the key
+///| wiped.
+pub fn PairingCipher::seal(self : PairingCipher, plaintext : Bytes) -> Result[Bytes, PairingError] {
+  if self.encrypt_counter > MAX_PAIRING_COUNTER {
+    return Err(PairingError::InvalidState)
+  }
+  match crypto::aes128_gcm_seal(self.key, pairing_nonce(self.encrypt_counter), Bytes::new(0), plaintext) {
+    Ok(c) => {
+      self.encrypt_counter = self.encrypt_counter + 1L
+      Ok(c)
+    }
+    Err(_) => Err(PairingError::InvalidState)
+  }
+}
+
+///| Open one message; `None` if it does not authenticate (only a message that opens spends a
+///| nonce).
+pub fn PairingCipher::open(self : PairingCipher, ciphertext : Bytes) -> Option[Bytes] {
+  if self.decrypt_counter > MAX_PAIRING_COUNTER {
+    return None
+  }
+  match crypto::aes128_gcm_open(self.key, pairing_nonce(self.decrypt_counter), Bytes::new(0), ciphertext) {
+    Ok(p) => {
+      self.decrypt_counter = self.decrypt_counter + 1L
+      Some(p)
+    }
+    Err(_) => None
+  }
+}
+
+///| Zero the key and spend both counters: nothing seals or opens afterwards.
+pub fn PairingCipher::wipe(self : PairingCipher) -> Unit {
+  wipe(self.key)
+  self.encrypt_counter = MAX_PAIRING_COUNTER + 1L
+  self.decrypt_counter = MAX_PAIRING_COUNTER + 1L
+}
+
+// Client phases.
+let PC_NEW : Int = 0
+
+let PC_WAIT_SPAKE : Int = 1
+
+let PC_WAIT_PEER : Int = 2
+
+let PC_DONE : Int = 3
+
+let PC_FAILED : Int = 4
+
+///| The host side of the pairing exchange, run over the caller's TLS session.
+pub struct PairingClient {
+  spake : Spake2
+  public_key_line : Bytes
+  mut cipher : Option[PairingCipher]
+  mut phase : Int
+  mut buf : Bytes
+  mut out : Array[Bytes]
+  mut guid : Option[String]
+}
+
+///| `code` is the six digits the device shows, `exporter` the 64 bytes the TLS session exports
+///| under `PAIRING_EXPORTER_LABEL`, `public_key_line` the host's ADB public key line
+///| (`<base64> <name>`), `random` 64 fresh random bytes.
+pub fn PairingClient::new(
+  code : String,
+  exporter : Bytes,
+  public_key_line : Bytes,
+  random : Bytes,
+) -> Result[PairingClient, PairingError] {
+  if exporter.length() != PAIRING_EXPORTER_LEN {
+    return Err(PairingError::InvalidInput)
+  }
+  let password = code.to_bytes().concat(exporter)
+  let spake = Spake2::new(
+    Spake2Role::Alice,
+    PAIRING_CLIENT_NAME.to_bytes(),
+    PAIRING_SERVER_NAME.to_bytes(),
+    password,
+    random,
+  )?
+  wipe(password)
+  // Fail early on a key line that will not fit a PeerInfo block.
+  match peer_info_encode(PeerInfoType::RsaPublicKey, public_key_line) {
+    Ok(_) => ()
+    Err(e) => {
+      spake.wipe_secrets()
+      return Err(e)
+    }
+  }
+  Ok(
+    PairingClient::{
+      spake: spake,
+      public_key_line: public_key_line,
+      cipher: None,
+      phase: PC_NEW,
+      buf: Bytes::new(0),
+      out: [],
+      guid: None,
+    },
+  )
+}
+
+///| Queue this side's SPAKE2 message (both sides write before they read).
+pub fn PairingClient::start(self : PairingClient) -> Result[Unit, PairingError] {
+  if self.phase != PC_NEW {
+    return Err(PairingError::InvalidState)
+  }
+  self.out.push(pairing_encode_frame(PairingPacketType::Spake2Msg, self.spake.message()))
+  self.phase = PC_WAIT_SPAKE
+  Ok(())
+}
+
+///| Bytes to write to the TLS session.
+pub fn PairingClient::poll_transmit(self : PairingClient) -> Option[Bytes] {
+  if self.out.length() == 0 {
+    return None
+  }
+  Some(self.out.remove(0))
+}
+
+///| Whether the exchange succeeded.
+pub fn PairingClient::is_done(self : PairingClient) -> Bool {
+  self.phase == PC_DONE
+}
+
+///| The device's GUID once paired.
+pub fn PairingClient::guid(self : PairingClient) -> Option[String] {
+  self.guid
+}
+
+///|
+fn PairingClient::wipe_keys(self : PairingClient) -> Unit {
+  self.spake.wipe_secrets()
+  match self.cipher {
+    Some(c) => c.wipe()
+    None => ()
+  }
+}
+
+///|
+fn PairingClient::failed(self : PairingClient, e : PairingError) -> Result[Unit, PairingError] {
+  self.phase = PC_FAILED
+  self.wipe_keys()
+  Err(e)
+}
+
+///| Most bytes the client buffers: two largest frames.
+let MAX_PAIRING_BUFFER : Int = 32780
+
+///| Feed decrypted bytes from the TLS session.
+pub fn PairingClient::feed(self : PairingClient, chunk : Bytes) -> Result[Unit, PairingError] {
+  if self.phase != PC_WAIT_SPAKE && self.phase != PC_WAIT_PEER {
+    return Err(PairingError::InvalidState)
+  }
+  if chunk.length() > MAX_PAIRING_BUFFER - self.buf.length() {
+    return self.failed(PairingError::FrameLength(chunk.length().to_uint()))
+  }
+  self.buf = self.buf.concat(chunk)
+  while self.phase == PC_WAIT_SPAKE || self.phase == PC_WAIT_PEER {
+    if self.buf.length() < PAIRING_HEADER_LEN {
+      return Ok(())
+    }
+    let (kind, len) = match pairing_decode_header(self.buf, 0) {
+      Ok(v) => v
+      Err(e) => return self.failed(e)
+    }
+    let expected = if self.phase == PC_WAIT_SPAKE {
+      PairingPacketType::Spake2Msg
+    } else {
+      PairingPacketType::PeerInfo
+    }
+    if kind != expected {
+      return self.failed(PairingError::FrameUnexpected(kind, expected))
+    }
+    if self.phase == PC_WAIT_SPAKE && len != 32 {
+      return self.failed(PairingError::Spake2MessageLength(len))
+    }
+    if self.buf.length() < PAIRING_HEADER_LEN + len {
+      return Ok(())
+    }
+    let payload = self.buf.slice(PAIRING_HEADER_LEN, PAIRING_HEADER_LEN + len)
+    self.buf = self.buf.slice(PAIRING_HEADER_LEN + len, self.buf.length())
+    if self.phase == PC_WAIT_SPAKE {
+      let km = match self.spake.finish(payload) {
+        Ok(k) => k
+        Err(e) => return self.failed(e)
+      }
+      let made = PairingCipher::new(km)
+      wipe(km)
+      let cipher = match made {
+        Ok(c) => c
+        Err(e) => return self.failed(e)
+      }
+      self.cipher = Some(cipher)
+      let mine = match peer_info_encode(PeerInfoType::RsaPublicKey, self.public_key_line) {
+        Ok(b) => b
+        Err(e) => return self.failed(e)
+      }
+      let sealed = match cipher.seal(mine) {
+        Ok(c) => c
+        Err(e) => return self.failed(e)
+      }
+      self.out.push(pairing_encode_frame(PairingPacketType::PeerInfo, sealed))
+      self.phase = PC_WAIT_PEER
+    } else {
+      if payload.length() != PEER_INFO_SIZE + PAIRING_TAG_LEN {
+        let n = if payload.length() < PAIRING_TAG_LEN { 0 } else { payload.length() - PAIRING_TAG_LEN }
+        return self.failed(PairingError::PeerInfoSize(n))
+      }
+      let opened = match self.cipher {
+        Some(c) => c.open(payload)
+        None => None
+      }
+      let block = match opened {
+        Some(b) => b
+        None => return self.failed(PairingError::WrongCode)
+      }
+      let (kind2, text) = match peer_info_decode(block) {
+        Ok(v) => v
+        Err(e) => return self.failed(e)
+      }
+      if kind2 != PeerInfoType::DeviceGuid {
+        return self.failed(PairingError::PeerInfoUnexpected(kind2))
+      }
+      self.guid = Some(text)
+      self.phase = PC_DONE
+      self.wipe_keys()
+    }
+  }
+  Ok(())
+}
+
+///| A stable one-line description of `e`.
+pub fn pairing_error_string(e : PairingError) -> String {
+  match e {
+    PairingError::FrameVersion(v) => "pairing header version " + v.to_string() + ", expected 1"
+    PairingError::FrameKind(k) => "pairing packet type " + k.to_string() + " is not one we know"
+    PairingError::FrameLength(n) => "pairing payload of " + n.to_string() + " bytes is out of range"
+    PairingError::FrameUnexpected(_, _) => "pairing packet of the wrong kind for this point of the exchange"
+    PairingError::Spake2MessageLength(n) => "spake2 message is " + n.to_string() + " bytes, not 32"
+    PairingError::Spake2NotAPoint => "spake2 message does not decode to a curve point"
+    PairingError::WrongCode => "pairing failed: the code did not match"
+    PairingError::PeerInfoSize(n) => "peer info is " + n.to_string() + " bytes, not 8192"
+    PairingError::PeerInfoKind(k) => "peer info type " + k.to_string() + " is not one we know"
+    PairingError::PeerInfoUnexpected(_) => "device answered with something other than its GUID"
+    PairingError::PeerInfoNotUtf8 => "peer info payload is not UTF-8"
+    PairingError::PeerInfoUnterminated => "peer info payload has no terminating NUL"
+    PairingError::PeerInfoTooLong(n) => "peer info payload of " + n.to_string() + " bytes does not fit"
+    PairingError::InvalidInput => "invalid pairing input"
+    PairingError::InvalidState => "call does not fit the pairing state"
+  }
+}
+
+///| `pairing_error_string(self)`; lets `?` turn a `PairingError` into a `String` error.
+#into
+pub fn PairingError::to_string(self : PairingError) -> String {
+  pairing_error_string(self)
+}

@@ -1,0 +1,145 @@
+fn multi_in_ids(db : Db, sql : String, json : String) -> (Array[Int64], Int64) {
+  let stmt = must_db(db.prepare(sql))
+  must_db(stmt.bind_int64(1, 1L))
+  must_db(stmt.bind_text(2, json))
+  let ids : Array[Int64] = []
+  while must_db(stmt.step()) is Row { ids.push(must_db(stmt.column_int64(0))) }
+  let steps = stmt.vm_steps()
+  must_db(stmt.finalize())
+  (ids, steps)
+}
+
+test "composite IN probes stay bounded across table sizes" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, k1 INTEGER, k2 INTEGER, k3 TEXT COLLATE NOCASE);" +
+    "CREATE INDEX items_keys ON items(k1,k2,k3);" +
+    "CREATE TABLE marks(id INTEGER PRIMARY KEY, label TEXT);" +
+    "INSERT INTO marks VALUES(1,'found');" +
+    "INSERT INTO items VALUES(1,1,0,'alpha'),(2,1,1,'beta'),(3,1,2,'alpha'),(4,1,0,NULL);"
+  ))
+  let json = "[\"ALPHA\",\"alpha\",\"beta\",null]"
+  let predicate = " WHERE i.k1=?1 AND i.k2 IN (0,1,1,NULL) AND i.k3 IN (SELECT value FROM json_each(?2))"
+  let left_join = "SELECT i.id FROM items i LEFT JOIN marks m ON m.id=i.id"
+  let sql = left_join + predicate + " ORDER BY i.id+0"
+  let single = "SELECT i.id FROM items i" + predicate + " ORDER BY i.id+0"
+  let one_in = left_join + " WHERE i.k1=?1 AND i.k2=0 AND i.k3 IN (SELECT value FROM json_each(?2)) ORDER BY i.id+0"
+  let mut prior = [0L, 0L, 0L]
+  for size in [300, 3000] {
+    must_db(db.exec(
+      "WITH RECURSIVE n(x) AS (VALUES(5) UNION ALL SELECT x+1 FROM n WHERE x<" + size.to_string() +
+      ") INSERT OR IGNORE INTO items SELECT x,1,x%2,'other-'||x FROM n"
+    ))
+    guard query_int(db, "SELECT count(*) FROM items") == size.to_int64() else { panic("unexpected fixture size") }
+    let current : Array[Int64] = []
+    for i, query in [sql, single, one_in] {
+      let (ids, steps) = multi_in_ids(db, query, json)
+      guard ids == (if i == 2 { [1L] } else { [1L, 2L] }) else { panic("unexpected IN rows") }
+      current.push(steps)
+    }
+    if size == 3000 {
+      for i, steps in current {
+        guard steps <= prior[i] + 20L && steps < 150L else {
+          panic("IN probe VM steps grew from " + prior[i].to_string() + " to " + steps.to_string())
+        }
+      }
+    }
+    prior = current
+  }
+  for query in [sql, single, one_in] {
+    let details = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + query)
+    guard details[0] == "SEARCH i USING COVERING INDEX items_keys (k1=? AND k2=? AND k3=?)" else {
+      panic("unexpected IN EQP: " + details[0])
+    }
+  }
+  let (empty, _) = multi_in_ids(db, sql, "[]")
+  let (nulls, _) = multi_in_ids(db, sql, "[null]")
+  let (reverse, _) = multi_in_ids(db, left_join + predicate + " ORDER BY i.k2 DESC, i.k3 DESC", json)
+  guard empty == [] && nulls == [] && reverse == [2L, 1L] else { panic("unexpected IN edge case rows") }
+  must_db(db.close())
+}
+
+test "composite IN probes preserve comparison and fallback semantics" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, k1 INTEGER, k2 INTEGER, k3 TEXT COLLATE NOCASE);" +
+    "CREATE INDEX items_keys ON items(k1,k2,k3);" +
+    "CREATE TABLE marks(id INTEGER PRIMARY KEY, label TEXT);" +
+    "CREATE TABLE wanted(value TEXT);" +
+    "INSERT INTO wanted VALUES('ALPHA'),('beta'),(NULL),(9);" +
+    "INSERT INTO marks VALUES(1,'found');" +
+    "INSERT INTO items VALUES(1,1,0,'alpha'),(2,1,1,'beta'),(3,1,1,'9'),(4,1,2,'beta'),(5,1,0,NULL),(6,2,0,'alpha');"
+  ))
+  let base = "SELECT i.id FROM items i LEFT JOIN marks m ON m.id=i.id WHERE i.k1=?1 AND i.k2 IN ('0','1') AND i.k3 "
+  let suffix = " AND ?2 IS NOT NULL ORDER BY i.id+0"
+  for example in [
+    ("IN (SELECT value FROM wanted)", [1L, 2L, 3L]),
+    ("IN (SELECT value COLLATE BINARY FROM wanted)", [2L, 3L]),
+    ("NOT IN (SELECT value FROM wanted)", []),
+    ("IN (SELECT value FROM wanted WHERE m.id=1)", [1L]),
+  ] {
+    let (query, expected) = example
+    let (ids, _) = multi_in_ids(db, base + query + suffix, "[]")
+    guard ids == expected else { panic("unexpected IN results for " + query) }
+  }
+
+  let left_empty = "SELECT i.id FROM items i LEFT JOIN marks m ON m.id=i.id WHERE i.k1=999 AND i.k3 "
+  guard db.exec(left_empty + "IN (SELECT value FROM json_each('!'))") is Ok(_) else {
+    panic("an empty left input must not evaluate the IN subquery")
+  }
+  guard db.exec("SELECT i.id FROM items i LEFT JOIN marks m ON m.id=i.id WHERE i.k1=1 AND i.k3 IN (SELECT value FROM json_each('!'))") is Err(_) else {
+    panic("malformed JSON must propagate when the IN subquery is reached")
+  }
+  must_db(db.close())
+}
+
+test "composite IN batches keep index order and bounded work" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, k1 INTEGER, k2 INTEGER, k3 TEXT);" +
+    "CREATE INDEX items_keys ON items(k1,k2,k3);" +
+    "INSERT INTO items VALUES(1,1,0,'key-a'),(2,1,1,'key-b'),(3,1,1,'key-c');"
+  ))
+  let filter = " FROM items WHERE k1=?1 AND k2 IN (0,1) AND k3 IN (SELECT value FROM json_each(?2))"
+  let ordered = "SELECT id" + filter + " ORDER BY k2 DESC,k3 DESC"
+  let grouped = "SELECT sum(id)" + filter + " GROUP BY k2"
+  let mut small : Array[Int64] = []
+  for size in [300, 3000] {
+    must_db(db.exec(
+      "WITH RECURSIVE n(x) AS (VALUES(4) UNION ALL SELECT x+1 FROM n WHERE x<" + size.to_string() +
+      ") INSERT OR IGNORE INTO items SELECT x,1,x%2,'other-'||x FROM n"
+    ))
+    for i, count in [128, 129, 200, 2048, 2049] {
+      let json = StringBuilder::new()
+      json.write_string("[\"key-a\",\"key-b\",\"key-c\"")
+      for key in 3..<count { json.write_string(",\"miss-" + key.to_string() + "\"") }
+      json.write_string("]")
+      for j, sql in [ordered, grouped] {
+        let (ids, steps) = multi_in_ids(db, sql, json.to_string())
+        guard ids == (if j == 0 { [3L, 2L, 1L] } else { [1L, 5L] }) else { panic("incorrect ordered or grouped IN result") }
+        if size == 300 {
+          small.push(steps)
+        } else {
+          let prior = small[i * 2 + j]
+          if count <= 2048 {
+            guard steps <= prior + 20L && steps < count.to_int64() * 5L + 100L else {
+              panic("IN batch " + count.to_string() + " grew from " + prior.to_string() + " to " + steps.to_string() + " steps")
+            }
+          } else {
+            guard steps > prior + 1000L else { panic("oversized IN batch did not fall back") }
+          }
+        }
+      }
+    }
+  }
+  for sql in [ordered, grouped] {
+    let details = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+    guard details[0] == "SEARCH items USING COVERING INDEX items_keys (k1=? AND k2=? AND k3=?)" else {
+      panic("unexpected IN access: " + details[0])
+    }
+    for detail in details {
+      guard !detail.contains("TEMP B-TREE") else { panic("IN probes should preserve index order: " + detail) }
+    }
+  }
+  must_db(db.close())
+}

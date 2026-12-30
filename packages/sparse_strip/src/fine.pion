@@ -1,0 +1,689 @@
+///| Fine rasterization in the `u8`/`u16` pipeline (`vello_cpu 0.3.0` `fine/mod.rs`,
+///| `fine/lowp/mod.rs`, `region.rs`, `coarse/depth.rs` `DepthBuffer`) for solid paints with the
+///| default blend mode.
+///|
+///| Vello's row scratch buffers are column-major (pixel `(x, y)` of a strip row at byte
+///| `(x * 4 + y) * 4`). All compositing arithmetic is per pixel and per byte, so the layout does not
+///| change any result; this port keeps the four rows of a strip row row-major (pixel `(x, y)` at
+///| byte `(y * width + x) * 4`), which turns `pack` into four row copies, and transposes the
+///| column-major coverage masks (`alpha_idx + (x - x0) * 4 + y`) into a per-row mask before calling
+///| the masked kernels. The arithmetic maps onto the W1-B kernels:
+///| - opaque fill without coverage (`copy_solid`): `simd_fill_rgba8`;
+///| - `fill::alpha_composite_solid` (`narrow(D(bg * (255 - a))) + src`): `simd_over_solid_rgba8`;
+///| - `alpha_fill::alpha_composite_solid` (`D(bg * (255 - D(a * m)) + src * m)`):
+///|   `simd_over_solid_mask_rgba8`;
+///| - `fill::alpha_composite` / `alpha_fill::alpha_composite` for layer buffers: `simd_over_rgba8`
+///|   / `simd_over_mask_rgba8`.
+///|
+///| Derived from vello_common / vello_cpu 0.3.0, Copyright 2020 the Vello Authors, Apache-2.0 OR MIT (see `THIRD_PARTY_NOTICES.md`).
+
+///| Coarse per-row depth buffer (`DepthBuffer`), one entry per 128 pixels.
+struct DepthBuffer {
+  mut data : FixedArray[Int]
+  mut idx : Int
+  mut rx : Int
+  mut rw : Int
+  mut rs : Int
+  mut re : Int
+}
+
+///|
+fn DepthBuffer::new(width : Int) -> DepthBuffer {
+  DepthBuffer::{ data: FixedArray::make(div_ceil(width, 128), 0), idx: 0, rx: 0, rw: 0, rs: 0, re: 0 }
+}
+
+///| Intersects the bucket run `[start, end)` with the span `(bx, bw)` into `rx`/`rw`.
+fn DepthBuffer::set_run(self : DepthBuffer, start : Int, end : Int, bx : Int, bw : Int) -> Bool {
+  let sx = start * 128
+  let se = u16_sat_add(sx, (end - start) * 128)
+  let x = imax(sx, bx)
+  let e = imin(se, u16_sat_add(bx, bw))
+  if x < e {
+    self.rx = x
+    self.rw = e - x
+    self.rs = start
+    self.re = end
+    true
+  } else {
+    false
+  }
+}
+
+///| `next_unset_run`.
+fn DepthBuffer::next_unset(self : DepthBuffer, end : Int, bx : Int, bw : Int) -> Bool {
+  let d = self.data
+  let mut i = self.idx
+  while i < end && d[i] != 0 {
+    i += 1
+  }
+  let start = i
+  while i < end && d[i] == 0 {
+    i += 1
+  }
+  self.idx = i
+  if start == i {
+    return false
+  }
+  self.set_run(start, i, bx, bw)
+}
+
+///| `next_visible_run`.
+fn DepthBuffer::next_visible(self : DepthBuffer, end : Int, draw_id : Int, bx : Int, bw : Int) -> Bool {
+  let d = self.data
+  let mut i = self.idx
+  while i < end && d[i] > draw_id {
+    i += 1
+  }
+  let start = i
+  while i < end && d[i] <= draw_id {
+    i += 1
+  }
+  self.idx = i
+  if start == i {
+    return false
+  }
+  self.set_run(start, i, bx, bw)
+}
+
+///| `range`: sets `idx` and returns the end bucket.
+fn DepthBuffer::begin(self : DepthBuffer, x : Int, w : Int) -> Int {
+  self.idx = x / 128
+  imin(div_ceil(u16_sat_add(x, w), 128), self.data.length())
+}
+
+///| Row rasterizer (`Fine`) plus its depth buffer.
+struct Fine {
+  ///| Buffer width in pixels (a multiple of 4).
+  width : Int
+  scratch_len : Int
+  bufs : Array[FixedArray[Byte]]
+  mut depth : Int
+  mut strip_y : Int
+  pool : Array[FixedArray[Byte]]
+  mut pool_len : Int
+  db : DepthBuffer
+  ///| Transposed coverage masks of the four rows of a strip for a chunk of up to `mask_chunk()` pixels:
+  ///| row `y` of an `n`-pixel chunk at `y * n`.
+  mask : FixedArray[Byte]
+  ///| Scratch 4-pixel column buffer for zero-alloc sampled fills and masks.
+  col_buf : FixedArray[UInt]
+  ///| Pixel span `[dx0, dx1)` of the current strip row that commands may have written; the rest
+  ///| of the bottom buffer holds the background.
+  mut dx0 : Int
+  mut dx1 : Int
+  ///| The recorder's glyph rasters (`Recorder::blits` / `blit_meta`) while rendering.
+  blits : Array[Bytes]
+  blit_meta : FixedArray[Int]
+}
+
+///|
+fn Fine::new(width : Int) -> Fine {
+  Fine::with_blits(width, [], FixedArray::make(0, 0))
+}
+
+///| A `Fine` that reads the recorder's glyph rasters `blits` / `blit_meta`.
+fn Fine::with_blits(width : Int, blits : Array[Bytes], blit_meta : FixedArray[Int]) -> Fine {
+  let scratch_len = width * 16
+  Fine::{
+    width,
+    scratch_len,
+    bufs: [FixedArray::make(scratch_len, b'\x00')],
+    depth: 1,
+    strip_y: 0,
+    pool: [],
+    pool_len: 0,
+    db: DepthBuffer::new(width),
+    mask: FixedArray::make(imax(width, 64), b'\x00'),
+    col_buf: FixedArray::make(4, 0U),
+    dx0: 0,
+    dx1: 0,
+    blits,
+    blit_meta,
+  }
+}
+
+///| Byte offset of pixel `(x, y)` of the strip row.
+fn Fine::off(self : Fine, x : Int, y : Int) -> Int {
+  (y * self.width + x) * 4
+}
+
+///| Pixels per `row_masks` chunk: four rows of it fit in `mask` (at least 16, a multiple of 4).
+fn Fine::mask_chunk(self : Fine) -> Int {
+  self.mask.length() / 16 * 4
+}
+
+///| Writes the four rows of the column-major coverage at `alpha_off` (`alphas[alpha_off + i * 4 + y]` for
+///| pixel `i`) for `w` pixels into `mask[y * w .. y * w + w)`.
+fn Fine::row_masks(self : Fine, alphas : FixedArray[Byte], alpha_off : Int, w : Int) -> Unit {
+  let m = self.mask
+  if w <= 0 || w.to_int64() * 4L > m.length().to_int64() || !alpha_span_in_bounds(alphas, alpha_off, w) {
+    // Out of range or empty: the bounds-checked loop fails (or does nothing) exactly as before.
+    for y in 0..<4 {
+      let mut a = alpha_off + y
+      for i in 0..<w {
+        m[y * w + i] = alphas[a]
+        a += 4
+      }
+    }
+    return
+  }
+  // Checked above: `alpha_off + w * 4 <= alphas.length()` and `w * 4 <= mask.length()`, so every load
+  // reads `alphas[alpha_off .. alpha_off + w * 4)` and every store writes `mask[0 .. w * 4)`.
+  let ap = unsafe { fixed_array_data_ptr(alphas) }
+  let mp = unsafe { fixed_array_data_ptr(m) }
+  let w64 = w.to_int64()
+  let w4 = w / 4 * 4
+  let mut src = alpha_off.to_int64()
+  let mut i = 0
+  while i < w4 {
+    // Pixels `i .. i + 4`, four row bytes each: `c0` = pixels i, i + 1 and `c1` = pixels i + 2, i + 3.
+    let c0 = unsafe { ptr_read_i64(ap, src) }
+    let c1 = unsafe { ptr_read_i64(ap, src + 8L) }
+    // Four identical columns transpose to four repeated bytes.
+    if c0 == c1 && c0.to_int() == (c0 >> 32).to_int() {
+      let o = i.to_int64()
+      let col = c0.to_int()
+      unsafe { ptr_write_i32(mp, o, (col & 255) * 0x01010101) }
+      unsafe { ptr_write_i32(mp, o + w64, ((col >> 8) & 255) * 0x01010101) }
+      unsafe { ptr_write_i32(mp, o + w64 * 2L, ((col >> 16) & 255) * 0x01010101) }
+      unsafe { ptr_write_i32(mp, o + w64 * 3L, ((col >> 24) & 255) * 0x01010101) }
+      src += 16L
+      i += 4
+      continue
+    }
+    // 16-bit transpose: each 32-bit lane `k` of `u0` holds rows 0-1 of pixels `i + k` and `i + k + 2`,
+    // and of `u1` rows 2-3.
+    let u0 = (c0 & 0x0000FFFF0000FFFFL) | ((c1 & 0x0000FFFF0000FFFFL) << 16)
+    let u1 = ((c0 >> 16) & 0x0000FFFF0000FFFFL) | (c1 & 0xFFFF0000FFFF0000L)
+    // 8-bit transpose: even bytes give one row, odd bytes the next; `x | x >> 24` packs the
+    // pixels `i, i + 1, i + 2, i + 3` into the low 32 bits.
+    let r0 = u0 & 0x00FF00FF00FF00FFL
+    let r1 = (u0 >> 8) & 0x00FF00FF00FF00FFL
+    let r2 = u1 & 0x00FF00FF00FF00FFL
+    let r3 = (u1 >> 8) & 0x00FF00FF00FF00FFL
+    let o = i.to_int64()
+    unsafe { ptr_write_i32(mp, o, ((r0 | (r0 >> 24)) & 0xFFFFFFFFL).to_int()) }
+    unsafe { ptr_write_i32(mp, o + w64, ((r1 | (r1 >> 24)) & 0xFFFFFFFFL).to_int()) }
+    unsafe { ptr_write_i32(mp, o + w64 * 2L, ((r2 | (r2 >> 24)) & 0xFFFFFFFFL).to_int()) }
+    unsafe { ptr_write_i32(mp, o + w64 * 3L, ((r3 | (r3 >> 24)) & 0xFFFFFFFFL).to_int()) }
+    src = src + 16L
+    i += 4
+  }
+  while i < w {
+    let a = alpha_off + i * 4
+    m[i] = alphas[a]
+    m[w + i] = alphas[a + 1]
+    m[w * 2 + i] = alphas[a + 2]
+    m[w * 3 + i] = alphas[a + 3]
+    i += 1
+  }
+  let _ = (alphas, m)
+}
+
+///| Extends the dirty span of the current strip row by `(x, w)`.
+fn Fine::mark(self : Fine, x : Int, w : Int) -> Unit {
+  if x < self.dx0 {
+    self.dx0 = x
+  }
+  if x + w > self.dx1 {
+    self.dx1 = x + w
+  }
+}
+
+///| Zeroes or fills the span `(x, w)` of all four rows of `buf`.
+fn Fine::fill_span(self : Fine, buf : FixedArray[Byte], x : Int, w : Int, rgba : UInt) -> Unit {
+  for y in 0..<4 {
+    simd_fill_rgba8(buf, self.off(x, y), w, rgba)
+  }
+}
+
+///|
+fn Fine::top(self : Fine) -> FixedArray[Byte] {
+  self.bufs[self.depth - 1]
+}
+
+///| `push_buf`: buffers taken from the pool keep their old contents (vello's pool does not
+///| clear), only the span is zeroed.
+fn Fine::push_buf(self : Fine, has_span : Bool, x : Int, w : Int) -> Unit {
+  let buf = if self.pool_len > 0 {
+    self.pool_len -= 1
+    self.pool[self.pool_len]
+  } else {
+    FixedArray::make(self.scratch_len, b'\x00')
+  }
+  if has_span {
+    let sx = imax(x, 0)
+    let se = imin(u16_sat_add(x, w), self.width)
+    if sx < se {
+      self.fill_span(buf, sx, se - sx, 0U)
+    }
+  }
+  if self.depth < self.bufs.length() {
+    self.bufs[self.depth] = buf
+  } else {
+    self.bufs.push(buf)
+  }
+  self.depth += 1
+}
+
+///|
+fn Fine::pop_buf(self : Fine) -> Unit {
+  self.depth -= 1
+  let buf = self.bufs[self.depth]
+  if self.pool_len < self.pool.length() {
+    self.pool[self.pool_len] = buf
+  } else {
+    self.pool.push(buf)
+  }
+  self.pool_len += 1
+}
+
+///| `solid_fill` / `fill_solid` on the span `(x, w)` of `buf`.
+fn Fine::paint_fill(self : Fine, buf : FixedArray[Byte], x : Int, w : Int, color : UInt, alphas : FixedArray[Byte], alpha_off : Int) -> Unit {
+  if alpha_off < 0 {
+    if (color >> 24) == 255U {
+      self.fill_span(buf, x, w, color)
+    } else {
+      for y in 0..<4 {
+        simd_over_solid_rgba8(buf, self.off(x, y), w, color)
+      }
+    }
+  } else {
+    let cw = self.mask_chunk()
+    let mut done = 0
+    while done < w {
+      let n = imin(cw, w - done)
+      self.row_masks(alphas, alpha_off + done * 4, n)
+      for y in 0..<4 {
+        simd_over_solid_mask_rgba8(buf, self.off(x + done, y), self.mask, y * n, n, color)
+      }
+      done += n
+    }
+  }
+}
+
+///| `layer_fill` with the default blend mode and no mask.
+fn Fine::layer_fill(self : Fine, x : Int, w : Int, opacity : Float, alphas : FixedArray[Byte], alpha_off : Int) -> Unit {
+  let src = self.bufs[self.depth - 1]
+  let dst = self.bufs[self.depth - 2]
+  if opacity != f_one {
+    let m = f32_trunc_low_byte(opacity * f_255 + f_half)
+    if m < 255 {
+      // `src` holds 4 rows of `self.width * 4` bytes; verify `(x, w)` fits inside `[0, self.width]`
+      // before accessing raw pixels via `sptr`.
+      let buf_ok = w > 0 && x >= 0 && x.to_int64() + w.to_int64() <= self.width.to_int64() && src.length().to_int64() >= self.width.to_int64() * 16L
+      if buf_ok {
+        let sptr = unsafe { fixed_array_data_ptr(src) }
+        let row_bytes = (w * 4).to_int64()
+        for y in 0..<4 {
+          let mut at = self.off(x, y).to_int64()
+          let end_at = at + row_bytes
+          while at < end_at {
+            let px = unsafe { ptr_read_i32(sptr, at) }.to_uint()
+            if px != 0U {
+              let scaled = if m == 0 {
+                0U
+              } else {
+                rgba8_unspread(spread_scale(rgba8_spread(px), m))
+              }
+              unsafe { ptr_write_i32(sptr, at, scaled.to_int()) }
+            }
+            at = at + 4L
+          }
+        }
+        let _ = src
+      } else {
+        for y in 0..<4 {
+          let off = self.off(x, y)
+          for i in off..<(off + w * 4) {
+            src[i] = (((src[i].to_int() * m + 255) >> 8) & 0xFF).to_byte()
+          }
+        }
+      }
+    }
+  }
+  if alpha_off < 0 {
+    for y in 0..<4 {
+      let off = self.off(x, y)
+      simd_over_rgba8(dst, off, src, off, w)
+    }
+  } else {
+    let cw = self.mask_chunk()
+    let mut done = 0
+    while done < w {
+      let n = imin(cw, w - done)
+      self.row_masks(alphas, alpha_off + done * 4, n)
+      for y in 0..<4 {
+        let off = self.off(x + done, y)
+        simd_over_mask_rgba8(dst, off, src, off, self.mask, y * n, n)
+      }
+      done += n
+    }
+  }
+}
+
+///| `init_uncovered_range` with `TargetInit::Clear(bg)`.
+fn Fine::init_uncovered(self : Fine, buf : FixedArray[Byte], x : Int, w : Int, bg : UInt) -> Unit {
+  let db = self.db
+  let end = db.begin(x, w)
+  while db.next_unset(end, x, w) {
+    self.fill_span(buf, db.rx, db.rw, bg)
+  }
+}
+
+///| `rasterize_region` for every strip row, then `pack` into `target` (`width * height * 4`
+///| bytes, row-major premultiplied RGBA8).
+fn fine_rasterize(
+  fine : Fine,
+  bucketer : Bucketer,
+  paints : Array[SampledPaint],
+  alphas : FixedArray[Byte],
+  target : Bytes,
+  prefix : Int,
+  width : Int,
+  height : Int,
+  bg : UInt,
+  root_is_blend_target : Bool,
+) -> Unit {
+  // `rasterize_region`: when the root is the target of a non-default blend mode, every strip row with commands is
+  // rendered over a transparent buffer and only then composited (`layer_fill`, default blend) over the background.
+  let isolate_bg = root_is_blend_target && (bg >> 24) != 0U
+  let row_count = imin(bucketer.num_rows, div_ceil(height, 4))
+  let span_w = div_ceil(width, 4) * 4
+  let db = fine.db
+  // `target` comes zero-filled from `Bytes::new`, so a transparent background needs no stores;
+  // otherwise empty strip rows are filled directly with `bg`.
+  let rw = bucketer.row_words
+  let dw = bucketer.depth_words
+  let row_bytes = width * 4
+  for row_idx in 0..<row_count {
+    let rb = row_idx * rw_stride
+    let depth_head = rw[rb + rw_depth_head]
+    if depth_head == 0 && rw[rb + rw_cmd_count] == 0 {
+      if bg != 0U {
+        let y0 = row_idx * 4
+        let rows = imin(4, height - y0)
+        simd_fill_rgba8_bytes(target, prefix + y0 * row_bytes, rows * width, bg)
+      }
+      continue
+    }
+    // On a transparent root a disjoint opaque black mask only writes
+    // coverage. Check a complete command chunk before touching the target.
+    if depth_head == 0 && bg == 0U && row_idx * 4 + 4 <= height && rw[rb + rw_cmd_count] == rw[rb + rw_cmd_tail_len] &&
+    black_mask_row(bucketer, alphas, target, prefix + row_idx * 4 * row_bytes, width, rb) {
+      continue
+    }
+    fine.dx0 = span_w
+    fine.dx1 = 0
+    // The background of the buffer the row's commands draw into: transparent when the root is isolated over `bg`.
+    let mut top_bg = bg
+    let mut top_buf = fine.top()
+    if isolate_bg {
+      fine.fill_span(top_buf, 0, span_w, bg)
+      fine.push_buf(false, 0, 0)
+      top_buf = fine.top()
+      fine.mark(0, span_w)
+      top_bg = 0U
+    }
+    if depth_head != 0 {
+      db.data.fill(0)
+      // Depth commands, front to back, with depth write.
+      let mut dp1 = depth_head
+      while dp1 != 0 {
+        let di = dp1 - 1
+        let d_start = dw[di]
+        let d_end = dw[di + 1]
+        let attrs = bucketer.paint_attrs[dw[di + 2]]
+        let bx = d_start * 128
+        let bw = (d_end - d_start) * 128
+        db.idx = d_start
+        while db.next_unset(d_end, bx, bw) {
+          let rs = db.rs
+          let re = db.re
+          fine.paint_fill(top_buf, rs * 128, (re - rs) * 128, attrs.color, alphas, -1)
+          fine.mark(rs * 128, (re - rs) * 128)
+          for k in rs..<re {
+            db.data[k] = attrs.draw_id
+          }
+        }
+        dp1 = dw[di + 3]
+      }
+      fine.init_uncovered(top_buf, 0, span_w, top_bg)
+    } else {
+      fine.fill_span(top_buf, 0, span_w, top_bg)
+    }
+    fine.strip_y = row_idx * 4
+    let depth_rb = if rw[rb + rw_depth_has] == 0 { -1 } else { rb }
+    let tail_len = rw[rb + rw_cmd_tail_len]
+    let mut cid = rw[rb + rw_cmd_head] - 1
+    while cid >= 0 {
+      let page = bucketer.cmd_pages[cid >> 6]
+      // A command chunk is `cmd_chunk_words` words inside its `cmd_page_words`-word page
+      // (`(cid & 63) * cmd_chunk_words + cmd_chunk_words <= cmd_page_words`), so the header and
+      // the `n <= cmd_chunk_cmds` two-word commands read below stay inside `page`.
+      let page_ptr = unsafe { fixed_array_data_ptr(page) }
+      let cbase = (cid & 63) * cmd_chunk_words
+      let next = page[cbase].to_int()
+      let n = if next >= 0 { cmd_chunk_cmds } else { tail_len }
+      let mut off = (cbase + 1).to_int64() * 8L
+      for _ in 0..<n {
+        let w0 = unsafe { ptr_read_i64(page_ptr, off) }
+        let w1 = unsafe { ptr_read_i64(page_ptr, off + 8L) }
+        let kind = cmd_kind(w1)
+        if kind == cmd_push_buf {
+          fine.push_buf(cmd_alpha(w1) == 1, cmd_x(w0), cmd_w(w0))
+          top_buf = fine.top()
+        } else if kind == cmd_pop_buf {
+          fine.pop_buf()
+          top_buf = fine.top()
+        } else {
+          fine.run_cmd_words(top_buf, w0, w1, bucketer, depth_rb, paints, alphas)
+        }
+        off = off + 16L
+      }
+      let _ = page
+      cid = next
+    }
+    if isolate_bg {
+      fine.layer_fill(0, span_w, f_one, alphas, -1)
+      fine.pop_buf()
+      top_buf = fine.top()
+    }
+    // `bg` fills the target outside the dirty span; an isolated row marked its whole span dirty.
+    fine_pack_row(top_buf, fine.width, target, prefix, bg, width, height, row_idx, imax(fine.dx0, 0), imin(fine.dx1, width))
+  }
+}
+
+///| `run_cmd_words`.
+fn Fine::run_cmd_words(
+  self : Fine,
+  buf : FixedArray[Byte],
+  w0 : Int64,
+  w1 : Int64,
+  bucketer : Bucketer,
+  depth_rb : Int,
+  paints : Array[SampledPaint],
+  alphas : FixedArray[Byte],
+) -> Unit {
+  let kind = cmd_kind(w1)
+  let x = cmd_x(w0)
+  let w = cmd_w(w0)
+  let alpha = cmd_alpha(w1)
+  let attrs = cmd_attrs(w1)
+  // Intersect with the buffer span.
+  let sx = x
+  let se = imin(u16_sat_add(x, w), self.width)
+  if sx >= se {
+    return
+  }
+  let sw = se - sx
+  self.mark(sx, sw)
+  let is_paint = kind == cmd_paint_fill
+  if is_paint {
+    let p = bucketer.paint_attrs[attrs]
+    if depth_rb < 0 || bucketer.row_can_skip_depth(depth_rb, sx, sw, p.draw_id) {
+      let alpha_off = if alpha < 0 { -1 } else { alpha + (sx - x) * 4 }
+      if p.paint_id < -2 {
+        self.blit_fill(buf, sx, sw, -3 - p.paint_id, alphas, alpha_off)
+      } else if p.paint_id < 0 {
+        self.paint_fill(buf, sx, sw, p.color, alphas, alpha_off)
+      } else {
+        self.sampled_fill(buf, sx, sw, paints[p.paint_id], paints, alphas, alpha_off)
+      }
+    } else {
+      let db = self.db
+      let end = db.begin(sx, sw)
+      while db.next_visible(end, p.draw_id, sx, sw) {
+        let dx = db.rx
+        let dw = db.rw
+        let alpha_off = if alpha < 0 { -1 } else { alpha + (dx - x) * 4 }
+        if p.paint_id < -2 {
+          self.blit_fill(buf, dx, dw, -3 - p.paint_id, alphas, alpha_off)
+        } else if p.paint_id < 0 {
+          self.paint_fill(buf, dx, dw, p.color, alphas, alpha_off)
+        } else {
+          self.sampled_fill(buf, dx, dw, paints[p.paint_id], paints, alphas, alpha_off)
+        }
+      }
+    }
+  } else {
+    let layer = bucketer.layer_attrs[attrs]
+    if depth_rb < 0 || bucketer.row_can_skip_depth(depth_rb, sx, sw, layer.draw_id) {
+      let alpha_off = if alpha < 0 { -1 } else { alpha + (sx - x) * 4 }
+      if layer.mode is MixMode::Normal && layer.mask_id < 0 {
+        self.layer_fill(sx, sw, layer.opacity, alphas, alpha_off)
+      } else {
+        let mask = if layer.mask_id < 0 { None } else { Some(bucketer.masks[layer.mask_id]) }
+        self.composite_layer(sx, sw, layer, mask, alphas, alpha_off)
+      }
+    } else {
+      let db = self.db
+      let end = db.begin(sx, sw)
+      while db.next_visible(end, layer.draw_id, sx, sw) {
+        let dx = db.rx
+        let dw = db.rw
+        let alpha_off = if alpha < 0 { -1 } else { alpha + (dx - x) * 4 }
+        if layer.mode is MixMode::Normal && layer.mask_id < 0 {
+          self.layer_fill(dx, dw, layer.opacity, alphas, alpha_off)
+        } else {
+          let mask = if layer.mask_id < 0 { None } else { Some(bucketer.masks[layer.mask_id]) }
+          self.composite_layer(dx, dw, layer, mask, alphas, alpha_off)
+        }
+      }
+    }
+  }
+}
+
+///| `pack`: writes strip row `row_idx` into the row-major `Bytes` output. Pixels `[d0, d1)` are copied
+///| from `scratch`; every other pixel holds the background `bg`, which is stored directly (nothing to
+///| store for a transparent one: `target` is zero-filled).
+fn fine_pack_row(
+  scratch : FixedArray[Byte],
+  buf_width : Int,
+  target : Bytes,
+  prefix : Int,
+  bg : UInt,
+  width : Int,
+  height : Int,
+  row_idx : Int,
+  d0 : Int,
+  d1 : Int,
+) -> Unit {
+  let y0 = row_idx * 4
+  let rows = imin(4, height - y0)
+  let row_bytes = width * 4
+  let has_bg = bg != 0U
+  let span = d0 < d1
+  if span {
+    if d0 == 0 && d1 == width && buf_width == width {
+      target.copy_from_fixed_array(prefix + y0 * row_bytes, scratch, 0, rows * row_bytes)
+    } else {
+      let stride = buf_width * 4
+      for y in 0..<rows {
+        let row_off = prefix + (y0 + y) * row_bytes
+        target.copy_from_fixed_array(row_off + d0 * 4, scratch, y * stride + d0 * 4, (d1 - d0) * 4)
+        if has_bg {
+          if d0 > 0 {
+            simd_fill_rgba8_bytes(target, row_off, d0, bg)
+          }
+          if width > d1 {
+            simd_fill_rgba8_bytes(target, row_off + d1 * 4, width - d1, bg)
+          }
+        }
+      }
+    }
+  } else if has_bg {
+    simd_fill_rgba8_bytes(target, prefix + y0 * row_bytes, rows * width, bg)
+  }
+}
+
+///| Common for black vector art and glyphs. A single chunk without depth
+///| or layer commands is in paint order. On overlap use the regular blender.
+fn black_mask_row(b : Bucketer, alphas : FixedArray[Byte], target : Bytes, off : Int, width : Int, rb : Int) -> Bool {
+  let cid = b.row_words[rb + rw_cmd_head] - 1
+  if cid < 0 { return false }
+  let page = b.cmd_pages[cid >> 6]
+  let base = (cid & 63) * cmd_chunk_words
+  let n = b.row_words[rb + rw_cmd_tail_len]
+  let mut end = 0
+  for i in 0..<n {
+    let a = page[base + 1 + i * 2]
+    let c = page[base + 2 + i * 2]
+    if cmd_kind(c) != cmd_paint_fill || cmd_x(a) < end { return false }
+    let paint = b.paint_attrs[cmd_attrs(c)]
+    if paint.paint_id != -2 || paint.color != 0xFF000000U { return false }
+    end = cmd_x(a) + cmd_w(a)
+    if end > width || (cmd_alpha(c) >= 0 && !alpha_span_in_bounds(alphas, cmd_alpha(c), cmd_w(a))) { return false }
+  }
+  // The caller checked four complete destination rows. Each span ends
+  // within width and its four-byte columns were checked above.
+  let ap = unsafe { fixed_array_data_ptr(alphas) }
+  let dp = unsafe { bytes_data_ptr(target) }
+  let stride = width.to_int64() * 4L
+  for i in 0..<n {
+    let a = page[base + 1 + i * 2]
+    let c = page[base + 2 + i * 2]
+    let mut src = cmd_alpha(c).to_int64()
+    let mut dst = (off + cmd_x(a) * 4 + 3).to_int64()
+    if src < 0L {
+      // The transparent target already has zero RGB. Store pairs of
+      // complete opaque black pixels with one write per scanline.
+      for _ in 0..<(cmd_w(a) / 2) {
+        unsafe { ptr_write_i64(dp, dst - 3L, 0xFF000000FF000000L) }
+        unsafe { ptr_write_i64(dp, dst + stride - 3L, 0xFF000000FF000000L) }
+        unsafe { ptr_write_i64(dp, dst + stride * 2L - 3L, 0xFF000000FF000000L) }
+        unsafe { ptr_write_i64(dp, dst + stride * 3L - 3L, 0xFF000000FF000000L) }
+        dst += 8L
+      }
+      if cmd_w(a) % 2 != 0 {
+        unsafe { ptr_write_u8(dp, dst, 255) }
+        unsafe { ptr_write_u8(dp, dst + stride, 255) }
+        unsafe { ptr_write_u8(dp, dst + stride * 2L, 255) }
+        unsafe { ptr_write_u8(dp, dst + stride * 3L, 255) }
+        dst += 4L
+      }
+      continue
+    }
+    // Two adjacent 4-row columns fit in a word. The high byte
+    // of each pixel is alpha and the transparent target has zero RGB.
+    for _ in 0..<(cmd_w(a) / 2) {
+      let pair = unsafe { ptr_read_i64(ap, src) }
+      let mask = 0xFF000000FF000000L
+      unsafe { ptr_write_i64(dp, dst - 3L, (pair << 24) & mask) }
+      unsafe { ptr_write_i64(dp, dst + stride - 3L, (pair << 16) & mask) }
+      unsafe { ptr_write_i64(dp, dst + stride * 2L - 3L, (pair << 8) & mask) }
+      unsafe { ptr_write_i64(dp, dst + stride * 3L - 3L, pair & mask) }
+      src += 8L
+      dst += 8L
+    }
+    if cmd_w(a) % 2 != 0 {
+      let word = unsafe { ptr_read_i32(ap, src) }
+      unsafe { ptr_write_u8(dp, dst, word & 255) }
+      unsafe { ptr_write_u8(dp, dst + stride, (word >> 8) & 255) }
+      unsafe { ptr_write_u8(dp, dst + stride * 2L, (word >> 16) & 255) }
+      unsafe { ptr_write_u8(dp, dst + stride * 3L, (word >> 24) & 255) }
+    }
+  }
+  let _ = (alphas, target)
+  true
+}

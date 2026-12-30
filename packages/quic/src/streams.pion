@@ -1,0 +1,437 @@
+///| Stream allocation, offset accounting, and application-facing stream operations.
+let stream_chunk_size : Int = 1100
+///| A ceiling, not an allocation: a connection holds only what was written and not yet acknowledged.
+let default_send_buffer_limit : Int = 2097152
+let max_send_buffer_limit : Int = 67108864
+let initial_write_headroom_max : Int = 32768
+let initial_write_max_bytes : Int = 2048
+
+struct Stream {
+  id : UInt64
+  recv : Reassembly
+  mut recv_window : UInt64
+  mut recv_limit : UInt64
+  mut recv_highest : UInt64
+  mut recv_final : Option[UInt64]
+  mut recv_done : Bool
+  mut stop_requested : Bool
+  mut send_limit : UInt64
+  mut send_offset : UInt64
+  mut send_done : Bool
+  mut send_reset : Bool
+  mut fin_acked : Bool
+  mut unacked_bytes : Int
+  mut send_terminal_acked : Bool
+  mut blocked_at : Option[UInt64]
+  mut flow_blocked : Bool
+  ///| Delivered bytes the application has released (`QuicConnection::release_stream_credit`).
+  mut app_offset : UInt64
+  mut auto_window_offset : UInt64
+  mut auto_window_at_us : Int64
+  mut auto_window_epoch : Int
+}
+
+struct StreamTable {
+  entries : Map[UInt64, Stream]
+  local : TransportParams
+  mut peer : TransportParams
+  opened : Array[UInt64]
+  peer_opened : Array[UInt64]
+  peer_closed : Array[Array[StreamOrdinalRange]]
+  peer_limit : Array[UInt64]
+  local_limit : Array[UInt64]
+  stream_blocked : Array[Option[UInt64]]
+  mut send_limit : UInt64
+  mut sent : UInt64
+  mut buffered : Int
+  mut send_buffer_limit : Int
+  mut saturated_remaining : Int
+  mut flow_blocked_streams : Int
+  mut data_blocked_at : Option[UInt64]
+  mut recv_limit : UInt64
+  mut received : UInt64
+  mut consumed : UInt64
+  mut datagrams_queued : Int
+  mut datagram_queue_limit : Int
+  spare_datagrams : Array[Transmission]
+  ///| Server-initiated stream IDs have the low bit set (RFC 9000 §2.1).
+  server : Bool
+}
+
+fn StreamTable::new(local : TransportParams, server : Bool) -> StreamTable {
+  StreamTable::{
+    entries: Map::new(), local: local, peer: TransportParams::default(),
+    opened: [0UL, 0UL], peer_opened: [0UL, 0UL], peer_closed: [[], []],
+    peer_limit: [0UL, 0UL], local_limit: [local.initial_max_streams_bidi, local.initial_max_streams_uni],
+    stream_blocked: [None, None], send_limit: 0UL, sent: 0UL, buffered: 0,
+    send_buffer_limit: default_send_buffer_limit, saturated_remaining: 0, flow_blocked_streams: 0, data_blocked_at: None,
+    recv_limit: local.initial_max_data, received: 0UL, consumed: 0UL, datagrams_queued: 0,
+    datagram_queue_limit: default_datagram_queue_limit, spare_datagrams: [], server: server,
+  }
+}
+
+fn StreamTable::set_peer(self : StreamTable, params : TransportParams) -> Unit {
+  self.peer = params
+  self.send_limit = params.initial_max_data
+  self.peer_limit[0] = params.initial_max_streams_bidi
+  self.peer_limit[1] = params.initial_max_streams_uni
+}
+
+fn stream_kind(id : UInt64) -> Int {
+  if (id & 2UL) == 0UL { 0 } else { 1 }
+}
+
+fn StreamTable::is_peer(self : StreamTable, id : UInt64) -> Bool {
+  ((id & 1UL) != 0UL) != self.server
+}
+
+fn StreamTable::create(self : StreamTable, id : UInt64) -> Stream {
+  let from_peer = self.is_peer(id)
+  let bidi = stream_kind(id) == 0
+  let recv = if bidi {
+    if from_peer { self.local.initial_max_stream_data_bidi_remote } else { self.local.initial_max_stream_data_bidi_local }
+  } else if from_peer {
+    self.local.initial_max_stream_data_uni
+  } else { 0UL }
+  let send = if bidi {
+    if from_peer { self.peer.initial_max_stream_data_bidi_local } else { self.peer.initial_max_stream_data_bidi_remote }
+  } else if from_peer { 0UL } else { self.peer.initial_max_stream_data_uni }
+  let stream = Stream::{
+    id: id, recv: Reassembly::new(), recv_window: recv, recv_limit: recv,
+    recv_highest: 0UL, recv_final: None, recv_done: !bidi && !from_peer, stop_requested: false,
+    send_limit: send, send_offset: 0UL, send_done: !bidi && from_peer,
+    send_reset: false, fin_acked: false, unacked_bytes: 0, send_terminal_acked: !bidi && from_peer, blocked_at: None, flow_blocked: false, app_offset: 0UL,
+    auto_window_offset: 0UL, auto_window_at_us: -1L, auto_window_epoch: 0,
+  }
+  self.entries.set(id, stream)
+  stream
+}
+
+fn StreamTable::peer_reference(self : StreamTable, id : UInt64, receive_side : Bool) -> Result[Option[Stream], UInt64] {
+  let kind = stream_kind(id)
+  let incoming = self.is_peer(id)
+  if kind == 1 && receive_side != incoming { return Err(0x05UL) }
+  if self.entries.get(id) is Some(stream) { return Ok(Some(stream)) }
+  let ordinal = id / 4UL
+  if !incoming {
+    if ordinal < self.opened[kind] { return Ok(None) }
+    return Err(0x05UL)
+  }
+  if ordinal >= self.local_limit[kind] { return Err(0x04UL) }
+  if stream_ordinal_closed(self.peer_closed[kind], ordinal) { return Ok(None) }
+  if ordinal >= self.peer_opened[kind] { self.peer_opened[kind] = ordinal + 1UL }
+  Ok(Some(self.create(id)))
+}
+
+fn StreamTable::local_reference(self : StreamTable, id : UInt64, receive_side : Bool) -> Result[Stream, QuicClientError] {
+  let kind = stream_kind(id)
+  let incoming = self.is_peer(id)
+  if kind == 1 && receive_side != incoming { return Err(QuicClientError::StreamState) }
+  if self.entries.get(id) is Some(stream) { return Ok(stream) }
+  let ordinal = id / 4UL
+  // The peer opens all lower IDs of the same type. Allocate only on first use.
+  if incoming && ordinal < self.peer_opened[kind] && !stream_ordinal_closed(self.peer_closed[kind], ordinal) {
+    return Ok(self.create(id))
+  }
+  Err(QuicClientError::StreamState)
+}
+
+fn StreamTable::release_buffered(self : StreamTable, bytes : Int) -> Unit {
+  self.buffered = self.buffered - bytes
+  if bytes >= self.saturated_remaining {
+    self.saturated_remaining = 0
+  } else {
+    self.saturated_remaining = self.saturated_remaining - bytes
+  }
+  if self.saturated_remaining > self.buffered {
+    self.saturated_remaining = self.buffered
+  }
+}
+
+fn StreamTable::clear_flow_blocked(self : StreamTable, stream : Stream) -> Unit {
+  if stream.flow_blocked {
+    stream.flow_blocked = false
+    if self.flow_blocked_streams > 0 { self.flow_blocked_streams -= 1 }
+  }
+}
+
+fn StreamTable::has_flow_blocked_stream(self : StreamTable) -> Bool {
+  self.flow_blocked_streams > 0
+}
+
+///| Bounded extra headroom above `send_buffer_limit` for new streams' small initial writes.
+fn StreamTable::initial_write_headroom(self : StreamTable) -> Int {
+  let eighth = self.send_buffer_limit / 8
+  if eighth < initial_write_headroom_max { eighth } else { initial_write_headroom_max }
+}
+
+///| A size `set_send_buffer_limit` accepts.
+pub fn valid_send_buffer_limit(bytes : Int) -> Bool {
+  bytes >= stream_chunk_size && bytes <= max_send_buffer_limit
+}
+
+///| Configure the bulk unacknowledged stream send buffer cap in bytes (`1100..=67108864`).
+///| Defaults to 2 MiB; memory is taken only for bytes written and not yet acknowledged.
+///| Small initial stream writes (`offset == 0 && 0 < len <= 2048`) may use up to
+///| `send_buffer_limit + min(32768, send_buffer_limit / 8)` total buffered bytes (at most +32 KiB)
+///| while still respecting peer `MAX_DATA` and per-stream flow-control limits.
+pub fn QuicConnection::set_send_buffer_limit(self : QuicConnection, bytes : Int) -> Result[Unit, QuicClientError] {
+  if !valid_send_buffer_limit(bytes) {
+    return Err(QuicClientError::InvalidConfig)
+  }
+  if self.closed { return Err(QuicClientError::InvalidState) }
+  self.streams.send_buffer_limit = bytes
+  if self.streams.buffered < bytes { self.streams.saturated_remaining = 0 }
+  Ok(())
+}
+
+///| Configured per-connection stream send buffer ceiling in bytes.
+///| Small initial stream writes may transiently push `send_buffered_bytes()` above this ceiling
+///| (see `set_send_buffer_limit`); callers computing headroom should check `buffered >= limit`
+///| rather than subtracting directly.
+pub fn QuicConnection::send_buffer_limit(self : QuicConnection) -> Int {
+  self.streams.send_buffer_limit
+}
+
+///| Total unacknowledged stream bytes currently held by this connection (in-flight + queued).
+///| May transiently exceed `send_buffer_limit()` during small initial stream writes; check
+///| `buffered >= limit` before subtracting.
+pub fn QuicConnection::send_buffered_bytes(self : QuicConnection) -> Int {
+  self.streams.buffered
+}
+
+///| Allocate the next locally initiated stream: client bidi IDs start at 0 and uni at 2,
+///| server bidi IDs at 1 and uni at 3.
+pub fn QuicConnection::open_stream(self : QuicConnection, bidi : Bool) -> Result[UInt64, QuicClientError] {
+  if self.closed || !self.connected { return Err(QuicClientError::InvalidState) }
+  let table = self.streams
+  let kind = if bidi { 0 } else { 1 }
+  let ordinal = table.opened[kind]
+  let limit = table.peer_limit[kind]
+  if ordinal >= limit {
+    if table.stream_blocked[kind] != Some(limit) {
+      table.stream_blocked[kind] = Some(limit)
+      self.spaces[2].enqueue(Frame::StreamsBlocked(bidi, limit), true, 0)
+    }
+    return Err(QuicClientError::StreamLimit)
+  }
+  let id = ordinal * 4UL + (2 * kind + (if table.server { 1 } else { 0 })).to_int64().to_uint64()
+  let _ = table.create(id)
+  table.opened[kind] = ordinal + 1UL
+  Ok(id)
+}
+
+///| Queue a prefix of data within peer flow control and the local send buffer.
+///| FIN is queued only if all supplied bytes are accepted. Poll to transmit.
+pub fn QuicConnection::write_stream(self : QuicConnection, id : UInt64, data : Bytes, fin : Bool) -> Result[Int, QuicClientError] {
+  self.write_stream_slice(id, data, 0, data.length(), fin)
+}
+
+///| Queue the accepted prefix of `data[start, start + length)`, copying only accepted bytes.
+///| FIN is queued only if all `length` bytes are accepted. An out-of-range slice returns `InvalidConfig`.
+pub fn QuicConnection::write_stream_slice(
+  self : QuicConnection,
+  id : UInt64,
+  data : Bytes,
+  start : Int,
+  length : Int,
+  fin : Bool,
+) -> Result[Int, QuicClientError] {
+  self.write_from(id, data, start, length, fin)
+}
+
+///| `write_stream_slice` of immutable bytes, which may be shared across threads. It copies as much: only the
+///| accepted bytes, once.
+pub fn QuicConnection::write_stream_imm(
+  self : QuicConnection,
+  id : UInt64,
+  data : ImmBytes,
+  start : Int,
+  length : Int,
+  fin : Bool,
+) -> Result[Int, QuicClientError] {
+  self.write_from(id, data, start, length, fin)
+}
+
+///| What a stream write takes its bytes from.
+trait WriteSource {
+  fn size(self : Self) -> Int
+  ///| A copy of `[start, end)` that the connection keeps until it is acknowledged.
+  fn copy_part(self : Self, start : Int, end : Int) -> Bytes
+}
+
+impl WriteSource for Bytes {
+  fn size(self : Bytes) -> Int { self.length() }
+  fn copy_part(self : Bytes, start : Int, end : Int) -> Bytes { self.slice(start, end) }
+}
+
+impl WriteSource for ImmBytes {
+  fn size(self : ImmBytes) -> Int { self.length() }
+  fn copy_part(self : ImmBytes, start : Int, end : Int) -> Bytes { self.view(start, end).to_bytes() }
+}
+
+fn QuicConnection::write_from[S : WriteSource](
+  self : QuicConnection,
+  id : UInt64,
+  data : S,
+  start : Int,
+  length : Int,
+  fin : Bool,
+) -> Result[Int, QuicClientError] {
+  if start < 0 || length < 0 || start > data.size() - length { return Err(QuicClientError::InvalidConfig) }
+  if self.closed || !self.connected { return Err(QuicClientError::InvalidState) }
+  let table = self.streams
+  let stream = table.local_reference(id, false)?
+  if stream.send_done { return Err(QuicClientError::StreamState) }
+  let credit = flow_credit(stream.send_offset, stream.send_limit, table.sent, table.send_limit)
+  let requested = length.to_int64().to_uint64()
+  // Allow bounded extra headroom above `send_buffer_limit` for small initial stream writes
+  // (`offset + len <= 2048`, e.g. proxy request header + initial payload) so saturated bulk
+  // streams never starve new short requests while keeping exact `send_buffer_limit` semantics
+  // for bulk/continuation writes.
+  let init_limit = initial_write_max_bytes.to_int64().to_uint64()
+  let is_small_initial = length > 0 && stream.send_offset <= init_limit && stream.send_offset + requested <= init_limit
+  let cap = if is_small_initial { table.send_buffer_limit + table.initial_write_headroom() } else { table.send_buffer_limit }
+  let avail = if cap > table.buffered { cap - table.buffered } else { 0 }
+  let room = avail.to_int64().to_uint64()
+  let take = min_u64(requested, min_u64(credit, room)).to_int()
+  let finish = take == length && fin
+  let space = self.spaces[2]
+  // Snapshot one user write and choose packet boundaries against the active MTU at send time.
+  if take > 0 {
+    let owned = data.copy_part(start, start + take)
+    space.enqueue_chunk(id, stream.send_offset, finish, owned, 0, take, is_small_initial)
+    stream.send_offset = stream.send_offset + take.to_int64().to_uint64()
+  } else if finish {
+    space.enqueue(Frame::Stream(StreamFrame::{
+      stream_id: id, offset: stream.send_offset, fin: true, has_length: true, data: self.empty,
+    }), true, 0)
+  }
+  table.sent = table.sent + take.to_int64().to_uint64()
+  table.buffered = table.buffered + take
+  stream.unacked_bytes = stream.unacked_bytes + take
+  if finish {
+    stream.send_done = true
+    table.clear_flow_blocked(stream)
+  }
+  if table.buffered >= table.send_buffer_limit || (take < length && room < requested && room <= credit) {
+    table.saturated_remaining = table.buffered
+  }
+  if take < length {
+    if table.sent == table.send_limit && table.data_blocked_at != Some(table.send_limit) {
+      table.data_blocked_at = Some(table.send_limit)
+      space.enqueue(Frame::DataBlocked(table.send_limit), true, 0)
+    }
+    if stream.send_offset == stream.send_limit {
+      if !stream.flow_blocked {
+        stream.flow_blocked = true
+        table.flow_blocked_streams += 1
+      }
+      if stream.blocked_at != Some(stream.send_limit) {
+        stream.blocked_at = Some(stream.send_limit)
+        space.enqueue(Frame::StreamDataBlocked(id, stream.send_limit), true, 0)
+      }
+    }
+  }
+  Ok(take)
+}
+
+///| Abort the stream's send side at its current final offset.
+pub fn QuicConnection::reset_stream(self : QuicConnection, id : UInt64, code : UInt64) -> Result[Unit, QuicClientError] {
+  if self.closed || !self.connected { return Err(QuicClientError::InvalidState) }
+  if code > varint_max { return Err(QuicClientError::InvalidConfig) }
+  let stream = self.streams.local_reference(id, false)?
+  self.abort_send(stream, code)
+  Ok(())
+}
+
+fn QuicConnection::abort_send(self : QuicConnection, stream : Stream, code : UInt64) -> Unit {
+  if stream.send_reset || stream.send_terminal_acked { return }
+  let space = self.spaces[2]
+  let cancelled = space.cancel_stream(stream.id)
+  self.streams.release_buffered(cancelled)
+  self.cancel_sent_stream(space.sent, stream.id)
+  // Sent records on inactive paths may outlive the consumed pending prefix.
+  for i in 0..<self.mp.slots.length() {
+    if i != self.mp.cur { self.cancel_sent_stream(self.mp.slots[i].s_sent, stream.id) }
+  }
+  stream.send_done = true
+  stream.send_reset = true
+  stream.unacked_bytes = 0
+  self.streams.clear_flow_blocked(stream)
+  space.enqueue(Frame::ResetStream(stream.id, code, stream.send_offset), true, 0)
+}
+
+fn QuicConnection::cancel_sent_stream(self : QuicConnection, sent : SentRing, id : UInt64) -> Unit {
+  for i in 0..<sent.len {
+    let pkt = sent.get(i)
+    if pkt.item is Some(item) { self.cancel_stream_item(item, id) }
+    if pkt.extra is Some(extra) {
+      for item in extra { self.cancel_stream_item(item, id) }
+    }
+  }
+}
+
+fn QuicConnection::cancel_stream_item(self : QuicConnection, item : Transmission, id : UInt64) -> Unit {
+  if !item.delivered && ((item.lazy && item.stream_id == id) || (item.frame is Frame::Stream(frame) && frame.stream_id == id)) {
+    item.delivered = true
+    self.streams.release_buffered(item.stream_bytes)
+  }
+}
+
+///| Ask the peer to stop sending on this stream.
+pub fn QuicConnection::stop_sending(self : QuicConnection, id : UInt64, code : UInt64) -> Result[Unit, QuicClientError] {
+  if self.closed || !self.connected { return Err(QuicClientError::InvalidState) }
+  if code > varint_max { return Err(QuicClientError::InvalidConfig) }
+  let stream = self.streams.local_reference(id, true)?
+  if !stream.stop_requested && !stream.recv_done {
+    stream.stop_requested = true
+    stream.recv.clear()
+    self.spaces[2].enqueue(Frame::StopSending(id, code), true, 0)
+    if stream.recv_final is Some(final_size) {
+      // The final size is already known, so discard the tail immediately.
+      stream.recv_done = true
+      self.streams.consumed = self.streams.consumed + (final_size - stream.recv.read_offset)
+      self.release_stream(stream)
+      self.extend_connection_window(false)
+    }
+  }
+  Ok(())
+}
+
+fn QuicConnection::stream_data_acked(self : QuicConnection, stream_id : UInt64, _offset : UInt64, fin : Bool, length : Int) -> Unit {
+  if self.streams.entries.get(stream_id) is Some(stream) && !stream.send_reset {
+    // The send queue partitions data into nonoverlapping chunks. Loss and
+    // PTO reuse the same Transmission, so delivery counts a chunk once.
+    stream.unacked_bytes = stream.unacked_bytes - length
+    if fin { stream.fin_acked = true }
+    if stream.fin_acked && stream.unacked_bytes == 0 {
+      stream.send_terminal_acked = true
+      self.release_stream(stream)
+    }
+  }
+}
+
+fn QuicConnection::stream_reset_acked(self : QuicConnection, id : UInt64) -> Unit {
+  if self.streams.entries.get(id) is Some(stream) {
+    stream.send_terminal_acked = true
+    self.release_stream(stream)
+  }
+}
+
+fn QuicConnection::release_stream(self : QuicConnection, stream : Stream) -> Unit {
+  if !stream.recv_done || !stream.send_terminal_acked { return }
+  if self.app_credit && stream.app_offset < stream.recv.read_offset { return }
+  let id = stream.id
+  let table = self.streams
+  table.clear_flow_blocked(stream)
+  table.entries.remove(id)
+  if !table.is_peer(id) { return }
+  let kind = stream_kind(id)
+  table.peer_closed[kind] = retire_stream_ordinal(table.peer_closed[kind], id / 4UL)
+  let limit = table.local_limit[kind]
+  if limit < max_streams_limit {
+    table.local_limit[kind] = limit + 1UL
+    self.spaces[2].enqueue(Frame::MaxStreams(kind == 0, limit + 1UL), true, 0)
+  }
+}

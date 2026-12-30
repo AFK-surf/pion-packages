@@ -1,0 +1,750 @@
+import "fs"
+
+fn make_blob_3kb(seed : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < 3072 {
+    sb.write_byte((65 + ((seed + i) % 26)).to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "file PRAGMA database_list, auto_vacuum header stability, cache_misses >= 300, and backup_from" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-compat-") is Ok(dir) else { panic("create temp dir") }
+  let src_path = dir + "/src.db"
+  let dst_path = dir + "/dst.db"
+
+  // 1. PRAGMA database_list real path + auto_vacuum on empty vs non-empty NONE file
+  let db = must_db(Db::open(world, src_path))
+  let dl = must_db(db.prepare("PRAGMA database_list"))
+  guard must_db(dl.step()) is Row else { panic("database_list row") }
+  guard must_db(dl.column_text(1)) == "main" && must_db(dl.column_text(2)) == db.db_filename("main") && db.db_filename("main") != "" else {
+    panic("database_list must return real db_filename")
+  }
+  must_db(dl.finalize())
+
+  // Empty 0-page file defaults to auto_vacuum=0; setting NONE stays 0 without initializing page 1
+  guard query_int(db, "PRAGMA page_count") == 0L && query_int(db, "PRAGMA auto_vacuum") == 0L else { panic("empty file default") }
+  must_db(db.exec("PRAGMA auto_vacuum = NONE"))
+  guard query_int(db, "PRAGMA auto_vacuum") == 0L && query_int(db, "PRAGMA page_count") == 0L else { panic("empty file stays 0") }
+
+  // Populate 400 x 3KB rows
+  must_db(db.exec("CREATE TABLE big(id INTEGER PRIMARY KEY, payload TEXT)"))
+  must_db(db.exec("BEGIN"))
+  let ins = must_db(db.prepare("INSERT INTO big VALUES (?1, ?2)"))
+  let mut i = 0
+  while i < 400 {
+    must_db(ins.bind_int64(1, i.to_int64()))
+    must_db(ins.bind_text(2, make_blob_3kb(i)))
+    guard must_db(ins.step()) is Done else { panic("insert row") }
+    must_db(ins.reset())
+    i = i + 1
+  }
+  must_db(ins.finalize())
+  must_db(db.exec("COMMIT"))
+  must_db(db.close())
+
+  // Verify non-empty NONE(0) file keeps auto_vacuum=0 and does NOT modify header/change counter
+  guard fs::read_file(world, src_path) is Ok(before_bytes) else { panic("read before header") }
+  let db2 = must_db(Db::open(world, src_path))
+  guard query_int(db2, "PRAGMA auto_vacuum") == 0L else { panic("reopened NONE auto_vacuum") }
+  must_db(db2.exec("PRAGMA auto_vacuum = INCREMENTAL"))
+  guard query_int(db2, "PRAGMA auto_vacuum") == 0L else { panic("non-empty NONE stays 0") }
+  must_db(db2.close())
+  guard fs::read_file(world, src_path) is Ok(after_bytes) else { panic("read after header") }
+  for k in 0..<100 {
+    guard before_bytes[k] == after_bytes[k] else { panic("header/change counter mutated on non-empty NONE auto_vacuum") }
+  }
+
+  // 2. Cold scan of 400 x 3KB table produces Db::cache_misses() >= 300
+  let cold = must_db(Db::open(world, src_path))
+  let _ = cold.cache_misses(reset=true)
+  guard cold.cache_misses() == 0L else { panic("cache_misses reset") }
+  guard query_int(cold, "SELECT count(length(payload)) FROM big") == 400L else { panic("cold scan count") }
+  let misses = cold.cache_misses()
+  guard misses >= 300L else { panic("expected cache_misses >= 300, got " + misses.to_string()) }
+  guard cold.cache_misses(reset=true) == misses && cold.cache_misses() == 0L else { panic("cache_misses reset=true") }
+
+  // 3. Switch source to WAL with uncheckpointed write and online backup_from -> dst_path
+  must_db(cold.exec("PRAGMA journal_mode = WAL"))
+  must_db(cold.exec("INSERT INTO big VALUES (999, 'wal-tail-row')"))
+  must_db(cold.exec("PRAGMA user_version = 42"))
+
+  let dst = must_db(Db::open(world, dst_path))
+  guard dst.backup_from(dst) is Err(_) else { panic("self backup must fail") }
+  must_db(dst.backup_from(cold))
+  must_db(cold.close())
+  must_db(dst.close())
+
+  // Reopen backup destination cold and verify full data + integrity_check
+  let verify = must_db(Db::open(world, dst_path))
+  guard query_int(verify, "SELECT count(*) FROM big") == 401L else { panic("backup row count") }
+  guard query_text(verify, "SELECT payload FROM big WHERE id = 999") == "wal-tail-row" else { panic("backup wal row") }
+  guard query_int(verify, "PRAGMA user_version") == 42L else { panic("backup user_version") }
+  guard query_text(verify, "PRAGMA integrity_check") == "ok" else { panic("backup integrity_check") }
+  must_db(verify.close())
+
+  for p in [src_path, dst_path] {
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, p + suffix) }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "backup_from WAL target atomicity, page_size mismatch, dirty source, and third-connection invalidation" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-backup-") is Ok(dir) else { panic("create temp dir") }
+  let src_a = dir + "/a.db"
+  let dst_b = dir + "/b.db"
+  let wal512 = dir + "/wal512.db"
+
+  // Source A (DELETE mode, 4096 page_size)
+  let a = must_db(Db::open(world, src_a))
+  must_db(a.exec_all("CREATE TABLE from_a(id INTEGER PRIMARY KEY, label TEXT); INSERT INTO from_a VALUES (1, 'alpha'), (2, 'beta');"))
+
+  // Destination B (non-empty WAL mode, 4096 page_size)
+  let b = must_db(Db::open(world, dst_b))
+  must_db(b.exec_all("PRAGMA journal_mode = WAL; CREATE TABLE old_b(x INTEGER); INSERT INTO old_b VALUES (100);"))
+
+  // Third connection C reads B before backup
+  let c = must_db(Db::open(world, dst_b))
+  guard query_int(c, "SELECT x FROM old_b") == 100L else { panic("conn C reads old_b") }
+
+  // (a) DELETE source -> non-empty WAL destination succeeds, stays WAL, reads new table
+  must_db(b.backup_from(a))
+  guard query_text(b, "PRAGMA journal_mode") == "wal" else { panic("WAL destination must stay WAL") }
+  guard query_int(b, "SELECT count(*) FROM from_a") == 2L else { panic("B reads from_a") }
+  guard query_text(b, "PRAGMA integrity_check") == "ok" else { panic("B integrity_check") }
+
+  // (d) Third connection C invalidates cache and reads A's data
+  guard query_int(c, "SELECT count(*) FROM from_a") == 2L else { panic("conn C must see backed-up from_a") }
+  guard query_text(c, "SELECT label FROM from_a WHERE id = 2") == "beta" else { panic("conn C reads beta") }
+
+  // (c) Dirty source (BEGIN IMMEDIATE or uncommitted write) returns SQLITE_BUSY (5)
+  must_db(a.exec("BEGIN IMMEDIATE"))
+  guard b.backup_from(a) is Err(bi) && bi.code == SQLITE_BUSY else { panic("BEGIN IMMEDIATE source must return SQLITE_BUSY") }
+  must_db(a.exec("ROLLBACK"))
+  must_db(a.exec_all("BEGIN; UPDATE from_a SET label = 'dirty' WHERE id = 1;"))
+  guard b.backup_from(a) is Err(be) && be.code == SQLITE_BUSY else { panic("dirty source must return SQLITE_BUSY") }
+  must_db(a.exec("ROLLBACK"))
+
+  // (b) 4096 source -> 512 WAL destination AND 4096 source -> 512 DELETE destination return SQLITE_READONLY (8) and preserve old rows
+  let w512 = must_db(Db::open(world, wal512))
+  must_db(w512.exec_all("PRAGMA page_size = 512; PRAGMA journal_mode = WAL; CREATE TABLE keep_me(v TEXT); INSERT INTO keep_me VALUES ('intact');"))
+  guard query_int(w512, "PRAGMA page_size") == 512L else { panic("w512 page_size") }
+  guard w512.backup_from(a) is Err(re) && re.code == SQLITE_READONLY else { panic("4096 -> 512 WAL must return SQLITE_READONLY") }
+  guard query_text(w512, "SELECT v FROM keep_me") == "intact" else { panic("512 WAL preserved intact") }
+
+  // Empty 4096 source -> 512 WAL returns SQLITE_READONLY (8); empty 4096 source -> 4096 WAL succeeds atomically in WAL mode
+  let empty_src = must_db(Db::open_in_memory())
+  guard w512.backup_from(empty_src) is Err(re2) && re2.code == SQLITE_READONLY else { panic("empty 4096 -> 512 WAL must return SQLITE_READONLY") }
+  guard query_text(w512, "SELECT v FROM keep_me") == "intact" else { panic("512 WAL still intact after empty backup rejection") }
+  must_db(b.backup_from(empty_src))
+  guard query_text(b, "PRAGMA journal_mode") == "wal" else { panic("empty backup into 4096 WAL must preserve WAL mode") }
+  guard query_int(b, "SELECT count(*) FROM sqlite_schema") == 0L else { panic("empty backup into 4096 WAL clears schema") }
+  guard query_text(b, "PRAGMA integrity_check") == "ok" else { panic("empty WAL backup integrity_check") }
+
+  // Empty 4096 source -> non-empty DELETE 4096 destination succeeds atomically as 1-page empty db across cold reopen
+  let del_empty_path = dir + "/del_empty.db"
+  let del_empty = must_db(Db::open(world, del_empty_path))
+  must_db(del_empty.exec_all("CREATE TABLE gone(v TEXT); INSERT INTO gone VALUES ('bye');"))
+  must_db(del_empty.backup_from(empty_src))
+  must_db(del_empty.close())
+  let del_empty_reopen = must_db(Db::open(world, del_empty_path))
+  guard query_int(del_empty_reopen, "PRAGMA page_count") == 1L && query_int(del_empty_reopen, "SELECT count(*) FROM sqlite_schema") == 0L && query_text(del_empty_reopen, "PRAGMA integrity_check") == "ok" else {
+    panic("empty backup into DELETE destination must cold-reopen as valid 1-page empty db")
+  }
+  must_db(del_empty_reopen.close())
+
+  // Committed locking_mode=EXCLUSIVE file source succeeds in backup_from (including under read-only BEGIN/SAVEPOINT in DELETE and WAL)
+  let excl_src_path = dir + "/excl_src.db"
+  let excl_dst_path = dir + "/excl_dst.db"
+  let excl_src = must_db(Db::open(world, excl_src_path))
+  must_db(excl_src.exec_all("PRAGMA locking_mode = EXCLUSIVE; CREATE TABLE t(x); INSERT INTO t VALUES (11);"))
+  let excl_dst = must_db(Db::open(world, excl_dst_path))
+  must_db(excl_dst.backup_from(excl_src))
+  guard query_int(excl_dst, "SELECT x FROM t") == 11L else { panic("committed EXCLUSIVE source backup_from must read 11") }
+  for mode in ["DELETE", "WAL"] {
+    must_db(excl_src.exec("PRAGMA journal_mode = " + mode))
+    must_db(excl_src.exec("BEGIN"))
+    guard query_int(excl_src, "SELECT x FROM t") == 11L else { panic("EXCLUSIVE read tx select") }
+    must_db(excl_dst.backup_from(excl_src))
+    guard query_int(excl_dst, "SELECT x FROM t") == 11L else { panic("EXCLUSIVE read BEGIN backup_from must read 11 in " + mode) }
+    must_db(excl_src.exec("COMMIT"))
+    must_db(excl_src.exec("SAVEPOINT sp"))
+    guard query_int(excl_src, "SELECT x FROM t") == 11L else { panic("EXCLUSIVE savepoint select") }
+    must_db(excl_dst.backup_from(excl_src))
+    guard query_int(excl_dst, "SELECT x FROM t") == 11L else { panic("EXCLUSIVE read SAVEPOINT backup_from must read 11 in " + mode) }
+    must_db(excl_src.exec("RELEASE sp"))
+    must_db(excl_src.exec("BEGIN IMMEDIATE"))
+    guard excl_dst.backup_from(excl_src) is Err(eb) && eb.code == SQLITE_BUSY else { panic("EXCLUSIVE BEGIN IMMEDIATE must return SQLITE_BUSY in " + mode) }
+    must_db(excl_src.exec("ROLLBACK"))
+    must_db(excl_src.exec("BEGIN EXCLUSIVE"))
+    guard excl_dst.backup_from(excl_src) is Err(exb) && exb.code == SQLITE_BUSY else { panic("EXCLUSIVE BEGIN EXCLUSIVE must return SQLITE_BUSY in " + mode) }
+    must_db(excl_src.exec("ROLLBACK"))
+    must_db(excl_src.exec_all("BEGIN; UPDATE t SET x = 22;"))
+    guard excl_dst.backup_from(excl_src) is Err(eub) && eub.code == SQLITE_BUSY else { panic("EXCLUSIVE uncommitted UPDATE must return SQLITE_BUSY in " + mode) }
+    must_db(excl_src.exec("ROLLBACK"))
+  }
+  must_db(excl_dst.close())
+  must_db(excl_src.close())
+
+  // Non-empty 512 DELETE destination <- 4096 source returns SQLITE_READONLY (8) and preserves old rows
+  let del512_path = dir + "/del512.db"
+  let del512 = must_db(Db::open(world, del512_path))
+  must_db(del512.exec_all("PRAGMA page_size = 512; CREATE TABLE keep_del(v TEXT); INSERT INTO keep_del VALUES ('safe');"))
+  guard del512.backup_from(a) is Err(re3) && re3.code == SQLITE_READONLY else { panic("4096 -> 512 DELETE must return SQLITE_READONLY") }
+  guard query_text(del512, "SELECT v FROM keep_del") == "safe" else { panic("512 DELETE preserved intact") }
+  must_db(del512.close())
+  must_db(empty_src.close())
+
+  must_db(w512.close())
+  must_db(c.close())
+  must_db(b.close())
+  must_db(a.close())
+  for p in [src_a, dst_b, wal512, del512_path, del_empty_path, excl_src_path, excl_dst_path] {
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, p + suffix) }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "PRAGMA page_count/freelist_count read snapshots and locking_mode=EXCLUSIVE dual-connection" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-snap-") is Ok(dir) else { panic("create temp dir") }
+  let db_path = dir + "/snap.db"
+  let a = must_db(Db::open(world, db_path, busy_timeout_ms=0))
+  must_db(a.exec_all("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'one');"))
+  let b = must_db(Db::open(world, db_path, busy_timeout_ms=0))
+
+  // DELETE mode: BEGIN + PRAGMA page_count pins shared read lock -> concurrent write returns SQLITE_BUSY (5)
+  must_db(a.exec("BEGIN"))
+  let pc_del = query_int(a, "PRAGMA page_count")
+  guard pc_del >= 2L else { panic("delete page_count") }
+  guard b.exec("INSERT INTO t VALUES (2, 'two')") is Err(e1) && e1.code == SQLITE_BUSY else { panic("DELETE mode concurrent write must fail SQLITE_BUSY") }
+  must_db(a.exec("COMMIT"))
+
+  // WAL mode: BEGIN + PRAGMA page_count pins snapshot -> concurrent write succeeds, A sees old page_count, upgrade fails 517
+  must_db(a.exec("PRAGMA journal_mode = WAL"))
+  must_db(a.exec("BEGIN"))
+  let pc_wal = query_int(a, "PRAGMA page_count")
+  let fl_wal = query_int(a, "PRAGMA freelist_count")
+  let _ = fl_wal
+  must_db(b.exec("CREATE TABLE extra_tbl(x TEXT); INSERT INTO extra_tbl VALUES ('grow');"))
+  guard query_int(a, "PRAGMA page_count") == pc_wal else { panic("WAL snapshot must keep old page_count") }
+  guard a.exec("INSERT INTO t VALUES (3, 'three')") is Err(e2) && e2.extended_code == SQLITE_BUSY_SNAPSHOT else { panic("WAL upgrade after page_count snapshot must fail 517") }
+  must_db(a.exec("ROLLBACK"))
+
+  // locking_mode = EXCLUSIVE holds exclusive lock after a write until NORMAL + next access
+  must_db(a.exec("PRAGMA journal_mode = DELETE"))
+  must_db(a.exec("PRAGMA locking_mode = EXCLUSIVE"))
+  must_db(a.exec("INSERT INTO t VALUES (4, 'four')"))
+  guard b.exec("SELECT count(*) FROM t") is Err(e3) && e3.code == SQLITE_BUSY else { panic("EXCLUSIVE locking_mode must block conn B read with SQLITE_BUSY") }
+  must_db(a.exec("PRAGMA locking_mode = NORMAL"))
+  guard query_int(a, "SELECT count(*) FROM t") >= 2L else { panic("NORMAL access releases exclusive lock") }
+  guard query_int(b, "SELECT count(*) FROM t") >= 2L else { panic("conn B can read after exclusive lock released") }
+
+  must_db(b.close())
+  must_db(a.close())
+  for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, db_path + suffix) }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "covering index range seek skips table page reads (cache_misses) on cold DB in DELETE and WAL modes" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-cov-") is Ok(dir) else { panic("create temp dir") }
+  let db_path = dir + "/cov.db"
+
+  let w = must_db(Db::open(world, db_path))
+  must_db(w.exec_all(
+    "CREATE TABLE nodes(addr TEXT, kind TEXT, flag INTEGER, payload TEXT, PRIMARY KEY(addr, kind));" +
+    "CREATE INDEX idx_kaf ON nodes(kind, addr, flag);"
+  ))
+  must_db(w.exec("BEGIN"))
+  let mut i = 0
+  while i < 300 {
+    let addr = if i < 10 { "a00" + i.to_string() } else if i < 100 { "a0" + i.to_string() } else { "a" + i.to_string() }
+    must_db(w.exec("INSERT INTO nodes VALUES ('" + addr + "', 'k1', " + i.to_string() + ", zeroblob(2048))"))
+    i = i + 1
+  }
+  must_db(w.exec("COMMIT"))
+  guard query_text(w, "PRAGMA integrity_check") == "ok" else { panic("DELETE integrity_check") }
+  must_db(w.close())
+
+  // Cold covering index range query: skips table pages completely
+  let c1 = must_db(Db::open(world, db_path))
+  let _ = c1.cache_misses(reset=true)
+  let s_cov = must_db(c1.prepare("SELECT kind, addr, flag FROM nodes WHERE kind = 'k1' AND addr >= 'a100' AND addr < 'a200'"))
+  let mut cov_cnt = 0
+  while must_db(s_cov.step()) is Row { cov_cnt = cov_cnt + 1 }
+  must_db(s_cov.finalize())
+  let cov_misses = c1.cache_misses()
+  guard cov_cnt == 100 else { panic("covering count") }
+  must_db(c1.close())
+
+  // Cold non-covering range query (needs payload): must read table pages
+  let c2 = must_db(Db::open(world, db_path))
+  let _ = c2.cache_misses(reset=true)
+  let s_non = must_db(c2.prepare("SELECT kind, addr, length(payload) FROM nodes WHERE kind = 'k1' AND addr >= 'a100' AND addr < 'a200'"))
+  let mut non_cnt = 0
+  while must_db(s_non.step()) is Row { non_cnt = non_cnt + 1 }
+  must_db(s_non.finalize())
+  let non_misses = c2.cache_misses()
+  guard non_cnt == 100 else { panic("non-covering count") }
+  // Covering query must touch far fewer pages than non-covering (100 x 2KB payload >= 50 table pages)
+  guard cov_misses < non_misses && non_misses - cov_misses >= 30L else {
+    panic("expected covering cache_misses << non-covering: cov=" + cov_misses.to_string() + " non=" + non_misses.to_string())
+  }
+
+  // Switch to WAL, write more rows + R3 partial/ORDER BY checks, verify integrity_check=ok
+  must_db(c2.exec("PRAGMA journal_mode = WAL"))
+  must_db(c2.exec_all(
+    "INSERT INTO nodes VALUES ('a150b', 'k1', 999, zeroblob(2048));" +
+    "CREATE TABLE tc_wal(id INTEGER PRIMARY KEY, x INT, a TEXT COLLATE BINARY, b TEXT COLLATE NOCASE);" +
+    "CREATE INDEX ip_rv_wal ON tc_wal(x) WHERE (x, a) < (x, b);" +
+    "INSERT INTO tc_wal VALUES (1, 7, 'A', 'a'), (2, 7, 'a', 'a');" +
+    "CREATE TABLE to_wal(id INTEGER PRIMARY KEY, x INT, y INT);" +
+    "CREATE INDEX ix_wal ON to_wal(x);" +
+    "INSERT INTO to_wal VALUES (1, 1, 10), (2, 1, 1);"
+  ))
+  guard c2.exec("SELECT id FROM tc_wal INDEXED BY ip_rv_wal WHERE x = 7 AND (x, b) > (x, a)") is Err(_) else { panic("WAL RowValue swap must fail") }
+  guard query_int(c2, "SELECT y AS x FROM to_wal ORDER BY x COLLATE BINARY LIMIT 1") == 1L else { panic("WAL alias COLLATE BINARY in ORDER BY") }
+  guard query_int(c2, "SELECT count(*) FROM nodes WHERE kind = 'k1' AND addr >= 'a100' AND addr < 'a200'") == 101L else { panic("WAL covering count") }
+  guard query_text(c2, "PRAGMA integrity_check") == "ok" else { panic("WAL integrity_check") }
+  must_db(c2.close())
+
+  for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, db_path + suffix) }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "warm WAL 20 small updates with 9 indexes, trigger, DESC scan, and uncheckpointed reopen stay <= 10 cache_misses" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-wal-miss-") is Ok(dir) else { panic("create temp dir") }
+  let db_path = dir + "/wal.db"
+
+  let db = must_db(Db::open(world, db_path))
+  must_db(db.exec("PRAGMA page_size = 4096"))
+  must_db(db.exec("PRAGMA journal_mode = WAL"))
+  must_db(db.exec("PRAGMA synchronous = NORMAL"))
+  must_db(db.exec("PRAGMA wal_autocheckpoint = 1000"))
+  must_db(db.exec_all(
+    #|CREATE TABLE items (
+    #|  id INTEGER PRIMARY KEY,
+    #|  k1 TEXT, k2 TEXT, k3 INTEGER, k4 INTEGER,
+    #|  k5 TEXT, k6 INTEGER, k7 TEXT, k8 INTEGER, k9 TEXT,
+    #|  val INTEGER
+    #|);
+    #|CREATE INDEX idx_k1 ON items(k1);
+    #|CREATE INDEX idx_k2 ON items(k2);
+    #|CREATE INDEX idx_k3 ON items(k3);
+    #|CREATE INDEX idx_k4 ON items(k4);
+    #|CREATE INDEX idx_k5 ON items(k5);
+    #|CREATE INDEX idx_k6 ON items(k6);
+    #|CREATE INDEX idx_k7 ON items(k7);
+    #|CREATE INDEX idx_k8 ON items(k8);
+    #|CREATE INDEX idx_k9 ON items(k9);
+    #|CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER, new_val INTEGER);
+    #|CREATE INDEX idx_audit_item ON audit_log(item_id);
+    #|CREATE TRIGGER trg_items_upd AFTER UPDATE ON items BEGIN
+    #|  INSERT INTO audit_log(item_id, new_val) VALUES (new.id, new.val);
+    #|END;
+  ))
+  must_db(db.exec("BEGIN"))
+  let ins = must_db(db.prepare("INSERT INTO items VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"))
+  let mut i = 1
+  while i <= 40 {
+    must_db(ins.bind_int64(1, i.to_int64()))
+    must_db(ins.bind_text(2, "a_" + i.to_string()))
+    must_db(ins.bind_text(3, "b_" + (i % 8).to_string()))
+    must_db(ins.bind_int64(4, (i * 3).to_int64()))
+    must_db(ins.bind_int64(5, (i % 5).to_int64()))
+    must_db(ins.bind_text(6, "c_" + i.to_string()))
+    must_db(ins.bind_int64(7, (i * 7).to_int64()))
+    must_db(ins.bind_text(8, "d_" + (i % 6).to_string()))
+    must_db(ins.bind_int64(9, (i * 11).to_int64()))
+    must_db(ins.bind_text(10, "e_" + i.to_string()))
+    must_db(ins.bind_int64(11, 0L))
+    guard must_db(ins.step()) is Done else { panic("insert") }
+    must_db(ins.reset())
+    i = i + 1
+  }
+  must_db(ins.finalize())
+  must_db(db.exec("COMMIT"))
+
+  // Warmup SELECT + 1 UPDATE + DESC index scan
+  guard query_int(db, "SELECT count(*) FROM items") == 40L else { panic("warm count") }
+  guard query_int(db, "SELECT id FROM items ORDER BY k1 DESC LIMIT 1") >= 1L else { panic("warm desc") }
+  must_db(db.exec("BEGIN; UPDATE items SET k1 = 'w_1', val = 1 WHERE id = 1; COMMIT;"))
+
+  let _ = db.cache_misses(reset=true)
+  let mut k = 1
+  while k <= 20 {
+    must_db(db.exec("BEGIN"))
+    guard query_int(db, "SELECT id FROM items ORDER BY k1 DESC LIMIT 1") >= 1L else { panic("desc") }
+    let q = must_db(db.prepare("SELECT val FROM items WHERE id = ?1"))
+    must_db(q.bind_int64(1, k.to_int64()))
+    guard must_db(q.step()) is Row else { panic("select row") }
+    must_db(q.finalize())
+    let u = must_db(db.prepare("UPDATE items SET k1 = ?1, val = ?2 WHERE id = ?3"))
+    must_db(u.bind_text(1, "u_" + k.to_string()))
+    must_db(u.bind_int64(2, (k * 10).to_int64()))
+    must_db(u.bind_int64(3, k.to_int64()))
+    guard must_db(u.step()) is Done else { panic("update row") }
+    must_db(u.finalize())
+    must_db(db.exec("COMMIT"))
+    k = k + 1
+  }
+  let warm_misses = db.cache_misses()
+  guard warm_misses <= 10L else { panic("warm WAL 20 updates cache_misses too high: " + warm_misses.to_string()) }
+  guard query_int(db, "SELECT count(*) FROM audit_log") == 21L else { panic("audit count") }
+  guard query_text(db, "PRAGMA integrity_check") == "ok" else { panic("integrity") }
+
+  // Keep a second reader open so WAL stays uncheckpointed across reopen, then verify
+  // upgrading a warmed Reader connection to WalWriter reuses wal_scan + clean_pages.
+  let reader_pin = must_db(Db::open(world, db_path))
+  must_db(reader_pin.exec("BEGIN"))
+  guard query_int(reader_pin, "SELECT count(*) FROM items") == 40L else { panic("pin count") }
+  must_db(db.close())
+
+  let db2 = must_db(Db::open(world, db_path))
+  guard query_int(db2, "SELECT count(*) FROM items") == 40L else { panic("reopen count") }
+  guard query_int(db2, "SELECT count(*) FROM audit_log") == 21L else { panic("reopen audit") }
+  let _ = db2.cache_misses(reset=true)
+  must_db(db2.exec("BEGIN; UPDATE items SET val = 999 WHERE id = 1; COMMIT;"))
+  let upgrade_misses = db2.cache_misses()
+  guard upgrade_misses <= 10L else { panic("WAL reader->writer upgrade rescanned WAL frames: misses=" + upgrade_misses.to_string()) }
+  must_db(reader_pin.exec("COMMIT"))
+  must_db(reader_pin.close())
+  guard query_text(db2, "PRAGMA integrity_check") == "ok" else { panic("reopen integrity") }
+  must_db(db2.close())
+
+  for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, db_path + suffix) }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "WAL cache_size=-16000 after PRAGMA shrink_memory keeps 20 small updates <= 24 cache_misses" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-wal-shrink-") is Ok(dir) else { panic("create temp dir") }
+  let db_path = dir + "/wal_shrink.db"
+
+  let db = must_db(Db::open(world, db_path))
+  must_db(db.exec("PRAGMA page_size = 4096"))
+  must_db(db.exec("PRAGMA journal_mode = WAL"))
+  must_db(db.exec("PRAGMA synchronous = NORMAL"))
+  must_db(db.exec("PRAGMA cache_size = -16000"))
+  must_db(db.exec("PRAGMA temp_store = MEMORY"))
+  must_db(db.exec("PRAGMA wal_autocheckpoint = 1000"))
+  must_db(db.exec_all(
+    #|CREATE TABLE docs (
+    #|  id INTEGER PRIMARY KEY,
+    #|  k1 TEXT, k2 TEXT, k3 INTEGER, k4 INTEGER,
+    #|  k5 TEXT, k6 INTEGER, k7 TEXT, k8 INTEGER, k9 TEXT,
+    #|  val INTEGER
+    #|);
+    #|CREATE INDEX idx_d_k1 ON docs(k1);
+    #|CREATE INDEX idx_d_k2 ON docs(k2);
+    #|CREATE INDEX idx_d_k3 ON docs(k3);
+    #|CREATE INDEX idx_d_k4 ON docs(k4);
+    #|CREATE INDEX idx_d_k5 ON docs(k5);
+    #|CREATE INDEX idx_d_k6 ON docs(k6);
+    #|CREATE INDEX idx_d_k7 ON docs(k7);
+    #|CREATE INDEX idx_d_k8 ON docs(k8);
+    #|CREATE INDEX idx_d_k9 ON docs(k9);
+  ))
+  must_db(db.exec("BEGIN"))
+  let ins = must_db(db.prepare("INSERT INTO docs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"))
+  let mut i = 1
+  while i <= 40 {
+    must_db(ins.bind_int64(1, i.to_int64()))
+    must_db(ins.bind_text(2, "a_" + i.to_string()))
+    must_db(ins.bind_text(3, "b_" + (i % 8).to_string()))
+    must_db(ins.bind_int64(4, (i * 3).to_int64()))
+    must_db(ins.bind_int64(5, (i % 5).to_int64()))
+    must_db(ins.bind_text(6, "c_" + i.to_string()))
+    must_db(ins.bind_int64(7, (i * 7).to_int64()))
+    must_db(ins.bind_text(8, "d_" + (i % 6).to_string()))
+    must_db(ins.bind_int64(9, (i * 11).to_int64()))
+    must_db(ins.bind_text(10, "e_" + i.to_string()))
+    must_db(ins.bind_int64(11, 0L))
+    guard must_db(ins.step()) is Done else { panic("insert") }
+    must_db(ins.reset())
+    i = i + 1
+  }
+  must_db(ins.finalize())
+  must_db(db.exec("COMMIT"))
+
+  // Drop cached clean pages via PRAGMA shrink_memory; cache_size=-16000 must remain active.
+  must_db(db.exec("PRAGMA shrink_memory"))
+  let _ = db.cache_misses(reset=true)
+
+  let mut k = 1
+  while k <= 20 {
+    must_db(db.exec("BEGIN"))
+    let u = must_db(db.prepare("UPDATE docs SET k1 = ?1, k2 = ?2, k3 = ?3, val = ?4 WHERE id = ?5"))
+    must_db(u.bind_text(1, "u1_" + k.to_string()))
+    must_db(u.bind_text(2, "u2_" + k.to_string()))
+    must_db(u.bind_int64(3, (k * 100).to_int64()))
+    must_db(u.bind_int64(4, (k * 10).to_int64()))
+    must_db(u.bind_int64(5, k.to_int64()))
+    guard must_db(u.step()) is Done else { panic("update") }
+    must_db(u.finalize())
+    must_db(db.exec("COMMIT"))
+    k = k + 1
+  }
+  let post_shrink_misses = db.cache_misses()
+  guard post_shrink_misses <= 24L else {
+    panic("post-shrink_memory WAL 20 updates cache_misses too high: " + post_shrink_misses.to_string())
+  }
+
+  // Subsequent 20 updates should stay warm with near-zero misses.
+  let _ = db.cache_misses(reset=true)
+  let mut m = 1
+  while m <= 20 {
+    must_db(db.exec("BEGIN"))
+    let u = must_db(db.prepare("UPDATE docs SET k1 = ?1, val = ?2 WHERE id = ?3"))
+    must_db(u.bind_text(1, "w1_" + m.to_string()))
+    must_db(u.bind_int64(2, (m * 20).to_int64()))
+    must_db(u.bind_int64(3, m.to_int64()))
+    guard must_db(u.step()) is Done else { panic("warm update") }
+    must_db(u.finalize())
+    must_db(db.exec("COMMIT"))
+    m = m + 1
+  }
+  let warm_misses = db.cache_misses()
+  guard warm_misses <= 4L else {
+    panic("post-shrink warm WAL 20 updates cache_misses too high: " + warm_misses.to_string())
+  }
+
+  // PRAGMA cache_size = 0 must still disable caching even after shrink_memory.
+  must_db(db.exec("PRAGMA cache_size = 0"))
+  must_db(db.exec("PRAGMA shrink_memory"))
+  let _ = db.cache_misses(reset=true)
+  let mut z = 1
+  while z <= 5 {
+    must_db(db.exec("BEGIN; UPDATE docs SET val = val + 1 WHERE id = 1; COMMIT;"))
+    z = z + 1
+  }
+  let zero_cache_misses = db.cache_misses()
+  guard zero_cache_misses >= 10L else {
+    panic("expected cache_size=0 to bypass cache, got misses=" + zero_cache_misses.to_string())
+  }
+
+  guard query_text(db, "PRAGMA integrity_check") == "ok" else { panic("integrity") }
+  must_db(db.close())
+
+  for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, db_path + suffix) }
+  let _ = fs::remove_dir(world, dir)
+}
+
+fn vacuum_test_bytes_equal(left : Bytes, right : Bytes) -> Bool {
+  if left.length() != right.length() { return false }
+  for i in 0..<left.length() { if left[i] != right[i] { return false } }
+  true
+}
+
+test "VACUUM INTO compacts a snapshot and preserves the WAL source" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "sqlite-vacuum-into-") is Ok(dir) else { panic("create temp dir") }
+  let source = dir + "/source.db"
+  let literal = dir + "/literal.db"
+  let named = dir + "/named.db"
+  run_c_sqlite_sql(world, source,
+    "PRAGMA page_size=1024; PRAGMA synchronous=OFF; BEGIN; CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES('alpha beta'); COMMIT;",
+    "",
+  )
+  let db = must_db(Db::open(world, source))
+  must_db(db.exec_all(
+    #|PRAGMA journal_mode=WAL;
+    #|PRAGMA synchronous=OFF;
+    #|BEGIN;
+    #|CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT);
+    #|CREATE INDEX items_body ON items(body);
+    #|CREATE VIEW live_items AS SELECT id,body FROM items;
+    #|CREATE TABLE audit(id INT);
+    #|CREATE TRIGGER item_insert AFTER INSERT ON items BEGIN INSERT INTO audit VALUES(new.id); END;
+    #|INSERT INTO items VALUES(1,'one'),(2,hex(zeroblob(8192)));
+    #|DELETE FROM items WHERE id=2;
+    #|COMMIT;
+  ))
+  guard query_int(db, "PRAGMA freelist_count") > 0L else { panic("source is fragmented") }
+  guard fs::read_file(world, source) is Ok(before) && fs::read_file(world, source + "-wal") is Ok(wal_before) else { panic("read source images") }
+  must_db(db.exec("VACUUM main INTO '" + literal + "'"))
+  guard fs::write_file(world, named, Bytes::new(0)) is Ok(_) else { panic("create empty destination") }
+  let stmt = must_db(db.prepare("VACUUM INTO :path || '.db'"))
+  must_db(stmt.bind_text(1, dir + "/named"))
+  guard must_db(stmt.step()) is Done else { panic("VACUUM INTO returns no rows") }
+  must_db(stmt.finalize())
+  for parameter in ["?", "?1"] {
+    let stmt = must_db(db.prepare("VACUUM INTO " + parameter))
+    must_db(stmt.bind_text(1, named))
+    guard stmt.step() is Err(e) && e.message == "output file already exists" else { panic("bound destination is checked") }
+    let _ = stmt.finalize()
+  }
+  run_c_sqlite_sql(world, literal,
+    "PRAGMA integrity_check; PRAGMA freelist_count; SELECT id,body FROM live_items; SELECT id FROM items INDEXED BY items_body WHERE body='one'; SELECT id FROM audit ORDER BY id; SELECT rowid,body FROM docs WHERE docs MATCH 'alpha';",
+    "ok\n0\n1|one\n1\n1\n2\n1|alpha beta\n",
+  )
+  let copy = must_db(Db::open(world, named))
+  guard must_db(copy.pragma_text("integrity_check")) == "ok" else { panic("empty placeholder filled") }
+  guard query_int(copy, "PRAGMA freelist_count") == 0L else { panic("snapshot is compact") }
+  guard query_int(copy, "SELECT count(*) FROM live_items WHERE body='one'") == 1L else { panic("snapshot view and data") }
+  must_db(copy.exec_all("BEGIN; INSERT INTO items VALUES(3,'three');"))
+  guard query_int(copy, "SELECT count(*) FROM audit WHERE id=3") == 1L else { panic("snapshot trigger") }
+  must_db(copy.exec("ROLLBACK"))
+  must_db(copy.close())
+  guard fs::read_file(world, literal) is Ok(copy_before) else { panic("read snapshot") }
+  for path in [literal, source] {
+    guard db.exec("VACUUM INTO '" + path + "'") is Err(e) && e.message == "output file already exists" else {
+      panic("existing output rejected")
+    }
+  }
+  guard fs::read_file(world, literal) is Ok(copy_after) && vacuum_test_bytes_equal(copy_before, copy_after) else {
+    panic("existing files unchanged")
+  }
+  for expr in ["NULL", "42", "x'61'", "''"] {
+    guard db.exec("VACUUM INTO " + expr) is Err(_) else { panic("invalid destination rejected") }
+  }
+  must_db(db.exec("BEGIN"))
+  guard db.exec("VACUUM INTO '" + dir + "/blocked.db'") is Err(e) && e.message == "cannot VACUUM from within a transaction" else {
+    panic("transaction rejects VACUUM INTO")
+  }
+  must_db(db.exec("ROLLBACK"))
+  guard must_db(db.pragma_text("journal_mode")) == "wal" && query_int(db, "SELECT count(*) FROM items") == 1L else {
+    panic("source journal and data unchanged")
+  }
+  guard fs::read_file(world, source) is Ok(after) && fs::read_file(world, source + "-wal") is Ok(wal_after) &&
+  vacuum_test_bytes_equal(before, after) && vacuum_test_bytes_equal(wal_before, wal_after) else {
+    panic("source database and WAL bytes unchanged")
+  }
+  must_db(db.close())
+
+  for path in [source, literal, named] {
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "failed VACUUM INTO removes only its new empty destination" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "sqlite-export-failure-") is Ok(dir) else { panic("create temp dir") }
+  let db = must_db(Db::open(world, ":memory:"))
+  must_db(db.exec_all("CREATE TABLE items(id INT); INSERT INTO items VALUES(1);"))
+  let fresh = dir + "/fresh.db"
+  let existing = dir + "/existing.db"
+  guard fs::write_file(world, existing, Bytes::new(0)) is Ok(_) else { panic("create existing placeholder") }
+  for path in [fresh, existing] {
+    guard fs::create_dir(world, path + "-journal") is Ok(true) else { panic("block journal creation") }
+    guard db.exec("VACUUM INTO '" + path + "'") is Err(_) else { panic("export must fail") }
+    guard fs::remove_dir(world, path + "-journal") is Ok(_) else { panic("journal directory preserved") }
+  }
+  let fresh_stat = fs::lstat(world, fresh)
+  let existing_stat = fs::stat(world, existing)
+  guard fresh_stat is Err(_) && existing_stat is Ok(info) && info.size == 0L else {
+    panic("only the newly created empty destination must be removed")
+  }
+  // Early open_writable_raw failure when <target>-wal is a directory must also clean up only fresh.db.
+  for path in [fresh, existing] {
+    guard fs::create_dir(world, path + "-wal") is Ok(true) else { panic("block wal open") }
+    guard db.exec("VACUUM INTO '" + path + "'") is Err(_) else { panic("export must fail when -wal is a directory") }
+    guard fs::remove_dir(world, path + "-wal") is Ok(_) else { panic("wal directory preserved") }
+  }
+  let fresh_wal_stat = fs::lstat(world, fresh)
+  let existing_wal_stat = fs::stat(world, existing)
+  guard fresh_wal_stat is Err(_) && existing_wal_stat is Ok(info) && info.size == 0L else {
+    panic("open_writable_raw failure must clean up only newly created empty destination")
+  }
+  must_db(db.close())
+  let _ = fs::remove_file(world, existing)
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "cold open of multi-hundred-page WAL DB with FTS5 stays <= 15 page reads" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-cold-open-") is Ok(dir) else { panic("create temp dir") }
+  let db_path = dir + "/cold_open.db"
+
+  let db = must_db(Db::open(world, db_path))
+  must_db(db.exec("PRAGMA page_size = 4096"))
+  must_db(db.exec("PRAGMA journal_mode = WAL"))
+  must_db(db.exec("PRAGMA synchronous = NORMAL"))
+  must_db(db.exec_all(
+    #|CREATE TABLE payload (id INTEGER PRIMARY KEY, body TEXT);
+    #|CREATE VIRTUAL TABLE docs_fts USING fts5(title, body);
+  ))
+  let chunk = make_blob_3kb(7)
+  must_db(db.exec("BEGIN"))
+  let ins_p = must_db(db.prepare("INSERT INTO payload(id, body) VALUES (?1, ?2)"))
+  let ins_f = must_db(db.prepare("INSERT INTO docs_fts(rowid, title, body) VALUES (?1, ?2, ?3)"))
+  let mut i = 1
+  while i <= 140 {
+    must_db(ins_p.bind_int64(1, i.to_int64()))
+    must_db(ins_p.bind_text(2, chunk))
+    guard must_db(ins_p.step()) is Done else { panic("insert payload") }
+    must_db(ins_p.reset())
+
+    must_db(ins_f.bind_int64(1, i.to_int64()))
+    must_db(ins_f.bind_text(2, "doc_" + i.to_string()))
+    must_db(ins_f.bind_text(3, "token_" + i.to_string() + " " + chunk))
+    guard must_db(ins_f.step()) is Done else { panic("insert fts") }
+    must_db(ins_f.reset())
+    i = i + 1
+  }
+  must_db(ins_p.finalize())
+  must_db(ins_f.finalize())
+  must_db(db.exec("COMMIT"))
+  let total_pages = query_int(db, "PRAGMA page_count")
+  guard total_pages >= 200L else { panic("expected >= 200 pages, got " + total_pages.to_string()) }
+  must_db(db.close())
+
+  // Cold reopen + standard PRAGMA initialization before any user query.
+  let cold = must_db(Db::open(world, db_path))
+  must_db(cold.exec("PRAGMA journal_mode = WAL"))
+  must_db(cold.exec("PRAGMA synchronous = NORMAL"))
+  must_db(cold.exec("PRAGMA foreign_keys = ON"))
+  must_db(cold.exec("PRAGMA busy_timeout = 5000"))
+  must_db(cold.exec("PRAGMA cache_size = -16000"))
+  must_db(cold.exec("PRAGMA temp_store = MEMORY"))
+  let open_reads = cold.cache_misses()
+  guard open_reads <= 15L else {
+    panic("cold WAL open + PRAGMA init read too many pages: " + open_reads.to_string() + " / " + total_pages.to_string())
+  }
+
+  // Lazy FTS5 hydration works transparently on first FTS5 query.
+  guard query_int(cold, "SELECT count(*) FROM docs_fts WHERE docs_fts MATCH 'token_140'") == 1L else {
+    panic("lazy FTS5 query mismatch")
+  }
+  guard query_int(cold, "SELECT count(*) FROM payload") == 140L else {
+    panic("payload count mismatch")
+  }
+  must_db(cold.close())
+
+  // Last connection close unlinked -wal and -shm, so removing only db_path empties dir.
+  guard fs::remove_file(world, db_path) is Ok(_) else { panic("remove db_path") }
+  guard fs::remove_dir(world, dir) is Ok(_) else { panic("remove_dir failed after WAL close") }
+}
+
+test "WAL last-connection close unlinks -wal and -shm and preserves multi-connection safety" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-wal-close-") is Ok(dir) else { panic("create temp dir") }
+  let db_path = dir + "/wal_close.db"
+
+  // 1. Single connection write + close must unlink -wal and -shm.
+  let db = must_db(Db::open(world, db_path))
+  must_db(db.exec("PRAGMA journal_mode = WAL"))
+  must_db(db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"))
+  must_db(db.exec("INSERT INTO t VALUES (1, 'alpha'), (2, 'beta')"))
+  must_db(db.close())
+  guard fs::lstat(world, db_path + "-wal") is Err(_) else { panic("-wal remained after single-connection close") }
+  guard fs::lstat(world, db_path + "-shm") is Err(_) else { panic("-shm remained after single-connection close") }
+
+  // 2. Reopen read-only and verify data + integrity_check.
+  let ro = must_db(Db::open_with_flags(world, db_path, OPEN_READONLY))
+  guard query_int(ro, "SELECT count(*) FROM t") == 2L else { panic("ro count") }
+  guard query_text(ro, "PRAGMA integrity_check") == "ok" else { panic("ro integrity") }
+  must_db(ro.close())
+
+  // 3. Multi-connection: writer closes while peer is open -> peer stays valid;
+  //    peer closes last -> -wal and -shm are unlinked and rmdir succeeds.
+  let peer = must_db(Db::open(world, db_path))
+  guard query_int(peer, "SELECT count(*) FROM t") == 2L else { panic("peer initial") }
+  let writer = must_db(Db::open(world, db_path))
+  must_db(writer.exec("INSERT INTO t VALUES (3, 'gamma')"))
+  must_db(writer.close())
+  guard query_int(peer, "SELECT count(*) FROM t") == 3L else { panic("peer after writer close") }
+  must_db(peer.close())
+  guard fs::lstat(world, db_path + "-wal") is Err(_) else { panic("-wal remained after last peer close") }
+  guard fs::lstat(world, db_path + "-shm") is Err(_) else { panic("-shm remained after last peer close") }
+
+  guard fs::remove_file(world, db_path) is Ok(_) else { panic("remove db_path") }
+  guard fs::remove_dir(world, dir) is Ok(_) else { panic("rmdir failed: leftover WAL sidecars") }
+}

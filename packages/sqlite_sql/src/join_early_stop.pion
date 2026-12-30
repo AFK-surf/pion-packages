@@ -1,0 +1,192 @@
+///| Streaming `early_stop_limit` right-table index probe for `RefJoin` (`Inner` / `Cross` / `Left`).
+///| Invoked only when `early_stop_limit is Some(cap) && !join_needs_sort`, leaving non-LIMIT
+///| and ORDER BY join paths untouched with zero extra boxing or call overhead.
+
+import "sqlite_verify_core"
+
+fn early_stop_merged_subtypes(li : Int, driver : BoundSource, right_zero_subs : Array[Int]) -> Array[Int] {
+  let lsub = if li < driver.row_subtypes.length() { driver.row_subtypes[li] } else { [] }
+  let ms : Array[Int] = Array::with_capacity(driver.cols.length() + right_zero_subs.length())
+  for si in 0..<driver.cols.length() { ms.push(if si < lsub.length() { lsub[si] } else { 0 }) }
+  for z in right_zero_subs { ms.push(z) }
+  ms
+}
+
+fn early_stop_strip_where(
+  where_raw : Option[Expr], join_type : JoinType, alias_counts : Map[String, Int],
+  alias : String, right_cols : Array[BoundCol], ix : IndexMeta, combined_cols : Array[BoundCol],
+) -> Option[Expr] {
+  guard where_raw is Some(current) else { return None }
+  let bound = prebind_expr_slots(current, combined_cols)
+  if !(join_type is Left) && ix.where_clause is Some(partial) && alias_counts.get(ascii_lower_string(alias)) is Some(1) {
+    match strip_bound_partial_where(current, bound, partial, alias, right_cols, combined_cols, false) {
+      StripToEmpty => None
+      StripTo(rest) => Some(rest.bound)
+      StripNone => Some(bound)
+    }
+  } else { Some(bound) }
+}
+
+fn try_early_stop_join_probe[C : ReadCatalog](
+  catalog : C, jstep_matched : Option[PreparedJoinStep], right_ref : TableRef, right_where : Option[Expr],
+  right_hints : Option[Expr], join_type : JoinType, driver : BoundSource, cond : JoinCondition,
+  where_clause : Option[Expr], cap : Int64, params : QueryParams, ctx : EvalCtx, visited_views : Array[String],
+  left_keys : Array[JoinKeyResult], proj_map : Option[Map[String, Array[Bool]]],
+  probe_projection : Option[JoinProbeProjection], counts : Map[String, Int],
+) -> Result[Option[BoundSource], SqlError] {
+  if cond is JoinUsing(_) { return Ok(None) }
+  let where_raw = match probe_projection { Some(pp) => pp.residual[0]; None => where_clause }
+  if where_raw is Some(we) && where_needs_match_prep(we) { return Ok(None) }
+  let driver_rows = driver.rows.length().to_int64()
+  if jstep_matched is Some(s) && s.probe is Some(planned) {
+    let probe = planned.for_driver(catalog, s, driver.rows.length(), probe_projection, ctx, visited_views, has_early_stop=true)
+    guard probe is RightDriverIndex(tname, ralias, ix, stat1_rows, is_forced, needed, compiled_needs_sort, _, guards, ccols, _, _, _, _) else { return Ok(None) }
+    if (!is_forced && compiled_needs_sort) || (driver_rows > 0L && right_where_has_unique_lookup(catalog, right_ref, right_where, params, ctx)) { return Ok(None) }
+    if !is_forced && ((stat1_rows is Some(sc) && driver_rows >= sc) || (stat1_rows is None && driver_rows >= (if ix.unique || ccols.length() >= 2 { 100000L } else { 1000L }))) { return Ok(None) }
+    if !eval_probe_guards(catalog, guards, driver, params, ctx, left_keys)? { return Ok(None) }
+    guard catalog.get_table(tname) is Some(schema) && materialize_probe_cols(catalog, ccols, driver, params, ctx, left_keys)? is Some(best_cols) else { return Ok(None) }
+    return stream_probe_join_early_stop(catalog, schema, ralias, s.right_cols, ix, best_cols, needed, join_type, cond, right_ref, driver, where_raw, cap, params, ctx, left_keys, counts, s.combined_cols, s.combined_flags, s.right_nulls, s.right_zero_subs, s.right_null_rids)
+  }
+  if driver_rows > 0L && right_where_has_unique_lookup(catalog, right_ref, right_where, params, ctx) { return Ok(None) }
+  guard right_ref is RefTable(schema_name, name, alias_opt, hint) && !(hint is NotIndexed) &&
+  catalog.get_table(name) is Some(schema) && !ext_is_vtab(ctx.ext, name) else { return Ok(None) }
+  if schema_name is None && find_cte_in_list(ctx.ctes, name) is Some(_) { return Ok(None) }
+  let alias = alias_opt.unwrap_or(schema.name); let cols = table_bound_cols(schema, alias)
+  let forced_ix : Option[IndexMeta] = match hint {
+    IndexedBy(_) => { guard validate_index_hint(catalog, schema, alias, hint, right_hints, cols)? is Some(ix) else { return Err(Bind("no query solution")) }; Some(ix) }
+    _ => None
+  }
+  let extra_where = if join_type is Left { None } else { where_clause }
+  let combined_pred = match cond { JoinOn(on_e) => combine_opt_and(Some(on_e), extra_where); _ => extra_where }
+  guard combined_pred is Some(pred_expr) else { return Ok(None) }
+  if fold_boolean_short_circuit(pred_expr) is Some(folded) && is_false_literal(folded) { return Ok(None) }
+  let empty = BoundSource::{ cols, table_rowid_flags: [(alias, !schema.without_rowid)], rows: [], row_subtypes: [] }
+  let combined : Array[BoundCol] = []; for c in driver.cols { combined.push(c) }; for c in cols { combined.push(c) }
+  let conjuncts : Array[Expr] = []; collect_and_conjuncts(pred_expr, conjuncts)
+  let (eq_links, const_eqs, const_ins) = collect_join_probe_constraints(catalog, conjuncts, driver, empty, combined, params, ctx, left_keys)?
+  if eq_links.length() == 0 { return Ok(None) }
+  let stat1_rows : Option[Int64] = match read_stat1_for_index(catalog, schema.name, "") { Some(s) if s.length() > 0 && s[0] > 0L => Some(s[0]); _ => None }
+  if forced_ix is None && stat1_rows is Some(sc) && driver_rows >= sc { return Ok(None) }
+  let needed = match proj_map { Some(pm) => pm.get(ascii_lower_string(alias)); None => None }
+  let clinks : Array[CompiledProbeLink] = []
+  for l in eq_links { clinks.push(CompiledProbeLink::{ target_key: l.target_key, source: DriverCol(l.source_key), source_aff: l.source_aff, target_aff: l.target_aff, coll: l.coll, null_matches: l.null_matches, conj_idx: -1 }) }
+  let hint_conjuncts : Array[Expr] = []; if right_hints is Some(hp) { collect_and_conjuncts(hp, hint_conjuncts) }
+  let partial_needed = fn(ix : IndexMeta) { match probe_projection { Some(p) => p.needed(alias, ix); None => needed } }
+  guard pick_best_probe_index(catalog, schema, alias, cols, match forced_ix { Some(ix) => [ix]; None => catalog.list_indexes(name) }, hint_conjuncts, clinks, const_eqs, const_ins, needed, partial_needed, false, stat1_rows, ctx) is Some((ix, ccols, best_needed, _)) else { return Ok(None) }
+  if forced_ix is None && stat1_rows is None && driver_rows >= (if ix.unique || ccols.length() >= 2 { 100000L } else { 1000L }) { return Ok(None) }
+  guard materialize_probe_cols(catalog, ccols, driver, params, ctx, left_keys)? is Some(best_cols) else { return Ok(None) }
+  let combined_flags : Array[(String, Bool)] = []; for f in driver.table_rowid_flags { combined_flags.push(f) }; combined_flags.push((alias, !schema.without_rowid))
+  stream_probe_join_early_stop(catalog, schema, alias, cols, ix, best_cols, best_needed, join_type, cond, right_ref, driver, where_raw, cap, params, ctx, left_keys, counts, combined, combined_flags, Array::make(cols.length(), Value::Null), Array::make(cols.length(), 0), [(alias, !schema.without_rowid, None)])
+}
+
+fn stream_probe_join_early_stop[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, right_cols : Array[BoundCol], ix : IndexMeta,
+  best_cols : Array[JoinProbeCol], best_needed : Option[Array[Bool]], join_type : JoinType,
+  cond : JoinCondition, right_ref : TableRef, driver : BoundSource, where_raw : Option[Expr],
+  early_stop_limit : Int64, params : QueryParams, ctx : EvalCtx, left_keys : Array[JoinKeyResult],
+  alias_counts : Map[String, Int], combined_cols : Array[BoundCol], combined_flags : Array[(String, Bool)],
+  right_nulls : Array[Value], right_zero_subs : Array[Int], right_null_rids : Array[(String, Bool, Option[Int64])],
+) -> Result[Option[BoundSource], SqlError] {
+  let sel_partial : Option[(String, IndexMeta)] = if ix.where_clause is Some(_) { Some((alias, ix)) } else { None }
+  let on_raw : Option[Expr] = match partial_index_join_condition(catalog, right_ref, cond, selected=sel_partial) { JoinOn(e) => Some(e); _ => None }
+  if on_raw is Some(oe) && where_needs_match_prep(oe) { return Ok(None) }
+  let empty_out = BoundSource::{ cols: combined_cols, table_rowid_flags: combined_flags, rows: [], row_subtypes: [] }
+  if early_stop_limit <= 0L || driver.rows.length() == 0 { return Ok(Some(empty_out)) }
+
+  let on_filter = match on_raw { Some(oe) => Some(WhereFilter::new(prebind_expr_slots(oe, combined_cols), combined_cols)); None => None }
+  let where_filter = match early_stop_strip_where(where_raw, join_type, alias_counts, alias, right_cols, ix, combined_cols) {
+    Some(wb) => Some(WhereFilter::new(wb, combined_cols)); None => None
+  }
+  let key_colls : Array[sqlite_verify_core::Collation] = []
+  for bc in best_cols {
+    key_colls.push(match bc { ProbeDriver(_, _, _, coll, _) | ProbeConst(_, coll, _) | ProbeIn(_, coll) => coll })
+  }
+  let has_rid = !schema.without_rowid
+  let needed = index_residual_needed_mask(best_needed, right_cols.length())
+  let mut alias_unique = true
+  for ci in 0..<(combined_cols.length() - right_cols.length()) {
+    if ascii_eq_ignore_case(combined_cols[ci].table_alias, alias) { alias_unique = false; break }
+  }
+  let can_defer = alias_unique && ctx.deferred_rows is Some(st) && st.can_register_alias(alias) &&
+  ctx.ext.seek_index_deferred is Some(_) && !index_covers_needed_cols(schema, ix, right_cols, needed)
+  let dstate_opt = match (can_defer, ctx.deferred_rows) {
+    (true, Some(store)) => Some(DeferredScanState::new(store, alias, right_cols, has_rid, reuse_existing=true))
+    _ => None
+  }
+  let batch_probe = match (dstate_opt, ctx.ext.prepare_index_probe) {
+    (None, Some(prep)) => prep(ctx.ext, ix.name, best_needed, false, false, false); _ => None
+  }
+  let is_left = join_type is Left; let has_subs = driver.row_subtypes.length() > 0
+  let null_right = EvalRow::{ values: right_nulls, table_rowids: right_null_rids }
+  let out_rows : Array[EvalRow] = []; let out_subs : Array[Array[Int]] = []
+
+  for li in 0..<driver.rows.length() {
+    if out_rows.length().to_int64() >= early_stop_limit { break }
+    let lr = driver.rows[li]
+    let base_row_ctx = if left_keys.length() > 0 {
+      EvalCtx::{ ..ctx, join_key_rows: Some((JoinKeyRow::{ keys: left_keys, index: li }, JoinKeyRow::{ keys: [], index: -1 })) }
+    } else { ctx }
+    let mut partials : Array[Array[Value]] = [[]]
+    for bc in best_cols {
+      if partials.length() == 0 { break }
+      match bc {
+        ProbeDriver(sk, saff, taff, _, nm) => {
+          let v = apply_comparison_affinities(Null, taff, join_key_value_deferred(sk, driver.cols, lr, li, ctx)?, saff).1
+          if v.is_null() && !nm { partials = []; break }
+          for p in partials { p.push(v) }
+        }
+        ProbeConst(v, _, nm) => { if v.is_null() && !nm { partials = []; break }; for p in partials { p.push(v) } }
+        ProbeIn(vals, _) => {
+          if vals.length() == 0 { partials = []; break }
+          if vals.length() == 1 { for p in partials { p.push(vals[0]) } } else {
+            let exp : Array[Array[Value]] = []
+            for p in partials { for v in vals { let cp : Array[Value] = Array::with_capacity(p.length() + 1); for x in p { cp.push(x) }; cp.push(v); exp.push(cp) } }
+            partials = exp
+          }
+        }
+      }
+    }
+    let tuples = if partials.length() > 1 { distinct_key_tuples(partials, key_colls, ctx.ext.text_encoding) } else { partials }
+    let seen_rids : Option[Map[Int64, Bool]] = if has_rid && tuples.length() > 1 { Some(Map::new()) } else { None }
+    let mut matched_any = false
+    let process_right = fn(rr : EvalRow, rowid_opt : Option[Int64]) -> Result[Bool, SqlError] {
+      if out_rows.length().to_int64() >= early_stop_limit { return Ok(false) }
+      tick_vm_step(ctx.ext)?
+      if seen_rids is Some(seen) && rowid_opt is Some(rid) { if seen.get(rid) is Some(true) { return Ok(true) }; seen.set(rid, true) }
+      let merged = merge_eval_rows(lr, rr)
+      let msub : Array[Int] = if has_subs { early_stop_merged_subtypes(li, driver, right_zero_subs) } else { [] }
+      let rctx = if has_subs { base_row_ctx.with_row_subtypes(msub) } else { base_row_ctx }
+      if on_filter is Some(of) && !of.test(catalog, merged, params, rctx)? { return Ok(true) }
+      matched_any = true
+      if where_filter is Some(wf) && !wf.test(catalog, merged, params, rctx)? { return Ok(true) }
+      out_rows.push(merged); if has_subs { out_subs.push(msub) }
+      Ok(out_rows.length().to_int64() < early_stop_limit)
+    }
+    for tuple in tuples {
+      if out_rows.length().to_int64() >= early_stop_limit { break }
+      match (dstate_opt, ctx.ext.seek_index_deferred) {
+        (Some(dstate), Some(seek_def)) => seek_def(ix.name, tuple, None, None, false, needed, fn(row, cov, load) { process_right(dstate.bind_row(row, cov, load)?, row.rowid) })?
+        _ => {
+          let visit = fn(row : Row) -> Result[Bool, SqlError] { process_right(EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] }, row.rowid) }
+          match (batch_probe, ctx.ext.seek_index_covering, best_needed) {
+            (Some(bp), _, _) => bp(tuple, None, None, visit)?
+            (None, Some(cf), Some(mask)) => cf(ix.name, tuple, None, None, mask, visit)?
+            _ => catalog.seek_index(ix.name, tuple, visit)?
+          }
+        }
+      }
+    }
+    if out_rows.length().to_int64() >= early_stop_limit { break }
+    if !matched_any && is_left {
+      tick_vm_step(ctx.ext)?
+      let merged = merge_eval_rows(lr, null_right)
+      let msub : Array[Int] = if has_subs { early_stop_merged_subtypes(li, driver, right_zero_subs) } else { [] }
+      let rctx = if has_subs { base_row_ctx.with_row_subtypes(msub) } else { base_row_ctx }
+      if (match where_filter { Some(wf) => wf.test(catalog, merged, params, rctx)?; None => true }) {
+        out_rows.push(merged); if has_subs { out_subs.push(msub) }
+        if out_rows.length().to_int64() >= early_stop_limit { break }
+      }
+    }
+  }
+  Ok(Some(BoundSource::{ cols: combined_cols, table_rowid_flags: combined_flags, rows: out_rows, row_subtypes: out_subs }))
+}

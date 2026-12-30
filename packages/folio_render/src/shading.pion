@@ -1,0 +1,364 @@
+///| PDF shading dictionaries and analytic sampling. Based on hayro-interpret
+///| 0.9.0's `shading.rs` and `encode.rs`, Copyright The Hayro Authors,
+///| Apache-2.0 OR MIT. See THIRD_PARTY_NOTICES.md.
+
+import "folio_interpret"
+import "folio_syntax"
+import "sparse_strip"
+
+enum ShadingFunction {
+  Single(PdfFunction)
+  Components(Array[PdfFunction])
+}
+
+fn ShadingFunction::trapped(self : ShadingFunction) -> Bool {
+  match self {
+    ShadingFunction::Single(f) => f.trapped()
+    ShadingFunction::Components(functions) => {
+      for f in functions {
+        if f.trapped() { return true }
+      }
+      false
+    }
+  }
+}
+
+///| Whether drawing this shading evaluated a function that traps in Rust (`CalcProgram::trapped`).
+fn PdfShading::trapped(self : PdfShading) -> Bool {
+  if self.color_space.trapped() { return true }
+  match self.body {
+    ShadingBody::Function(_, f) => f.trapped()
+    ShadingBody::Axial(ramp) => ramp.function.trapped()
+    ShadingBody::Radial(ramp, _) => ramp.function.trapped()
+    ShadingBody::Triangles(_, Some(f)) => f.trapped()
+    ShadingBody::Patches(_, Some(f)) => f.trapped()
+    _ => false
+  }
+}
+
+fn ShadingFunction::outputs(self : ShadingFunction) -> Int {
+  match self {
+    ShadingFunction::Single(f) => f.outputs
+    ShadingFunction::Components(functions) => functions.length()
+  }
+}
+
+///| Evaluate into `out[0..outputs()]` with reused buffers. `false` indicates no value. `input` must not be one
+///| of `cs`'s buffers.
+fn ShadingFunction::eval_into(
+  self : ShadingFunction,
+  input : FixedArray[Float],
+  inputs : Int,
+  out : FixedArray[Float],
+  cs : ColorScratch,
+) -> Bool {
+  match self {
+    ShadingFunction::Single(f) => f.eval_into(input, inputs, out, cs.function)
+    ShadingFunction::Components(functions) => {
+      for i in 0..<functions.length() {
+        if !functions[i].eval_into(input, inputs, cs.tint_out, cs.function) { return false }
+        out[i] = cs.tint_out[0]
+      }
+      true
+    }
+  }
+}
+
+fn shading_function(
+  doc : folio_syntax::Document,
+  value : folio_syntax::Object,
+  inputs : Int,
+  outputs : Int,
+) -> Result[ShadingFunction, RenderError] {
+  let unsupported = RenderError::Unsupported("shading-function")
+  match value {
+    folio_syntax::Object::Array(list) => {
+      let objects = list.objects()
+      if objects.length() != outputs { return Err(unsupported) }
+      let functions : Array[PdfFunction] = Array::with_capacity(outputs)
+      for object in objects {
+        let f = parse_function(doc, object, 0)?
+        if f.domain.length() != 2 * inputs || f.outputs != 1 { return Err(unsupported) }
+        functions.push(f)
+      }
+      Ok(ShadingFunction::Components(functions))
+    }
+    object => {
+      let f = parse_function(doc, object, 0)?
+      if f.domain.length() != 2 * inputs || f.outputs != outputs { return Err(unsupported) }
+      Ok(ShadingFunction::Single(f))
+    }
+  }
+}
+
+struct ShadingRamp {
+  start : Float
+  end : Float
+  extend_start : Bool
+  extend_end : Bool
+  function : ShadingFunction
+}
+
+struct ShadingCirclePair {
+  dx : Float
+  dy : Float
+  radius : Float
+  end_radius : Float
+}
+
+enum ShadingBody {
+  Empty
+  Function(folio_syntax::Rect, ShadingFunction)
+  Axial(ShadingRamp)
+  Radial(ShadingRamp, ShadingCirclePair)
+  Triangles(Array[ShadingTriangle], Option[ShadingFunction])
+  Patches(Array[ShadingPatch], Option[ShadingFunction])
+}
+
+struct PdfShading {
+  inverse : folio_interpret::Affine
+  ///| hayro's `ColorSpace` of the shading: colours are `to_rgba(values, 1.0)`, as for vector paints.
+  color_space : VectorSpace
+  clip : Option[folio_syntax::Rect]
+  background : Option[Array[Float]]
+  body : ShadingBody
+  mesh_bounds : Option[sparse_strip::KRect]
+}
+
+fn shading_matrix(dict : folio_syntax::Dict) -> folio_interpret::Affine {
+  match dict.get_array("Matrix") {
+    Some(a) => {
+      let nums = a.numbers()
+      if nums.length() == 6 {
+        return folio_interpret::Affine::new(
+          nums[0].as_f64(), nums[1].as_f64(), nums[2].as_f64(),
+          nums[3].as_f64(), nums[4].as_f64(), nums[5].as_f64(),
+        )
+      }
+    }
+    None => ()
+  }
+  folio_interpret::Affine::identity()
+}
+
+fn read_shading_extension(dict : folio_syntax::Dict) -> (Bool, Bool) {
+  match dict.get_array("Extend") {
+    Some(arr) => {
+      let flags = arr.objects()
+      if flags.length() == 2 {
+        match (flags[0], flags[1]) {
+          (folio_syntax::Object::Boolean(a), folio_syntax::Object::Boolean(b)) => return (a, b)
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  (false, false)
+}
+
+fn shading_coord_map(x : Float, y : Float, dx : Double, dy : Double) -> folio_interpret::Affine {
+  folio_interpret::Affine::new(dy, -dx, dx, dy, x.to_double(), y.to_double())
+}
+
+fn parse_shading(
+  doc : folio_syntax::Document,
+  cmyk : DeviceCmyk,
+  colors : VectorColorCache,
+  object : folio_syntax::Object,
+  transform : folio_interpret::Affine,
+  pattern : Bool,
+  limits : Limits,
+) -> Result[PdfShading, RenderError] {
+  let unsupported = RenderError::Unsupported("shading")
+  let (dict, stream) = match object {
+    folio_syntax::Object::Dict(d) => (d, None)
+    folio_syntax::Object::Stream(s) => (s.dict(), Some(s))
+    _ => return Err(unsupported)
+  }
+  // `ColorSpace::new(dict.get(COLORSPACE)?)`: names are not looked up in the resources.
+  let color_space = match dict.get("ColorSpace") {
+    Some(cs) => match vector_space(doc, cmyk, colors, folio_interpret::PaintSpace::Object(cs), true)? {
+      Some(space) => space
+      // hayro has no shading then (nothing is drawn); Folio does not guess.
+      None => return Err(RenderError::Unsupported("shading-color-space"))
+    }
+    None => return Err(unsupported)
+  }
+  let components = color_space.components()
+  let clip = dict.get_rect("BBox")
+  let values = values(dict, "Background")
+  let background = if pattern && values.length() == components { Some(values) } else { None }
+  let kind = dict.get_i32("ShadingType").unwrap_or(0)
+  let func = dict.get("Function")
+  let (body, inverse, mesh_bounds) = if kind >= 1 && kind <= 3 {
+    let inputs = if kind == 1 { 2 } else { 1 }
+    let function = match func {
+      Some(obj) => shading_function(doc, obj, inputs, components)?
+      None => return Err(unsupported)
+    }
+    let (body, inverse) = parse_analytic_shading(kind, dict, transform, function)?
+    (body, inverse, None)
+  } else if kind >= 4 && kind <= 7 {
+    let data = match stream {
+      Some(s) => image_stream_data(doc, s)?
+      None => return Err(unsupported)
+    }
+    let function = match func {
+      Some(obj) => Some(shading_function(doc, obj, 1, components)?)
+      None => None
+    }
+    let samples = if function is Some(_) { 1 } else { components }
+    let (body, mesh_bounds) = parse_shading_mesh(kind, dict, data, samples, function, limits, !pattern)?
+    (body, folio_interpret::Affine::identity(), mesh_bounds)
+  } else {
+    return Err(unsupported)
+  }
+  Ok(PdfShading::{ inverse, color_space, clip, background, body, mesh_bounds })
+}
+
+fn parse_analytic_shading(
+  kind : Int,
+  dict : folio_syntax::Dict,
+  transform : folio_interpret::Affine,
+  function : ShadingFunction,
+) -> Result[(ShadingBody, folio_interpret::Affine), RenderError] {
+  let domain = values(dict, "Domain")
+  if kind == 1 {
+    // hayro reads any four numbers; an inverted interval makes kurbo's `Rect::contains` false everywhere, so the
+    // shading paints its background (or nothing) instead of falling back to the default domain.
+    let d = if domain.length() == 4 && finite_values(domain) { domain } else {
+      [sample_zero, sample_one, sample_zero, sample_one]
+    }
+    let rect = folio_interpret::rect(d[0].to_double(), d[2].to_double(), d[1].to_double(), d[3].to_double())
+    return Ok((ShadingBody::Function(rect, function), transform.mul(shading_matrix(dict)).inverse()))
+  }
+  let d = if domain.length() == 2 && finite_values(domain) { domain } else { [sample_zero, sample_one] }
+  let (extend_start, extend_end) = read_shading_extension(dict)
+  let ramp = ShadingRamp::{ start: d[0], end: d[1], extend_start, extend_end, function }
+  let c = values(dict, "Coords")
+  if !finite_values(c) { return Err(RenderError::Unsupported("shading")) }
+  if kind == 2 {
+    if c.length() != 4 { return Err(RenderError::Unsupported("shading")) }
+    if folio_interpret::f32_nearly_zero(c[0] - c[2]) && folio_interpret::f32_nearly_zero(c[1] - c[3]) {
+      return Ok((ShadingBody::Empty, folio_interpret::Affine::identity()))
+    }
+    let x = c[2].to_double() - c[0].to_double()
+    let y = c[3].to_double() - c[1].to_double()
+    let unit_x = shading_coord_map(sample_zero, sample_zero, d_one, d_zero)
+    let map = shading_coord_map(c[0], c[1], x, y)
+    return Ok((ShadingBody::Axial(ramp), unit_x.mul(map.inverse()).mul(transform.inverse())))
+  }
+  if c.length() != 6 { return Err(RenderError::Unsupported("shading")) }
+  let dx = c[3] - c[0]
+  let dy = c[4] - c[1]
+  let delta_radius = c[5] - c[2]
+  if folio_interpret::f32_nearly_zero(dx) && folio_interpret::f32_nearly_zero(dy) &&
+  folio_interpret::f32_nearly_zero(delta_radius) {
+    return Ok((ShadingBody::Empty, folio_interpret::Affine::identity()))
+  }
+  let circles = ShadingCirclePair::{ dx, dy, radius: c[2], end_radius: c[5] }
+  let to_origin = folio_interpret::Affine::new(d_one, d_zero, d_zero, d_one, -c[0].to_double(), -c[1].to_double())
+  Ok((ShadingBody::Radial(ramp, circles), to_origin.mul(transform.inverse())))
+}
+
+///| Clamp extended samples, preserving NaN for the PDF function's own Domain clamp.
+fn clamp_shading_t(t : Float) -> Float {
+  if t < sample_zero { sample_zero } else if t > sample_one { sample_one } else { t }
+}
+
+///| Buffers of one shading's per-pixel sampling: the function input, the colour components and the colour
+///| conversion's own buffers.
+struct ShadingScratch {
+  input : FixedArray[Float]
+  values : FixedArray[Float]
+  color : ColorScratch
+}
+
+fn ShadingScratch::with_color(color : ColorScratch) -> ShadingScratch {
+  ShadingScratch::{
+    input: FixedArray::make(function_max_components, sample_zero),
+    values: FixedArray::make(function_max_components, sample_zero),
+    color,
+  }
+}
+
+fn ShadingScratch::new() -> ShadingScratch {
+  ShadingScratch::with_color(ColorScratch::new())
+}
+
+///| Evaluate into `sc.values` and return the component count, or `-1` for no value.
+fn ShadingRamp::value_into(self : ShadingRamp, t : Float, sc : ShadingScratch) -> Int {
+  if t < sample_zero && !self.extend_start || t > sample_one && !self.extend_end { return -1 }
+  let u = clamp_shading_t(t)
+  sc.input[0] = self.start + (self.end - self.start) * u
+  if self.function.eval_into(sc.input, 1, sc.values, sc.color) { self.function.outputs() } else { -1 }
+}
+
+///| The `t` of the radial shading at `(cx, cy)` as `(found, t)`.
+fn radial_shading_t(
+  cx : Float,
+  cy : Float,
+  circles : ShadingCirclePair,
+  extend_start : Bool,
+  extend_end : Bool,
+) -> (Bool, Float) {
+  let none = (false, sample_zero)
+  let dx = circles.dx
+  let dy = circles.dy
+  let dr = circles.end_radius - circles.radius
+  let r = circles.radius
+  let two = Float::from_bits(0x40000000) // 2.0
+  let four = Float::from_bits(0x40800000) // 4.0
+  let epsilon = Float::from_bits(0x358637BD) // 1e-6
+  let a = dx * dx + dy * dy - dr * dr
+  let b = -two * (cx * dx + cy * dy + r * dr)
+  let c = cx * cx + cy * cy - r * r
+  let disc = b * b - four * a * c
+  if disc < sample_zero { return none }
+  if a.abs() < epsilon {
+    if b.abs() < epsilon { return none }
+    let t = -c / b
+    if (!extend_start && t < sample_zero) || (!extend_end && t > sample_one) || r + dr * t < sample_zero {
+      return none
+    }
+    return (true, t)
+  }
+  let sqrt = disc.sqrt()
+  let lower = (-b - sqrt) / (two * a)
+  let upper = (-b + sqrt) / (two * a)
+  let max = if upper != upper || lower > upper { lower } else { upper }
+  let min = if upper != upper || lower < upper { lower } else { upper }
+  // Hayro rejects roots on ordered comparisons. NaN survives to the function's Domain clamp.
+  if !(!extend_end && max > sample_one || r + dr * max < sample_zero) {
+    (true, max)
+  } else if !(!extend_start && min < sample_zero || r + dr * min < sample_zero) {
+    (true, min)
+  } else {
+    none
+  }
+}
+
+///| hayro's premultiplied colour of the analytic shading at `(px, py)` (its background where it has no value) packed as `r | g << 8 | b << 16 | a << 24`, with
+///| `background` the packed background colour (`0` without one).
+fn PdfShading::analytic_rgba(self : PdfShading, px : Double, py : Double, opacity : Float, background : Int, sc : ShadingScratch) -> Int {
+  let count = match self.body {
+    ShadingBody::Function(box, function) => {
+      if px >= box.x0 && px < box.x1 && py >= box.y0 && py < box.y1 {
+        sc.input[0] = px.to_float()
+        sc.input[1] = py.to_float()
+        if function.eval_into(sc.input, 2, sc.values, sc.color) { function.outputs() } else { -1 }
+      } else { -1 }
+    }
+    ShadingBody::Axial(ramp) => ramp.value_into(px.to_float(), sc)
+    ShadingBody::Radial(ramp, circles) => {
+      match radial_shading_t(px.to_float(), py.to_float(), circles, ramp.extend_start, ramp.extend_end) {
+        (true, t) => ramp.value_into(t, sc)
+        _ => -1
+      }
+    }
+    ShadingBody::Empty => return 0
+    _ => -1
+  }
+  if count < 0 { background } else { shading_rgba_packed(self.color_space, sc.values, count, opacity, sc.color) }
+}

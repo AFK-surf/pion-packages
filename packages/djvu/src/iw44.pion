@@ -1,0 +1,663 @@
+///| IW44 wavelet layer decoder (`BG44` and `FG44`, section 9).
+
+struct RgbPicture {
+  width : Int
+  height : Int
+  ///| Packed RGB24 bytes stored bottom-up (row 0 is the bottom pixel row).
+  rgb : Bytes
+}
+
+val struct Iw44Header {
+  grayscale : Bool
+  width : Int
+  height : Int
+  delay : Int
+  full_chroma : Bool
+  total_slices : Int
+}
+
+///| Concurrent temporary memory cap for IW44 decoding (1 GiB, safe on Wasm32 & native).
+let IW44_MAX_TEMP_BYTES : Int64 = 1073741824L
+
+let IW44_BAND_FIRST_BUCKET : FixedArray[Int] = [0, 1, 2, 3, 4, 8, 12, 16, 32, 48]
+let IW44_BAND_NUM_BUCKETS : FixedArray[Int] = [1, 1, 1, 1, 4, 4, 4, 16, 16, 16]
+let IW44_INIT_STEPS : FixedArray[Int] = [
+  0x4000, 0x8000, 0x8000, 0x10000, 0x10000, 0x10000, 0x20000, 0x20000,
+  0x20000, 0x40000, 0x40000, 0x40000, 0x80000, 0x40000, 0x40000, 0x80000,
+]
+
+///| Lightweight pre-allocation header validator for a sequence of `BG44`/`FG44` chunks (section 9.1).
+fn parse_iw44_header(chunks : Array[ChunkSlice]) -> Result[Iw44Header, DjvuError] {
+  if chunks.length() == 0 {
+    return Err(DjvuError::Malformed)
+  }
+  let c0 = chunks[0]
+  let len0 = c0.end - c0.start
+  if len0 < 9 {
+    return Err(DjvuError::Truncated)
+  }
+  if c0.data[c0.start].to_int() != 0 {
+    return Err(DjvuError::Malformed)
+  }
+  let mut total_slices = c0.data[c0.start + 1].to_int()
+  let b2 = c0.data[c0.start + 2].to_int()
+  let grayscale = (b2 & 0x80) != 0
+  let major = b2 & 0x7F
+  let minor = c0.data[c0.start + 3].to_int()
+  if major != 1 || minor != 2 {
+    return Err(DjvuError::Unsupported)
+  }
+  let width = read_u16_be(c0.data, c0.start + 4)
+  let height = read_u16_be(c0.data, c0.start + 6)
+  if width == 0 || height == 0 {
+    return Err(DjvuError::Malformed)
+  }
+  let delay_byte = c0.data[c0.start + 8].to_int()
+  let delay = delay_byte & 0x7F
+  let full_chroma = (delay_byte & 0x80) != 0
+
+  for idx in 1..<chunks.length() {
+    let ck = chunks[idx]
+    if ck.end - ck.start < 2 {
+      return Err(DjvuError::Truncated)
+    }
+    if ck.data[ck.start].to_int() != idx {
+      return Err(DjvuError::Malformed)
+    }
+    total_slices += ck.data[ck.start + 1].to_int()
+  }
+
+  Ok(Iw44Header::{ grayscale, width, height, delay, full_chroma, total_slices })
+}
+
+fn iw44_step_index(band : Int, coeff : Int) -> Int {
+  if band > 0 {
+    return 6 + band
+  }
+  if coeff < 4 {
+    coeff
+  } else if coeff < 8 {
+    4
+  } else if coeff < 12 {
+    5
+  } else {
+    6
+  }
+}
+
+struct Iw44Component {
+  ///| Upper bits are the signed coefficient. The low nibble encodes its
+  ///| fresh bias: 0 for none, otherwise 1 + log2(step >> 3).
+  coeffs : FixedArray[Int]
+  ///| One 16-bit nonzero mask per bucket, including coefficients in OFF bands.
+  nonzero : FixedArray[Int]
+  steps : FixedArray[Int]
+  mut band : Int
+  ctx_band : FixedArray[Int]
+  ctx_bucket : FixedArray[Int]
+  ctx_new : FixedArray[Int]
+  ctx_refine : FixedArray[Int]
+}
+
+fn Iw44Component::new(total_coeffs : Int) -> Iw44Component {
+  let steps = FixedArray::make(16, 0)
+  for i in 0..<16 {
+    steps[i] = IW44_INIT_STEPS[i]
+  }
+  Iw44Component::{
+    coeffs: FixedArray::make(total_coeffs, 0),
+    nonzero: FixedArray::make(total_coeffs / 16, 0),
+    steps,
+    band: 0,
+    ctx_band: FixedArray::make(1, 0),
+    ctx_bucket: FixedArray::make(80, 0),
+    ctx_new: FixedArray::make(16, 0),
+    ctx_refine: FixedArray::make(1, 0),
+  }
+}
+
+///| Returns true when every step size in `band` is OFF (`0` or `>= 0x8000`).
+fn iw44_band_all_off(steps : FixedArray[Int], band : Int) -> Bool {
+  if band == 0 {
+    for si in 0..<7 {
+      let s = steps[si]
+      if s != 0 && s < 0x8000 {
+        return false
+      }
+    }
+    true
+  } else {
+    let s = steps[6 + band]
+    s == 0 || s >= 0x8000
+  }
+}
+
+///| Returns true when all 16 quantisation steps of every component have reached 0.
+fn iw44_all_steps_zero(comps : Array[Iw44Component]) -> Bool {
+  for comp in comps {
+    for si in 0..<16 {
+      if comp.steps[si] != 0 {
+        return false
+      }
+    }
+  }
+  true
+}
+
+///| The low band uses seven independent quantisation steps. Other bands
+///| have one step and are skipped entirely when it is OFF.
+fn iw44_eligible(steps : FixedArray[Int], band : Int) -> Int {
+  if band != 0 {
+    return 0xFFFF
+  }
+  let mut mask = 0
+  for k in 0..<16 {
+    let s = steps[iw44_step_index(0, k)]
+    if s > 0 && s < 0x8000 {
+      mask = mask | (1 << k)
+    }
+  }
+  mask
+}
+
+///| Decodes one band of one 32x32 block (section 9.6).
+fn iw44_decode_block_band(
+  zp : ZpDecoder,
+  comp : Iw44Component,
+  block_idx : Int,
+  band : Int,
+  eligible : Int,
+  old_active : FixedArray[Int],
+) -> Unit {
+  let first_b = IW44_BAND_FIRST_BUCKET[band]
+  let nb = IW44_BAND_NUM_BUCKETS[band]
+  let bucket_base = block_idx * 64 + first_b
+  let coeffs = comp.coeffs
+  let nonzero = comp.nonzero
+  let steps = comp.steps
+
+  // Classify sixteen coefficients at once. Refinement uses the active
+  // snapshot, so coefficients discovered below are never refined early.
+  let mut band_active = false
+  for bi in 0..<nb {
+    let active = nonzero[bucket_base + bi] & eligible
+    old_active[bi] = active
+    band_active = band_active || active != 0
+  }
+  if nb == 16 && !band_active && zp.decode(comp.ctx_band, 0) == 0 {
+    return
+  }
+
+  // All bucket decisions precede the first new coefficient decision.
+  let band_ctx_base = band * 8 + (if band_active { 4 } else { 0 })
+  let mut decided = 0
+  for bi in 0..<nb {
+    if old_active[bi] != eligible {
+      let bucket = first_b + bi
+      let n = if band == 0 {
+        0
+      } else {
+        let parents = (nonzero[block_idx * 64 + (bucket >> 2)] >> ((bucket & 3) * 4)) & 15
+        parents.count_ones().min(3)
+      }
+      decided = decided | (zp.decode(comp.ctx_bucket, band_ctx_base + n) << bi)
+    }
+  }
+
+  while decided != 0 {
+    let bi = decided.trailing_zeros()
+    decided = decided & (decided - 1)
+    let bucket = bucket_base + bi
+    let active = old_active[bi]
+    let mut pending = eligible ^ active
+    let mut np = pending.count_ones()
+    let ctx_base = if active == 0 { 0 } else { 8 }
+    let mut activated = 0
+    while pending != 0 {
+      let k = pending.trailing_zeros()
+      pending = pending & (pending - 1)
+      if zp.decode(comp.ctx_new, ctx_base + np.min(7)) == 1 {
+        let neg = zp.passthrough_wavelet()
+        let s = steps[iw44_step_index(band, k)]
+        let mag = s + (s >> 1)
+        let ci = bucket * 16 + k
+        let signed = if neg == 1 { -mag } else { mag }
+        let fresh = (s.trailing_zeros() - 2).max(0)
+        coeffs[ci] = (signed << 4) | fresh
+        activated = activated | (1 << k)
+        np = 0
+      }
+      if np > 0 {
+        np -= 1
+      }
+    }
+    nonzero[bucket] = nonzero[bucket] | activated
+  }
+
+  if band_active {
+    for bi in 0..<nb {
+      let bucket = bucket_base + bi
+      let mut active = old_active[bi]
+      while active != 0 {
+        let k = active.trailing_zeros()
+        active = active & (active - 1)
+        let ci = bucket * 16 + k
+        let c = coeffs[ci] >> 4
+        let s = steps[iw44_step_index(band, k)]
+        let mut m = if c < 0 { -c } else { c }
+        let up = if m <= 3 * s {
+          zp.decode(comp.ctx_refine, 0)
+        } else {
+          zp.passthrough_wavelet()
+        }
+        if s == 1 {
+          m -= 1 - up
+          if m == 0 {
+            nonzero[bucket] = nonzero[bucket] ^ (1 << k)
+          }
+        } else if up == 1 {
+          m += s >> 1
+        } else {
+          m -= s >> 1
+        }
+        coeffs[ci] = (if c < 0 { -m } else { m }) << 4
+      }
+    }
+  }
+}
+
+///| Inverse lifting on a strided line in the plane (section 9.7, erratum A14).
+fn iw44_lift(plane : FixedArray[Int], base : Int, stride : Int, kmax : Int, is_row : Bool) -> Unit {
+  if kmax <= 0 {
+    return
+  }
+  let short_row = is_row && kmax >= 3 && kmax <= 6
+  let last_odd = if (kmax & 1) == 1 { kmax } else { kmax - 1 }
+  let edge = if short_row { plane[base + last_odd * stride] } else { 0 }
+
+  // Update even samples using a sliding window of odd samples. Only very short
+  // rows extend the last odd sample, and their farthest tap is at index 7.
+  let mut far_left = 0
+  let mut left = 0
+  let mut right = plane[base + stride]
+  let mut far_right = if kmax >= 3 { plane[base + 3 * stride] } else { 0 }
+  let mut k = 0
+  while k <= kmax {
+    let pos = base + k * stride
+    plane[pos] = plane[pos] - ((9 * (left + right) - (far_left + far_right) + 16) >> 5)
+    far_left = left
+    left = right
+    right = far_right
+    k += 2
+    let tap = k + 3
+    far_right = if tap <= kmax {
+      plane[base + tap * stride]
+    } else if tap <= 7 {
+      edge
+    } else {
+      0
+    }
+  }
+
+  // Update odd samples after all even samples have been updated.
+  if kmax == 1 {
+    plane[base + stride] = plane[base + stride] + plane[base]
+    return
+  }
+  plane[base + stride] = plane[base + stride] + ((plane[base] + plane[base + 2 * stride] + 1) >> 1)
+  let triple = 3 * stride
+  k = 3
+  while k + 3 <= kmax {
+    let pos = base + k * stride
+    plane[pos] = plane[pos] + ((9 * (plane[pos - stride] + plane[pos + stride]) -
+      (plane[pos - triple] + plane[pos + triple]) + 8) >> 4)
+    k += 2
+  }
+  while k <= kmax {
+    let pos = base + k * stride
+    let left_even = plane[pos - stride]
+    plane[pos] = plane[pos] + (if k < kmax { (left_even + plane[pos + stride] + 1) >> 1 } else { left_even })
+    k += 2
+  }
+}
+
+///| Reconstructs one bottom-up component plane from its coefficient blocks (section 9.7).
+fn iw44_reconstruct_plane(
+  plane : FixedArray[Int],
+  comp : Iw44Component,
+  w : Int,
+  h : Int,
+  bw : Int,
+  bh : Int,
+  shift : Int,
+  coeff_row : FixedArray[Int],
+  coeff_col : FixedArray[Int],
+  is_cancelled : () -> Bool,
+) -> Result[Unit, DjvuError] {
+  let pixels = w * h
+  if pixels == plane.length() {
+    plane.fill(0)
+  } else {
+    for i in 0..<pixels {
+      plane[i] = 0
+    }
+  }
+  let coeffs = comp.coeffs
+  let nonzero = comp.nonzero
+  let block_side = 32 >> shift
+  let bucket_count = (block_side * block_side) / 16
+
+  // With half-resolution chroma every transform scale is even. Only the
+  // even/even grid can reach an output pixel, and it is the first 16 buckets
+  // of each block because the two parity bits are the top bits of i.
+  for by in 0..<bh {
+    if is_cancelled() { return Err(DjvuError::Cancelled) }
+    let y0 = by * block_side
+    for bx in 0..<bw {
+      let x0 = bx * block_side
+      let bucket_base = (by * bw + bx) * 64
+      for bi in 0..<bucket_count {
+        let bucket = bucket_base + bi
+        let mut bits = nonzero[bucket]
+        while bits != 0 {
+          let k = bits.trailing_zeros()
+          bits = bits & (bits - 1)
+          let i = bi * 16 + k
+          let py = y0 + (coeff_row[i] >> shift)
+          let px = x0 + (coeff_col[i] >> shift)
+          if py < h && px < w {
+            let packed = coeffs[bucket * 16 + k]
+            let mut v = packed >> 4
+            let bc = packed & 15
+            if bc > 0 {
+              let b = 1 << (bc - 1)
+              v += if v < 0 { b } else { -b }
+            }
+            plane[py * w + px] = v
+          }
+        }
+      }
+    }
+  }
+
+  // The compact chroma grid starts at scale 8 instead of scale 16.
+  let mut s = 16 >> shift
+  while s >= 1 {
+    // Columns (no short-row rule), followed by rows at the same scale.
+    let col_end = (h - 1) / s
+    let row_end = (w - 1) / s
+    let mut x = 0
+    while x < w {
+      if is_cancelled() { return Err(DjvuError::Cancelled) }
+      iw44_lift(plane, x, w * s, col_end, false)
+      x += s
+    }
+    let mut y = 0
+    while y < h {
+      if is_cancelled() { return Err(DjvuError::Cancelled) }
+      iw44_lift(plane, y * w, s, row_end, true)
+      y += s
+    }
+
+    s = s >> 1
+  }
+  Ok(())
+}
+
+// Own the popped coefficients here so they are released before the caller allocates RGB.
+fn iw44_reconstruct_last(
+  plane : FixedArray[Int],
+  comps : Array[Iw44Component],
+  w : Int,
+  h : Int,
+  bw : Int,
+  bh : Int,
+  shift : Int,
+  coeff_row : FixedArray[Int],
+  coeff_col : FixedArray[Int],
+  is_cancelled : () -> Bool,
+) -> Result[Unit, DjvuError] {
+  let comp = match comps.pop() {
+    Some(c) => c
+    None => return Err(DjvuError::Malformed)
+  }
+  iw44_reconstruct_plane(plane, comp, w, h, bw, bh, shift, coeff_row, coeff_col, is_cancelled)
+}
+
+fn iw44_clamp(v : Int, lo : Int, hi : Int) -> Int {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn iw44_norm(v : Int) -> Int {
+  iw44_clamp((v + 32) >> 6, -128, 127)
+}
+
+///| Estimates `(peak_work_bytes, rgb_bytes)` for an IW44 layer in `Int64` without allocating.
+///| Enforces `limits.max_layer_pixels` and `checked_alloc_len` for every individual array.
+///| Retains the full-resolution memory allowance for one coefficient/bias
+///| buffer and one integer plane per component. Packed coefficients and shared
+///| reconstruction scratch fit inside that allowance, including nonzero masks.
+///| When `total_slices == 0` (fast path): only `rgb_3B` is allocated.
+fn iw44_layer_memory_cost(hdr : Iw44Header, limits : Limits) -> Result[(Int64, Int64), DjvuError] {
+  let w = hdr.width
+  let h = hdr.height
+  let area = w.to_int64() * h.to_int64()
+  if area > limits.max_layer_pixels {
+    return Err(DjvuError::LimitExceeded)
+  }
+  let rgb_bytes64 = area * 3L
+  let _ = match checked_alloc_len(rgb_bytes64) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if hdr.total_slices == 0 {
+    return Ok((rgb_bytes64, rgb_bytes64))
+  }
+  let bw = (w + 31) / 32
+  let bh = (h + 31) / 32
+  let num_blocks64 = bw.to_int64() * bh.to_int64()
+  let total_coeffs64 = num_blocks64 * 1024L
+  let coeffs_bytes64 = total_coeffs64 * 4L
+  let plane_bytes64 = area * 4L
+  let _ = match checked_alloc_len(coeffs_bytes64) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let _ = match checked_alloc_len(total_coeffs64) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let _ = match checked_alloc_len(plane_bytes64) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  // Shared scratch: old_active[16] and coeff_row/col[1024].
+  let shared_aux_bytes64 = 8256L
+  // Per-component fixed arrays (steps[16] + ctx_band[1] + ctx_bucket[80] + ctx_new[16] + ctx_refine[1] = 114 * 4 B = 456 B).
+  let num_comps64 = if hdr.grayscale { 1L } else { 3L }
+  let peak_work = num_comps64 * (coeffs_bytes64 + total_coeffs64 + plane_bytes64 + 456L) + shared_aux_bytes64 + rgb_bytes64
+  if peak_work < 0L {
+    return Err(DjvuError::LimitExceeded)
+  }
+  Ok((peak_work, rgb_bytes64))
+}
+
+///| Decodes a sequence of `BG44` or `FG44` chunks into a bottom-up `RgbPicture` and returns
+///| the decoded block-band count (for bounded-work verification).
+fn iw44_decode_with_stats(chunks : Array[ChunkSlice], limits : Limits, is_cancelled : () -> Bool) -> Result[(RgbPicture, Int), DjvuError] {
+  let hdr = match parse_iw44_header(chunks) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let w = hdr.width
+  let h = hdr.height
+  let grayscale = hdr.grayscale
+
+  // Pre-allocation bounds and Int64 byte-budget checks (section 9.9, 13.2).
+  let (peak_work, rgb_bytes64) = match iw44_layer_memory_cost(hdr, limits) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if peak_work > IW44_MAX_TEMP_BYTES {
+    return Err(DjvuError::LimitExceeded)
+  }
+  let rgb_len = rgb_bytes64.to_int()
+
+  // Zero-slice fast path: no coefficient, bias, or plane allocations needed.
+  if hdr.total_slices == 0 {
+    let rgb = Bytes::new(rgb_len)
+    let fill = if grayscale { 127.to_byte() } else { 128.to_byte() }
+    for i in 0..<rgb_len {
+      rgb[i] = fill
+    }
+    return Ok((RgbPicture::{ width: w, height: h, rgb }, 0))
+  }
+
+  let bw = (w + 31) / 32
+  let bh = (h + 31) / 32
+  let num_blocks = (bw.to_int64() * bh.to_int64()).to_int()
+  let total_coeffs = num_blocks * 1024
+  let num_comps = if grayscale { 1 } else { 3 }
+
+  let comps : Array[Iw44Component] = []
+  for _ in 0..<num_comps {
+    comps.push(Iw44Component::new(total_coeffs))
+  }
+
+  // Reusable per-band scratch buffers (zero allocations in the slice loop).
+  let old_active = FixedArray::make(16, 0)
+
+  // Decode slices across all chunks (section 9.5), skipping all-OFF bands and stopping once all steps hit 0.
+  let mut remaining_delay = hdr.delay
+  let mut blocks_decoded = 0
+  let mut all_done = false
+  for idx in 0..<chunks.length() {
+    if all_done {
+      break
+    }
+    let ck = chunks[idx]
+    let slices = ck.data[ck.start + 1].to_int()
+    if slices == 0 {
+      continue
+    }
+    let data_start = ck.start + (if idx == 0 { 9 } else { 2 })
+    let zp = ZpDecoder::new(ck.data, data_start, ck.end)
+    for _ in 0..<slices {
+      if is_cancelled() { return Err(DjvuError::Cancelled) }
+      if (grayscale || remaining_delay == 0) && iw44_all_steps_zero(comps) {
+        all_done = true
+        break
+      }
+      let n_present = if grayscale || remaining_delay > 0 { 1 } else { 3 }
+      for ci in 0..<n_present {
+        let comp = comps[ci]
+        let band = comp.band
+        if !iw44_band_all_off(comp.steps, band) {
+          let eligible = iw44_eligible(comp.steps, band)
+          for by in 0..<bh {
+            if is_cancelled() { return Err(DjvuError::Cancelled) }
+            for blk in (by * bw)..<((by + 1) * bw) {
+              iw44_decode_block_band(zp, comp, blk, band, eligible, old_active)
+              blocks_decoded += 1
+              if zp.truncated {
+                return Err(DjvuError::Truncated)
+              }
+            }
+          }
+        }
+      }
+      for ci in 0..<n_present {
+        let comp = comps[ci]
+        let band = comp.band
+        if band == 0 {
+          for si in 0..<7 {
+            comp.steps[si] = comp.steps[si] >> 1
+          }
+        } else {
+          comp.steps[6 + band] = comp.steps[6 + band] >> 1
+        }
+        comp.band = (band + 1) % 10
+      }
+      if remaining_delay > 0 {
+        remaining_delay -= 1
+      }
+      if zp.truncated {
+        return Err(DjvuError::Truncated)
+      }
+    }
+  }
+
+  // Precompute coefficient-to-(row, col) lookup within a 32x32 block (section 9.2).
+  let coeff_row = FixedArray::make(1024, 0)
+  let coeff_col = FixedArray::make(1024, 0)
+  for i in 0..<1024 {
+    coeff_row[i] = (((i >> 1) & 1) << 4) |
+    (((i >> 3) & 1) << 3) |
+    (((i >> 5) & 1) << 2) |
+    (((i >> 7) & 1) << 1) |
+    ((i >> 9) & 1)
+    coeff_col[i] = ((i & 1) << 4) |
+    (((i >> 2) & 1) << 3) |
+    (((i >> 4) & 1) << 2) |
+    (((i >> 6) & 1) << 1) |
+    ((i >> 8) & 1)
+  }
+
+  let plane = FixedArray::make(w * h, 0)
+  let rgb = if grayscale {
+    iw44_reconstruct_last(plane, comps, w, h, bw, bh, 0, coeff_row, coeff_col, is_cancelled)?
+    let rgb = Bytes::new(rgb_len)
+    for i in 0..<(w * h) {
+      let g = (127 - iw44_norm(plane[i])).to_byte()
+      let p = i * 3
+      rgb[p] = g
+      rgb[p + 1] = g
+      rgb[p + 2] = g
+    }
+    rgb
+  } else {
+    let shift = if hdr.full_chroma { 0 } else { 1 }
+    let cw = (w + shift) >> shift
+    let ch = (h + shift) >> shift
+    let cb = Bytes::new(cw * ch)
+    let cr = Bytes::new(cw * ch)
+    iw44_reconstruct_last(plane, comps, cw, ch, bw, bh, shift, coeff_row, coeff_col, is_cancelled)?
+    for i in 0..<(cw * ch) {
+      cr[i] = (iw44_norm(plane[i]) + 128).to_byte()
+    }
+    iw44_reconstruct_last(plane, comps, cw, ch, bw, bh, shift, coeff_row, coeff_col, is_cancelled)?
+    for i in 0..<(cw * ch) {
+      cb[i] = (iw44_norm(plane[i]) + 128).to_byte()
+    }
+    iw44_reconstruct_last(plane, comps, w, h, bw, bh, 0, coeff_row, coeff_col, is_cancelled)?
+    let rgb = Bytes::new(rgb_len)
+    for y in 0..<h {
+      if is_cancelled() { return Err(DjvuError::Cancelled) }
+      let row_off = y * w
+      let crow_off = (y >> shift) * cw
+      for x in 0..<w {
+        let ci = crow_off + (x >> shift)
+        let yv = iw44_norm(plane[row_off + x]) + 128
+        let bv = cb[ci].to_int() - 128
+        let rv = cr[ci].to_int() - 128
+        let t2 = rv + (rv >> 1)
+        let t3 = yv - (bv >> 2)
+        let p = (row_off + x) * 3
+        rgb[p] = iw44_clamp(yv + t2, 0, 255).to_byte()
+        rgb[p + 1] = iw44_clamp(t3 - (t2 >> 1), 0, 255).to_byte()
+        rgb[p + 2] = iw44_clamp(t3 + 2 * bv, 0, 255).to_byte()
+      }
+    }
+    rgb
+  }
+
+  Ok((RgbPicture::{ width: w, height: h, rgb }, blocks_decoded))
+}
+
+///| Decodes a sequence of `BG44` or `FG44` chunks into a bottom-up `RgbPicture` (section 9).
+fn decode_wavelet_picture(chunks : Array[ChunkSlice], limits : Limits, is_cancelled : () -> Bool) -> Result[RgbPicture, DjvuError] {
+  match iw44_decode_with_stats(chunks, limits, is_cancelled) {
+    Ok((pic, _)) => Ok(pic)
+    Err(e) => Err(e)
+  }
+}

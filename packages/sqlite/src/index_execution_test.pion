@@ -1,0 +1,1152 @@
+import "fs"
+import "sqlite_sql"
+
+test "Expression keys drive indexed joins from json_each" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE items(k TEXT, flag INT, id INT, extra TEXT, PRIMARY KEY(k, flag, id));" +
+    "CREATE INDEX idx_extra ON items(k, extra);" +
+    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<80)" +
+    " INSERT INTO items SELECT 'a', i%2, i, 'e' || i FROM n;",
+  ))
+  let q = "SELECT c.id FROM json_each(?1) AS j CROSS JOIN items AS c" +
+  " WHERE c.k=json_extract(j.value, '$[0]') AND c.flag IN (0,1) AND c.id=json_extract(j.value, '$[1]')" +
+  " UNION ALL SELECT c.id FROM json_each(?1) AS j CROSS JOIN items AS c" +
+  " WHERE c.k=json_extract(j.value, '$[0]') AND c.extra=json_extract(j.value, '$[1]')"
+  let s = must_db(db.prepare(q))
+  must_db(s.bind_text(1, "[[\"a\",\"12\"],[\"a\",\"e37\"],[null,12],[\"a\",\"12\"],[\"a\",null]]"))
+  let ids : Array[Int64] = []
+  while must_db(s.step()) is Row { ids.push(must_db(s.column_int64(0))) }
+  guard ids == [12L, 12L, 37L] && s.vm_steps() < 200L else {
+    panic("unexpected expression join rows or steps: " + s.vm_steps().to_string())
+  }
+  must_db(s.finalize())
+  let nested = must_db(db.prepare(
+    "SELECT c.id FROM json_each('{\"a\":[12,37,12,null]}') AS p" +
+    " CROSS JOIN json_each(p.value) AS j CROSS JOIN items AS c" +
+    " WHERE c.k=p.key AND c.flag IN (0,1) AND c.id=+j.value",
+  ))
+  let nested_ids : Array[Int64] = []
+  while must_db(nested.step()) is Row { nested_ids.push(must_db(nested.column_int64(0))) }
+  guard nested_ids == [12L, 37L, 12L] && nested.vm_steps() < 150L else {
+    panic("unexpected nested join rows or steps: " + nested.vm_steps().to_string())
+  }
+  must_db(nested.finalize())
+  guard db.exec("SELECT c.id FROM json_each('[\"bad\"]') AS j CROSS JOIN items AS c WHERE c.k=json_extract(j.value,'$')") is Err(_) else {
+    panic("malformed JSON must propagate")
+  }
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  let _ = query_int(db, "SELECT count(*) FROM json_each('[12]') AS j CROSS JOIN items AS c" +
+    " WHERE c.flag=tick(j.value) AND c.id=j.value")
+  guard calls[0] == 80 else { panic("a non-deterministic key must still run once per candidate") }
+  must_db(db.exec_all(
+    "DELETE FROM items;" +
+    "SELECT c.id FROM json_each('[\"bad\"]') AS j CROSS JOIN items AS c NOT INDEXED WHERE c.k=json_extract(j.value,'$');",
+  ))
+  must_db(db.close())
+}
+
+test "Correlated derived tables seek the parent key and keep index order" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE parent(k TEXT PRIMARY KEY);" +
+    "INSERT INTO parent VALUES ('2'), ('01'), (NULL);" +
+    "CREATE TABLE child(k INT, ord INT, val TEXT, PRIMARY KEY(k,ord));" +
+    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<96)" +
+    " INSERT INTO child SELECT (i-1)/3+1, 3-(i-1)%3, 'v' || i FROM n;",
+  ))
+  let stmt = must_db(db.prepare(
+    "SELECT (SELECT '[' || coalesce(group_concat(sp.val, ','), '') || ']'" +
+    " FROM (SELECT val FROM child WHERE k=p.k ORDER BY ord) AS sp) FROM parent AS p",
+  ))
+  let rows : Array[String] = []
+  while must_db(stmt.step()) is Row { rows.push(must_db(stmt.column_text(0))) }
+  guard rows == ["[v6,v5,v4]", "[v3,v2,v1]", "[]"] && stmt.vm_steps() < 140L else {
+    panic("unexpected correlated rows or steps: " + stmt.vm_steps().to_string())
+  }
+  must_db(stmt.finalize())
+  must_db(db.close())
+}
+
+test "Composite index ORDER BY stops at the inner LIMIT before outer filtering" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE items(archived INT, c1 TEXT COLLATE NOCASE, c2 INT, hidden INT, id INT);" +
+    "CREATE INDEX idx_asc ON items(archived, c1, c2);" +
+    "CREATE INDEX idx_desc ON items(archived DESC, c1 DESC, c2 DESC);" +
+    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<90)" +
+    " INSERT INTO items SELECT i%3, CASE WHEN i%2=0 THEN 'Z' ELSE 'a' END, i, i=90, i FROM n;" +
+    "INSERT INTO items VALUES (0, NULL, 100, 0, 100);",
+  ))
+  for index_name in ["idx_asc", "idx_desc"] {
+    let sql = "SELECT id FROM (SELECT id, c1, c2, hidden FROM items INDEXED BY " + index_name +
+    " WHERE archived=0 ORDER BY c1 COLLATE NOCASE DESC,c2 DESC LIMIT 4) WHERE hidden=0"
+    let stmt = must_db(db.prepare(sql))
+    let ids : Array[Int64] = []
+    while must_db(stmt.step()) is Row { ids.push(must_db(stmt.column_int64(0))) }
+    guard ids == [84L, 78L, 72L] && stmt.vm_steps() <= 45L else {
+      panic("unexpected ORDER BY rows or steps: " + stmt.vm_steps().to_string())
+    }
+    must_db(stmt.finalize())
+    let visited = [0]
+    let ext = db.catalog.ext_hooks()
+    let hooks = sqlite_sql::CatalogExtHooks::{
+      ..ext,
+      seek_index_range_reverse: Some(fn(name, prefix, lo, hi, mask, visit) {
+        db.catalog.seek_index_range_reverse(name, prefix, lo, hi, mask, fn(row) { visited[0] = visited[0] + 1; visit(row) })
+      }),
+      seek_index_covering: Some(fn(name, prefix, lo, hi, mask, visit) {
+        db.catalog.seek_index_covering(name, prefix, lo, hi, mask, fn(row) { visited[0] = visited[0] + 1; visit(row) })
+      }),
+      seek_index_deferred: Some(fn(name, prefix, lo, hi, rev, mask, visit) {
+        db.catalog.seek_index_deferred(name, prefix, lo, hi, rev, mask, fn(row, cov, load) {
+          visited[0] = visited[0] + 1
+          visit(row, cov, load)
+        })
+      }),
+    }
+    guard sqlite_sql::query_with_ext(db.catalog, sql, sqlite_sql::QueryParams::empty(), hooks) is Ok(_) &&
+    visited[0] == 4 else { panic("the index should visit exactly 4 rows") }
+  }
+  must_db(db.close())
+}
+
+test "Expression equality seeks the stored key before applying LIMIT" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(grp TEXT, label TEXT, score INT, id TEXT);
+    #|CREATE INDEX idx_items_label_score ON items(grp, coalesce(label, ''), coalesce(score, 0) DESC, id);
+    #|INSERT INTO items VALUES ('g', NULL, 9, 'a'), ('g', '', 8, 'b'), ('g', '', NULL, 'c'),
+    #|  ('g', 'x', 99, 'd'), ('h', '', 99, 'e');
+  ))
+  let query = "SELECT i.id, i.label FROM items AS i INDEXED BY idx_items_label_score " +
+  "WHERE i.grp=?1 AND coalesce(i.label, '')=?2 ORDER BY coalesce(i.score, 0) DESC, i.id LIMIT ?3"
+  let visited = [0]
+  let ext = db.catalog.ext_hooks()
+  let hooks = sqlite_sql::CatalogExtHooks::{
+    ..ext,
+    seek_index_covering: Some(fn(name, prefix, lo, hi, mask, visit) {
+      guard prefix.length() == 2 && prefix[1] is sqlite_sql::Value::Text("") else {
+        panic("the seek must include the expression key")
+      }
+      db.catalog.seek_index_covering(name, prefix, lo, hi, mask, fn(row) { visited[0] = visited[0] + 1; visit(row) })
+    }),
+    seek_index_deferred: Some(fn(name, prefix, lo, hi, rev, mask, visit) {
+      guard prefix.length() == 2 && prefix[1] is sqlite_sql::Value::Text("") else {
+        panic("the seek must include the expression key")
+      }
+      db.catalog.seek_index_deferred(name, prefix, lo, hi, rev, mask, fn(row, cov, load) {
+        visited[0] = visited[0] + 1
+        visit(row, cov, load)
+      })
+    }),
+  }
+  let params = sqlite_sql::QueryParams::{
+    positional: [sqlite_sql::Value::Text("g"), sqlite_sql::Value::Text(""), sqlite_sql::Value::Integer(2L)],
+    named: [],
+  }
+  guard sqlite_sql::query_with_ext(db.catalog, query, params, hooks) is Ok(result) else { panic("expression seek query failed") }
+  debug_assert(visited[0] == 2, "index rows visited: " + visited[0].to_string())
+  guard result.rows.length() == 2 &&
+  result.rows[0][0] is sqlite_sql::Value::Text("a") && result.rows[0][1] is sqlite_sql::Value::Null &&
+  result.rows[1][0] is sqlite_sql::Value::Text("b") && result.rows[1][1] is sqlite_sql::Value::Text("") else {
+    panic("unexpected rows from the expression seek")
+  }
+  must_db(db.close())
+}
+
+test "IS NOT NULL bounds stored index scans in both directions" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(id INTEGER PRIMARY KEY, archived INT, pinned_at INT);
+    #|CREATE INDEX idx_asc ON items(archived, pinned_at);
+    #|CREATE INDEX idx_desc ON items(archived, pinned_at DESC);
+    #|INSERT INTO items VALUES (1,0,NULL),(2,0,1),(3,0,2),(4,0,3),(5,1,4),(6,0,NULL);
+  ))
+  let seeks = [0]
+  let check_bound = fn(prefix : Array[sqlite_sql::Value], lower : Option[(sqlite_sql::Value, Bool)]) {
+    guard prefix.length() == 1 && prefix[0] is sqlite_sql::Value::Integer(0L) &&
+    lower is Some((sqlite_sql::Value::Null, false)) else { panic("expected a strict NULL bound after the equality prefix") }
+    seeks[0] = seeks[0] + 1
+  }
+  let hooks = sqlite_sql::CatalogExtHooks::{
+    ..db.catalog.ext_hooks(),
+    seek_index_covering: Some(fn(name, prefix, lo, hi, mask, visit) {
+      check_bound(prefix, lo)
+      db.catalog.seek_index_covering(name, prefix, lo, hi, mask, visit)
+    }),
+    seek_index_range_reverse: Some(fn(name, prefix, lo, hi, mask, visit) {
+      check_bound(prefix, lo)
+      db.catalog.seek_index_range_reverse(name, prefix, lo, hi, mask, visit)
+    }),
+  }
+  for index_name in ["idx_asc", "idx_desc"] {
+    for direction in ["ASC", "DESC"] {
+      let query = "SELECT id FROM items INDEXED BY " + index_name +
+      " WHERE archived=0 AND pinned_at IS NOT NULL ORDER BY pinned_at " + direction + " LIMIT 2"
+      guard sqlite_sql::query_with_ext(db.catalog, query, sqlite_sql::QueryParams::empty(), hooks) is Ok(result) else {
+        panic("bounded index query failed")
+      }
+      let ids : Array[Int64] = []
+      for row in result.rows {
+        guard row[0] is sqlite_sql::Value::Integer(id) else { panic("expected integer id") }
+        ids.push(id)
+      }
+      debug_assert(ids == (if direction == "ASC" { [2L, 3L] } else { [4L, 3L] }), index_name + " " + direction)
+    }
+  }
+  debug_assert(seeks[0] == 4, "each ordered scan must use the NULL range")
+  must_db(db.close())
+}
+
+test "partial expression index covers stored JSON keys" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE events(grp TEXT NOT NULL, topic TEXT NOT NULL, seq INT NOT NULL, payload TEXT NOT NULL);
+    #|CREATE INDEX idx_events_meta ON events(grp, topic, seq, json_extract(payload,'$.at'),
+    #|  json_extract(payload,'$.author'), json_extract(payload,'$.kind')) WHERE json_extract(payload,'$.kind')='msg';
+    #|INSERT INTO events VALUES
+    #| ('g','t',1,'{"kind":"msg","at":5,"author":"Ada"}'),
+    #| ('g','t',2,'{"kind":"other","at":6,"author":"Ben"}'),
+    #| ('g','t',3,'{"kind":"msg","at":7,"author":"Cal"}');
+  ))
+  let tail =
+  " FROM events AS e WHERE e.grp='g' AND e.topic='t' AND e.seq>0 AND e.seq<4 AND json_extract(e.payload,'$.kind')='msg' ORDER BY e.seq"
+  let covered = "SELECT seq, json_extract(e.payload,'$.at'), json_extract(e.payload,'$.author')" + tail
+  let mixed = "SELECT seq, json_extract(e.payload,'$.at'), e.payload" + tail
+  let search = "idx_events_meta (grp=? AND topic=? AND seq>? AND seq<?)"
+  guard collect_eqp_details(db, "EXPLAIN QUERY PLAN " + covered) == ["SEARCH e USING COVERING INDEX " + search] else { panic(covered) }
+  guard collect_eqp_details(db, "EXPLAIN QUERY PLAN " + mixed) == ["SEARCH e USING INDEX " + search] else { panic(mixed) }
+  let stmt = must_db(db.prepare(covered))
+  guard must_db(stmt.step()) is Row && must_db(stmt.column_int64(0)) == 1L &&
+  must_db(stmt.column_int64(1)) == 5L && must_db(stmt.column_text(2)) == "Ada" &&
+  must_db(stmt.step()) is Row && must_db(stmt.column_int64(0)) == 3L &&
+  must_db(stmt.column_int64(1)) == 7L && must_db(stmt.column_text(2)) == "Cal" &&
+  must_db(stmt.step()) is Done else { panic(covered) }
+  must_db(stmt.finalize())
+  let base_hooks = db.catalog.ext_hooks()
+  let calls = [0]
+  let hooks = sqlite_sql::CatalogExtHooks::{
+    ..base_hooks,
+    call_scalar_ext: Some(fn(name, args) {
+      if name == "json_extract" { calls[0] = calls[0] + 1 }
+      match base_hooks.call_scalar_ext { Some(call) => call(name, args); None => None }
+    }),
+  }
+  for suffix in [" ASC", " DESC"] {
+    guard sqlite_sql::query_with_ext(db.catalog, covered + suffix, sqlite_sql::QueryParams::empty(), hooks) is Ok(result) &&
+    result.rows.length() == 2 && calls[0] == 0 else { panic("evaluate the projection from stored keys" + suffix) }
+  }
+  let subtype = "SELECT subtype(json_extract(e.payload,'$.author'))" + tail
+  guard collect_eqp_details(db, "EXPLAIN QUERY PLAN " + subtype) == ["SEARCH e USING INDEX " + search] else { panic(subtype) }
+  guard query_int(db, "SELECT count(*) FROM (" + mixed + ") WHERE payload LIKE '%Cal%'") == 1L else { panic(mixed) }
+  must_db(db.close())
+}
+
+test "json_each rowid drives ascending SELECT and LEFT JOIN order" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all("CREATE TABLE meta(grp TEXT, id TEXT, val INT, PRIMARY KEY(grp,id)); INSERT INTO meta VALUES('g','b',2),('g','a',1);"))
+  let source = " FROM json_each('[\"b\",\"x\",\"a\"]') AS k"
+  let single = "SELECT k.value" + source
+  let join = "SELECT k.value AS id, m.val" + source + " LEFT JOIN meta AS m ON m.grp='g' AND m.id=k.value"
+  let order = " ORDER BY k.rowid"
+  for query in [single + order, join + order, "WITH s AS MATERIALIZED (" + join + order + ") SELECT id,val FROM s"] {
+    for detail in collect_eqp_details(db, "EXPLAIN QUERY PLAN " + query) {
+      guard detail != "USE TEMP B-TREE FOR ORDER BY" else { panic(query) }
+    }
+    let stmt = must_db(db.prepare(query))
+    let rows : Array[String] = []
+    while must_db(stmt.step()) is Row { rows.push(must_db(stmt.column_text(0))) }
+    debug_assert(rows == ["b","x","a"], query)
+    must_db(stmt.finalize())
+  }
+  for suffix in [" DESC", ",k.value"] {
+    let details = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + join + order + suffix)
+    debug_assert(details[details.length() - 1] == "USE TEMP B-TREE FOR ORDER BY", details.join(" | "))
+  }
+  guard query_text(db, "SELECT group_concat(value) FROM (" + single + order + " DESC)") == "a,x,b" else { panic("descending rowid") }
+  must_db(db.close())
+}
+
+test "json_each NULLS LAST evaluates projection before OFFSET" {
+  let db = must_db(Db::open_in_memory())
+  let sql = "SELECT abs(CASE WHEN j.value=1 THEN -9223372036854775808 ELSE j.value END)" +
+  " FROM json_each('[1,2]') AS j ORDER BY j.rowid ASC NULLS LAST LIMIT 1 OFFSET 1"
+  let details = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+  let result = db.exec(sql)
+  guard result is Err(e) && e.message == "integer overflow" else {
+    panic("sorting must evaluate the skipped row")
+  }
+  guard details[details.length() - 1] == "USE TEMP B-TREE FOR ORDER BY" else {
+    panic(details.join(" | "))
+  }
+  must_db(db.close())
+}
+
+test "WITHOUT ROWID partial expression projection uses forward and reverse index records" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE docs(k1 TEXT,k2 INT,seq INT,payload TEXT,PRIMARY KEY(k1,k2,seq)) WITHOUT ROWID;
+    #|CREATE INDEX idx_docs_ext ON docs(k1,k2,seq,json_extract(payload,'$.a'),json_extract(payload,'$.b'))
+    #|  WHERE json_extract(payload,'$.t')='x';
+    #|CREATE INDEX idx_docs_includes ON docs(k2,json_extract(payload,'$.a'),seq DESC)
+    #|  WHERE json_extract(payload,'$.t')='x';
+    #|CREATE INDEX idx_docs_nocase ON docs(k2,json_extract(payload,'$.a') COLLATE NOCASE,seq DESC)
+    #|  WHERE json_extract(payload,'$.t')='x';
+    #|INSERT INTO docs VALUES
+    #| ('g',2,1,'{"t":"x","a":"Z","b":10}'),('g',2,2,'{"t":"y","a":"a","b":20}'),
+    #| ('g',2,3,'{"t":"x","a":"a","b":30}'),('g',3,1,'{"t":"x","a":"q","b":40}'),
+    #| ('h',2,4,'{"t":"x","a":"A","b":50}');
+  ))
+  let query = "SELECT seq,json_extract(payload,'$.a') FROM docs INDEXED BY idx_docs_ext" +
+  " WHERE k1=?1 AND k2=?2 AND seq BETWEEN ?3 AND ?4 AND json_extract(payload,'$.t')='x' ORDER BY seq"
+  let expected = ["SEARCH docs USING COVERING INDEX idx_docs_ext (k1=? AND k2=? AND seq>? AND seq<?)"]
+  let params = sqlite_sql::QueryParams::{ positional: [sqlite_sql::Value::Text("g"), sqlite_sql::Value::Integer(2L), sqlite_sql::Value::Integer(1L), sqlite_sql::Value::Integer(4L)], named: [] }
+  let base = db.catalog.ext_hooks()
+  let calls = [0]
+  let visits = [0, 0]
+  let projected = fn(row : sqlite_sql::Row, visit : (sqlite_sql::Row) -> Result[Bool, sqlite_sql::SqlError]) -> Result[Bool, sqlite_sql::SqlError] {
+    guard row.rowid is None && row.values.length() == 9 && row.values[3] is sqlite_sql::Value::Null else {
+      panic("expected a projected WITHOUT ROWID index record")
+    }
+    visit(row)
+  }
+  let hooks = sqlite_sql::CatalogExtHooks::{
+    ..base,
+    seek_index_covering: Some(fn(name, key, lo, hi, mask, visit) {
+      visits[0] = visits[0] + 1
+      guard base.seek_index_covering is Some(seek) else { panic("forward hook") }
+      seek(name, key, lo, hi, mask, fn(row) { projected(row, visit) })
+    }),
+    seek_index_range_reverse: Some(fn(name, key, lo, hi, mask, visit) {
+      visits[1] = visits[1] + 1
+      guard base.seek_index_range_reverse is Some(seek) else { panic("reverse hook") }
+      seek(name, key, lo, hi, mask, fn(row) { projected(row, visit) })
+    }),
+    call_scalar_ext: Some(fn(name, args) {
+      if name == "json_extract" { calls[0] = calls[0] + 1 }
+      match base.call_scalar_ext { Some(call) => call(name, args); None => None }
+    }),
+  }
+  for suffix in [" ASC", " DESC"] {
+    let sql = query + suffix
+    debug_assert(collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql) == expected, sql)
+    guard sqlite_sql::query_with_ext(db.catalog, sql, params, hooks) is Ok(result) && result.rows.length() == 2 else { panic(sql) }
+    let i = if suffix == " ASC" { 0 } else { 1 }
+    guard result.rows[i][0] is sqlite_sql::Value::Integer(1L) && result.rows[i][1] is sqlite_sql::Value::Text("Z") &&
+    result.rows[1 - i][0] is sqlite_sql::Value::Integer(3L) && result.rows[1 - i][1] is sqlite_sql::Value::Text("a") else { panic(sql) }
+  }
+  debug_assert(visits == [1, 1] && calls[0] == 0, "both index directions use stored expression keys")
+  let prefix = "SELECT k1,seq,json_extract(payload,'$.a') FROM docs INDEXED BY "
+  let predicate = " WHERE k2=2 AND json_extract(payload,'$.t')='x' ORDER BY json_extract(payload,'$.a')"
+  for i, sql in [
+    prefix + "idx_docs_nocase" + predicate + " COLLATE BINARY,seq DESC",
+    prefix + "idx_docs_includes" + predicate + ",seq ASC",
+  ] {
+    let plan = if i == 0 {
+      ["SEARCH docs USING INDEX idx_docs_nocase (k2=?)", "USE TEMP B-TREE FOR ORDER BY"]
+    } else {
+      ["SEARCH docs USING COVERING INDEX idx_docs_includes (k2=?)", "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"]
+    }
+    let details = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+    debug_assert(details == plan, details.join(" | "))
+    let stmt = must_db(db.prepare(sql))
+    let rows : Array[String] = []
+    while must_db(stmt.step()) is Row {
+      rows.push(must_db(stmt.column_text(0)) + "/" + must_db(stmt.column_int64(1)).to_string() + "/" + must_db(stmt.column_text(2)))
+    }
+    debug_assert(rows == ["h/4/A", "g/1/Z", "g/3/a"], sql)
+    must_db(stmt.finalize())
+  }
+  for bound in ["('g',1)", "(?1,?2)"] {
+    let tuple = "SELECT seq,json_extract(payload,'$.a') FROM docs INDEXED BY idx_docs_ext" +
+    " WHERE (k1,k2)>" + bound + " AND json_extract(payload,'$.t')='x' ORDER BY k1,k2,seq"
+    let tuple_detail = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + tuple)
+    debug_assert(tuple_detail == ["SEARCH docs USING INDEX idx_docs_ext ((k1,k2)>(?,?))"], tuple_detail.join(" | "))
+  }
+  must_db(db.close())
+}
+
+test "EQP reports scalar subqueries in SELECT clauses and materialized CTEs" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(grp TEXT,p INT,s INT,id INT);
+    #|CREATE INDEX idx_items_grp_p ON items(grp,p DESC,s,id);
+    #|CREATE TABLE events(k INT,n INT);
+    #|CREATE INDEX idx_events_kn ON events(k,n);
+    #|CREATE TABLE groups(k INT);
+  ))
+  let prefix = "EXPLAIN QUERY PLAN "
+  let correlated = "SELECT g.key,(SELECT json_group_array(k.id) FROM items k WHERE k.grp=g.value" +
+  " ORDER BY k.p DESC,k.s DESC,k.id) FROM json_each(?) g ORDER BY g.key"
+  let correlated_plan = [
+    "SCAN g VIRTUAL TABLE INDEX 1:",
+    "CORRELATED SCALAR SUBQUERY 1",
+    "SEARCH k USING COVERING INDEX idx_items_grp_p (grp=?)",
+    "USE TEMP B-TREE FOR ORDER BY",
+  ]
+  debug_assert(collect_eqp_details(db, prefix + correlated) == correlated_plan, correlated)
+  let ordered = "SELECT g.key,(SELECT k.id FROM items k WHERE k.grp=g.value" +
+  " ORDER BY k.p DESC,k.s DESC,k.id) FROM json_each(?) g ORDER BY g.key"
+  let ordered_plan = [
+    correlated_plan[0], correlated_plan[1], correlated_plan[2],
+    "USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY", correlated_plan[3],
+  ]
+  debug_assert(collect_eqp_details(db, prefix + ordered) == ordered_plan, ordered)
+  let derived = "SELECT g.key,coalesce((SELECT json_group_array(id) FROM" +
+  " (SELECT k.id FROM items k WHERE k.grp=g.value ORDER BY k.p DESC,k.s DESC,k.id) AS ranked), '[]')" +
+  " FROM json_each(?) g ORDER BY g.key"
+  let derived_plan = [
+    correlated_plan[0], "CORRELATED SCALAR SUBQUERY 2", "CO-ROUTINE ranked", correlated_plan[2],
+    ordered_plan[3], "SCAN ranked", correlated_plan[3],
+  ]
+  let details = collect_eqp_details(db, prefix + derived)
+  debug_assert(details == derived_plan, details.join(" | "))
+  let materialized = "WITH s AS MATERIALIZED (SELECT k.value," +
+  " (SELECT min(n) FROM events e WHERE e.k=k.value)," +
+  " (SELECT max(n) FROM events e WHERE e.k=k.value) FROM json_each(?) k) SELECT * FROM s"
+  let indexed = "SEARCH e USING COVERING INDEX idx_events_kn (k=?)"
+  let cte_plan = [
+    "MATERIALIZE s", "SCAN k VIRTUAL TABLE INDEX 1:", "CORRELATED SCALAR SUBQUERY 1", indexed,
+    "CORRELATED SCALAR SUBQUERY 2", indexed, "SCAN s",
+  ]
+  let stmt = must_db(db.prepare(prefix + materialized))
+  let ids : Array[Int64] = []
+  for i, detail in cte_plan {
+    guard must_db(stmt.step()) is Row && must_db(stmt.column_text(3)) == detail else { panic(detail) }
+    let parents = [-1, 0, 0, 2, 0, 4, -1]
+    let p = parents[i]
+    guard must_db(stmt.column_int64(1)) == (if p < 0 { 0L } else { ids[p] }) else { panic("parent of " + detail) }
+    ids.push(must_db(stmt.column_int64(0)))
+  }
+  guard must_db(stmt.step()) is Done else { panic(materialized) }
+  must_db(stmt.finalize())
+  let uncorr = "SELECT (SELECT count(*) FROM items) FROM groups"
+  debug_assert(collect_eqp_details(db, prefix + uncorr) == ["SCAN groups", "SCALAR SUBQUERY 1", "SCAN items"], uncorr)
+  let clauses = "SELECT (SELECT min(n) FROM events e WHERE e.k=g.k) FROM groups g" +
+  " WHERE (SELECT max(n) FROM events a WHERE a.k=g.k)>0 ORDER BY (SELECT count(*) FROM items)"
+  let clause_plan = [
+    "SCAN g", "CORRELATED SCALAR SUBQUERY 2", "SEARCH a USING COVERING INDEX idx_events_kn (k=?)",
+    "CORRELATED SCALAR SUBQUERY 1", indexed, "SCALAR SUBQUERY 3", "SCAN items", "USE TEMP B-TREE FOR ORDER BY",
+  ]
+  debug_assert(collect_eqp_details(db, prefix + clauses) == clause_plan, clauses)
+  let having = "SELECT k FROM groups GROUP BY k HAVING (SELECT count(*) FROM items)>0 ORDER BY (SELECT 1)"
+  let having_plan = [
+    "SCAN groups", "USE TEMP B-TREE FOR GROUP BY", "SCALAR SUBQUERY 1", "SCAN items",
+    "SCALAR SUBQUERY 2", "SCAN CONSTANT ROW", "USE TEMP B-TREE FOR ORDER BY",
+  ]
+  debug_assert(collect_eqp_details(db, prefix + having) == having_plan, having)
+  must_db(db.close())
+}
+
+test "UNION ALL ORDER BY LIMIT 10 on 10,000 rows streams MERGE in O(limit) steps" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(grp TEXT, flag INT, p INT, t INT, ord INT, id TEXT, label TEXT);
+    #|CREATE INDEX idx_items_vis ON items(grp, (flag=1), p DESC, t DESC, ord, id, label);
+    #|WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+    #|INSERT INTO items SELECT 'g', i%2, i/10, i, i%5, printf('id%05d', i), 'L' || i FROM n;
+  ))
+  let sql =
+  "SELECT p, t, ord, id, label FROM items WHERE grp=?1 AND (flag=1)=1 " +
+  "UNION ALL " +
+  "SELECT p, t, ord, id, label FROM items WHERE grp=?1 AND (flag=1)=0 " +
+  "ORDER BY p DESC, t DESC, ord, id LIMIT ?2 OFFSET ?3"
+  let eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+  guard eqp.length() == 5 && eqp[0] == "MERGE (UNION ALL)" &&
+  eqp[2] == "SEARCH items USING COVERING INDEX idx_items_vis (grp=? AND <expr>=?)" &&
+  eqp[4] == "SEARCH items USING COVERING INDEX idx_items_vis (grp=? AND <expr>=?)" else {
+    panic("unexpected MERGE EQP: " + eqp.join(" | "))
+  }
+  let stmt = must_db(db.prepare(sql))
+  must_db(stmt.bind_text(1, "g"))
+  must_db(stmt.bind_int64(2, 10L))
+  must_db(stmt.bind_int64(3, 5L))
+  let ts : Array[Int64] = []
+  while must_db(stmt.step()) is Row { ts.push(must_db(stmt.column_int64(1))) }
+  debug_assert(ts == [9995L, 9994L, 9993L, 9992L, 9991L, 9990L, 9989L, 9988L, 9987L, 9986L], "unexpected top rows")
+  debug_assert(stmt.vm_steps() < 500L, "MERGE vm_steps too high: " + stmt.vm_steps().to_string())
+  must_db(stmt.finalize())
+
+  let visited = [0]
+  let base_hooks = db.catalog.ext_hooks()
+  let hooks = sqlite_sql::CatalogExtHooks::{
+    ..base_hooks,
+    seek_index_covering: Some(fn(name, prefix, lo, hi, mask, visit) {
+      db.catalog.seek_index_covering(name, prefix, lo, hi, mask, fn(row) {
+        visited[0] = visited[0] + 1
+        visit(row)
+      })
+    }),
+  }
+  let params = sqlite_sql::QueryParams::{
+    positional: [sqlite_sql::Value::Text("g"), sqlite_sql::Value::Integer(10L), sqlite_sql::Value::Integer(5L)],
+    named: [],
+  }
+  guard sqlite_sql::query_with_ext(db.catalog, sql, params, hooks) is Ok(res) && res.rows.length() == 10 else {
+    panic("merge query_with_ext failed")
+  }
+  // At most offset + limit = 15 rows per branch = 30 rows total (not 10,000!).
+  debug_assert(visited[0] <= 30, "MERGE visited too many index rows: " + visited[0].to_string())
+  must_db(db.close())
+}
+
+test "json_each JOIN items ON c.rowid IN correlated subquery runs |g| subqueries and probes rowid" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(archived INT, grp TEXT, p INT, t INT, ord INT, id TEXT, a TEXT, b TEXT);
+    #|CREATE INDEX idx_items_grp ON items(archived, grp, p DESC, t DESC, ord, id);
+    #|WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+    #|INSERT INTO items SELECT CASE WHEN i%7=0 THEN 1 ELSE 0 END, 'g' || (i%20), i, i, i%3, 'id' || i, 'a' || i, 'b' || i FROM n;
+  ))
+  let groups_json = "[\"g0\",\"g1\",\"g2\",\"g3\",\"g4\",\"g5\",\"g6\",\"g7\",\"g8\",\"g9\",\"empty\"]"
+  let sql =
+  "SELECT c.a, c.b, g.key FROM json_each(?1) AS g " +
+  "JOIN items AS c ON c.rowid IN (" +
+  "  SELECT k.rowid FROM items AS k INDEXED BY idx_items_grp " +
+  "  WHERE k.archived = 0 AND k.grp IS g.value " +
+  "  ORDER BY k.p DESC, k.t DESC, k.ord, k.id LIMIT ?2" +
+  ") ORDER BY g.key, c.p DESC"
+  let eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+  guard eqp.length() >= 4 &&
+  eqp[1] == "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)" &&
+  eqp[2] == "CORRELATED LIST SUBQUERY 1" &&
+  eqp[3] == "SEARCH k USING COVERING INDEX idx_items_grp (archived=? AND grp=?)" else {
+    panic("unexpected JOIN rowid IN EQP: " + eqp.join(" | "))
+  }
+  let stmt = must_db(db.prepare(sql))
+  must_db(stmt.bind_text(1, groups_json))
+  must_db(stmt.bind_int64(2, 5L))
+  let mut count = 0
+  while must_db(stmt.step()) is Row { count = count + 1 }
+  debug_assert(count == 50, "expected 10 non-empty groups * 5 items = 50, got " + count.to_string())
+  debug_assert(stmt.vm_steps() < 600L, "JOIN rowid IN vm_steps too high: " + stmt.vm_steps().to_string())
+  must_db(stmt.finalize())
+
+  // Count how many times the correlated index seek runs (must equal |g| = 11, NOT |g| * |items|!).
+  let sub_seeks = [0]
+  let rowid_probes = [0]
+  let base_hooks = db.catalog.ext_hooks()
+  let hooks = sqlite_sql::CatalogExtHooks::{
+    ..base_hooks,
+    seek_index_covering: Some(fn(name, prefix, lo, hi, mask, visit) {
+      if name == "idx_items_grp" { sub_seeks[0] = sub_seeks[0] + 1 }
+      db.catalog.seek_index_covering(name, prefix, lo, hi, mask, visit)
+    }),
+    get_row_by_rowid_projected: Some(fn(tname, rid, mask) {
+      if tname == "items" { rowid_probes[0] = rowid_probes[0] + 1 }
+      match base_hooks.get_row_by_rowid_projected {
+        Some(f) => f(tname, rid, mask)
+        None => db.catalog.get_row_by_rowid(tname, rid)
+      }
+    }),
+  }
+  let params = sqlite_sql::QueryParams::{
+    positional: [sqlite_sql::Value::Text(groups_json), sqlite_sql::Value::Integer(5L)],
+    named: [],
+  }
+  guard sqlite_sql::query_with_ext(db.catalog, sql, params, hooks) is Ok(res) && res.rows.length() == 50 else {
+    panic("join rowid IN query_with_ext failed")
+  }
+  debug_assert(sub_seeks[0] == 11, "expected exactly 11 subquery seeks (|g|), got " + sub_seeks[0].to_string())
+  debug_assert(rowid_probes[0] == 50, "expected exactly 50 rowid probes, got " + rowid_probes[0].to_string())
+
+  // LEFT JOIN keeps the 'empty' group with NULL right columns
+  let left_sql =
+  "SELECT g.value, c.a FROM json_each(?1) AS g " +
+  "LEFT JOIN items AS c ON c.rowid IN (" +
+  "  SELECT k.rowid FROM items AS k INDEXED BY idx_items_grp " +
+  "  WHERE k.archived = 0 AND k.grp IS g.value " +
+  "  ORDER BY k.p DESC, k.t DESC, k.ord, k.id LIMIT ?2" +
+  ")"
+  let lstmt = must_db(db.prepare(left_sql))
+  must_db(lstmt.bind_text(1, "[\"g0\",\"empty\"]"))
+  must_db(lstmt.bind_int64(2, 2L))
+  let mut lcount = 0
+  let mut null_rows = 0
+  while must_db(lstmt.step()) is Row {
+    lcount = lcount + 1
+    if must_db(lstmt.column_type(1)) is Null { null_rows = null_rows + 1 }
+  }
+  debug_assert(lcount == 3 && null_rows == 1, "LEFT JOIN expected 3 rows with 1 NULL")
+  must_db(lstmt.finalize())
+  must_db(db.close())
+}
+
+test "R2 non-deterministic tick() falls back on UNION ALL MERGE and short-circuited CROSS JOIN ON" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE l(id INTEGER PRIMARY KEY);
+    #|CREATE TABLE r(id INTEGER PRIMARY KEY);
+    #|INSERT INTO l VALUES (1),(2);
+    #|INSERT INTO r VALUES (2),(3);
+  ))
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  let q = "SELECT id, tick(id) FROM l WHERE id>0 UNION ALL SELECT id, tick(id) FROM r WHERE id>0 ORDER BY 1 LIMIT 2"
+  let eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + q)
+  guard eqp.length() >= 1 && eqp[0] == "COMPOUND QUERY" else {
+    panic("expected COMPOUND QUERY fallback for tick(): " + eqp.join(" | "))
+  }
+  let s = must_db(db.prepare(q))
+  let pairs : Array[(Int64, Int64)] = []
+  while must_db(s.step()) is Row {
+    pairs.push((must_db(s.column_int64(0)), must_db(s.column_int64(1))))
+  }
+  must_db(s.finalize())
+  // Branch l runs (1,1),(2,0), branch r runs (2,1),(3,0) (calls=4); sorted LIMIT 2 yields (1,1),(2,0)
+  debug_assert(pairs == [(1L, 1L), (2L, 0L)] && calls[0] == 4, "tick() order mismatch")
+
+  // Short-circuited preceding ON conjunct must not invoke tick() in IN subquery
+  calls[0] = 0
+  let sc = "SELECT l.id, r.id FROM l CROSS JOIN r ON l.id=9 AND r.rowid IN (SELECT tick(l.id) WHERE l.id>0)"
+  let s2 = must_db(db.prepare(sc))
+  guard must_db(s2.step()) is Done && calls[0] == 0 else {
+    panic("preceding ON conjunct must short-circuit tick(): calls=" + calls[0].to_string())
+  }
+  must_db(s2.finalize())
+  must_db(db.close())
+}
+
+test "JOIN covering reads avoid table and overflow pages" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-join-") is Ok(dir) else { panic("create temporary directory") }
+  let path = dir + "/join.db"
+  for suffix in ["", " WITHOUT ROWID"] {
+    let writer = must_db(Db::open(world, path))
+    must_db(writer.exec_all(
+      "CREATE TABLE nodes(addr TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, rev INTEGER, PRIMARY KEY(addr, kind))" + suffix + ";" +
+      "CREATE INDEX idx_nodes_kind ON nodes(kind);" +
+      "CREATE INDEX idx_nodes_ka ON nodes(kind, addr, rev);" +
+      "CREATE TABLE node_parts(addr TEXT PRIMARY KEY, brief TEXT, rev INTEGER);" +
+      "INSERT INTO nodes VALUES ('a', 'main', CAST(zeroblob(122880) AS TEXT), 7);" +
+      "INSERT INTO nodes VALUES ('b', 'main', CAST(zeroblob(122880) AS TEXT), 8);" +
+      "INSERT INTO node_parts VALUES ('a', 'part', 2);"
+    ))
+    must_db(writer.close())
+
+    let db = must_db(Db::open(world, path))
+    let from = " FROM nodes s LEFT JOIN node_parts p ON p.addr = s.addr WHERE s.kind = 'main' ORDER BY s.addr, s.rev"
+    let sql = "SELECT s.addr, s.rev, CASE WHEN p.brief IS NOT NULL THEN p.brief END" + from
+    let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+    debug_assert(plan[0] == "SEARCH s USING COVERING INDEX idx_nodes_ka (kind=?)", plan.join(" | "))
+    let right_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN SELECT s.addr, p.addr" + from)
+    debug_assert(right_plan[1] == "SEARCH p USING COVERING INDEX sqlite_autoindex_node_parts_1 (addr=?) LEFT-JOIN", right_plan.join(" | "))
+
+    must_db(db.exec("PRAGMA shrink_memory"))
+    let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(1U))))
+    guard db.catalog.find_index_root("idx_nodes_ka") is Some((_, left_root)) else { panic("missing driver index") }
+    guard db.catalog.find_index_root("sqlite_autoindex_node_parts_1") is Some((_, right_root)) else { panic("missing lookup index") }
+    // Warm only the schema and index leaves, then verify neither table is read.
+    for root in [left_root, right_root] {
+      let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(root))))
+    }
+    let _ = db.cache_misses(reset=true)
+    let both = must_db(db.prepare("SELECT s.addr, p.addr" + from))
+    debug_assert(must_db(both.step()) is Row && must_db(both.column_text(1)) == "a", "expected covered right probe")
+    debug_assert(must_db(both.step()) is Row && must_db(both.column_type(1)) is Null &&
+      must_db(both.step()) is Done, "expected null extension after a covered probe")
+    must_db(both.finalize())
+    debug_assert(db.cache_misses() == 0L, "both covering indexes must avoid cold table pages")
+
+    // The CASE needs a right-table column. Keep that leaf warm to isolate the left input.
+    let (_, parts_root) = must_db(sql_result(db.catalog.get_table_entry("node_parts")))
+    let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(parts_root))))
+    let _ = db.cache_misses(reset=true)
+    let stmt = must_db(db.prepare(sql))
+    debug_assert(must_db(stmt.step()) is Row && must_db(stmt.column_text(0)) == "a" &&
+      must_db(stmt.column_int64(1)) == 7L && must_db(stmt.column_text(2)) == "part", "expected matched row")
+    debug_assert(must_db(stmt.step()) is Row && must_db(stmt.column_text(0)) == "b" &&
+      must_db(stmt.column_int64(1)) == 8L && must_db(stmt.column_type(2)) is Null, "expected unmatched row")
+    debug_assert(must_db(stmt.step()) is Done, "unexpected third row")
+    must_db(stmt.finalize())
+    let misses = db.cache_misses()
+    debug_assert(misses == 0L, "JOIN accessed cold pages: " + misses.to_string())
+    debug_assert(query_int(db, "SELECT s.rev FROM nodes s JOIN node_parts p ON p.addr = s.addr WHERE s.kind = 'main'") == 7L,
+      "expected covered result without ORDER BY")
+    debug_assert(db.cache_misses() == 0L, "JOIN chose the non-covering index")
+    let reverse = "SELECT s.addr, s.rev FROM nodes s INNER JOIN node_parts p ON p.addr = s.addr" +
+    " WHERE s.kind = 'main' AND (s.addr, s.rev) >= ('a', 7) ORDER BY s.addr DESC, s.rev DESC LIMIT 2"
+    let rev = must_db(db.prepare(reverse))
+    debug_assert(must_db(rev.step()) is Row && must_db(rev.column_text(0)) == "a" &&
+      must_db(rev.column_int64(1)) == 7L && must_db(rev.step()) is Done, "expected reverse tuple match")
+    must_db(rev.finalize())
+    debug_assert(db.cache_misses() == 0L, "reverse tuple JOIN accessed cold pages")
+
+    let non_covering = must_db(db.prepare("SELECT length(CAST(s.body AS BLOB))" + from))
+    debug_assert(must_db(non_covering.step()) is Row && must_db(non_covering.column_int64(0)) == 122880L, "expected payload")
+    must_db(non_covering.finalize())
+    debug_assert(db.cache_misses() >= 30L, "control query should read overflow pages")
+    must_db(db.close())
+    let _ = fs::remove_file(world, path)
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "compound derived tables share SQLite's subquery numbering" {
+  let db = must_db(Db::open_in_memory())
+  let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN SELECT * FROM (SELECT 1) UNION ALL SELECT * FROM (SELECT 2)")
+  debug_assert(plan == [
+    "COMPOUND QUERY", "LEFT-MOST SUBQUERY", "CO-ROUTINE (subquery-1)", "SCAN CONSTANT ROW",
+    "SCAN (subquery-1)", "UNION ALL", "CO-ROUTINE (subquery-3)", "SCAN CONSTANT ROW", "SCAN (subquery-3)",
+  ], plan.join(" | "))
+  must_db(db.close())
+}
+
+test "EXPLAIN shows actual covering reads and does not execute writes" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE docs(id INTEGER PRIMARY KEY, kind TEXT, body TEXT);" +
+    "CREATE INDEX idx_docs_kind ON docs(kind);" +
+    "INSERT INTO docs VALUES (1, 'draft', 'body');" +
+    "CREATE TABLE events(id INT PRIMARY KEY, code INT, payload TEXT) WITHOUT ROWID;" +
+    "CREATE INDEX idx_events_abs ON events(abs(code));" +
+    "INSERT INTO events VALUES (1, -2, 'event');"
+  ))
+  for case in [
+    ("SELECT kind FROM docs WHERE kind = 'draft'", false),
+    ("SELECT body FROM docs WHERE kind = 'draft'", true),
+    ("SELECT abs(code) FROM events WHERE abs(code) = 2", false),
+    ("SELECT payload FROM events WHERE abs(code) = 2", true),
+  ] {
+    let stmt = must_db(db.prepare("EXPLAIN " + case.0))
+    let names = ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
+    debug_assert(must_db(stmt.column_count()) == names.length(), "expected prepared column metadata")
+    for i, name in names { debug_assert(must_db(stmt.column_name(i)) == name, "unexpected column name") }
+    let mut table_open = false
+    let mut table_column = false
+    let mut index_column = false
+    let mut saw_seek = false
+    let mut addr = 0L
+    while must_db(stmt.step()) is Row {
+      debug_assert(must_db(stmt.column_count()) == 8, "expected eight columns")
+      debug_assert(must_db(stmt.column_int64(0)) == addr, "expected sequential addresses")
+      addr = addr + 1L
+      let opcode = must_db(stmt.column_text(1))
+      let cursor = must_db(stmt.column_int64(2))
+      if opcode == "OpenRead" && cursor == 0L { table_open = true }
+      if opcode == "Column" && cursor == 0L { table_column = true }
+      if opcode == "Column" && cursor == 1L { index_column = true }
+      if opcode == "SeekGE" && cursor == 1L { saw_seek = true }
+    }
+    debug_assert(saw_seek && addr > 0L && table_open == case.1 && table_column == case.1 &&
+      (case.1 || index_column), "wrong EXPLAIN cursor use: " + case.0)
+    must_db(stmt.finalize())
+  }
+  for sql in [
+    "INSERT INTO docs VALUES (2, 'draft', 'new')",
+    "UPDATE docs SET body = 'edited' WHERE kind = 'draft'",
+    "DELETE FROM docs WHERE kind = 'draft'",
+  ] {
+    let stmt = must_db(db.prepare("EXPLAIN " + sql))
+    let mut write_cursor = false
+    while must_db(stmt.step()) is Row {
+      if must_db(stmt.column_text(1)) == "OpenWrite" { write_cursor = true }
+    }
+    debug_assert(write_cursor, "missing write cursor " + sql)
+    must_db(stmt.finalize())
+  }
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  let _ = collect_eqp_details(db, "EXPLAIN QUERY PLAN SELECT kind FROM docs WHERE kind > tick(0)")
+  must_db(db.exec("EXPLAIN SELECT tick(id) FROM docs WHERE kind > tick(0)"))
+  debug_assert(calls[0] == 0, "EXPLAIN must not evaluate user functions")
+  debug_assert(query_int(db, "SELECT count(*) FROM docs") == 1L && query_text(db, "SELECT body FROM docs") == "body", "EXPLAIN changed stored rows")
+  must_db(db.close())
+}
+
+test "partial JOIN indexes omit guaranteed overflow predicates on both inputs" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-partial-join-") is Ok(dir) else { panic("create temporary directory") }
+  let path = dir + "/join.db"
+  let writer = must_db(Db::open(world, path))
+  must_db(writer.exec_all(
+    "CREATE TABLE nodes(addr TEXT PRIMARY KEY, kind TEXT, body BLOB);" +
+    "CREATE INDEX idx_nodes_kind ON nodes(kind, addr) WHERE body IS NOT NULL;" +
+    "CREATE TABLE node_parts(id INT PRIMARY KEY, addr TEXT, body BLOB) WITHOUT ROWID;" +
+    "CREATE INDEX idx_parts_addr ON node_parts(addr) WHERE body IS NOT NULL;" +
+    "INSERT INTO nodes VALUES ('a','main',zeroblob(122880)), ('b','main',zeroblob(122880)), ('c','main',NULL);" +
+    "INSERT INTO node_parts VALUES (1,'a',zeroblob(122880)), (2,'a',NULL), (3,'b',NULL);"
+  ))
+  must_db(writer.close())
+  let db = must_db(Db::open(world, path))
+  let query = "SELECT n.addr, p.id FROM nodes n LEFT JOIN node_parts p ON p.addr = n.addr AND p.body IS NOT NULL" +
+  " WHERE n.kind = 'main' AND n.body IS NOT NULL ORDER BY n.addr"
+  let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + query)
+  debug_assert(plan[0] == "SEARCH n USING COVERING INDEX idx_nodes_kind (kind=?)" &&
+    plan[1] == "SEARCH p USING COVERING INDEX idx_parts_addr (addr=?) LEFT-JOIN", plan.join(" | "))
+  must_db(db.exec("PRAGMA shrink_memory"))
+  let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(1U))))
+  for name in ["idx_nodes_kind", "idx_parts_addr"] {
+    guard db.catalog.find_index_root(name) is Some((_, root)) else { panic("missing index " + name) }
+    let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(root))))
+  }
+  for tail in ["", " LIMIT 2"] {
+    let _ = db.cache_misses(reset=true)
+    let stmt = must_db(db.prepare(query + tail))
+    debug_assert(must_db(stmt.step()) is Row && must_db(stmt.column_text(0)) == "a" &&
+      must_db(stmt.column_int64(1)) == 1L, "expected indexed match")
+    debug_assert(must_db(stmt.step()) is Row && must_db(stmt.column_text(0)) == "b" &&
+      must_db(stmt.column_type(1)) is Null, "expected null extension")
+    debug_assert(must_db(stmt.step()) is Done, "partial index omitted an extra row")
+    must_db(stmt.finalize())
+    debug_assert(db.cache_misses() == 0L, "partial JOIN read cold pages")
+  }
+  must_db(db.close())
+  remove_compat_file(world, dir, path)
+}
+
+test "covering JOIN preserves collation, effect order and correlated name resolution" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE lhs(addr TEXT COLLATE NOCASE, n INT);" +
+    "CREATE INDEX idx_lhs_addr ON lhs(addr,n);" +
+    "CREATE TABLE rhs(addr TEXT, n INT, payload TEXT);" +
+    "CREATE INDEX idx_rhs_binary ON rhs(addr,n);" +
+    "CREATE INDEX idx_rhs_nocase ON rhs(addr COLLATE NOCASE,n);" +
+    "INSERT INTO lhs VALUES ('a', -9223372036854775808);" +
+    "INSERT INTO rhs VALUES ('A', 4, 'match'), ('b', 5, 'other');"
+  ))
+  let join = "SELECT r.n FROM lhs l LEFT JOIN rhs r ON l.addr = r.addr WHERE l.addr = 'a' ORDER BY l.addr"
+  debug_assert(query_int(db, join) == 4L, "JOIN used the wrong collation")
+  let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + join)
+  debug_assert(plan[1] == "SEARCH r USING COVERING INDEX idx_rhs_nocase (addr=?) LEFT-JOIN", plan.join(" | "))
+
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  let suffix = " WHERE l.addr = 'a' ORDER BY l.addr LIMIT 1"
+  let tick = "SELECT count(*) FROM lhs l JOIN rhs r ON tick(r.n) AND l.addr = r.addr" + suffix
+  debug_assert(query_int(db, tick) == 1L && calls[0] == 2, "an index probe skipped or repeated tick")
+  let overflow = "SELECT r.n FROM lhs l JOIN rhs r ON abs(l.n) AND r.addr = 'missing'" + suffix
+  guard db.exec(overflow) is Err(err) && err.message.contains("integer overflow") else {
+    panic("an index probe skipped integer overflow")
+  }
+  let scoped = "SELECT (SELECT n FROM rhs r WHERE addr = l.addr COLLATE NOCASE) FROM lhs l WHERE l.addr = 'a'"
+  debug_assert(query_int(db, scoped) == 4L, "inner addr/n references must resolve before outer columns")
+  must_db(db.close())
+}
+
+test "EXPLAIN binds DML sources and expands returning without running them" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT,v TEXT); CREATE TABLE s(k INT, v TEXT); INSERT INTO t VALUES(1,2,'old');" +
+    "CREATE TABLE audit(event TEXT); CREATE TRIGGER audit_update AFTER UPDATE ON t BEGIN INSERT INTO audit VALUES('update'); END;"
+  ))
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  for sql in [
+    "INSERT INTO missing VALUES(1)",
+    "INSERT INTO t(bad) VALUES(1)",
+    "INSERT INTO t VALUES(1)",
+    "INSERT INTO t(k) VALUES(1,2)",
+    "INSERT INTO t(k) VALUES(bad)",
+    "INSERT INTO t(k) SELECT 1, 2",
+    "INSERT INTO t(k) SELECT bad FROM s",
+    "UPDATE t SET bad=1",
+    "UPDATE t SET k=bad",
+    "UPDATE t SET k=1 WHERE bad=1",
+    "DELETE FROM t WHERE bad=1",
+    "DELETE FROM t RETURNING bad",
+  ] {
+    let result = db.exec("EXPLAIN " + sql)
+    debug_assert(result is Err(_), "expected binding error for " + sql)
+  }
+  must_db(db.exec("EXPLAIN WITH c AS (SELECT tick(1) x) INSERT INTO t(k) SELECT x FROM c"))
+  must_db(db.exec("EXPLAIN WITH c AS (SELECT 1 x) UPDATE t SET k=c.x FROM c WHERE t.id=c.x"))
+  must_db(db.exec("EXPLAIN WITH c AS (SELECT 1 x) DELETE FROM t WHERE k IN (SELECT x FROM c)"))
+  for case in [
+    ("INSERT INTO t(k) VALUES(tick(1)) RETURNING *", 3L),
+    ("UPDATE t SET k=tick(1) RETURNING *", 3L),
+    ("DELETE FROM t RETURNING t.*", 3L),
+    ("UPDATE s SET k=1 RETURNING *", 2L),
+  ] {
+    let stmt = must_db(db.prepare("EXPLAIN " + case.0))
+    let mut width = 0L
+    while must_db(stmt.step()) is Row {
+      if must_db(stmt.column_text(1)) == "ResultRow" { width = must_db(stmt.column_int64(3)) }
+    }
+    debug_assert(width == case.1, "expected the full RETURNING width for " + case.0)
+    must_db(stmt.finalize())
+  }
+  debug_assert(calls[0] == 0 && query_int(db, "SELECT k FROM t") == 2L && query_int(db, "SELECT count(*) FROM t") == 1L &&
+    query_int(db, "SELECT count(*) FROM audit") == 0L, "EXPLAIN evaluated or changed data")
+  must_db(db.close())
+}
+
+test "EXPLAIN uses the physical WITHOUT ROWID key slot under mixed collations" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE w(a TEXT,b TEXT,k INT,v TEXT,PRIMARY KEY(a COLLATE NOCASE,b)) WITHOUT ROWID;" +
+    "CREATE INDEX wi ON w(k,a COLLATE BINARY);"
+  ))
+  let stmt = must_db(db.prepare("EXPLAIN SELECT b FROM w WHERE k=2"))
+  let index_slots : Array[Int64] = []
+  while must_db(stmt.step()) is Row {
+    if must_db(stmt.column_text(1)) == "Column" {
+      debug_assert(must_db(stmt.column_int64(2)) == 1L, "expected index cursor")
+      index_slots.push(must_db(stmt.column_int64(3)))
+    }
+  }
+  debug_assert(index_slots == [3L, 0L], "unexpected physical index fields")
+  must_db(stmt.finalize())
+  must_db(db.close())
+}
+
+test "partial indexes cover a single table and a LEFT JOIN with mixed ordering" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-partial-reads-") is Ok(dir) else { panic("create temporary directory") }
+  let path = dir + "/join.db"
+  let writer = must_db(Db::open(world, path))
+  must_db(writer.exec_all(
+    "CREATE TABLE lhs(a INT PRIMARY KEY,g INT,k INT,n INT,body BLOB) WITHOUT ROWID;" +
+    "CREATE INDEX ix_lhs ON lhs(g,a,n,k) WHERE body IS NOT NULL;" +
+    "CREATE TABLE rhs(a INT,n INT,k INT,body BLOB,PRIMARY KEY(a,n)) WITHOUT ROWID;" +
+    "CREATE INDEX ix_rhs ON rhs(a,k,n) WHERE body IS NOT NULL;" +
+    "INSERT INTO lhs VALUES (1,1,8,3,zeroblob(122880)), (2,1,9,4,zeroblob(122880)), (3,1,10,5,NULL);" +
+    "INSERT INTO rhs VALUES (1,6,11,zeroblob(122880)), (1,7,12,NULL);"
+  ))
+  must_db(writer.close())
+
+  for case in [
+    ("SELECT l.k FROM lhs l WHERE l.g=1 AND l.body IS NOT NULL ORDER BY l.a,l.n", ["ix_lhs"], [8L,9L]),
+    ("SELECT l.k FROM lhs l WHERE g=1 AND body IS NOT NULL ORDER BY l.a,l.n", ["ix_lhs"], [8L,9L]),
+    ("SELECT l.k,r.k FROM lhs l LEFT JOIN rhs r ON l.a=r.a AND r.body IS NOT NULL WHERE l.g=1 AND l.body IS NOT NULL",
+      ["ix_lhs","ix_rhs"],[8L,9L]),
+    ("SELECT l.k,r.k,l.n,r.n FROM lhs l LEFT JOIN rhs r ON l.a=r.a AND r.body IS NOT NULL WHERE l.g=1 AND l.body IS NOT NULL ORDER BY l.a,l.n,r.k",
+      ["ix_lhs","ix_rhs"],[8L,9L]),
+    ("SELECT l.k,r.k FROM lhs l LEFT JOIN rhs r ON l.a=r.a AND r.body IS NOT NULL WHERE l.g=1 AND l.body IS NOT NULL ORDER BY l.a,l.n LIMIT 2",
+      ["ix_lhs","ix_rhs"],[8L,9L]),
+  ] {
+    let db = must_db(Db::open(world, path))
+    let details = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + case.0).join(" | ")
+    for index in case.1 {
+      debug_assert(details.contains("USING COVERING INDEX " + index), details)
+    }
+    must_db(db.exec("PRAGMA shrink_memory"))
+    let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(1U))))
+    for name in case.1 {
+      guard db.catalog.find_index_root(name) is Some((_, root)) else { panic("missing index") }
+      let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(root))))
+    }
+    let _ = db.cache_misses(reset=true)
+    let stmt = must_db(db.prepare(case.0))
+    let keys : Array[Int64] = []
+    while must_db(stmt.step()) is Row {
+      if case.1.length() == 2 {
+        debug_assert(if keys.length() == 0 { must_db(stmt.column_int64(1)) == 11L } else { must_db(stmt.column_type(1)) is Null },
+          "expected the matched and null-extended right values")
+      }
+      keys.push(must_db(stmt.column_int64(0)))
+    }
+    must_db(stmt.finalize())
+    debug_assert(keys == case.2, "wrong rows for " + case.0)
+    let misses = db.cache_misses()
+    debug_assert(misses == 0L, "unexpected cold pages " + misses.to_string() + " in " + case.0)
+    must_db(db.close())
+  }
+  remove_compat_file(world, dir, path)
+}
+
+test "one-row partial LEFT JOIN avoids the driving table without ORDER BY" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-partial-driver-") is Ok(dir) else { panic("create temporary directory") }
+  let path = dir + "/join.db"
+  let writer = must_db(Db::open(world, path))
+  must_db(writer.exec_all(
+    "CREATE TABLE lhs(a TEXT PRIMARY KEY,g INT,body BLOB) WITHOUT ROWID;" +
+    "CREATE TABLE rhs(k INT PRIMARY KEY,a TEXT,body BLOB) WITHOUT ROWID;" +
+    "CREATE INDEX li ON lhs(g,a) WHERE body IS NOT NULL;" +
+    "CREATE INDEX ri ON rhs(a) WHERE body IS NOT NULL;" +
+    "INSERT INTO lhs VALUES('a',1,zeroblob(122880)); INSERT INTO rhs VALUES(1,'a',X'00');"
+  ))
+  must_db(writer.close())
+  let db = must_db(Db::open(world, path))
+  let _ = db.cache_misses(reset=true)
+  let stmt = must_db(db.prepare("SELECT l.a,r.k FROM lhs l LEFT JOIN rhs r ON l.a=r.a AND r.body IS NOT NULL WHERE l.g=1 AND l.body IS NOT NULL"))
+  debug_assert(must_db(stmt.step()) is Row && must_db(stmt.column_text(0)) == "a" &&
+    must_db(stmt.column_int64(1)) == 1L && must_db(stmt.step()) is Done, "expected one joined row")
+  must_db(stmt.finalize())
+  let misses = db.cache_misses()
+  debug_assert(misses == 2L, "expected only the two index leaves, got " + misses.to_string())
+  must_db(db.close())
+  remove_compat_file(world, dir, path)
+}
+
+test "Composite probe keys across a three-way JSON join" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE links(k0 TEXT COLLATE NOCASE,k1 INT,archived INT,id INT);
+    #|CREATE INDEX idx_links_lookup ON links(k0,k1,archived);
+    #|CREATE TABLE nodes(k0 TEXT COLLATE NOCASE,archived INT,id INT,ord INT,title TEXT);
+    #|CREATE INDEX idx_nodes_lookup ON nodes(k0,archived,id);
+    #|INSERT INTO links VALUES('key',2,0,7),('key',2,1,8),(NULL,2,0,7),('other',3,0,8);
+    #|INSERT INTO nodes VALUES('KEY',0,7,1,'zero'),('key',1,7,2,'one'),
+    #|                        ('key',NULL,7,3,'null'),('key',0,8,4,'unused'),('OTHER',0,8,5,'other');
+    #|WITH RECURSIVE n(i) AS (VALUES(10) UNION ALL SELECT i+1 FROM n WHERE i<1500)
+    #|  INSERT INTO links SELECT 'miss',i,0,i FROM n;
+    #|INSERT INTO nodes SELECT k0,archived,id,id,'miss' FROM links WHERE k1>=10;
+  ))
+  db.set_progress_handler(30000, Some(fn() { true }))
+  for kind in ["CROSS JOIN", "INNER JOIN"] {
+    for test_case in [("0,0", [1L,5L]), ("-1,0,1,1,NULL", [1L,2L,5L]), ("NULL", [])] {
+      let (list, want) = test_case
+      let sql = "SELECT c.ord FROM json_each(?1) AS k " + kind + " links AS a " + kind +
+      " nodes AS c INDEXED BY idx_nodes_lookup" +
+      " WHERE a.k0 = json_extract(k.value,'$[0]') COLLATE NOCASE" +
+      " AND a.k1 = json_extract(k.value,'$[1]') AND a.archived=0" +
+      " AND c.k0=a.k0 AND c.id=a.id AND c.archived COLLATE BINARY IN (" + list + ")"
+      let stmt = must_db(db.prepare(sql + " ORDER BY c.ord"))
+      must_db(stmt.bind_text(1, "[[\"KEY\",2],[\"OTHER\",3],[null,2],[\"key\",null]]"))
+      let result : Array[Int64] = []
+      while must_db(stmt.step()) is Row { result.push(must_db(stmt.column_int64(0))) }
+      let steps = stmt.vm_steps()
+      must_db(stmt.finalize())
+      debug_assert(result == want && steps < 350L, kind + " list " + list + " VM steps: " + steps.to_string())
+      if kind == "CROSS JOIN" {
+        let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+        debug_assert(plan == [
+          "SCAN k VIRTUAL TABLE INDEX 1:",
+          "SEARCH a USING INDEX idx_links_lookup (k0=? AND k1=? AND archived=?)",
+          "SEARCH c USING INDEX idx_nodes_lookup (k0=? AND archived=? AND id=?)",
+        ], plan.join(" | "))
+      }
+    }
+  }
+  must_db(db.close())
+}
+
+test "Composite probe keys bind an outer CASE for IS and keep descending index order" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(k0 TEXT,archived INT,flag INT,grp TEXT COLLATE NOCASE,m INT,h INT,ts INT);
+    #|CREATE INDEX idx_group ON items(k0,grp,ts DESC) WHERE archived=0 AND coalesce(flag,0)=0;
+    #|CREATE INDEX idx_ws ON items(substr(k0,1,instr(k0,'/')-1),grp,coalesce(m=1,0),(coalesce(h,0)=1),ts DESC)
+    #|  WHERE archived=0 AND coalesce(flag,0)=0;
+    #|CREATE TABLE buckets(k0 TEXT,grp_null INT,grp TEXT,m INT,h INT);
+    #|INSERT INTO buckets VALUES('p/a',0,'GROUP',1,1),('p/a',1,'GROUP',0,0);
+    #|INSERT INTO items VALUES('p/a',0,NULL,'group',1,1,9),('p/a',0,0,NULL,0,0,8),
+    #|                        ('p/a',0,0,'group',0,0,7),('p/a',1,0,NULL,0,0,1000);
+    #|WITH RECURSIVE n(i) AS (VALUES(10) UNION ALL SELECT i+1 FROM n WHERE i<1500)
+    #|  INSERT INTO items SELECT 'p/a',0,0,'other',0,0,i FROM n;
+  ))
+  let suffix =
+  #| AND l.archived=0 AND coalesce(l.flag,0)=0
+  #| AND l.grp IS (CASE WHEN b.grp_null THEN NULL ELSE b.grp END)
+  let group_sql = "SELECT (SELECT l.ts FROM items AS l INDEXED BY idx_group WHERE l.k0=b.k0" + suffix +
+  " ORDER BY l.ts DESC LIMIT 1) FROM buckets AS b"
+  let expr_sql =
+  "SELECT (SELECT l.ts FROM items AS l INDEXED BY idx_ws WHERE substr(l.k0,1,instr(l.k0,'/')-1)=?1" + suffix +
+  " AND coalesce(l.m=1,0)=+b.m AND (coalesce(l.h,0)=1)=+b.h ORDER BY l.ts DESC LIMIT 1) FROM buckets AS b"
+  for test_case in [
+    (group_sql, "SEARCH l USING COVERING INDEX idx_group (k0=? AND grp=?)"),
+    (expr_sql, "SEARCH l USING COVERING INDEX idx_ws (<expr>=? AND grp=? AND <expr>=? AND <expr>=?)"),
+  ] {
+    let (sql, index_desc) = test_case
+    let stmt = must_db(db.prepare(sql))
+    if sql == expr_sql { must_db(stmt.bind_text(1, "p")) }
+    let result : Array[Int64] = []
+    while must_db(stmt.step()) is Row { result.push(must_db(stmt.column_int64(0))) }
+    let steps = stmt.vm_steps()
+    must_db(stmt.finalize())
+    debug_assert(result == [9L,8L] && steps < 150L, "correlated rows or VM steps: " + steps.to_string())
+    let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+    debug_assert(plan.length() == 3 && plan[2] == index_desc, plan.join(" | "))
+  }
+  must_db(db.close())
+}
+
+test "Composite probe keys preserve volatile functions, errors, and nested name binding" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE links(k INT, id INT);
+    #|CREATE INDEX idx_links ON links(k,id);
+    #|CREATE TABLE nodes(k INT, id INT, ord INT);
+    #|CREATE INDEX idx_nodes ON nodes(k,id,ord);
+    #|INSERT INTO links VALUES(1,2);
+    #|INSERT INTO nodes VALUES(1,1,30),(1,2,20);
+    #|CREATE TABLE buckets(k INT, grp_null INT, grp TEXT, m TEXT);
+    #|INSERT INTO buckets VALUES(1,0,'outer','1'),(1,1,'outer','1');
+    #|CREATE TABLE items(k INT, grp TEXT COLLATE NOCASE, m INT, ts INT);
+    #|CREATE INDEX idx_items ON items(k,grp,ts DESC);
+    #|CREATE INDEX idx_expr ON items(k,coalesce(m=1,0),ts DESC);
+    #|INSERT INTO items VALUES(1,'inner',1,8),(1,'outer',0,7),(1,NULL,1,6);
+  ))
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  let join = "SELECT (SELECT count(*) FROM json_each('[1]') AS k CROSS JOIN links AS a" +
+  " CROSS JOIN nodes AS c INDEXED BY idx_nodes WHERE a.k=+k.value AND a.k=b.k"
+  let prefix = join + " AND c.k=a.k"
+  let tick = prefix + " AND c.id=tick(k.value) AND c.id=a.id) FROM buckets AS b"
+  debug_assert(query_int(db, "WITH result(n) AS (" + tick + ") SELECT sum(n) FROM result") == 0L, "volatile JOIN result")
+  debug_assert(calls[0] == 4, "each reached candidate must call tick")
+  let overflow = prefix + " AND c.id=abs(-9223372036854775808) AND c.id=999) FROM buckets AS b"
+  debug_assert(db.exec_all(overflow) is Err(_), "a later seek key must not hide overflow")
+
+  let group = "SELECT (SELECT l.ts FROM items AS l INDEXED BY idx_items WHERE l.k=b.k AND "
+  let order = " ORDER BY l.ts DESC LIMIT 1) AS x FROM buckets AS b"
+  let eq_null = group + "l.grp = CASE WHEN b.grp_null THEN NULL ELSE b.grp END" + order
+  let shadow = group + "l.grp IS CASE WHEN b.grp_null THEN NULL ELSE grp END" + order
+  let same_alias =
+  "SELECT (SELECT b.ts FROM items AS b INDEXED BY idx_items WHERE b.k=1" +
+  " AND b.grp IS CASE WHEN grp_null THEN NULL ELSE b.grp END ORDER BY b.ts DESC LIMIT 1) AS x FROM buckets AS b"
+  for test_case in [(eq_null, [7L,-1L]), (shadow, [8L,6L]), (same_alias, [8L,6L])] {
+    let (sql, want) = test_case
+    let stmt = must_db(db.prepare("SELECT coalesce(x,-1) FROM (" + sql + ")"))
+    let result : Array[Int64] = []
+    while must_db(stmt.step()) is Row { result.push(must_db(stmt.column_int64(0))) }
+    must_db(stmt.finalize())
+    debug_assert(result == want, sql)
+  }
+  let expr =
+  "SELECT count(x) FROM (SELECT (SELECT l.ts FROM items AS l INDEXED BY idx_expr" +
+  " WHERE l.k=b.k AND coalesce(l.m=1,0)=+b.m ORDER BY l.ts DESC LIMIT 1) AS x FROM buckets AS b)"
+  debug_assert(query_int(db, expr) == 0L, "unary plus preserves text storage and removes affinity")
+  let volatile = group + "l.grp IS CASE WHEN tick(b.grp_null) THEN NULL ELSE b.grp END" + order
+  let volatile_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + volatile)
+  debug_assert(volatile_plan[2] == "SEARCH l USING COVERING INDEX idx_items (k=?)", volatile_plan.join(" | "))
+  calls[0] = 0
+  let stmt = must_db(db.prepare(volatile))
+  while must_db(stmt.step()) is Row { () }
+  must_db(stmt.finalize())
+  debug_assert(calls[0] >= 4, "volatile correlated key stays in the row filter")
+  let fail = group + "l.grp IS CASE WHEN b.grp_null THEN abs(-9223372036854775808) ELSE b.grp END" + order
+  debug_assert(db.exec_all(fail) is Err(_), "correlated overflow must reach the result")
+  must_db(db.close())
+}
+
+fn assert_correlated_probe_before_inner_filter(filter : String, uses_tick : Bool) -> Unit {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(g INT,ts INT);
+    #|CREATE INDEX idx_items ON items(g,ts DESC);
+    #|INSERT INTO items VALUES(0,1),(1,2);
+    #|CREATE TABLE buckets(g INT);
+    #|INSERT INTO buckets VALUES(1);
+  ))
+  let calls = [0]
+  if uses_tick { must_db(db.register_scalar(TickFunc::{ calls })) }
+  for hint in ["", " INDEXED BY idx_items"] {
+    for op in [" = ", " IS "] {
+      for key in ["+b.g", "CASE WHEN b.g IS NULL THEN NULL ELSE b.g END"] {
+        let sql = "SELECT (SELECT t.ts FROM items AS t" + hint + " WHERE " + filter +
+        " AND t.g" + op + key + " ORDER BY t.ts DESC LIMIT 1) FROM buckets AS b"
+        let detail = "SEARCH t USING COVERING INDEX idx_items (g=?)"
+        calls[0] = 0
+        debug_assert(query_int(db, sql) == 2L, sql)
+        if uses_tick { debug_assert(calls[0] == 1, "tick must run on the matching key only") }
+        let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+        debug_assert(plan == ["SCAN b", "CORRELATED SCALAR SUBQUERY 1", detail], plan.join(" | "))
+      }
+    }
+  }
+  must_db(db.close())
+}
+
+test "Correlated keys seek before filtering inner rows with abs" {
+  assert_correlated_probe_before_inner_filter("abs(CASE WHEN t.g=0 THEN -9223372036854775808 ELSE 1 END)", false)
+}
+
+test "Correlated keys seek before filtering inner rows with JSON extraction" {
+  assert_correlated_probe_before_inner_filter("json_extract(CASE WHEN t.g=0 THEN 'invalid' ELSE '1' END,'$')", false)
+}
+
+test "Correlated keys seek before filtering inner rows with tick" {
+  assert_correlated_probe_before_inner_filter("tick(t.ts)", true)
+}

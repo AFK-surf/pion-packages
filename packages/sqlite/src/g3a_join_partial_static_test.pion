@@ -1,0 +1,376 @@
+///| Partial-index residuals of committed right-table probes, and single-pass ON
+///| checks of static LEFT JOIN accesses. Each query runs cold, while its FROM plan
+///| is compiled, and warm.
+
+fn g3a_step_rows(stmt : Stmt) -> Result[String, String] {
+  let rows : Array[String] = []
+  while true {
+    match stmt.step() {
+      Ok(Row) => {
+        let cols : Array[String] = []
+        for i in 0..<must_db(stmt.column_count()) {
+          cols.push(if must_db(stmt.column_type(i)) is Null { "NULL" } else { must_db(stmt.column_text(i)) })
+        }
+        rows.push(cols.join("|"))
+      }
+      Ok(Done) => return Ok(rows.join(";"))
+      Err(e) => return Err(e.message)
+    }
+  }
+  Ok("")
+}
+
+fn g3a_expect(db : Db, label : String, sql : String, binds : Array[String], expected : String) -> Unit {
+  let stmt = must_db(db.prepare(sql))
+  for run in 0..<4 {
+    for i, value in binds { must_db(stmt.bind_text(i + 1, value)) }
+    let got = match g3a_step_rows(stmt) { Ok(text) => text; Err(message) => "error: " + message }
+    if got != expected { panic(label + " run=" + run.to_string() + ": expected [" + expected + "], got [" + got + "]") }
+    must_db(stmt.reset())
+  }
+  must_db(stmt.finalize())
+}
+
+fn g3a_expect_error(db : Db, label : String, sql : String, binds : Array[String], needle : String) -> Unit {
+  let stmt = must_db(db.prepare(sql))
+  for run in 0..<4 {
+    for i, value in binds { must_db(stmt.bind_text(i + 1, value)) }
+    match g3a_step_rows(stmt) {
+      Ok(text) => panic(label + " run=" + run.to_string() + ": expected an error, got [" + text + "]")
+      Err(message) => if !message.contains(needle) { panic(label + " run=" + run.to_string() + ": unexpected error " + message) }
+    }
+    let _ = stmt.reset()
+  }
+  must_db(stmt.finalize())
+}
+
+fn g3a_vm_steps(db : Db, stmt : Stmt) -> (String, Int) {
+  let steps = [0]
+  db.set_progress_handler(1, Some(fn() { steps[0] = steps[0] + 1; false }))
+  let got = match g3a_step_rows(stmt) { Ok(text) => text; Err(message) => panic("vm steps: " + message) }
+  db.set_progress_handler(0, None)
+  must_db(stmt.reset())
+  (got, steps[0])
+}
+
+fn g3a_cold_cache(db : Db) -> Unit {
+  must_db(db.exec("PRAGMA cache_size = 0"))
+  must_db(db.exec("PRAGMA cache_size = -2000"))
+  let _ = db.cache_misses(reset=true)
+}
+
+test "g3a: right partial-index probe reads no table page to recheck its predicate" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_doc(grp TEXT, k1 TEXT, k2 TEXT, flag INT, ord INT, led INT, state TEXT, payload TEXT);" +
+      "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2999) " +
+      "INSERT INTO t_doc SELECT 'g' || (i % 6), printf('k%04d', i), printf('k%04d', i), 0, i, 1, NULL, hex(zeroblob(2000)) FROM n;" +
+      "CREATE INDEX idx_doc_active ON t_doc(grp, k1, k2, ord) WHERE flag = 0;" +
+      "CREATE INDEX idx_doc_plain ON t_doc(grp, k1) WHERE flag = 0 AND led = 1 AND state IS NULL AND substr(payload, 1, 1) <> '!';",
+    ),
+  )
+  let sql = "WITH wanted(v) AS MATERIALIZED (SELECT value FROM json_each(?2)) " +
+  "SELECT c.grp, c.k1, c.k2, c.ord, CASE WHEN EXISTS (" +
+  "SELECT 1 FROM t_doc AS x INDEXED BY idx_doc_plain WHERE x.grp = c.grp AND x.k1 = c.k1 " +
+  "AND x.flag = 0 AND x.led = 1 AND x.state IS NULL AND substr(x.payload, 1, 1) <> '!') THEN NULL " +
+  "WHEN c.state IS NULL AND substr(c.payload, 1, 1) <> '!' THEN NULL ELSE c.payload END " +
+  "FROM json_each(?1) AS s CROSS JOIN t_doc AS c INDEXED BY idx_doc_active " +
+  "WHERE c.grp = s.value AND c.flag = 0 " +
+  "AND (c.k1 IN (SELECT v FROM wanted) OR (c.k2 <> c.k1 AND c.k2 IN (SELECT v FROM wanted)))"
+  let wanted : Array[String] = []
+  for i in 0..<200 {
+    let digits = (i * 15).to_string()
+    wanted.push("\"k" + "0000".slice(0, 4 - digits.length()) + digits + "\"")
+  }
+  let stmt = must_db(db.prepare(sql))
+  for run in 0..<4 {
+    must_db(stmt.bind_text(1, "[\"g0\",\"g1\",\"g2\",\"g3\",\"g4\",\"g5\"]"))
+    must_db(stmt.bind_text(2, "[" + wanted.join(",") + "]"))
+    g3a_cold_cache(db)
+    let mut rows = 0
+    let mut ord_sum = 0L
+    while must_db(stmt.step()) is Row {
+      rows = rows + 1
+      ord_sum = ord_sum + must_db(stmt.column_int64(3))
+      if !(must_db(stmt.column_type(4)) is Null) { panic("run=" + run.to_string() + ": expected a NULL payload") }
+    }
+    let misses = db.cache_misses(reset=true)
+    if rows != 200 || ord_sum != 298500L { panic("run=" + run.to_string() + ": rows=" + rows.to_string() + " ord_sum=" + ord_sum.to_string()) }
+    // The first run of the compiled plan scans the index once to learn its size.
+    if run != 1 && misses > 90L { panic("run=" + run.to_string() + ": cold cache misses=" + misses.to_string()) }
+    must_db(stmt.reset())
+  }
+  // The same prepared statement must follow an index rebuilt with another predicate.
+  let follow = must_db(db.prepare("SELECT count(*), sum(c.flag) FROM json_each('[\"g0\"]') AS s CROSS JOIN t_doc AS c WHERE c.grp = s.value AND c.flag = 0"))
+  for run in 0..<3 {
+    guard g3a_step_rows(follow) is Ok("500|0") else { panic("rebuild before run=" + run.to_string()) }
+    must_db(follow.reset())
+  }
+  must_db(
+    db.exec_all(
+      "DROP INDEX idx_doc_active; UPDATE t_doc SET flag = 1 WHERE ord % 12 = 0;" +
+      "CREATE INDEX idx_doc_active ON t_doc(grp, k1, k2, ord) WHERE flag = 1;",
+    ),
+  )
+  for run in 0..<3 {
+    guard g3a_step_rows(follow) is Ok("250|0") else { panic("rebuild after run=" + run.to_string()) }
+    must_db(follow.reset())
+  }
+  must_db(follow.finalize())
+  must_db(stmt.bind_text(1, "[\"g0\"]"))
+  must_db(stmt.bind_text(2, "[\"k0000\"]"))
+  guard g3a_step_rows(stmt) is Err(message) && message.contains("no query solution") else { panic("stale forced partial index") }
+  let _ = stmt.finalize()
+  must_db(db.close())
+}
+
+test "g3a: partial residual survives LEFT JOIN, skipped probes, sibling tables, and shared aliases" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_drv(id INTEGER PRIMARY KEY, grp TEXT, flag INT);" +
+      "INSERT INTO t_drv VALUES(1, 'g0', 0), (2, 'g_miss', 0), (3, 'g1', 1);" +
+      "CREATE TABLE t_doc(grp TEXT, k1 TEXT, tag INT, flag INT);" +
+      "INSERT INTO t_doc VALUES('g0', 'a', 1, 0), ('g0', 'b', 2, 0), ('g0', 'c', 1, 1), ('g1', 'd', 1, 0), ('g1', 'e', 2, 0);" +
+      "CREATE INDEX idx_doc_active ON t_doc(grp, k1) WHERE flag = 0;",
+    ),
+  )
+  // A NULL-extended row does not satisfy the partial predicate.
+  g3a_expect(db, "left join", "SELECT d.grp, c.k1 FROM t_drv AS d LEFT JOIN t_doc AS c INDEXED BY idx_doc_active ON c.grp = d.grp WHERE c.flag = 0 ORDER BY 1, 2", [], "g0|a;g0|b;g1|d;g1|e")
+  g3a_expect(db, "left join after inner", "SELECT d.grp, c.k1, e.k1 FROM t_drv AS d CROSS JOIN t_doc AS c INDEXED BY idx_doc_active " +
+    "LEFT JOIN t_doc AS e INDEXED BY idx_doc_active ON e.grp = d.grp AND e.k1 > c.k1 WHERE c.grp = d.grp AND c.flag = 0 AND e.flag = 0 ORDER BY 1, 2, 3", [], "g0|a|b;g1|d|e")
+  // Only the probed table's own guaranteed terms may go.
+  g3a_expect(db, "sibling terms", "SELECT c.k1 FROM t_drv AS d CROSS JOIN t_doc AS c INDEXED BY idx_doc_active WHERE c.grp = d.grp AND d.flag = 0 AND c.flag = 0 AND c.tag = 1", [], "a")
+  g3a_expect(db, "sibling flag", "SELECT c.k1 FROM t_drv AS d CROSS JOIN t_doc AS c INDEXED BY idx_doc_active WHERE c.grp = d.grp AND d.flag = 0 AND c.flag = 0 ORDER BY 1", [], "a;b")
+  g3a_expect(db, "cross-table equality", "SELECT c.k1 FROM t_drv AS d CROSS JOIN t_doc AS c INDEXED BY idx_doc_active WHERE c.grp = d.grp AND c.flag = 0 AND c.flag = d.flag ORDER BY 1", [], "a;b")
+  g3a_expect(db, "subquery term", "SELECT c.k1 FROM t_drv AS d CROSS JOIN t_doc AS c INDEXED BY idx_doc_active WHERE c.grp = d.grp AND c.flag = 0 " +
+    "AND EXISTS (SELECT 1 FROM t_drv AS q WHERE q.grp = c.grp AND q.flag = 0) ORDER BY 1", [], "a;b")
+  // An alias used twice.
+  for run in 0..<2 {
+    let result = match db.prepare("SELECT 1 FROM (SELECT 'g0' AS grp, 1 AS flag) AS c CROSS JOIN t_doc AS c INDEXED BY idx_doc_active WHERE c.grp = 'g0' AND c.flag = 0") {
+      Ok(stmt) => { let got = g3a_step_rows(stmt); let _ = stmt.finalize(); got }
+      Err(e) => Err(e.message)
+    }
+    guard result is Err(message) && message.contains("ambiguous column name") else { panic("ambiguous alias run=" + run.to_string()) }
+  }
+  g3a_expect(db, "shared alias", "SELECT c.k1 FROM (SELECT 'g0' AS want) AS c CROSS JOIN t_doc AS c INDEXED BY idx_doc_active WHERE c.grp = c.want AND c.flag = 0 ORDER BY 1", [], "a;b")
+  must_db(db.close())
+}
+
+test "g3a: a probe skipped for its row count keeps the partial predicate" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_drv(id INTEGER PRIMARY KEY, grp TEXT); INSERT INTO t_drv VALUES(1, 'g0');" +
+      "CREATE TABLE t_doc(grp TEXT, k1 TEXT, flag INT); INSERT INTO t_doc VALUES('g0', 'live', 0), ('g0', 'gone', 1);" +
+      "CREATE INDEX idx_doc_active ON t_doc(grp) WHERE flag = 0; ANALYZE;",
+    ),
+  )
+  // The full scan is not given an unqualified term, so only the final WHERE can check it.
+  for sql in [
+    "SELECT s.id, c.k1 FROM (SELECT id, grp FROM t_drv LIMIT 10) AS s CROSS JOIN t_doc AS c WHERE c.grp = s.grp AND c.flag = 0 ORDER BY 1",
+    "SELECT s.id, c.k1 FROM t_drv AS s CROSS JOIN t_doc AS c WHERE c.grp = s.grp AND c.flag = 0 ORDER BY 1",
+    "SELECT s.id, c.k1 FROM t_drv AS s CROSS JOIN t_doc AS c WHERE c.grp = s.grp AND flag = 0 ORDER BY 1",
+    "SELECT s.id, c.k1 FROM (SELECT id, grp FROM t_drv LIMIT 10) AS s CROSS JOIN t_doc AS c WHERE c.grp = s.grp AND flag = 0 ORDER BY 1",
+  ] {
+    let stmt = must_db(db.prepare(sql))
+    for _ in 0..<3 {
+      guard g3a_step_rows(stmt) is Ok("1|live") else { panic("one driver row: " + sql) }
+      must_db(stmt.reset())
+    }
+    must_db(db.exec("INSERT INTO t_drv VALUES(2, 'g0'), (3, 'g0')"))
+    for _ in 0..<2 {
+      guard g3a_step_rows(stmt) is Ok("1|live;2|live;3|live") else { panic("three driver rows: " + sql) }
+      must_db(stmt.reset())
+    }
+    g3a_expect(db, "three driver rows from cold", sql, [], "1|live;2|live;3|live")
+    must_db(db.exec("DELETE FROM t_drv WHERE id > 1"))
+    guard g3a_step_rows(stmt) is Ok("1|live") else { panic("one driver row again: " + sql) }
+    must_db(stmt.finalize())
+  }
+  must_db(db.close())
+}
+
+test "g3a: static LEFT JOIN access checks its whole ON once and keeps its errors" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_left(k INT); INSERT INTO t_left VALUES(1), (2); CREATE TABLE t_empty(k INT);" +
+      "CREATE TABLE t_pick(mid INT); INSERT INTO t_pick VALUES(5);" +
+      "CREATE TABLE t_meta(grp TEXT, id INT, tag INT, bad_min INT, note TEXT);" +
+      "INSERT INTO t_meta VALUES('g0', 5, 9, 1, 'x'), ('g0', 6, 7, 1, 'y'), ('g1', 5, 7, 1, 'z'), ('g_bad', 1, 7, -9223372036854775807 - 1, 'w');" +
+      "CREATE INDEX idx_meta ON t_meta(grp, id);" +
+      "CREATE TABLE t_part(grp TEXT, id INT, tag INT, flag INT);" +
+      "INSERT INTO t_part VALUES('g0', 5, 7, 0), ('g0', 5, 8, 0), ('g0', 5, 7, 1);" +
+      "CREATE INDEX idx_part ON t_part(grp, id) WHERE flag = 0;",
+    ),
+  )
+  let keyed = "SELECT l.k, m.note FROM t_left AS l LEFT JOIN t_meta AS m ON m.grp = ?1 AND m.id = (SELECT mid FROM t_pick) AND m.tag = 7"
+  g3a_expect(db, "residual miss", keyed, ["g0"], "1|NULL;2|NULL")
+  g3a_expect(db, "residual hit", keyed, ["g1"], "1|z;2|z")
+  g3a_expect(db, "no such key", keyed, ["none"], "1|NULL;2|NULL")
+  g3a_expect(db, "partial index", "SELECT l.k, p.tag FROM t_left AS l LEFT JOIN t_part AS p ON p.grp = ?1 AND p.id = (SELECT mid FROM t_pick) AND p.flag = 0 AND p.tag = 7", ["g0"], "1|7;2|7")
+  g3a_expect(db, "outer WHERE", "SELECT l.k FROM t_left AS l LEFT JOIN t_meta AS m ON m.grp = ?1 AND m.tag = 7 AND m.id < 6 WHERE m.grp IS NULL", ["g0"], "1;2")
+  let fallible = " AS l LEFT JOIN t_meta AS m ON m.grp = ?1 AND abs(m.bad_min) > 0"
+  g3a_expect_error(db, "failing ON", "SELECT l.k, m.id FROM t_left" + fallible, ["g_bad"], "overflow")
+  g3a_expect(db, "failing ON, no left row", "SELECT l.k, m.id FROM t_empty" + fallible, ["g_bad"], "")
+  g3a_expect(db, "failing ON, other key", "SELECT l.k, m.id FROM t_left" + fallible, ["g1"], "1|5;2|5")
+  // The scalar subquery in ON runs once however many left rows there are.
+  must_db(db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO t_left SELECT i + 2 FROM n"))
+  let count = must_db(db.prepare("SELECT count(m.id), count(*) FROM t_left AS l LEFT JOIN t_meta AS m ON m.grp = 'g1' AND m.id = (SELECT mid FROM t_pick) AND m.tag = 7"))
+  for run in 0..<4 {
+    let (got, steps) = g3a_vm_steps(db, count)
+    if got != "402|402" { panic("ON count run=" + run.to_string() + ": " + got) }
+    if run >= 2 && steps > 2000 { panic("ON checked again: run=" + run.to_string() + " steps=" + steps.to_string()) }
+  }
+  must_db(count.finalize())
+  must_db(db.close())
+}
+
+test "g3a: static CROSS JOIN access still plans its equality join" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_left(k INT); CREATE TABLE t_meta(grp TEXT, k INT);" +
+      "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50) INSERT INTO t_left SELECT i FROM n;" +
+      "INSERT INTO t_meta SELECT 'g0', k FROM t_left; INSERT INTO t_meta SELECT 'g1', k + 1 FROM t_left;" +
+      "CREATE INDEX idx_meta_grp ON t_meta(grp);",
+    ),
+  )
+  let stmt = must_db(db.prepare("SELECT count(*), sum(l.k = r.k) FROM t_left AS l CROSS JOIN t_meta AS r WHERE r.grp = ?1 AND l.k = r.k"))
+  for run in 0..<4 {
+    must_db(stmt.bind_text(1, "g0"))
+    let (got, steps) = g3a_vm_steps(db, stmt)
+    if got != "50|50" { panic("equality join run=" + run.to_string() + ": " + got) }
+    if steps > 2000 { panic("equality join run=" + run.to_string() + ": steps=" + steps.to_string()) }
+  }
+  must_db(stmt.finalize())
+  must_db(db.close())
+}
+
+test "g3a: a shortened WHERE gives the rows of an unindexed right table on every run" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_drv(id INTEGER PRIMARY KEY, grp INT, flag INT, live INT);" +
+      "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30) INSERT INTO t_drv SELECT i, i % 7, i % 2, nullif(i % 3, 0) FROM n;" +
+      "CREATE INDEX idx_drv_live ON t_drv(grp) WHERE live IS NOT NULL;" +
+      "CREATE TABLE t_doc(grp INT, k1 INT, tag INT, flag INT);" +
+      "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60) INSERT INTO t_doc SELECT nullif(i % 7, 6), i, i % 5, nullif(i % 4, 3) FROM n;" +
+      "CREATE INDEX idx_doc_active ON t_doc(grp, k1) WHERE flag = 0; CREATE INDEX idx_doc_tag ON t_doc(tag);",
+    ),
+  )
+  let compare = fn(sql : String, binds : Array[(String, String)]) {
+    let fast = must_db(db.prepare(sql))
+    let slow = must_db(db.prepare(sql.replace(" INDEXED BY idx_doc_active", "").replace("AS c", "AS c NOT INDEXED").replace("AS e", "AS e NOT INDEXED")))
+    for run in 0..<9 {
+      let pair = binds[run % binds.length()]
+      let got : Array[String] = []
+      for stmt in [fast, slow] {
+        must_db(stmt.bind_text(1, pair.0))
+        must_db(stmt.bind_text(2, pair.1))
+        got.push(match g3a_step_rows(stmt) { Ok(text) => text; Err(message) => panic(sql + ": " + message) })
+        must_db(stmt.reset())
+      }
+      if got[0] != got[1] { panic("run=" + run.to_string() + " " + sql + ": expected [" + got[1] + "], got [" + got[0] + "]") }
+      if run == 0 && got[0] == "" { panic("no rows: " + sql) }
+    }
+    must_db(fast.finalize())
+    must_db(slow.finalize())
+  }
+  let binds = [("[1,2,3]", "1"), ("[2,2,null,5]", "0"), ("[]", "3"), ("[0,1,2,3,4,5,0,1,2,9]", "2")]
+  for sql in [
+    // Nothing left, one term left, and terms that must stay.
+    "SELECT c.k1 FROM json_each(?1) AS s CROSS JOIN t_doc AS c WHERE c.grp = s.value AND c.flag = 0 AND ?2 = ?2 ORDER BY 1",
+    "SELECT c.k1 FROM json_each(?1) AS s CROSS JOIN t_doc AS c WHERE c.flag = 0 AND c.grp = s.value AND c.tag > CAST(?2 AS INT) ORDER BY 1",
+    "SELECT d.id, c.k1 FROM t_drv AS d JOIN t_doc AS c ON c.grp = d.grp WHERE c.flag = 0 AND d.flag = 0 AND ?1 <> ?2 ORDER BY 1, 2",
+    "SELECT d.id, c.k1 FROM t_drv AS d, t_doc AS c WHERE c.grp = d.grp AND c.flag = 0 AND d.id > CAST(?2 AS INT) AND ?1 <> '' ORDER BY 1, 2",
+    "SELECT d.id, c.k1 FROM t_drv AS d CROSS JOIN t_doc AS c WHERE c.grp = d.grp AND c.flag = 0 AND (c.k1 IN (SELECT value FROM json_each(?1)) OR c.tag = CAST(?2 AS INT)) ORDER BY 1, 2",
+    // Few keys probe the forced index, many scan it.
+    "SELECT c.k1 FROM json_each(?1) AS s CROSS JOIN t_doc AS c INDEXED BY idx_doc_active WHERE c.grp = s.value AND c.flag = 0 AND ?2 = ?2 ORDER BY 1",
+    "SELECT c.k1 FROM json_each(?1) AS s CROSS JOIN t_doc AS c INDEXED BY idx_doc_active WHERE c.grp = s.value AND c.flag = 0 AND (c.k1 IN (SELECT id FROM t_drv) OR c.tag IN (SELECT CAST(?2 AS INT))) ORDER BY 1",
+    // Two shortened probes in one join, in both syntaxes, and one through LEFT JOIN.
+    "SELECT c.k1, e.k1 FROM json_each(?1) AS s CROSS JOIN t_doc AS c CROSS JOIN t_doc AS e WHERE c.grp = s.value AND c.flag = 0 AND e.grp = c.grp AND e.flag = 0 AND e.tag > CAST(?2 AS INT) ORDER BY 1, 2",
+    "SELECT d.id, c.k1, e.k1 FROM t_drv AS d JOIN t_doc AS c ON c.grp = d.grp JOIN t_doc AS e ON e.grp = d.grp WHERE c.flag = 0 AND e.flag = 0 AND c.tag = CAST(?2 AS INT) AND ?1 <> '' ORDER BY 1, 2, 3",
+    "SELECT s.value, c.k1, e.k1 FROM json_each(?1) AS s CROSS JOIN t_doc AS c LEFT JOIN t_doc AS e ON e.grp = c.k1 AND e.flag = 0 WHERE c.grp = s.value AND c.flag = 0 AND (e.flag = 0 OR e.flag IS NULL) AND ?2 = ?2 ORDER BY 1, 2, 3",
+    // A partial index on the driver shortens the same WHERE first.
+    "SELECT d.id, c.k1 FROM t_drv AS d CROSS JOIN t_doc AS c WHERE d.grp > CAST(?2 AS INT) AND d.live IS NOT NULL AND c.grp = d.grp AND c.flag = 0 AND ?1 <> '' ORDER BY 1, 2",
+    "SELECT count(*), sum(c.k1) FROM t_drv AS d CROSS JOIN t_doc AS c WHERE d.grp > CAST(?2 AS INT) AND d.live IS NOT NULL AND c.grp = d.grp AND c.flag = 0 AND c.tag = d.flag AND ?1 <> ''",
+  ] { compare(sql, binds) }
+  must_db(db.close())
+}
+
+test "g3a: a forced partial index is probed for few driver rows and scanned for many" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_doc(grp INT, k1 INT, flag INT);" +
+      "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 32) INSERT INTO t_doc SELECT i, 100 - i, i % 4 = 0 FROM n;" +
+      "CREATE INDEX idx_doc_active ON t_doc(grp, k1) WHERE flag = 0;",
+    ),
+  )
+  let sql = "SELECT c.k1 FROM json_each(?1) AS s CROSS JOIN t_doc AS c INDEXED BY idx_doc_active WHERE c.grp = s.value AND c.flag = 0"
+  let run_with = fn(stmt : Stmt, rows : Int) {
+    let keys : Array[String] = []
+    for i in 0..<rows { keys.push((i + 1).to_string()) }
+    must_db(stmt.bind_text(1, "[" + keys.join(",") + "]"))
+    let (got, steps) = g3a_vm_steps(db, stmt)
+    let expected : Array[String] = []
+    for i in 1..<rows + 1 { if i % 4 != 0 { expected.push((100 - i).to_string()) } }
+    if got != expected.join(";") { panic(rows.to_string() + " driver rows: " + got) }
+    steps
+  }
+  for sizes in [[1, 5, 6, 7, 8, 24], [24, 7, 6, 1], [6, 0, 7, 6], [0, 0, 6, 7]] {
+    let stmt = must_db(db.prepare(sql))
+    // The first run has no compiled plan, and the first run with driver rows after it scans to learn the size.
+    let mut learned = false
+    for i, rows in sizes {
+      for run in 0..<3 {
+        let steps = run_with(stmt, rows)
+        // The index has 24 entries, so at most six driver rows are probed.
+        let (low, high) = if rows == 0 { (0, 5) } else if rows <= 6 && learned { (0, 45) } else { (60, 200) }
+        if (i > 0 || run > 0) && (steps < low || steps > high) {
+          panic(sizes[0].to_string() + ": " + rows.to_string() + " driver rows, run=" + run.to_string() + ": steps=" + steps.to_string())
+        }
+        if (i > 0 || run > 0) && rows > 0 { learned = true }
+      }
+    }
+    must_db(stmt.finalize())
+  }
+  // A scan of the grown index moves the limit.
+  let stmt = must_db(db.prepare(sql))
+  for _ in 0..<3 { let _ = run_with(stmt, 7) }
+  must_db(db.exec("INSERT INTO t_doc SELECT grp + 100, k1, flag FROM t_doc"))
+  let grown = [run_with(stmt, 7), run_with(stmt, 7), run_with(stmt, 12)]
+  if grown[0] < 90 || grown[1] > 50 || grown[2] > 90 { panic("grown index: " + grown[0].to_string() + " " + grown[1].to_string() + " " + grown[2].to_string()) }
+  must_db(stmt.finalize())
+  must_db(db.close())
+}
+
+test "g3a: a skipped probe does not take over what another probe left of the WHERE" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_drv(id INTEGER PRIMARY KEY, grp TEXT); INSERT INTO t_drv VALUES(1, 'g0');" +
+      "CREATE TABLE t_doc(grp TEXT, k1 TEXT, gone INT); INSERT INTO t_doc VALUES('g0', 'live', 0), ('g0', 'dead', 1);" +
+      "CREATE INDEX idx_doc_live ON t_doc(grp) WHERE gone = 0; ANALYZE;" +
+      "CREATE TABLE t_tag(grp TEXT, tag TEXT, flag INT); INSERT INTO t_tag VALUES('g0', 'on', 0), ('g0', 'off', 1);" +
+      "CREATE INDEX idx_tag_on ON t_tag(grp) WHERE flag = 0;",
+    ),
+  )
+  // With three driver rows only the second probe runs, on the WHERE that the first one shortened before.
+  let stmt = must_db(db.prepare("SELECT s.id, c.k1, t.tag FROM t_drv AS s CROSS JOIN t_doc AS c CROSS JOIN t_tag AS t WHERE c.grp = s.grp AND t.grp = s.grp AND gone = 0 AND flag = 0 ORDER BY 1"))
+  for _ in 0..<3 {
+    guard g3a_step_rows(stmt) is Ok("1|live|on") else { panic("one driver row") }
+    must_db(stmt.reset())
+  }
+  must_db(db.exec("INSERT INTO t_drv VALUES(2, 'g0'), (3, 'g0')"))
+  for run in 0..<3 {
+    let got = match g3a_step_rows(stmt) { Ok(text) => text; Err(message) => "error: " + message }
+    if got != "1|live|on;2|live|on;3|live|on" { panic("three driver rows run=" + run.to_string() + ": " + got) }
+    must_db(stmt.reset())
+  }
+  must_db(stmt.finalize())
+  must_db(db.close())
+}

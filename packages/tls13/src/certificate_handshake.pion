@@ -1,0 +1,261 @@
+///| TLS certificate messages and authentication of the handshake transcript.
+
+import "asn1"
+import "brotli"
+import "flate"
+import "zstd"
+
+///| RFC 8879 §4 `CompressedCertificate` (HandshakeType 25): validate the offered algorithm,
+///| decompress with a strict size limit, and hand the resulting `Certificate` body to
+///| `on_certificate` while hashing the original compressed handshake message in the transcript.
+fn HandshakeCore::on_compressed_certificate(self : HandshakeCore, raw : Bytes, body : Bytes) -> Result[HandshakeAction, TlsError] {
+  let offered = offered_cert_compression_algorithms(self.cfg)
+  if offered.length() == 0 {
+    return Err(TlsError::UnexpectedMessage("unexpected CompressedCertificate"))
+  }
+  let r = Reader::new(body)
+  let alg = r.u16()?
+  let uncompressed_len = r.u24()?
+  let compressed = r.vec24()?
+  r.expect_end("CompressedCertificate")?
+  if uncompressed_len <= 0 || compressed.length() == 0 {
+    return Err(TlsError::Decode("malformed CompressedCertificate"))
+  }
+  if !int_array_contains(offered, alg) {
+    return Err(TlsError::IllegalParameter("unoffered certificate compression algorithm"))
+  }
+  if uncompressed_len > self.cfg.max_handshake_message {
+    return Err(TlsError::BadCertificate("compressed certificate exceeds max_handshake_message"))
+  }
+  let decompressed = if alg == cert_compression_zlib {
+    match flate::zlib_decompress_with_limit(compressed, uncompressed_len) {
+      Ok(b) => b
+      Err(_) => return Err(TlsError::BadCertificate("zlib certificate decompression failed"))
+    }
+  } else if alg == cert_compression_brotli {
+    let limits = brotli::DecodeLimits::new(uncompressed_len, 24)
+    match brotli::decode_with_limits(compressed, limits) {
+      Ok(b) => b
+      Err(_) => return Err(TlsError::BadCertificate("brotli certificate decompression failed"))
+    }
+  } else if alg == cert_compression_zstd {
+    let limits = zstd::ZstdLimits::new(compressed.length(), uncompressed_len, 8 * 1024 * 1024, 16)
+    match zstd::decompress_with_limits(compressed, limits) {
+      Ok(b) => b
+      Err(_) => return Err(TlsError::BadCertificate("zstd certificate decompression failed"))
+    }
+  } else {
+    return Err(TlsError::BadCertificate("unsupported certificate compression algorithm"))
+  }
+  if decompressed.length() != uncompressed_len {
+    return Err(TlsError::BadCertificate("compressed certificate uncompressed_length mismatch"))
+  }
+  self.on_certificate(raw, decompressed)
+}
+
+///|
+fn HandshakeCore::on_certificate(self : HandshakeCore, raw : Bytes, body : Bytes) -> Result[HandshakeAction, TlsError] {
+  let r = Reader::new(body)
+  let ctx = r.vec8()?
+  if ctx.length() != 0 {
+    return Err(TlsError::IllegalParameter("non-empty certificate_request_context"))
+  }
+  let list = Reader::new(r.vec24()?)
+  r.expect_end("Certificate")?
+  let mut certs : Array[Bytes] = []
+  while !list.is_empty() {
+    let der = list.vec24()?
+    if der.length() == 0 {
+      return Err(TlsError::Decode("empty certificate entry"))
+    }
+    let _ = list.vec16()?
+    certs.push(der)
+    if certs.length() > 32 {
+      return Err(TlsError::Decode("too many certificates"))
+    }
+  }
+  if certs.length() == 0 {
+    return Err(TlsError::Decode("server sent an empty certificate list"))
+  }
+  self.certs = certs
+  if self.server_cert_type == cert_type_raw_public_key {
+    return self.on_raw_public_key(raw, certs)
+  }
+  let leaf = match asn1::parse_x509_der(certs[0]) {
+    Ok(c) => c
+    Err(e) => return Err(TlsError::BadCertificate("leaf: " + asn1::asn1_error_message(e)))
+  }
+  if self.algorithms is AlgorithmPolicy::Cnsa2 {
+    for der in certs {
+      match asn1::parse_x509_der(der) {
+        Ok(cert) => if cert.signature_algorithm.oid != asn1::oid_ml_dsa_87 ||
+        cert.subject_public_key_info.algorithm.oid != asn1::oid_ml_dsa_87 {
+          return Err(TlsError::UnsupportedCertificate("strict policy requires ML-DSA-87 certificates"))
+        }
+        Err(_) => return Err(TlsError::BadCertificate("invalid ML-DSA-87 certificate chain"))
+      }
+    }
+  }
+  match check_leaf_key_usage(leaf) {
+    Ok(_) => ()
+    Err(m) => return Err(TlsError::BadCertificate(m))
+  }
+  match peer_key_from_cert(leaf, self.cfg.min_rsa_bits) {
+    Ok(k) => self.leaf_key = Some(k)
+    Err(m) => return Err(TlsError::UnsupportedCertificate(m))
+  }
+  self.append_transcript(raw)
+  self.pins_verified = matches_server_pins(self.cfg.verify, self.pins, leaf, certs[0])
+  if !self.pins_verified {
+    return Err(TlsError::BadCertificate("server certificate pin mismatch"))
+  }
+  if has_pins(self.cfg.verify, self.pins) && !(self.cfg.verify.anchor is TrustAnchor::PinnedSpki) {
+    match check_leaf_identity(leaf, self.peer_name(), self.cfg.now_unix) {
+      Ok(_) => ()
+      Err(reason) => return Err(TlsError::BadCertificate(reason))
+    }
+  }
+  self.authenticate_chain(self.cfg.verify.anchor)
+}
+
+///| RFC 7250 §4.3: the only `CertificateEntry` is the server's DER `SubjectPublicKeyInfo`.
+///| It is authenticated by pins or by the host (`VerifyChainEffect.certificate_type`), never
+///| by X.509 path validation, and CertificateVerify must prove possession of it.
+fn HandshakeCore::on_raw_public_key(self : HandshakeCore, raw : Bytes, certs : Array[Bytes]) -> Result[HandshakeAction, TlsError] {
+  if certs.length() != 1 {
+    return Err(TlsError::BadCertificate("a raw public key Certificate must hold exactly one entry"))
+  }
+  let key = match parse_raw_public_key(certs[0], self.cfg.min_rsa_bits) {
+    Ok(k) => k
+    Err(m) => return Err(TlsError::BadCertificate(m))
+  }
+  if self.algorithms is AlgorithmPolicy::Cnsa2 && !(key is PeerKey::MlDsa87(_)) {
+    return Err(TlsError::UnsupportedCertificate("strict policy requires an ML-DSA-87 key"))
+  }
+  self.leaf_key = Some(key)
+  self.append_transcript(raw)
+  self.pins_verified = matches_raw_key_pins(self.cfg.verify, self.pins, certs[0])
+  if !self.pins_verified {
+    return Err(TlsError::BadCertificate("server raw public key pin mismatch"))
+  }
+  match self.cfg.verify.anchor {
+    TrustAnchor::PinnedLeaf | TrustAnchor::PinnedSpki => {
+      self.verify_mode = VerifyMode::LeafPin
+      self.finish_certificate_authentication(false, false)?
+      Ok(HandshakeAction::Continue)
+    }
+    TrustAnchor::System => {
+      self.verify_mode = VerifyMode::HostSystem
+      let eff = VerifyChainEffect::{
+        der_certs: certs, server_name: self.peer_name(), anchor: TrustAnchor::System,
+        required_cert_algorithm: if self.algorithms is AlgorithmPolicy::Cnsa2 { Some(asn1::oid_ml_dsa_87) } else { None },
+        certificate_type: cert_type_raw_public_key,
+      }
+      self.pending = Some(eff)
+      self.state = st_wait_verdict
+      Ok(HandshakeAction::VerifyChain(eff))
+    }
+    _ => Err(TlsError::UnsupportedCertificate("the trust anchor cannot authenticate a raw public key"))
+  }
+}
+
+///| CertificateRequest records the server's preferences without consulting the signer.
+fn HandshakeCore::on_certificate_request(self : HandshakeCore, raw : Bytes, body : Bytes) -> Result[Unit, TlsError] {
+  self.cert_request = Some(parse_client_certificate_request(body)?)
+  self.append_transcript(raw)
+  Ok(())
+}
+
+fn HandshakeCore::finish_certificate_authentication(self : HandshakeCore, anchor_required : Bool, anchor_verified : Bool) -> Result[Unit, TlsError] {
+  if !verify_policy_accepts(anchor_required, anchor_verified, self.pins_verified) {
+    return Err(TlsError::BadCertificate("server certificate policy rejected the peer"))
+  }
+  self.chain_verified = true
+  self.state = st_wait_cv
+  Ok(())
+}
+
+///| Verify against the configured anchor: `SingleCaDer` in pure Pion, `System` through
+///| the host (`VerifyChainEffect`).
+fn HandshakeCore::authenticate_chain(self : HandshakeCore, anchor : TrustAnchor) -> Result[HandshakeAction, TlsError] {
+  let strict = self.algorithms is AlgorithmPolicy::Cnsa2
+  match anchor {
+    TrustAnchor::PinnedLeaf | TrustAnchor::PinnedSpki => {
+      self.verify_mode = VerifyMode::LeafPin
+      self.finish_certificate_authentication(false, false)?
+      Ok(HandshakeAction::Continue)
+    }
+    TrustAnchor::SingleCaDer(ca) => {
+      if strict {
+        match asn1::parse_x509_der(ca) {
+          Ok(cert) => if cert.subject_public_key_info.algorithm.oid != asn1::oid_ml_dsa_87 {
+            return Err(TlsError::UnsupportedCertificate("strict policy requires an ML-DSA-87 anchor"))
+          }
+          Err(_) => return Err(TlsError::BadCertificate("invalid trust anchor"))
+        }
+      }
+      // A private CA is verified entirely in pure Pion: no host callback.
+      match verify_chain_with_anchor(self.certs, self.peer_name(), ca, self.cfg.now_unix, self.cfg.min_rsa_bits) {
+        Ok(_) => ()
+        Err(m) => return Err(TlsError::BadCertificate(m))
+      }
+      self.verify_mode = VerifyMode::PrivateCa
+      self.anchor_der = Some(ca)
+      self.finish_certificate_authentication(true, true)?
+      Ok(HandshakeAction::Continue)
+    }
+    TrustAnchor::Roots(roots) => {
+      let anchor_der = match verify_server_chain(self.certs, self.peer_name(), roots, self.cfg.now_unix, self.cfg.min_rsa_bits) {
+        Ok(der) => der
+        Err(m) => return Err(TlsError::BadCertificate(m))
+      }
+      if strict {
+        match asn1::parse_x509_der(anchor_der) {
+          Ok(cert) => if cert.subject_public_key_info.algorithm.oid != asn1::oid_ml_dsa_87 {
+            return Err(TlsError::UnsupportedCertificate("strict policy requires an ML-DSA-87 anchor"))
+          }
+          Err(_) => return Err(TlsError::BadCertificate("invalid trust anchor"))
+        }
+      }
+      self.verify_mode = VerifyMode::RootStore
+      self.anchor_der = Some(anchor_der)
+      self.finish_certificate_authentication(true, true)?
+      Ok(HandshakeAction::Continue)
+    }
+    TrustAnchor::System => {
+      self.verify_mode = VerifyMode::HostSystem
+      let eff = VerifyChainEffect::{
+        der_certs: self.certs, server_name: self.peer_name(), anchor: anchor,
+        required_cert_algorithm: if strict { Some(asn1::oid_ml_dsa_87) } else { None },
+        certificate_type: cert_type_x509,
+      }
+      self.pending = Some(eff)
+      self.state = st_wait_verdict
+      Ok(HandshakeAction::VerifyChain(eff))
+    }
+  }
+}
+
+///|
+fn HandshakeCore::on_certificate_verify(self : HandshakeCore, raw : Bytes, body : Bytes) -> Result[Unit, TlsError] {
+  let r = Reader::new(body)
+  let scheme = r.u16()?
+  let sig = r.vec16()?
+  r.expect_end("CertificateVerify")?
+  let scheme_allowed = int_array_contains(self.cfg.signature_schemes, scheme) ||
+  int_array_contains(self.cfg.extra_verify_signature_algorithms, scheme)
+  if !scheme_allowed || !signature_scheme_supported(scheme) {
+    return Err(TlsError::IllegalParameter("CertificateVerify uses an unoffered signature scheme"))
+  }
+  let key = match self.leaf_key {
+    Some(k) => k
+    None => return Err(TlsError::InternalError("missing leaf key"))
+  }
+  let content = certificate_verify_content(self.transcript_hash())
+  verify_scheme_signature(scheme, key, content, sig)?
+  self.proof_verified = true
+  self.cv_scheme = scheme
+  self.append_transcript(raw)
+  self.state = st_wait_finished
+  Ok(())
+}

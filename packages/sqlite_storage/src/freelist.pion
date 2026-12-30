@@ -1,0 +1,277 @@
+import "sqlite_verify_core"
+
+fn freelist_capacity(usable : Int) -> Int { usable / 4 - 2 }
+
+fn valid_free_page(tx : WriteTxn, number : UInt) -> Bool {
+  let size = tx.base.header.page_size
+  if number <= 1U || number > tx.page_count || !valid_page_number(size, number) { return false }
+  if tx.has_ptrmap && ptrmap_is_page(tx.base.header.usable, size, number) { return false }
+  true
+}
+
+fn read_trunk(tx : WriteTxn, number : UInt) -> Result[Bytes, StorageError] {
+  if !valid_free_page(tx, number) { return Err(Corrupt) }
+  let trunk = tx.read_page(number)?
+  let next = be32(trunk, 0)
+  let leaves = be32(trunk, 4)
+  if leaves > freelist_capacity(tx.base.header.usable).to_uint() ||
+  (next != 0U && (!valid_free_page(tx, next) || next == number)) {
+    return Err(Corrupt)
+  }
+  Ok(trunk)
+}
+
+fn validate_freelist(tx : WriteTxn) -> Result[Unit, StorageError] {
+  let first = tx.view().read_btree_page(1U)?
+  let expected = be32(first, 36)
+  if expected >= tx.page_count { return Err(Corrupt) }
+  let seen : Map[UInt, Bool] = Map::new()
+  let mut count = 0U
+  let mut number = be32(first, 32)
+  while number != 0U {
+    if seen.get(number) is Some(_) { return Err(Corrupt) }
+    let trunk = read_trunk(tx, number)?
+    let leaves = be32(trunk, 4)
+    if count >= expected || leaves > expected - count - 1U { return Err(Corrupt) }
+    seen.set(number, true)
+    for i in 0..<leaves.to_int() {
+      let leaf = be32(trunk, 8 + i * 4)
+      if !valid_free_page(tx, leaf) || seen.get(leaf) is Some(_) { return Err(Corrupt) }
+      seen.set(leaf, true)
+    }
+    count = count + leaves + 1U
+    number = be32(trunk, 0)
+  }
+  if count != expected { return Err(Corrupt) }
+  Ok(())
+}
+
+fn extend_page(tx : WriteTxn) -> Result[UInt, StorageError] {
+  let size = tx.base.header.page_size
+  let usable = tx.base.header.usable
+  let has_pm = tx_has_ptrmap(tx)?
+  let mut number = checked(sqlite_verify_core::page_alloc(size, tx.page_count))?
+  if number.to_int64() > tx.max_page_count { return Err(Io("database or disk is full")) }
+  if has_pm && ptrmap_is_page(usable, size, number) {
+    tx.page_count = number
+    tx.stage(number, Bytes::new(size))
+    number = checked(sqlite_verify_core::page_alloc(size, tx.page_count))?
+    if number.to_int64() > tx.max_page_count { return Err(Io("database or disk is full")) }
+  }
+  tx.page_count = number
+  tx.stage(number, Bytes::new(size))
+  Ok(number)
+}
+
+fn remove_leaf_from_trunk(tx : WriteTxn, first : Bytes, trunk_pgno : UInt, trunk : Bytes, leaf_idx : Int) -> Result[Unit, StorageError] {
+  let leaves = be32(trunk, 4).to_int()
+  let last_idx = leaves - 1
+  let last_off = 8 + last_idx * 4
+  if leaf_idx != last_idx {
+    let last_leaf = be32(trunk, last_off)
+    put32(trunk, 8 + leaf_idx * 4, last_leaf)
+  }
+  put32(trunk, 4, last_idx.to_uint())
+  put32(trunk, last_off, 0U)
+  tx.stage(trunk_pgno, trunk)
+  let count = be32(first, 36)
+  if count == 0U { return Err(Corrupt) }
+  put32(first, 36, count - 1U)
+  tx.stage(1U, first)
+  Ok(())
+}
+
+fn remove_trunk_from_freelist(tx : WriteTxn, first : Bytes, prev_trunk : Option[(UInt, Bytes)], trunk_pgno : UInt, trunk : Bytes) -> Result[Unit, StorageError] {
+  let next = be32(trunk, 0)
+  let leaves = be32(trunk, 4).to_int()
+  let replacement = if leaves == 0 {
+    next
+  } else {
+    let last_off = 8 + (leaves - 1) * 4
+    let promoted = be32(trunk, last_off)
+    if !valid_free_page(tx, promoted) || promoted == trunk_pgno { return Err(Corrupt) }
+    let new_trunk = Bytes::new(tx.base.header.page_size)
+    put32(new_trunk, 0, next)
+    put32(new_trunk, 4, (leaves - 1).to_uint())
+    for i in 0..<(leaves - 1) {
+      put32(new_trunk, 8 + i * 4, be32(trunk, 8 + i * 4))
+    }
+    tx.stage(promoted, new_trunk)
+    promoted
+  }
+  match prev_trunk {
+    Some((prev_pgno, prev_data)) => {
+      put32(prev_data, 0, replacement)
+      tx.stage(prev_pgno, prev_data)
+    }
+    None => put32(first, 32, replacement)
+  }
+  let count = be32(first, 36)
+  if count == 0U { return Err(Corrupt) }
+  put32(first, 36, count - 1U)
+  tx.stage(1U, first)
+  Ok(())
+}
+
+fn remove_exact_from_freelist(tx : WriteTxn, target : UInt) -> Result[Bool, StorageError] {
+  let first = tx.read_page(1U)?
+  let mut cur = be32(first, 32)
+  let mut prev : Option[(UInt, Bytes)] = None
+  while cur != 0U {
+    let trunk = read_trunk(tx, cur)?
+    if cur == target {
+      remove_trunk_from_freelist(tx, first, prev, cur, trunk)?
+      return Ok(true)
+    }
+    let leaves = be32(trunk, 4).to_int()
+    for i in 0..<leaves {
+      if be32(trunk, 8 + i * 4) == target {
+        remove_leaf_from_trunk(tx, first, cur, trunk, i)?
+        return Ok(true)
+      }
+    }
+    let next = be32(trunk, 0)
+    prev = Some((cur, trunk))
+    cur = next
+  }
+  Ok(false)
+}
+
+fn allocate_page_le(tx : WriteTxn, max_pgno : UInt) -> Result[UInt, StorageError] {
+  let first = tx.read_page(1U)?
+  // Pass 1: prefer a leaf page <= max_pgno (O(1) removal without rewriting a trunk).
+  let mut cur = be32(first, 32)
+  while cur != 0U {
+    let trunk = read_trunk(tx, cur)?
+    let leaves = be32(trunk, 4).to_int()
+    for i in 0..<leaves {
+      let leaf = be32(trunk, 8 + i * 4)
+      if leaf <= max_pgno {
+        if !valid_free_page(tx, leaf) || leaf == cur { return Err(Corrupt) }
+        remove_leaf_from_trunk(tx, first, cur, trunk, i)?
+        return Ok(leaf)
+      }
+    }
+    cur = be32(trunk, 0)
+  }
+  // Pass 2: check trunk pages <= max_pgno.
+  cur = be32(first, 32)
+  let mut prev : Option[(UInt, Bytes)] = None
+  while cur != 0U {
+    let trunk = read_trunk(tx, cur)?
+    if cur <= max_pgno {
+      remove_trunk_from_freelist(tx, first, prev, cur, trunk)?
+      return Ok(cur)
+    }
+    let next = be32(trunk, 0)
+    prev = Some((cur, trunk))
+    cur = next
+  }
+  Err(Corrupt)
+}
+
+fn allocate_page(tx : WriteTxn) -> Result[UInt, StorageError] {
+  let first = tx.read_page(1U)?
+  let head = be32(first, 32)
+  let count = be32(first, 36)
+  let size = tx.base.header.page_size
+  if head == 0U {
+    return extend_page(tx)
+  }
+  let mut number = head
+  let trunk = read_trunk(tx, head)?
+  let leaves = be32(trunk, 4)
+  if leaves == 0U {
+    put32(first, 32, be32(trunk, 0))
+  } else {
+    let last = 8 + (leaves.to_int() - 1) * 4
+    number = be32(trunk, last)
+    if !valid_free_page(tx, number) || number == head { return Err(Corrupt) }
+    put32(trunk, 4, leaves - 1U)
+    put32(trunk, last, 0U)
+    tx.stage(head, trunk)
+  }
+  put32(first, 36, count - 1U)
+  tx.stage(1U, first)
+  tx.stage(number, Bytes::new(size))
+  Ok(number)
+}
+
+fn free_page(tx : WriteTxn, number : UInt) -> Result[Unit, StorageError] {
+  if !valid_free_page(tx, number) { return Err(Corrupt) }
+  let first = tx.read_page(1U)?
+  let head = be32(first, 32)
+  let count = be32(first, 36)
+  if number == head || count >= tx.page_count - 1U { return Err(Corrupt) }
+  // Leave the last six slots unused, matching SQLite's compatibility rule.
+  if head != 0U {
+    let trunk = read_trunk(tx, head)?
+    let size = be32(trunk, 4).to_int()
+    if size < freelist_capacity(tx.base.header.usable) - 6 {
+      put32(trunk, 8 + size * 4, number)
+      put32(trunk, 4, (size + 1).to_uint())
+      tx.stage(head, trunk)
+      put32(first, 36, count + 1U)
+      tx.stage(1U, first)
+      if tx_has_ptrmap(tx)? { ptrmap_put(tx, number, ptrmap_freepage, 0U)? }
+      return Ok(())
+    }
+  }
+  let trunk = Bytes::new(tx.base.header.page_size)
+  put32(trunk, 0, head)
+  tx.stage(number, trunk)
+  put32(first, 32, number)
+  put32(first, 36, count + 1U)
+  tx.stage(1U, first)
+  if tx_has_ptrmap(tx)? { ptrmap_put(tx, number, ptrmap_freepage, 0U)? }
+  Ok(())
+}
+
+fn free_pages(tx : WriteTxn, pages : Array[UInt]) -> Result[Unit, StorageError] {
+  if pages.length() == 0 { return Ok(()) }
+  let first = tx.read_page(1U)?
+  let mut head = be32(first, 32)
+  let mut count = be32(first, 36)
+  let page_size = tx.base.header.page_size
+  let max_leaves = freelist_capacity(tx.base.header.usable) - 6
+  let has_pm = tx_has_ptrmap(tx)?
+  let mut trunk : Option[Bytes] = None
+  let mut trunk_size = 0
+  let mut trunk_dirty = false
+  if head != 0U {
+    let cur = read_trunk(tx, head)?
+    trunk_size = be32(cur, 4).to_int()
+    trunk = Some(cur)
+  }
+  for number in pages {
+    if !valid_free_page(tx, number) || number == head || count >= tx.page_count - 1U {
+      return Err(Corrupt)
+    }
+    if trunk is Some(cur) && trunk_size < max_leaves {
+      put32(cur, 8 + trunk_size * 4, number)
+      trunk_size = trunk_size + 1
+      trunk_dirty = true
+    } else {
+      if trunk is Some(cur) && trunk_dirty {
+        put32(cur, 4, trunk_size.to_uint())
+        tx.stage(head, cur)
+      }
+      let next_trunk = Bytes::new(page_size)
+      put32(next_trunk, 0, head)
+      head = number
+      trunk = Some(next_trunk)
+      trunk_size = 0
+      trunk_dirty = true
+    }
+    count = count + 1U
+    if has_pm { ptrmap_put(tx, number, ptrmap_freepage, 0U)? }
+  }
+  if trunk is Some(cur) && trunk_dirty {
+    put32(cur, 4, trunk_size.to_uint())
+    tx.stage(head, cur)
+  }
+  put32(first, 32, head)
+  put32(first, 36, count)
+  tx.stage(1U, first)
+  Ok(())
+}

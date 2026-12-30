@@ -1,0 +1,1114 @@
+///| RFC 6455 streaming Sans-IO WebSocket decoder with bounded zero-copy chunk queue,
+///| zero-COW-check fresh-buffer unmasking, ASCII-fast-path UTF-8 validation, and
+///| single-chunk small-frame & continuation-burst fast paths.
+
+///|
+pub struct Decoder {
+  pub role : Role
+  pub max_message_size : Int
+  is_server : Bool
+  mut cur : Bytes
+  mut cur_pos : Int
+  mut cur_len : Int
+  mut queue : Array[Bytes]
+  mut queue_head : Int
+  mut pending_total : Int
+  mut frag_op : Int // -1 = none, 1 = Text, 2 = Binary
+  mut frag_buf : Bytes
+  mut frag_cap : Int
+  mut frag_total_len : Int
+  mut frag_utf8_state : Int // validate_utf8_step state (0..7, -1)
+  mut closed : Bool
+  empty_bytes : Bytes
+  mut scratch : Bytes // reusable unmask target for text messages (see `text_scratch`)
+}
+
+///| Create a new streaming Sans-IO WebSocket `Decoder`.
+pub fn Decoder::new(role : Role, max_message_size : Int) -> Decoder {
+  let empty = Bytes::new(0)
+  let is_srv = match role {
+    Role::Server => true
+    Role::Client => false
+  }
+  Decoder::{
+    role: role,
+    max_message_size: max_message_size,
+    is_server: is_srv,
+    cur: empty,
+    cur_pos: 0,
+    cur_len: 0,
+    queue: [],
+    queue_head: 0,
+    pending_total: 0,
+    frag_op: -1,
+    frag_buf: empty,
+    frag_cap: 0,
+    frag_total_len: 0,
+    frag_utf8_state: 0,
+    closed: false,
+    empty_bytes: empty,
+    scratch: empty,
+  }
+}
+
+///| Return the number of unparsed bytes currently buffered.
+pub fn Decoder::buffered_len(self : Decoder) -> Int {
+  self.pending_total
+}
+
+///| Reset all buffered bytes, close state, and in-progress fragmentation state.
+pub fn Decoder::reset(self : Decoder) -> Unit {
+  self.cur = self.empty_bytes
+  self.cur_pos = 0
+  self.cur_len = 0
+  self.queue = []
+  self.queue_head = 0
+  self.pending_total = 0
+  self.frag_op = -1
+  self.frag_buf = self.empty_bytes
+  self.frag_cap = 0
+  self.frag_total_len = 0
+  self.frag_utf8_state = 0
+  self.closed = false
+  self.scratch = self.empty_bytes
+}
+
+///| Feed raw network bytes into the decoder (O(1) zero-copy queue).
+pub fn Decoder::feed(self : Decoder, chunk : Bytes) -> Unit {
+  let clen = chunk.length()
+  if clen == 0 {
+    return ()
+  }
+  if self.pending_total == 0 {
+    self.cur = chunk
+    self.cur_pos = 0
+    self.cur_len = clen
+    self.pending_total = clen
+  } else {
+    self.queue.push(chunk)
+    self.pending_total = self.pending_total + clen
+  }
+}
+
+///|
+fn copy_bytes_slice(
+  dst : Bytes,
+  dst_off : Int,
+  src : Bytes,
+  src_off : Int,
+  len : Int,
+) -> Unit {
+  if len > 0 {
+    src.blit_to(dst, src_off, dst_off, len)
+  }
+}
+
+///| immediately releasing consumed chunks and compacting the queue to stay O(1) memory.
+fn Decoder::advance_chunk(self : Decoder) -> Unit {
+  if self.cur_pos >= self.cur_len {
+    let q = self.queue
+    let qlen = q.length()
+    if self.queue_head < qlen {
+      let next = q[self.queue_head]
+      q[self.queue_head] = self.empty_bytes
+      self.queue_head = self.queue_head + 1
+      if self.queue_head == qlen {
+        q.clear()
+        self.queue_head = 0
+      } else if self.queue_head >= 16 && self.queue_head * 2 >= qlen {
+        let rem = qlen - self.queue_head
+        let mut new_q : Array[Bytes] = []
+        let mut i = 0
+        while i < rem {
+          new_q.push(q[self.queue_head + i])
+          i = i + 1
+        }
+        self.queue = new_q
+        self.queue_head = 0
+      }
+      self.cur = next
+      self.cur_pos = 0
+      self.cur_len = next.length()
+    } else {
+      self.cur = self.empty_bytes
+      self.cur_pos = 0
+      self.cur_len = 0
+    }
+  }
+}
+
+///| Peek a single byte at `offset` from the logical read head without coalescing.
+fn Decoder::peek_byte(self : Decoder, offset : Int) -> Int {
+  let avail = self.cur_len - self.cur_pos
+  if offset < avail {
+    return self.cur[self.cur_pos + offset].to_int()
+  }
+  let mut rem = offset - avail
+  let q = self.queue
+  let qlen = q.length()
+  let mut qi = self.queue_head
+  while qi < qlen {
+    let c = q[qi]
+    let clen = c.length()
+    if rem < clen {
+      return c[rem].to_int()
+    }
+    rem = rem - clen
+    qi = qi + 1
+  }
+  0
+}
+
+///| Discard `count` bytes from the logical read head (caller ensures `count <= pending_total`).
+fn Decoder::skip_bytes(self : Decoder, count : Int) -> Unit {
+  self.pending_total = self.pending_total - count
+  let avail = self.cur_len - self.cur_pos
+  if count < avail {
+    self.cur_pos = self.cur_pos + count
+    return ()
+  }
+  let mut rem = count
+  while rem > 0 {
+    let a = self.cur_len - self.cur_pos
+    if rem < a {
+      self.cur_pos = self.cur_pos + rem
+      return ()
+    }
+    rem = rem - a
+    self.cur_pos = self.cur_len
+    self.advance_chunk()
+  }
+}
+
+///| Allocate a fresh `Bytes` and unmask a single-chunk slice with 64-bit words.
+fn unmask_fresh(
+  buf : Bytes,
+  start : Int,
+  len : Int,
+  m0 : Int,
+  m1 : Int,
+  m2 : Int,
+  m3 : Int,
+) -> Bytes {
+  unmask_new(buf, start, len, mask_word(m0, m1, m2, m3))
+}
+
+///| Single-chunk fresh unmask with a fused 64-bit ASCII high-bit accumulator.
+///| Pure-ASCII payloads skip UTF-8 validation; non-ASCII validates while L1-hot.
+fn unmask_text_fresh(
+  buf : Bytes,
+  start : Int,
+  len : Int,
+  m0 : Int,
+  m1 : Int,
+  m2 : Int,
+  m3 : Int,
+) -> (Bytes, Int) {
+  let out = Bytes::new(len)
+  let acc = unmask_bytes_into(out, 0, buf, start, len, mask_word(m0, m1, m2, m3))
+  if acc_is_ascii(acc) {
+    return (out, 0)
+  }
+  (out, validate_utf8_step(0, out, 0, len))
+}
+
+///| Consume `n` bytes of the current chunk (caller checked `n <= cur_len - cur_pos`).
+fn Decoder::skip_frame_bytes(self : Decoder, n : Int) -> Unit {
+  self.cur_pos = self.cur_pos + n
+  self.pending_total = self.pending_total - n
+  if self.cur_pos >= self.cur_len {
+    self.advance_chunk()
+  }
+}
+
+///| Reusable unmask target of at least `len` bytes for a text message. A text message is
+///| unmasked and validated here and copied once into its `String`, instead of first into a
+///| fresh `Bytes` and then again into the `String`. Capacity above `scratch_keep_bytes` is
+///| dropped once the decoder has no buffered bytes left (see `release_scratch_if_idle`).
+fn Decoder::text_scratch(self : Decoder, len : Int) -> Bytes {
+  if self.scratch.length() < len {
+    self.scratch = Bytes::new(if len < 4096 { 4096 } else { len })
+  }
+  self.scratch
+}
+
+///| Largest text scratch buffer kept while the decoder is idle.
+let scratch_keep_bytes : Int = 65536
+
+///|
+fn Decoder::release_scratch_if_idle(self : Decoder) -> Unit {
+  if self.pending_total == 0 && self.scratch.length() > scratch_keep_bytes {
+    self.scratch = self.empty_bytes
+  }
+}
+
+///| Read a complete (FIN) text frame payload: unmask into the scratch buffer chunk by chunk,
+///| validate UTF-8 while L1-hot (pure-ASCII chunks skip the DFA), then copy once into a `String`.
+fn Decoder::read_text_message(
+  self : Decoder,
+  len : Int,
+  masked : Bool,
+  m0 : Int,
+  m1 : Int,
+  m2 : Int,
+  m3 : Int,
+) -> Result[Option[Message], WsError] {
+  if len == 0 {
+    return Ok(Some(Message::Text("")))
+  }
+  let sc = self.text_scratch(len)
+  let mut st = 0
+  self.pending_total = self.pending_total - len
+  let mut remaining = len
+  let mut di = 0
+  let mut w = mask_word(m0, m1, m2, m3)
+  while remaining > 0 {
+    let a = self.cur_len - self.cur_pos
+    let take = if remaining < a { remaining } else { a }
+    let acc = if masked {
+      let x = unmask_bytes_into(sc, di, self.cur, self.cur_pos, take, w)
+      w = mask_advance(w, take)
+      x
+    } else {
+      copy_bytes_slice(sc, di, self.cur, self.cur_pos, take)
+      or_scan(sc, di, di + take)
+    }
+    if st > 0 || (st == 0 && !acc_is_ascii(acc)) {
+      st = validate_utf8_step(st, sc, di, di + take)
+    }
+    di = di + take
+    remaining = remaining - take
+    self.cur_pos = self.cur_pos + take
+    if self.cur_pos >= self.cur_len {
+      self.advance_chunk()
+    }
+  }
+  if st != 0 {
+    self.release_scratch_if_idle()
+    return Err(WsError::InvalidUtf8("invalid UTF-8 in text frame"))
+  }
+  let text = sc.slice(0, len).to_string()
+  self.release_scratch_if_idle()
+  Ok(Some(Message::Text(text)))
+}
+
+///| Read and unmask `len` payload bytes from the chunk queue into a fresh `Bytes`.
+fn Decoder::read_payload_fresh(
+  self : Decoder,
+  len : Int,
+  masked : Bool,
+  m0 : Int,
+  m1 : Int,
+  m2 : Int,
+  m3 : Int,
+) -> Bytes {
+  if len == 0 {
+    return Bytes::new(0)
+  }
+  let avail = self.cur_len - self.cur_pos
+  if avail >= len {
+    let res = if masked {
+      unmask_new(self.cur, self.cur_pos, len, mask_word(m0, m1, m2, m3))
+    } else {
+      self.cur.slice(self.cur_pos, self.cur_pos + len)
+    }
+    self.cur_pos = self.cur_pos + len
+    self.pending_total = self.pending_total - len
+    if self.cur_pos >= self.cur_len {
+      self.advance_chunk()
+    }
+    return res
+  }
+  let out = Bytes::new(len)
+  self.pending_total = self.pending_total - len
+  let mut remaining = len
+  let mut di = 0
+  let mut w = mask_word(m0, m1, m2, m3)
+  while remaining > 0 {
+    let a = self.cur_len - self.cur_pos
+    let take = if remaining < a { remaining } else { a }
+    if masked {
+      let _ = unmask_bytes_into(out, di, self.cur, self.cur_pos, take, w)
+      w = mask_advance(w, take)
+    } else {
+      copy_bytes_slice(out, di, self.cur, self.cur_pos, take)
+    }
+    di = di + take
+    remaining = remaining - take
+    self.cur_pos = self.cur_pos + take
+    if self.cur_pos >= self.cur_len {
+      self.advance_chunk()
+    }
+  }
+  out
+}
+
+///| Read, unmask and cache-hot validate UTF-8 per chunk with a 64-bit ASCII fast skip.
+fn Decoder::read_text_payload_fresh(
+  self : Decoder,
+  len : Int,
+  masked : Bool,
+  m0 : Int,
+  m1 : Int,
+  m2 : Int,
+  m3 : Int,
+) -> (Bytes, Int) {
+  if len == 0 {
+    return (Bytes::new(0), 0)
+  }
+  let avail = self.cur_len - self.cur_pos
+  if avail >= len {
+    let start = self.cur_pos
+    let buf = self.cur
+    self.cur_pos = start + len
+    self.pending_total = self.pending_total - len
+    if self.cur_pos >= self.cur_len {
+      self.advance_chunk()
+    }
+    if masked {
+      return unmask_text_fresh(buf, start, len, m0, m1, m2, m3)
+    }
+    let out = buf.slice(start, start + len)
+    return (out, validate_utf8_step(0, out, 0, len))
+  }
+  let out = Bytes::new(len)
+  let mut st = 0
+  self.pending_total = self.pending_total - len
+  let mut remaining = len
+  let mut di = 0
+  let mut w = mask_word(m0, m1, m2, m3)
+  while remaining > 0 {
+    let a = self.cur_len - self.cur_pos
+    let take = if remaining < a { remaining } else { a }
+    let acc = if masked {
+      let x = unmask_bytes_into(out, di, self.cur, self.cur_pos, take, w)
+      w = mask_advance(w, take)
+      x
+    } else {
+      copy_bytes_slice(out, di, self.cur, self.cur_pos, take)
+      or_scan(out, di, di + take)
+    }
+    if st > 0 || (st == 0 && !acc_is_ascii(acc)) {
+      st = validate_utf8_step(st, out, di, di + take)
+    }
+    di = di + take
+    remaining = remaining - take
+    self.cur_pos = self.cur_pos + take
+    if self.cur_pos >= self.cur_len {
+      self.advance_chunk()
+    }
+  }
+  (out, st)
+}
+
+///|
+fn extract_payload_into(
+  dst : Bytes,
+  dst_off : Int,
+  buf : Bytes,
+  start : Int,
+  len : Int,
+  masked : Bool,
+  m0 : Int,
+  m1 : Int,
+  m2 : Int,
+  m3 : Int,
+) -> Unit {
+  if len == 0 {
+    return ()
+  }
+  if masked {
+    let _ = unmask_bytes_into(dst, dst_off, buf, start, len, mask_word(m0, m1, m2, m3))
+  } else {
+    copy_bytes_slice(dst, dst_off, buf, start, len)
+  }
+}
+
+///| Read and unmask `len` payload bytes directly from the chunk queue into `dst[dst_off..]`.
+fn Decoder::read_payload_into(
+  self : Decoder,
+  dst : Bytes,
+  dst_off : Int,
+  len : Int,
+  masked : Bool,
+  m0 : Int,
+  m1 : Int,
+  m2 : Int,
+  m3 : Int,
+) -> Unit {
+  if len == 0 {
+    return ()
+  }
+  self.pending_total = self.pending_total - len
+  let mut remaining = len
+  let mut out_off = dst_off
+  let mut w = mask_word(m0, m1, m2, m3)
+  while remaining > 0 {
+    let a = self.cur_len - self.cur_pos
+    let take = if remaining < a { remaining } else { a }
+    if masked {
+      let _ = unmask_bytes_into(dst, out_off, self.cur, self.cur_pos, take, w)
+      w = mask_advance(w, take)
+    } else {
+      copy_bytes_slice(dst, out_off, self.cur, self.cur_pos, take)
+    }
+    out_off = out_off + take
+    remaining = remaining - take
+    self.cur_pos = self.cur_pos + take
+    if self.cur_pos >= self.cur_len {
+      self.advance_chunk()
+    }
+  }
+}
+
+///| Ensure `self.frag_buf` has capacity for at least `needed` bytes using geometric growth
+///| (or exact size when `exact == true`), backed by native `Bytes::concat` memcpy.
+fn Decoder::ensure_frag_cap(
+  self : Decoder,
+  needed : Int,
+  exact : Bool,
+) -> Unit {
+  if needed <= self.frag_cap {
+    return ()
+  }
+  let new_cap = if exact {
+    needed
+  } else {
+    let mut cap = if self.frag_cap < 256 { 256 } else { self.frag_cap * 2 }
+    if cap < needed {
+      cap = needed
+    }
+    if cap > self.max_message_size {
+      cap = self.max_message_size
+    }
+    cap
+  }
+  if self.frag_total_len == 0 {
+    self.frag_buf = Bytes::new(new_cap)
+    self.frag_cap = new_cap
+  } else {
+    let pad = Bytes::new(new_cap - self.frag_total_len)
+    if self.frag_total_len == self.frag_cap {
+      self.frag_buf = self.frag_buf.concat(pad)
+    } else {
+      self.frag_buf = self.frag_buf.slice(0, self.frag_total_len).concat(pad)
+    }
+    self.frag_cap = new_cap
+  }
+}
+
+///| Clear fragmentation state and release `frag_buf` memory immediately.
+fn Decoder::clear_frag(self : Decoder) -> Unit {
+  self.frag_op = -1
+  self.frag_buf = self.empty_bytes
+  self.frag_cap = 0
+  self.frag_total_len = 0
+  self.frag_utf8_state = 0
+}
+
+///| Tight burst consumer for consecutive small masked/unmasked binary continuation frames
+///| inside `self.cur`, avoiding per-fragment RC traffic and struct field reloads.
+fn Decoder::drain_bin_cont_burst(self : Decoder) -> Unit {
+  let cur = self.cur
+  let clen = self.cur_len
+  let is_srv = self.is_server
+  let max_msg = self.max_message_size
+  let mut pos = self.cur_pos
+  let mut ftotal = self.frag_total_len
+  let mut fcap = self.frag_cap
+  let mut fbuf = self.frag_buf
+  let mut consumed = 0
+  while pos + 2 <= clen {
+    let b0 = cur[pos].to_int()
+    if b0 != 0x00 {
+      break
+    }
+    let b1 = cur[pos + 1].to_int()
+    let len7 = b1 & 0x7F
+    let masked = (b1 & 0x80) != 0
+    if len7 >= 126 || masked != is_srv {
+      break
+    }
+    let hdr_total = if masked { 6 } else { 2 }
+    let frame_len = hdr_total + len7
+    if pos + frame_len > clen {
+      break
+    }
+    if ftotal > max_msg - len7 {
+      break
+    }
+    let new_total = ftotal + len7
+    if new_total > fcap {
+      self.frag_total_len = ftotal
+      self.ensure_frag_cap(new_total, false)
+      fbuf = self.frag_buf
+      fcap = self.frag_cap
+    }
+    if len7 > 0 {
+      if masked {
+        let w = mask_word_at(cur, pos + 2)
+        let _ = unmask_bytes_into(fbuf, ftotal, cur, pos + hdr_total, len7, w)
+      } else {
+        copy_bytes_slice(fbuf, ftotal, cur, pos + hdr_total, len7)
+      }
+    }
+    ftotal = new_total
+    pos = pos + frame_len
+    consumed = consumed + frame_len
+  }
+  if consumed > 0 {
+    self.frag_total_len = ftotal
+    self.cur_pos = pos
+    self.pending_total = self.pending_total - consumed
+    if pos >= clen {
+      self.advance_chunk()
+    }
+  }
+}
+
+///| Allocate a fresh `Bytes` for the final reassembled fragmented message, copying
+///| `fbuf[0..prev_len]` and unmasking the single-chunk final fragment directly with zero COW checks.
+fn finish_frag_single_fresh(
+  fbuf : Bytes,
+  prev_len : Int,
+  src : Bytes,
+  src_start : Int,
+  payload_len : Int,
+  masked : Bool,
+  m0 : Int,
+  m1 : Int,
+  m2 : Int,
+  m3 : Int,
+) -> Bytes {
+  let out = Bytes::new(prev_len + payload_len)
+  copy_bytes_slice(out, 0, fbuf, 0, prev_len)
+  if masked {
+    let _ = unmask_bytes_into(
+      out,
+      prev_len,
+      src,
+      src_start,
+      payload_len,
+      mask_word(m0, m1, m2, m3),
+    )
+  } else {
+    copy_bytes_slice(out, prev_len, src, src_start, payload_len)
+  }
+  out
+}
+
+///| Attempt to decode the next complete WebSocket `Message` from buffered bytes.
+///| Returns `Ok(None)` when more bytes are needed or after a Close frame has been delivered.
+///| Keeps a lean single-chunk fast path here for 7-bit and 16-bit Binary/Text/Ping frames.
+pub fn Decoder::next_message(self : Decoder) -> Result[Option[Message], WsError] {
+  if self.closed || self.pending_total < 2 {
+    return Ok(None)
+  }
+  let base = self.cur_pos
+  let cur_avail = self.cur_len - base
+  if cur_avail >= 6 && self.frag_op < 0 {
+    let b0 = self.cur[base].to_int()
+    if b0 == 0x82 || b0 == 0x81 || b0 == 0x89 {
+      let b1 = self.cur[base + 1].to_int()
+      let masked = (b1 & 0x80) != 0
+      if masked == self.is_server {
+        let len7 = b1 & 0x7F
+        let mut hdr_len = 2
+        let mut plen = len7
+        let mut ok_len = true
+        if len7 == 126 {
+          if b0 == 0x89 || cur_avail < 8 {
+            ok_len = false
+          } else {
+            plen = (self.cur[base + 2].to_int() << 8) |
+            self.cur[base + 3].to_int()
+            if plen < 126 {
+              ok_len = false
+            }
+            hdr_len = 4
+          }
+        } else if len7 == 127 {
+          ok_len = false
+        }
+        if ok_len && plen <= self.max_message_size {
+          let mask_end = if masked { hdr_len + 4 } else { hdr_len }
+          let frame_len = mask_end + plen
+          if frame_len <= cur_avail {
+            if b0 == 0x82 {
+              let payload = if plen == 0 {
+                Bytes::new(0)
+              } else if masked {
+                unmask_new(self.cur, base + mask_end, plen, mask_word_at(self.cur, base + hdr_len))
+              } else {
+                self.cur.slice(base + mask_end, base + frame_len)
+              }
+              self.cur_pos = base + frame_len
+              self.pending_total = self.pending_total - frame_len
+              if self.cur_pos >= self.cur_len {
+                self.advance_chunk()
+              }
+              return Ok(Some(Message::Binary(payload)))
+            }
+            if b0 == 0x81 {
+              let start = base + mask_end
+              let text = if plen == 0 {
+                ""
+              } else if masked {
+                let w = mask_word_at(self.cur, base + hdr_len)
+                let sc = self.text_scratch(plen)
+                let acc = unmask_bytes_into(sc, 0, self.cur, start, plen, w)
+                if !acc_is_ascii(acc) && validate_utf8_step(0, sc, 0, plen) != 0 {
+                  self.skip_frame_bytes(frame_len)
+                  self.release_scratch_if_idle()
+                  return Err(WsError::InvalidUtf8("invalid UTF-8 in text frame"))
+                }
+                sc.slice(0, plen).to_string()
+              } else {
+                if validate_utf8_step(0, self.cur, start, start + plen) != 0 {
+                  self.skip_frame_bytes(frame_len)
+                  self.release_scratch_if_idle()
+                  return Err(WsError::InvalidUtf8("invalid UTF-8 in text frame"))
+                }
+                self.cur.slice(start, start + plen).to_string()
+              }
+              self.skip_frame_bytes(frame_len)
+              self.release_scratch_if_idle()
+              return Ok(Some(Message::Text(text)))
+            }
+            // b0 == 0x89 (Ping)
+            let payload = if plen == 0 {
+              Bytes::new(0)
+            } else if masked {
+              unmask_new(self.cur, base + mask_end, plen, mask_word_at(self.cur, base + hdr_len))
+            } else {
+              self.cur.slice(base + mask_end, base + frame_len)
+            }
+            self.cur_pos = base + frame_len
+            self.pending_total = self.pending_total - frame_len
+            if self.cur_pos >= self.cur_len {
+              self.advance_chunk()
+            }
+            return Ok(Some(Message::Ping(payload)))
+          }
+        }
+      }
+    }
+  }
+  self.next_message_slow()
+}
+
+///| General streaming RFC 6455 frame & fragmentation decoder.
+fn Decoder::next_message_slow(
+  self : Decoder,
+) -> Result[Option[Message], WsError] {
+  while true {
+    if self.frag_op == 2 && self.cur_len - self.cur_pos >= 6 {
+      if self.cur[self.cur_pos].to_int() == 0x00 {
+        self.drain_bin_cont_burst()
+      }
+    }
+    if self.pending_total < 2 {
+      return Ok(None)
+    }
+    let base = self.cur_pos
+    let cur_avail = self.cur_len - base
+    let b0 = self.cur[base].to_int()
+    let b1 = if cur_avail >= 2 {
+      self.cur[base + 1].to_int()
+    } else {
+      self.queue[self.queue_head][0].to_int()
+    }
+
+    let fin = (b0 & 0x80) != 0
+    let rsv = (b0 >> 4) & 0x07
+    if rsv != 0 {
+      return Err(WsError::NonZeroRsv(rsv))
+    }
+    let op_raw = b0 & 0x0F
+    let opcode = match opcode_from_int(op_raw) {
+      Some(op) => op
+      None => return Err(WsError::InvalidOpcode(op_raw))
+    }
+
+    let masked = (b1 & 0x80) != 0
+    if masked != self.is_server {
+      if self.is_server {
+        return Err(WsError::UnmaskedClientFrame)
+      }
+      return Err(WsError::MaskedServerFrame)
+    }
+
+    let is_control = op_raw >= 8
+    let len7 = b1 & 0x7F
+    if is_control {
+      if !fin {
+        return Err(WsError::FragmentedControlFrame)
+      }
+      if len7 > 125 {
+        return Err(WsError::ControlFrameTooLarge(len7))
+      }
+    }
+
+    let mut hdr_len = 2
+    let mut payload_len = len7
+    if len7 == 126 {
+      if self.pending_total < 4 {
+        return Ok(None)
+      }
+      if cur_avail >= 4 {
+        payload_len = (self.cur[base + 2].to_int() << 8) |
+        self.cur[base + 3].to_int()
+      } else {
+        payload_len = (self.peek_byte(2) << 8) | self.peek_byte(3)
+      }
+      if payload_len < 126 {
+        return Err(WsError::NonMinimalLength)
+      }
+      hdr_len = 4
+    } else if len7 == 127 {
+      if self.pending_total < 10 {
+        return Ok(None)
+      }
+      let h2 = if cur_avail >= 10 {
+        self.cur[base + 2].to_int()
+      } else {
+        self.peek_byte(2)
+      }
+      let len64 : Int64 = if cur_avail >= 10 {
+        (h2.to_int64() << 56L) |
+        (self.cur[base + 3].to_int().to_int64() << 48L) |
+        (self.cur[base + 4].to_int().to_int64() << 40L) |
+        (self.cur[base + 5].to_int().to_int64() << 32L) |
+        (self.cur[base + 6].to_int().to_int64() << 24L) |
+        (self.cur[base + 7].to_int().to_int64() << 16L) |
+        (self.cur[base + 8].to_int().to_int64() << 8L) |
+        self.cur[base + 9].to_int().to_int64()
+      } else {
+        (h2.to_int64() << 56L) |
+        (self.peek_byte(3).to_int64() << 48L) |
+        (self.peek_byte(4).to_int64() << 40L) |
+        (self.peek_byte(5).to_int64() << 32L) |
+        (self.peek_byte(6).to_int64() << 24L) |
+        (self.peek_byte(7).to_int64() << 16L) |
+        (self.peek_byte(8).to_int64() << 8L) |
+        self.peek_byte(9).to_int64()
+      }
+      let len64_err = check_ext_len64(h2, len64, self.max_message_size)
+      if len64_err == 1 {
+        return Err(
+          WsError::InvalidPayloadLength("64-bit payload length MSB must be 0"),
+        )
+      }
+      if len64_err == 2 {
+        return Err(WsError::NonMinimalLength)
+      }
+      if len64_err == 3 {
+        return Err(
+          WsError::MessageTooLarge(
+            clamp_i64_to_i32_max(len64),
+            self.max_message_size,
+          ),
+        )
+      }
+      payload_len = len64.to_int()
+      hdr_len = 10
+    }
+
+    if !is_control && payload_len > self.max_message_size {
+      return Err(WsError::MessageTooLarge(payload_len, self.max_message_size))
+    }
+    if op_raw == 0 {
+      let total_frag64 = frag_sum_i64(self.frag_total_len, payload_len)
+      if total_frag64 > self.max_message_size.to_int64() {
+        return Err(
+          WsError::MessageTooLarge(
+            clamp_i64_to_i32_max(total_frag64),
+            self.max_message_size,
+          ),
+        )
+      }
+    }
+
+    let mask_end = if masked { hdr_len + 4 } else { hdr_len }
+    let frame_total64 : Int64 = frame_total_bytes(hdr_len, masked, payload_len)
+    if self.pending_total.to_int64() < frame_total64 {
+      return Ok(None)
+    }
+
+    let mut m0 = 0
+    let mut m1 = 0
+    let mut m2 = 0
+    let mut m3 = 0
+    if masked {
+      if cur_avail >= mask_end {
+        m0 = self.cur[base + hdr_len].to_int()
+        m1 = self.cur[base + hdr_len + 1].to_int()
+        m2 = self.cur[base + hdr_len + 2].to_int()
+        m3 = self.cur[base + hdr_len + 3].to_int()
+      } else {
+        m0 = self.peek_byte(hdr_len)
+        m1 = self.peek_byte(hdr_len + 1)
+        m2 = self.peek_byte(hdr_len + 2)
+        m3 = self.peek_byte(hdr_len + 3)
+      }
+    }
+
+    self.skip_bytes(mask_end)
+
+    match opcode {
+      Opcode::Continuation => {
+        if self.frag_op < 0 {
+          return Err(WsError::UnexpectedContinuation)
+        }
+        let prev_len = self.frag_total_len
+        let total_len = prev_len + payload_len
+        if fin {
+          let orig_op = self.frag_op
+          let utf8_st = self.frag_utf8_state
+          let fbuf = self.frag_buf
+          let fcap = self.frag_cap
+          if total_len <= fcap {
+            self.read_payload_into(
+              fbuf,
+              prev_len,
+              payload_len,
+              masked,
+              m0,
+              m1,
+              m2,
+              m3,
+            )
+            self.clear_frag()
+            if orig_op == 1 {
+              let final_st = validate_utf8_step(utf8_st, fbuf, prev_len, total_len)
+              if final_st != 0 {
+                return Err(
+                  WsError::InvalidUtf8("invalid UTF-8 in fragmented text"),
+                )
+              }
+              let out_str = if total_len == fcap {
+                fbuf.to_string()
+              } else {
+                fbuf.slice(0, total_len).to_string()
+              }
+              return Ok(Some(Message::Text(out_str)))
+            }
+            let out_bytes = if total_len == fcap {
+              fbuf
+            } else {
+              fbuf.slice(0, total_len)
+            }
+            return Ok(Some(Message::Binary(out_bytes)))
+          }
+          // Final fragment exceeds frag_cap: if final fragment fits in self.cur,
+          // allocate a single fresh zero-COW-check Bytes and fill both prefix + tail in one shot.
+          if self.cur_len - self.cur_pos >= payload_len {
+            let full = finish_frag_single_fresh(
+              fbuf,
+              prev_len,
+              self.cur,
+              self.cur_pos,
+              payload_len,
+              masked,
+              m0,
+              m1,
+              m2,
+              m3,
+            )
+            self.cur_pos = self.cur_pos + payload_len
+            self.pending_total = self.pending_total - payload_len
+            if self.cur_pos >= self.cur_len {
+              self.advance_chunk()
+            }
+            self.clear_frag()
+            if orig_op == 1 {
+              let final_st = validate_utf8_step(
+                utf8_st,
+                full,
+                prev_len,
+                total_len,
+              )
+              if final_st != 0 {
+                return Err(
+                  WsError::InvalidUtf8("invalid UTF-8 in fragmented text"),
+                )
+              }
+              return Ok(Some(Message::Text(full.to_string())))
+            }
+            return Ok(Some(Message::Binary(full)))
+          }
+          let tail = self.read_payload_fresh(
+            payload_len,
+            masked,
+            m0,
+            m1,
+            m2,
+            m3,
+          )
+          self.clear_frag()
+          if orig_op == 1 {
+            let final_st = validate_utf8_step(utf8_st, tail, 0, payload_len)
+            if final_st != 0 {
+              return Err(
+                WsError::InvalidUtf8("invalid UTF-8 in fragmented text"),
+              )
+            }
+          }
+          let full = if prev_len == 0 {
+            tail
+          } else if prev_len == fcap {
+            fbuf.concat(tail)
+          } else {
+            fbuf.slice(0, prev_len).concat(tail)
+          }
+          if orig_op == 1 {
+            return Ok(Some(Message::Text(full.to_string())))
+          }
+          return Ok(Some(Message::Binary(full)))
+        } else {
+          self.ensure_frag_cap(total_len, false)
+          let fbuf = self.frag_buf
+          self.read_payload_into(
+            fbuf,
+            prev_len,
+            payload_len,
+            masked,
+            m0,
+            m1,
+            m2,
+            m3,
+          )
+          if self.frag_op == 1 {
+            let next_st = validate_utf8_step(
+              self.frag_utf8_state,
+              fbuf,
+              prev_len,
+              total_len,
+            )
+            if next_st < 0 {
+              self.clear_frag()
+              return Err(
+                WsError::InvalidUtf8("invalid UTF-8 in text fragment"),
+              )
+            }
+            self.frag_utf8_state = next_st
+          }
+          self.frag_total_len = total_len
+        }
+      }
+      Opcode::Text => {
+        if self.frag_op >= 0 {
+          return Err(WsError::ExpectedContinuation)
+        }
+        if fin {
+          return self.read_text_message(payload_len, masked, m0, m1, m2, m3)
+        } else {
+          let (payload, st) = self.read_text_payload_fresh(
+            payload_len,
+            masked,
+            m0,
+            m1,
+            m2,
+            m3,
+          )
+          if st < 0 {
+            return Err(WsError::InvalidUtf8("invalid UTF-8 in text fragment"))
+          }
+          self.frag_op = 1
+          self.frag_buf = payload
+          self.frag_cap = payload_len
+          self.frag_total_len = payload_len
+          self.frag_utf8_state = st
+        }
+      }
+      Opcode::Binary => {
+        if self.frag_op >= 0 {
+          return Err(WsError::ExpectedContinuation)
+        }
+        if fin {
+          let payload = self.read_payload_fresh(
+            payload_len,
+            masked,
+            m0,
+            m1,
+            m2,
+            m3,
+          )
+          return Ok(Some(Message::Binary(payload)))
+        } else {
+          self.clear_frag()
+          self.frag_op = 2
+          self.ensure_frag_cap(payload_len, false)
+          self.read_payload_into(
+            self.frag_buf,
+            0,
+            payload_len,
+            masked,
+            m0,
+            m1,
+            m2,
+            m3,
+          )
+          self.frag_total_len = payload_len
+        }
+      }
+      Opcode::Ping => {
+        let payload = self.read_payload_fresh(
+          payload_len,
+          masked,
+          m0,
+          m1,
+          m2,
+          m3,
+        )
+        return Ok(Some(Message::Ping(payload)))
+      }
+      Opcode::Pong => {
+        let payload = self.read_payload_fresh(
+          payload_len,
+          masked,
+          m0,
+          m1,
+          m2,
+          m3,
+        )
+        return Ok(Some(Message::Pong(payload)))
+      }
+      Opcode::Close => {
+        let payload = self.read_payload_fresh(
+          payload_len,
+          masked,
+          m0,
+          m1,
+          m2,
+          m3,
+        )
+        let plen = payload.length()
+        if plen == 0 {
+          self.closed = true
+          return Ok(Some(Message::Close(None)))
+        }
+        if plen == 1 {
+          return Err(
+            WsError::InvalidCloseFrame("1-byte close frame is illegal"),
+          )
+        }
+        let code = (payload[0].to_int() << 8) | payload[1].to_int()
+        if !is_valid_close_code(code) {
+          return Err(WsError::InvalidCloseCode(code))
+        }
+        if !validate_utf8_range(payload, 2, plen) {
+          return Err(WsError::InvalidUtf8("invalid UTF-8 in close reason"))
+        }
+        let reason = if plen == 2 {
+          ""
+        } else {
+          payload.slice(2, plen).to_string()
+        }
+        self.closed = true
+        return Ok(Some(Message::Close(Some(CloseFrame::new(code, reason)))))
+      }
+    }
+  }
+  Ok(None)
+}

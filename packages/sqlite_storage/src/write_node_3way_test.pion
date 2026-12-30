@@ -1,0 +1,981 @@
+import "sqlite_verify_core"
+
+fn clone_bytes(src : Bytes) -> Bytes {
+  src.slice(0, src.length())
+}
+
+fn warm_dirty_threshold(tx : WriteTxn) -> Unit {
+  let ps = tx.base.header.page_size
+  let need = if ps < 4096 { 98304 / ps } else { 24 }
+  let blank = Bytes::new(ps)
+  while tx.dirty.length() < need {
+    let pg = must_write(allocate_page(tx), "warm dirty page")
+    tx.stage(pg, blank)
+  }
+}
+
+fn fill_3way_node(tx : WriteTxn, kind : PageKind, limit : Int, next_id : FixedArray[Int], overflow_extra : Bool) -> WriteNode {
+  let cells : Array[Bytes] = []
+  let children : Array[UInt] = []
+  let mut size = 0
+  let mut small = false
+  while true {
+    let id = next_id[0] + 1
+    let payload_len = if small { 12 } else if id % 4 == 2 { 1200 } else { 44 + (id % 3) * 16 }
+    let cell = raw_cell(tx, kind, id, payload_len)
+    let next = size + 2 + cell_size(kind, cell)
+    if next > limit {
+      if small { break }
+      small = true
+      continue
+    }
+    next_id[0] = id
+    cells.push(cell)
+    size = next
+  }
+  if overflow_extra {
+    next_id[0] = next_id[0] + 1
+    cells.push(raw_cell(tx, kind, next_id[0], 60))
+  }
+  if kind.interior() {
+    for _ in 0..<(cells.length() + 1) { children.push(must_write(allocate_page(tx), "3way child page")) }
+  }
+  WriteNode::{ ..empty_write_node(kind), cells, children }
+}
+
+test "T1_dirty_three_way_absorbs_51_to_87_percent_dead_zone" {
+  let cases : Array[(Int, PageKind)] = [
+    (512, TableLeaf), (1024, TableLeaf), (4096, TableLeaf),
+    (512, IndexLeaf), (1024, IndexLeaf), (4096, IndexLeaf),
+  ]
+  for config in cases {
+    let (page_size, kind) = config
+    let (_, writer) = rebalance_writer(page_size)
+    let tx = must_write(writer.begin(), "begin T1")
+    let parent_number = must_write(allocate_page(tx), "parent")
+    let p0 = must_write(allocate_page(tx), "p0")
+    let p1 = must_write(allocate_page(tx), "p1")
+    let p2 = must_write(allocate_page(tx), "p2")
+    let capacity = page_size - node_header(kind, p0)
+    // ~75% full neighbors sit strictly inside the [excess, capacity/2) dead zone where
+    // sharing_pair alone returns -1.
+    let sib_limit = capacity * 3 / 4
+    let next_id : FixedArray[Int] = [0]
+    let n0 = fill_3way_node(tx, kind, sib_limit, next_id, false)
+    let d0 = if kind is TableLeaf {
+      must_write(rowid_varint(n0.cells[n0.cells.length() - 1]), "d0")
+    } else {
+      next_id[0] = next_id[0] + 1
+      raw_cell(tx, kind, next_id[0], 40)
+    }
+    let n1 = fill_3way_node(tx, kind, capacity, next_id, true)
+    let d1 = if kind is TableLeaf {
+      must_write(rowid_varint(n1.cells[n1.cells.length() - 1]), "d1")
+    } else {
+      next_id[0] = next_id[0] + 1
+      raw_cell(tx, kind, next_id[0], 40)
+    }
+    let n2 = fill_3way_node(tx, kind, sib_limit, next_id, false)
+    require_write(node_size(n0) * 2 > capacity && node_size(n0) * 8 <= capacity * 7, "n0 in 50..87.5%")
+    require_write(node_size(n2) * 2 > capacity && node_size(n2) * 8 <= capacity * 7, "n2 in 50..87.5%")
+    require_write(node_size(n1) > capacity, "n1 overflows")
+    let before = pair_cells(kind, [n0, n1, n2], [d0, d1])
+    must_write(store_node(tx, p0, n0), "store p0")
+    must_write(store_node(tx, p1, WriteNode::{ ..empty_write_node(kind), cells: [n1.cells[0]] }), "mark p1 dirty")
+    must_write(store_node(tx, p2, n2), "store p2")
+    let parent = WriteNode::{
+      ..empty_write_node(if kind.table() { TableInterior } else { IndexInterior }),
+      cells: [d0, d1],
+      children: [p0, p1, p2],
+    }
+    must_write(store_node(tx, parent_number, parent), "store parent")
+    warm_dirty_threshold(tx)
+    let pages_before = tx.page_count
+    guard must_write(replace_child(tx, parent_number, WriteNode::{ ..parent, origin: parent_number }, 1, n1, false, false), "3way rebalance") is Some(changed) else {
+      panic("parent must update")
+    }
+    must_write(store_node(tx, parent_number, changed), "store changed parent")
+    require_write(changed.children.length() == 3, "3->3 rebalance keeps 3 pages")
+    require_write(changed.children == [p0, p1, p2], "reuses p0, p1, p2 in order")
+    require_write(tx.page_count == pages_before, "zero new pages allocated")
+    let (_, r0) = must_write(read_write_node(tx, p0, kind.table(), false), "read r0")
+    let (_, r1) = must_write(read_write_node(tx, p1, kind.table(), false), "read r1")
+    let (_, r2) = must_write(read_write_node(tx, p2, kind.table(), false), "read r2")
+    let after = pair_cells(kind, [r0, r1, r2], changed.cells)
+    require_write(after.length() == before.length(), "all cells preserved without loss (kills M5)")
+    for i, cell in after {
+      require_write(equal_image(cell, before[i]), "cell order and bytes preserved")
+    }
+    must_write(tx.rollback(), "rollback T1")
+  }
+}
+
+test "T2_clean_cached_neighbors_never_dirtied_by_three_way" {
+  let (_, writer) = rebalance_writer(1024)
+  let setup = must_write(writer.begin(), "begin T2 setup")
+  let parent_number = must_write(allocate_page(setup), "parent")
+  let p0 = must_write(allocate_page(setup), "p0")
+  let p1 = must_write(allocate_page(setup), "p1")
+  let p2 = must_write(allocate_page(setup), "p2")
+  let capacity = 1024 - node_header(TableLeaf, p0)
+  let next_id : FixedArray[Int] = [0]
+  let n0 = fill_3way_node(setup, TableLeaf, capacity * 3 / 4, next_id, false)
+  let d0 = must_write(rowid_varint(n0.cells[n0.cells.length() - 1]), "d0")
+  let n1 = fill_3way_node(setup, TableLeaf, capacity, next_id, false)
+  let d1 = must_write(rowid_varint(n1.cells[n1.cells.length() - 1]), "d1")
+  let n2 = fill_3way_node(setup, TableLeaf, capacity * 3 / 4, next_id, false)
+  must_write(store_node(setup, p0, n0), "store p0")
+  must_write(store_node(setup, p1, n1), "store p1")
+  must_write(store_node(setup, p2, n2), "store p2")
+  let parent = WriteNode::{ ..empty_write_node(TableInterior), cells: [d0, d1], children: [p0, p1, p2] }
+  must_write(store_node(setup, parent_number, parent), "store parent")
+  must_write(setup.commit(Delete), "commit T2 setup")
+
+  // New transaction above dirty threshold: warm p0 and p2 into clean PageCache without dirtying them.
+  let tx = must_write(writer.begin(), "begin T2 tx")
+  tx.enable_btree_cache()
+  warm_dirty_threshold(tx)
+  let _ = must_write(read_node(tx.view(), p0, true, false), "warm p0")
+  let _ = must_write(read_node(tx.view(), p2, true, false), "warm p2")
+  require_write(tx.base.has_cached_page(p0) && tx.base.has_cached_page(p2), "p0 and p2 cached clean")
+  require_write(!tx.dirty.contains(p0) && !tx.dirty.contains(p2), "p0 and p2 not dirty")
+
+  let (_, cur_parent) = must_write(read_write_node(tx, parent_number, true, true), "read parent")
+  let (_, cur_p1) = must_write(read_write_node(tx, p1, true, false), "read p1")
+  let over_cells = splice(cur_p1.cells, cur_p1.cells.length(), 0, [raw_cell(tx, TableLeaf, next_id[0] + 100, 60)])
+  let over_p1 = WriteNode::{ ..cur_p1, cells: over_cells }
+  require_write(node_size(over_p1) > capacity, "over_p1 overflows")
+  guard must_write(replace_child(tx, parent_number, cur_parent, 1, over_p1, false, false), "replace_child T2") is Some(changed) else {
+    panic("parent must change")
+  }
+  require_write(!tx.dirty.contains(p0), "clean cached left neighbor p0 must not be dirtied (kills M1)")
+  require_write(!tx.dirty.contains(p2), "clean cached right neighbor p2 must not be dirtied (kills M1)")
+  require_write(changed.children.length() == 4, "falls back to 1->2 split without touching clean neighbors")
+  must_write(tx.rollback(), "rollback T2")
+}
+
+test "T3_dense_table_siblings_keep_their_original_pages" {
+  let (_, writer) = rebalance_writer(1024)
+  let tx = must_write(writer.begin(), "begin T3")
+  let parent_number = must_write(allocate_page(tx), "parent")
+  let p0 = must_write(allocate_page(tx), "p0")
+  let p1 = must_write(allocate_page(tx), "p1")
+  let p2 = must_write(allocate_page(tx), "p2")
+  let capacity = 1024 - node_header(TableLeaf, p0)
+  // Fill both siblings to ~91% (> 87.5%) while keeping total <= 285% and excess < room.
+  let sib_limit = capacity * 92 / 100
+  let next_id : FixedArray[Int] = [0]
+  let n0 = fill_3way_node(tx, TableLeaf, sib_limit, next_id, false)
+  let d0 = must_write(rowid_varint(n0.cells[n0.cells.length() - 1]), "d0")
+  let n1 = fill_3way_node(tx, TableLeaf, capacity, next_id, false)
+  next_id[0] = next_id[0] + 1
+  let small_extra = raw_cell(tx, TableLeaf, next_id[0], 24)
+  let n1_over = WriteNode::{ ..n1, cells: splice(n1.cells, n1.cells.length(), 0, [small_extra]) }
+  let d1 = must_write(rowid_varint(n1_over.cells[n1_over.cells.length() - 1]), "d1")
+  let n2 = fill_3way_node(tx, TableLeaf, sib_limit, next_id, false)
+  require_write(node_size(n0) * 8 > capacity * 7 && node_size(n2) * 8 > capacity * 7, "both siblings > 87.5%")
+  require_write(node_size(n1_over) > capacity, "n1 overflows")
+  require_write((node_size(n0) + node_size(n1_over) + node_size(n2)) * 20 <= capacity * 57, "fits under the three-page threshold")
+  let before = pair_cells(TableLeaf, [n0, n1_over, n2], [d0, d1])
+  must_write(store_node(tx, p0, n0), "store p0")
+  must_write(store_node(tx, p1, n1), "mark p1 dirty")
+  must_write(store_node(tx, p2, n2), "store p2")
+  let parent = WriteNode::{ ..empty_write_node(TableInterior), cells: [d0, d1], children: [p0, p1, p2] }
+  must_write(store_node(tx, parent_number, parent), "store parent")
+  warm_dirty_threshold(tx)
+  guard must_write(replace_child(tx, parent_number, WriteNode::{ ..parent, origin: parent_number }, 1, n1_over, false, false), "replace_child T3") is Some(changed) else {
+    panic("parent must change")
+  }
+  must_write(store_node(tx, parent_number, changed), "store changed parent")
+  require_write(changed.children.length() == 4, "dense table siblings use the ordinary split")
+  require_write(changed.children[0] == p0 && changed.children[3] == p2, "outer siblings remain in place")
+  let nodes : Array[WriteNode] = []
+  for ch in changed.children {
+    let (_, nd) = must_write(read_write_node(tx, ch, true, false), "read child")
+    nodes.push(nd)
+  }
+  let after = pair_cells(TableLeaf, nodes, changed.cells)
+  require_write(after.length() == before.length(), "all cells preserved")
+  for i, cell in after { require_write(equal_image(cell, before[i]), "cells match") }
+  must_write(tx.rollback(), "rollback T3")
+}
+
+test "T3_dirty_triple_overflow_uses_four_way_only_for_index_leaves" {
+  let cases : Array[(Int, PageKind, Int)] = [
+    (512, TableLeaf, 1), (1024, TableLeaf, 2),
+    (512, IndexInterior, 1), (1024, IndexInterior, 2),
+    (512, IndexLeaf, 1), (1024, IndexLeaf, 2),
+    (512, TableLeaf, 0), (1024, TableLeaf, 0), (4096, TableLeaf, 0),
+    (512, IndexLeaf, 0), (1024, IndexLeaf, 0), (4096, IndexLeaf, 0),
+  ]
+  for cfg in cases {
+    let (page_size, kind, vacuum) = cfg
+    let (_, writer) = rebalance_writer(page_size)
+    let tx = must_write(writer.begin(), "begin four pages")
+    if vacuum != 0 { must_write(tx.set_auto_vacuum_mode(vacuum), "enable ptrmap") }
+    let parent_number = must_write(allocate_page(tx), "parent")
+    let p0 = must_write(allocate_page(tx), "p0")
+    let p1 = must_write(allocate_page(tx), "p1")
+    let p2 = must_write(allocate_page(tx), "p2")
+    let capacity = page_size - node_header(kind, p0)
+    let ids : FixedArray[Int] = [0]
+    let n0 = fill_3way_node(tx, kind, capacity, ids, false)
+    ids[0] = ids[0] + 1
+    let d0 = if kind is TableLeaf {
+      must_write(rowid_varint(n0.cells[n0.cells.length() - 1]), "d0")
+    } else {
+      raw_cell(tx, kind, ids[0], 40)
+    }
+    let n1 = fill_3way_node(tx, kind, capacity, ids, false)
+    let extra : Array[Bytes] = []
+    let extra_children : Array[UInt] = []
+    // Leave enough room in p2 for it to receive children from p1, yet make the joined node overflow three pages.
+    let mut extra_size = 0
+    while extra_size < capacity * 47 / 100 {
+      ids[0] = ids[0] + 1
+      let cell = raw_cell(tx, kind, ids[0], 24)
+      extra.push(cell)
+      extra_size = extra_size + 2 + cell_size(kind, cell)
+      if kind.interior() { extra_children.push(must_write(allocate_page(tx), "new interior child")) }
+    }
+    let over = WriteNode::{
+      ..n1,
+      cells: splice(n1.cells, n1.cells.length(), 0, extra),
+      children: splice(n1.children, n1.children.length(), 0, extra_children),
+    }
+    ids[0] = ids[0] + 1
+    let d1 = if kind is TableLeaf {
+      must_write(rowid_varint(over.cells[over.cells.length() - 1]), "d1")
+    } else {
+      raw_cell(tx, kind, ids[0], 40)
+    }
+    let n2 = fill_3way_node(tx, kind, capacity * 2 / 3, ids, false)
+    let dividers = [d0, d1]
+    let joined = must_write(join_three_nodes(n0, d0, over, d1, n2), "join test input")
+    require_write(node_size(over) > capacity, "middle page overflows")
+    require_write(three_way_split_cum(build_cell_prefix(joined), kind is TableLeaf, capacity) is None, "three pages cannot hold the fixture")
+    must_write(store_node(tx, p0, n0), "store p0")
+    must_write(store_node(tx, p1, n1), "store p1")
+    if vacuum == 0 {
+      let slot = 1
+      let old_cell = n2.cells[slot]
+      let blank = WriteNode::{ ..n2, cells: splice(n2.cells, slot, 1, [raw_cell(tx, kind, 5, 6)]) }
+      must_write(store_node(tx, p2, blank), "store packed p2")
+      let packed = must_write(read_node(tx.view(), p2, kind.table(), false), "read packed p2")
+      require_write(must_write(try_delete_leaf_inplace(tx, packed, slot, false, kind.table()), "free a cell span"), "leave a freeblock")
+      let fragmented = must_write(read_node(tx.view(), p2, kind.table(), false), "read fragmented p2")
+      require_write(must_write(try_insert_leaf_inplace(tx, fragmented, slot, old_cell, 0U), "insert into p2"), "reinsert physically out of order")
+      let unordered = must_write(read_node(tx.view(), p2, kind.table(), false), "read unordered p2")
+      require_write(be16(unordered.bytes, 1) > 0, "p2 retains a freeblock")
+      require_write(be16(unordered.bytes, unordered.pointer_start + slot * 2) < be16(unordered.bytes, unordered.pointer_start + (slot + 1) * 2), "cell pointers are not physically ordered")
+    } else {
+      must_write(store_node(tx, p2, n2), "store p2")
+      // A valid freeblock makes packed occupancy unknown to the preflight.
+      let packed = must_write(read_node(tx.view(), p2, kind.table(), false), "read packed p2")
+      let freeblock = packed.content_start - 4
+      require_write(freeblock >= packed.pointer_start + packed.count * 2, "room for a freeblock")
+      let image = clone_bytes(packed.bytes)
+      put16(image, 1, freeblock)
+      put16(image, 5, freeblock)
+      put16(image, freeblock, 0)
+      put16(image, freeblock + 2, 4)
+      tx.stage(p2, image)
+    }
+    let parent_kind = if kind.table() { TableInterior } else { IndexInterior }
+    let parent = WriteNode::{ ..empty_write_node(parent_kind), cells: dividers, children: [p0, p1, p2] }
+    must_write(store_node(tx, parent_number, parent), "store parent")
+    warm_dirty_threshold(tx)
+    guard must_write(replace_child(tx, parent_number, WriteNode::{ ..parent, origin: parent_number }, 1, over, false, false), "replace overflowing triple") is Some(changed) else {
+      panic("parent must change")
+    }
+    require_write(changed.children.length() == 4, "overflow splits into four pages")
+    if kind is IndexLeaf {
+      require_write(changed.children[0] == p0 && changed.children[1] == p1 && changed.children[3] == p2, "new page precedes the old right page")
+      require_write(changed.new_child_start == 2 && changed.new_child_count == 1, "mark exactly the fresh parent link")
+    } else {
+      require_write(changed.children[0] == p0 && changed.children[3] == p2, "legacy split preserves both outer child links")
+    }
+    must_write(store_node(tx, parent_number, changed), "store changed parent")
+    check_links(tx, parent_number, changed)
+    let after_nodes : Array[WriteNode] = []
+    let after_children : Array[UInt] = []
+    for pg in changed.children {
+      let (_, nd) = must_write(read_write_node(tx, pg, kind.table(), false), "read rebalanced page")
+      require_write(node_size(nd) <= capacity, "rebalanced page fits")
+      check_links(tx, pg, nd)
+      after_nodes.push(nd)
+      for ch in nd.children { after_children.push(ch) }
+    }
+    require_write(after_children == joined.children, "interior children preserved in order")
+    let before = pair_cells(kind, [n0, over, n2], dividers)
+    let after = pair_cells(kind, after_nodes, changed.cells)
+    require_write(after.length() == before.length(), "all cells preserved")
+    for i, cell in after { require_write(equal_image(cell, before[i]), "cells preserved in order") }
+    must_write(tx.rollback(), "rollback four pages")
+  }
+}
+
+test "T3_four_way_split_retries_the_fullest_first_page" {
+  // A quarter cut leaves [6, 5, 9, 9], which cannot fit in three pages of ten.
+  // Filling the first page with [2, 6] leaves three single-cell pages.
+  let cum : FixedArray[Int] = [0, 2, 8, 13, 22, 31]
+  require_write(four_way_split_cum(cum, true, 10) is Some((1, 2, 3)), "fullest-first retry finds a valid split")
+}
+
+test "T4_incremental_vacuum_ptrmap_preserved_across_three_way_and_multi_splice" {
+  // Part A: Interior 3->3 rebalance with auto_vacuum = INCREMENTAL (2) verifies rebalanced_range
+  // updates ptrmap for every moved child and overflow chain (kills M2).
+  let kinds : Array[PageKind] = [TableInterior, IndexInterior]
+  for kind in kinds {
+    let (_, writer) = rebalance_writer(1024)
+    let tx = must_write(writer.begin(), "begin T4A")
+    must_write(tx.set_auto_vacuum_mode(2), "incremental auto_vacuum")
+    let parent_number = must_write(allocate_page(tx), "parent")
+    let p0 = must_write(allocate_page(tx), "p0")
+    let p1 = must_write(allocate_page(tx), "p1")
+    let p2 = must_write(allocate_page(tx), "p2")
+    let capacity = 1024 - node_header(kind, p0)
+    let next_id : FixedArray[Int] = [0]
+    let n0 = fill_3way_node(tx, kind, capacity * 3 / 4, next_id, false)
+    next_id[0] = next_id[0] + 1
+    let d0 = raw_cell(tx, kind, next_id[0], 40)
+    let n1 = fill_3way_node(tx, kind, capacity, next_id, true)
+    next_id[0] = next_id[0] + 1
+    let d1 = raw_cell(tx, kind, next_id[0], 40)
+    let n2 = fill_3way_node(tx, kind, capacity * 3 / 4, next_id, false)
+    must_write(store_node(tx, p0, n0), "store p0")
+    must_write(store_node(tx, p1, WriteNode::{ ..empty_write_node(kind), cells: [n1.cells[0]], children: [n1.children[0], n1.children[1]] }), "mark p1 dirty")
+    must_write(store_node(tx, p2, n2), "store p2")
+    let parent = WriteNode::{ ..empty_write_node(kind), cells: [d0, d1], children: [p0, p1, p2] }
+    must_write(store_node(tx, parent_number, parent), "store parent")
+    let (_, p0_read) = must_write(read_write_node(tx, p0, kind.table(), false), "read p0 origin")
+    let (_, p2_read) = must_write(read_write_node(tx, p2, kind.table(), false), "read p2 origin")
+    require_write(p0_read.origin == p0 && p2_read.origin == p2, "origin set on cached dirty siblings")
+    warm_dirty_threshold(tx)
+    guard must_write(replace_child(tx, parent_number, WriteNode::{ ..parent, origin: parent_number }, 1, n1, false, false), "interior 3way") is Some(changed) else {
+      panic("parent must change")
+    }
+    must_write(store_node(tx, parent_number, changed), "store changed parent")
+    require_write(changed.children == [p0, p1, p2], "interior 3->3 succeeded")
+    for pg in changed.children {
+      let (_, nd) = must_write(read_write_node(tx, pg, kind.table(), false), "read rebalanced interior")
+      check_links(tx, pg, nd)
+    }
+    check_links(tx, parent_number, changed)
+    must_write(tx.rollback(), "rollback T4A")
+  }
+
+  // Part B: End-to-end interleaved table + index inserts with overflow payloads under auto_vacuum=INCREMENTAL.
+  let (_, writer) = rebalance_writer(512)
+  let tx = must_write(writer.begin(), "begin T4B")
+  must_write(tx.set_auto_vacuum_mode(2), "incremental auto_vacuum B")
+  let table = must_write(tx.allocate_table_btree(), "table")
+  let index = must_write(tx.allocate_index_btree(), "index")
+  for i in 0..<240 {
+    let key = ((i * 73) % 240) * 10 + (i / 240)
+    let blob_len = if i % 5 == 0 { 620 } else { 70 }
+    must_write(tx.insert_row(table, key.to_int64(), [Blob(rebalance_bytes(blob_len, i).to_imm())], false), "ins table")
+    must_write(tx.insert_entry(index, [Int(key.to_int64()), Blob(rebalance_bytes(48, i).to_imm())], plain_terms(2)), "ins index")
+  }
+  let tc = check_tree(tx, table, true)
+  let ic = check_tree(tx, index, false)
+  require_write(tc.cells == 240 && ic.cells == 240, "all 240 table+index rows intact")
+  check_all_pages(tx, [tc, ic])
+  must_write(tx.commit(Delete), "commit T4B")
+}
+
+test "T5_unordered_cells_overlap_detection_under_1024_and_over_1024" {
+  // Exercise both small and large populations of unordered cells.
+  for case_cfg in [(1024, 12, 0, TableLeaf), (1024, 20, 3, TableLeaf), (16384, 1030, 0, TableLeaf), (1024, 20, 3, IndexLeaf), (16384, 1030, 0, IndexLeaf)] {
+    let (page_size, n_cells, slot, kind) = case_cfg
+    let table = kind is TableLeaf
+    let (_, writer) = rebalance_writer(page_size)
+    let tx = must_write(writer.begin(), "begin T5")
+    let pg = must_write(allocate_page(tx), "pg")
+    let cells : Array[Bytes] = Array::with_capacity(n_cells)
+    for i in 0..<n_cells {
+      cells.push(raw_cell(tx, kind, i + 1, 2))
+    }
+    must_write(store_node(tx, pg, WriteNode::{ ..empty_write_node(kind), cells }), "store valid page")
+    let raw = clone_bytes(must_write(tx.view().read_page(pg), "read raw"))
+    let ptrs = node_header(kind, pg)
+    let at = ptrs + 2 * slot
+    // Swap adjacent physical cells. In the 20-cell case, p_a is the first byte of the next bitmap word.
+    let p_a = be16(raw, at)
+    let p_b = be16(raw, at + 2)
+    if slot != 0 { require_write(p_a - be16(raw, 5) == 64, "overlap straddles a 64-bit word") }
+    put16(raw, at, p_b)
+    put16(raw, at + 2, p_a)
+    tx.stage(pg, raw)
+    // Tightly adjacent unordered cells must be accepted (kills M3: > changed to >=).
+    let (_, parsed) = must_write(read_write_node(tx, pg, table, false), "valid tightly adjacent unordered cells")
+    require_write(parsed.cells.length() == n_cells, "parsed all unordered cells")
+
+    // Shift the lower cell up by one byte and keep the shared byte parseable as the upper cell's length.
+    // Both cell encodings still parse, so the span check must catch the overlap.
+    let bad = clone_bytes(raw)
+    let saved_pa = raw[p_a]
+    let overlap_off = p_b + 1
+    let cell_len = cell_size(kind, cells[slot + 1])
+    for k in 0..<cell_len {
+      let src_i = cell_len - 1 - k
+      bad[overlap_off + src_i] = raw[p_b + src_i]
+    }
+    bad[p_a] = saved_pa
+    put16(bad, at, overlap_off)
+    tx.stage(pg, bad)
+    require_write(read_write_node(tx, pg, table, false) is Err(Corrupt), "1-byte overlap rejected as Corrupt (kills M3)")
+    if !table {
+      let usable = tx.base.header.usable
+      let corrupt = must_write(read_node(tx.view(), pg, false, false), "read one-byte overlap image")
+      let spans : FixedArray[Int64] = FixedArray::make(n_cells, 0L)
+      let cum : FixedArray[Int] = FixedArray::make(n_cells + 1, 0)
+      let max_local = ((usable - 12) * 64 / 255 - 23).to_int64().to_uint64()
+      require_write(scan_leaf_spans(corrupt, usable, max_local, 0L, spans, 0, cum) is Err(Corrupt), "direct index leaf scan rejects one-byte overlap")
+    }
+    if slot != 0 {
+      for duplicate in [0, n_cells - 1] {
+        let edge = clone_bytes(raw)
+        put16(edge, ptrs + 2, be16(raw, ptrs + 2 * duplicate))
+        tx.stage(pg, edge)
+        require_write(read_write_node(tx, pg, table, false) is Err(Corrupt), "duplicate cell at either edge overlaps by several bytes")
+      }
+    }
+    must_write(tx.rollback(), "rollback T5")
+  }
+
+  // 64 KB page empty-node store_node roundtrip (top == 65536 -> 0).
+  let (_, writer64) = rebalance_writer(65536)
+  let tx64 = must_write(writer64.begin(), "begin 64k")
+  let pg64 = must_write(allocate_page(tx64), "pg64")
+  must_write(store_node(tx64, pg64, empty_write_node(TableLeaf)), "store empty 64k")
+  let raw64 = must_write(tx64.view().read_page(pg64), "read 64k")
+  require_write(be16(raw64, 5) == 0, "64k empty content_start stored as 0")
+  let (_, parsed64) = must_write(read_write_node(tx64, pg64, true, true), "parse empty 64k")
+  require_write(parsed64.cells.length() == 0, "empty 64k node parsed")
+  must_write(tx64.rollback(), "rollback 64k")
+}
+
+test "T6_write_nodes_dynamic_growth_and_shrink_on_commit" {
+  let (_, writer) = rebalance_writer(512)
+  let tx = must_write(writer.begin(), "begin T6")
+  require_write(tx.write_nodes.length() == 128, "initial write_nodes capacity is 128")
+  // Allocate pages up to >= 150 without caching them first, then cache a page with num >= 128
+  // while write_nodes is still 128, so growing 128 -> 256 MUST move it from (num & 127) to (num & 255).
+  let blank = Bytes::new(512)
+  let mut hi_pg = 0U
+  for _ in 0..<120 {
+    let pg = must_write(allocate_page(tx), "alloc T6")
+    tx.stage(pg, blank)
+    hi_pg = pg
+  }
+  require_write(tx.write_nodes.length() == 128 && hi_pg >= 120U, "still at cap 128 before growth")
+  // Advance page_count past 128 by allocating 15 more pages, keeping tx.dirty < 128 by removing temp dirty entries.
+  let mut target_pg = 0U
+  for _ in 0..<20 {
+    let pg = must_write(allocate_page(tx), "alloc high T6")
+    tx.dirty.remove(pg)
+    target_pg = pg
+  }
+  require_write(target_pg >= 128U && tx.dirty.length() < 128, "target_pg >= 128 while cap == 128")
+  must_write(store_node(tx, target_pg, empty_write_node(TableLeaf)), "cache target_pg at cap 128")
+  require_write(tx.write_nodes.length() == 128, "still cap 128 after caching target_pg")
+  // Now cross 128 dirty pages and trigger grow_write_nodes() -> 256.
+  while tx.dirty.length() < 129 {
+    let pg = must_write(allocate_page(tx), "cross 128")
+    tx.stage(pg, blank)
+  }
+  tx.grow_write_nodes()
+  require_write(tx.write_nodes.length() == 256, "write_nodes grew to 256")
+  let want_slot = tx.node_cache_slot(target_pg)
+  require_write(want_slot >= 128, "target_pg hashes to upper half of 256")
+  guard tx.write_nodes[want_slot] is Some((got_num, _, _, _)) && got_num == target_pg else {
+    panic("target_pg must rehash to (num & 255) on growth (kills M6a/F20)")
+  }
+  for s in 0..<tx.write_nodes.length() {
+    if tx.write_nodes[s] is Some((num, _, _, _)) {
+      require_write(tx.node_cache_slot(num) == s, "every entry sits at its masked slot (kills M6a)")
+    }
+  }
+  let table = must_write(tx.allocate_table_btree(), "table")
+  for i in 0..<420 {
+    let key = ((i * 97) % 420 + 1).to_int64()
+    must_write(tx.insert_row(table, key, [Blob(rebalance_bytes(400, i).to_imm())], false), "ins T6")
+  }
+  require_write(tx.dirty.length() >= 512, "dirty pages >= 512")
+  require_write(tx.write_nodes.length() >= 512, "write_nodes grew to >= 512")
+  must_write(tx.commit(Delete), "commit T6")
+  require_write(tx.write_nodes.length() == 128, "write_nodes shrunk back to 128 on commit (kills M6b)")
+}
+
+test "T7_dirty_triple_threshold_and_right_hand_boundary" {
+  // Part A: Small transaction (< 96 KiB / 96 pages at 1024p) skips 3-way rebalance even when all 3 siblings are dirty.
+  let (_, writer) = rebalance_writer(1024)
+  let tx = must_write(writer.begin(), "begin T7A")
+  let parent_number = must_write(allocate_page(tx), "parent")
+  let p0 = must_write(allocate_page(tx), "p0")
+  let p1 = must_write(allocate_page(tx), "p1")
+  let p2 = must_write(allocate_page(tx), "p2")
+  let capacity = 1024 - node_header(TableLeaf, p0)
+  let next_id : FixedArray[Int] = [0]
+  let n0 = fill_3way_node(tx, TableLeaf, capacity, next_id, true)
+  let d0 = must_write(rowid_varint(n0.cells[n0.cells.length() - 1]), "d0")
+  let n1 = fill_3way_node(tx, TableLeaf, capacity * 3 / 4, next_id, false)
+  let d1 = must_write(rowid_varint(n1.cells[n1.cells.length() - 1]), "d1")
+  let n2 = fill_3way_node(tx, TableLeaf, capacity * 3 / 4, next_id, false)
+  must_write(store_node(tx, p0, WriteNode::{ ..empty_write_node(TableLeaf), cells: [n0.cells[0]] }), "mark p0")
+  must_write(store_node(tx, p1, n1), "store p1")
+  must_write(store_node(tx, p2, n2), "store p2")
+  let parent = WriteNode::{ ..empty_write_node(TableInterior), cells: [d0, d1], children: [p0, p1, p2], origin: parent_number }
+  must_write(store_node(tx, parent_number, parent), "store parent")
+  require_write(tx.dirty.length() < 96, "small tx below dirty threshold")
+  require_write(dirty_triple_start(tx, parent.children, 0) == -1, "small tx skips dirty_triple_start")
+
+  // Part B: Above dirty threshold, right-hand triple (slot == 0, p1/p2 dirty) triggers 3->3 rebalance,
+  // and slot == n - 2 with clean left neighbor returns -1 without out-of-bounds read (kills F9).
+  warm_dirty_threshold(tx)
+  require_write(dirty_triple_start(tx, [p0, p1, p2], 0) == 0, "right-hand triple selects slot 0")
+  let clean_pg = must_write(allocate_page(tx), "clean placeholder")
+  tx.dirty.remove(clean_pg)
+  require_write(dirty_triple_start(tx, [clean_pg, p1, p2], 1) == -1, "slot == n - 2 stops at slot + 2 < n (kills F9)")
+  guard must_write(replace_child(tx, parent_number, parent, 0, n0, false, false), "right-hand 3way") is Some(changed) else {
+    panic("parent must update")
+  }
+  require_write(changed.children == [p0, p1, p2], "right-hand 3->3 reuses p0, p1, p2")
+  must_write(tx.rollback(), "rollback T7")
+}
+
+test "T8_rebalance_siblings_interior_right_child_offset_ptrmap" {
+  // Two-page IndexInterior sharing under auto_vacuum=FULL where left page has few large keys
+  // (overflowing) and right page has many small keys (~25% full): cells & children move from
+  // left (p0) into right (p1) at global child indices < off_k1 and < right.children.length(),
+  // so mutating off_k1 -> 0 skips updating their ptrmaps to p1 (kills F18).
+  let (_, writer) = rebalance_writer(1024)
+  let tx = must_write(writer.begin(), "begin T8")
+  must_write(tx.set_auto_vacuum_mode(1), "full auto_vacuum")
+  let parent_number = must_write(allocate_page(tx), "parent")
+  let p0 = must_write(allocate_page(tx), "p0")
+  let p1 = must_write(allocate_page(tx), "p1")
+  let capacity = 1024 - node_header(IndexInterior, p0)
+  // Left node: 7 large cells (~160 B each -> overflows 1012 B capacity), 8 children.
+  let left_cells : Array[Bytes] = []
+  let left_children : Array[UInt] = []
+  for i in 0..<7 {
+    left_cells.push(raw_cell(tx, IndexInterior, i + 1, 150))
+  }
+  for _ in 0..<8 {
+    left_children.push(must_write(allocate_page(tx), "left ch"))
+  }
+  let n0_base = WriteNode::{ ..empty_write_node(IndexInterior), cells: array_range(left_cells, 0, 6), children: array_range(left_children, 0, 7) }
+  let n0_over = WriteNode::{ ..empty_write_node(IndexInterior), cells: left_cells, children: left_children, origin: p0 }
+  require_write(node_size(n0_over) > capacity, "n0_over overflows")
+  let d0 = raw_cell(tx, IndexInterior, 100, 12)
+  // Right node: 16 tiny cells (~16 B each -> ~25% full, room*2 >= capacity), 17 children.
+  let right_cells : Array[Bytes] = []
+  let right_children : Array[UInt] = []
+  for i in 0..<16 {
+    right_cells.push(raw_cell(tx, IndexInterior, 200 + i, 8))
+  }
+  for _ in 0..<17 {
+    right_children.push(must_write(allocate_page(tx), "right ch"))
+  }
+  let n1 = WriteNode::{ ..empty_write_node(IndexInterior), cells: right_cells, children: right_children }
+  require_write(node_size(n1) * 2 <= capacity, "n1 has >= 50% room for sharing_pair")
+  must_write(store_node(tx, p0, n0_base), "store p0")
+  must_write(store_node(tx, p1, n1), "store p1")
+  let parent = WriteNode::{ ..empty_write_node(IndexInterior), cells: [d0], children: [p0, p1] }
+  must_write(store_node(tx, parent_number, parent), "store parent")
+  guard must_write(replace_child(tx, parent_number, WriteNode::{ ..parent, origin: parent_number }, 0, n0_over, false, false), "2way interior share") is Some(changed) else {
+    panic("parent must update")
+  }
+  require_write(changed.children == [p0, p1], "2->2 interior sharing kept 2 pages")
+  let (_, r0) = must_write(read_write_node(tx, p0, false, false), "read r0")
+  let (_, r1) = must_write(read_write_node(tx, p1, false, false), "read r1")
+  require_write(r1.children.length() > n1.children.length(), "children moved from p0 into p1")
+  check_links(tx, p0, r0)
+  check_links(tx, p1, r1)
+  must_write(tx.rollback(), "rollback T8")
+}
+
+test "T9_corrupt_guards_store_overflow_duplicate_triple_and_kind_mismatch" {
+  // Part A: store_node rejects an oversized node with Err(Corrupt) without out-of-bounds panic (kills F12).
+  let (_, writer64) = rebalance_writer(65536)
+  let tx64 = must_write(writer64.begin(), "begin T9A")
+  let pg64 = must_write(allocate_page(tx64), "pg64")
+  let next64 : FixedArray[Int] = [0]
+  let full64 = fill_3way_node(tx64, TableLeaf, 65536 - 8, next64, true)
+  require_write(store_node(tx64, pg64, full64) is Err(Corrupt), "oversized store_node returns Corrupt (kills F12)")
+  must_write(tx64.rollback(), "rollback T9A")
+
+  // Part B: Duplicate child page numbers (F21) and mismatched sibling PageKind (F22) return Err(Corrupt).
+  for case in 0..<6 {
+    let (_, writer) = rebalance_writer(1024)
+    let tx = must_write(writer.begin(), "begin T9B")
+    let parent_number = must_write(allocate_page(tx), "parent")
+    let p0 = must_write(allocate_page(tx), "p0")
+    let p1 = must_write(allocate_page(tx), "p1")
+    let p2 = must_write(allocate_page(tx), "p2")
+    let c1 = must_write(allocate_page(tx), "c1")
+    let c2 = must_write(allocate_page(tx), "c2")
+    let capacity = 1024 - node_header(TableLeaf, p0)
+    let next_id : FixedArray[Int] = [0]
+    let n0 = fill_3way_node(tx, TableLeaf, capacity * 3 / 4, next_id, false)
+    let n1 = fill_3way_node(tx, TableLeaf, capacity, next_id, false)
+    let over = WriteNode::{ ..n1, cells: splice(n1.cells, n1.cells.length(), 0, [raw_cell(tx, TableLeaf, next_id[0] + 50, 60)]) }
+    let n2 = fill_3way_node(tx, TableLeaf, capacity * 3 / 4, next_id, false)
+    must_write(store_node(tx, p0, n0), "store p0")
+    must_write(store_node(tx, p1, n1), "store p1")
+    if case == 3 {
+      must_write(store_node(tx, p2, WriteNode::{ ..empty_write_node(IndexLeaf), cells: [raw_cell(tx, IndexLeaf, 7, 40)] }), "index leaf")
+    } else if case == 4 {
+      must_write(store_node(tx, c1, n2), "gc1")
+      must_write(store_node(tx, c2, WriteNode::{ ..empty_write_node(TableLeaf), cells: [raw_cell(tx, TableLeaf, 999, 20)] }), "gc2")
+      must_write(store_node(tx, p2, WriteNode::{ ..empty_write_node(TableInterior), cells: [raw_cell(tx, TableInterior, 500, 0)], children: [c1, c2] }), "table interior")
+    } else if case == 5 {
+      must_write(store_node(tx, p2, WriteNode::{ ..empty_write_node(IndexInterior), cells: [raw_cell(tx, IndexInterior, 500, 30)], children: [c1, c2] }), "index interior")
+    } else {
+      must_write(store_node(tx, p2, n2), "store p2")
+    }
+    let d0 = must_write(rowid_varint(n0.cells[n0.cells.length() - 1]), "d0")
+    let d1 = must_write(rowid_varint(over.cells[over.cells.length() - 1]), "d1")
+    let children : Array[UInt] = if case == 0 { [p0, p1, p0] } else if case == 1 { [p1, p1, p2] } else if case == 2 { [p0, p1, p1] } else { [p0, p1, p2] }
+    let parent = WriteNode::{ ..empty_write_node(TableInterior), cells: [d0, d1], children, origin: parent_number }
+    warm_dirty_threshold(tx)
+    let pages_before = tx.page_count
+    require_write(replace_child(tx, parent_number, parent, 1, over, false, false) is Err(Corrupt), "corrupt triple case " + case.to_string())
+    require_write(tx.page_count == pages_before, "corrupt triple allocates zero pages")
+    must_write(tx.rollback(), "rollback T9B")
+  }
+}
+
+test "T10_dirty_triple_start_page_size_thresholds" {
+  // FX5: hard-coded dirty_triple_start page-size thresholds (4096->24, 1024->96, 512->192).
+  let cases : Array[(Int, Int)] = [(4096, 24), (1024, 96), (512, 192)]
+  for item in cases {
+    let (ps, min_dirty) = item
+    let (_, writer) = rebalance_writer(ps)
+    let tx = must_write(writer.begin(), "begin T10 ps=" + ps.to_string())
+    let blank = Bytes::new(ps)
+    let p0 = must_write(allocate_page(tx), "p0")
+    let p1 = must_write(allocate_page(tx), "p1")
+    let p2 = must_write(allocate_page(tx), "p2")
+    tx.stage(p0, blank)
+    tx.stage(p1, blank)
+    tx.stage(p2, blank)
+    while tx.dirty.length() < min_dirty - 1 {
+      let pg = must_write(allocate_page(tx), "pad dirty")
+      tx.stage(pg, blank)
+    }
+    require_write(tx.dirty.length() == min_dirty - 1, "below threshold count ps=" + ps.to_string())
+    require_write(dirty_triple_start(tx, [p0, p1, p2], 0) == -1, "min_dirty - 1 skips slot 0 ps=" + ps.to_string())
+    require_write(dirty_triple_start(tx, [p0, p1, p2], 1) == -1, "min_dirty - 1 skips slot 1 ps=" + ps.to_string())
+    let extra = must_write(allocate_page(tx), "threshold page")
+    tx.stage(extra, blank)
+    require_write(tx.dirty.length() == min_dirty, "at threshold count ps=" + ps.to_string())
+    require_write(dirty_triple_start(tx, [p0, p1, p2], 0) == 0, "min_dirty triggers slot 0 ps=" + ps.to_string())
+    require_write(dirty_triple_start(tx, [p0, p1, p2], 1) == 0, "min_dirty triggers slot 1 ps=" + ps.to_string())
+    must_write(tx.rollback(), "rollback T10 ps=" + ps.to_string())
+  }
+}
+
+test "T11_write_node_reads_all_rowid_varint_widths" {
+  let (_, writer) = rebalance_writer(4096)
+  let tx = must_write(writer.begin(), "begin varints")
+  let page = must_write(allocate_page(tx), "allocate varint page")
+  let cells : Array[Bytes] = []
+  for width in 1..<10 {
+    let rowid = if width == 1 { 127L } else { 1L << ((width - 1) * 7) }
+    let size = if width % 2 == 0 { 128 } else { 127 }
+    let (cell, _) = must_write(payload_cell(tx, rebalance_bytes(size, width), Row(rowid)), "encode table cell")
+    let (_, at) = must_write(read_varint_fast(cell, 0, cell.length()), "read length")
+    require_write(at == (if size == 127 { 1 } else { 2 }), "payload size boundary")
+    let (key, end) = must_write(read_varint_fast(cell, at, cell.length()), "read rowid")
+    require_write(end - at == width && key == rowid.to_uint64(), "rowid width " + width.to_string())
+    cells.push(cell)
+  }
+  must_write(store_node(tx, page, WriteNode::{ ..empty_write_node(TableLeaf), cells }), "store varint page")
+  let (_, node) = must_write(read_write_node(tx, page, true, false), "load varint page")
+  require_write(node.cells.length() == cells.length(), "all varint widths survive")
+  for i, cell in node.cells { require_write(equal_image(cell, cells[i]), "cell bytes survive across varint widths") }
+  must_write(tx.rollback(), "rollback varints")
+}
+
+test "T12_cell_span_bitmap_tracks_word_and_page_edges" {
+  let bits : FixedArray[UInt64] = FixedArray::make(4, 0UL)
+  require_write(mark_cell_span(bits, 0, 1), "first byte is free")
+  require_write(!mark_cell_span(bits, 0, 1), "reject duplicate first byte")
+  require_write(mark_cell_span(bits, 63, 65), "mark both sides of a word boundary")
+  require_write(!mark_cell_span(bits, 62, 64), "a single byte overlaps at the end of a word")
+  require_write(!mark_cell_span(bits, 64, 66), "a single byte overlaps at the start of a word")
+  require_write(mark_cell_span(bits, 65, 192), "adjacent span crosses a full word")
+  require_write(!mark_cell_span(bits, 100, 193), "reject overlap through a full word")
+  require_write(mark_cell_span(bits, 255, 256), "final byte is free")
+  require_write(!mark_cell_span(bits, 254, 256), "reject overlap at the final byte")
+  let middle : FixedArray[UInt64] = [0UL, 1UL, 0UL]
+  require_write(!mark_cell_span(middle, 63, 129), "reject overlap in the middle word")
+}
+
+test "T13_leaf_range_preserves_write_cache_without_copying_cells" {
+  let (_, writer) = rebalance_writer(512)
+  let tx = must_write(writer.begin(), "begin leaf range")
+  let pg = must_write(allocate_page(tx), "allocate leaf")
+  let cells = [raw_cell(tx, TableLeaf, 1, 22), raw_cell(tx, TableLeaf, 2, 25), raw_cell(tx, TableLeaf, 3, 27)]
+  let left = must_write(allocate_page(tx), "allocate left leaf")
+  let node = WriteNode::{ ..empty_write_node(TableLeaf), cells }
+  let _ = must_write(store_two(tx, node, left, pg, 0), "write both split leaves")
+  guard tx.write_nodes[tx.node_cache_slot(pg)] is Some((number, buffer, largest, cached)) else {
+    panic("leaf range must repopulate the write node cache")
+  }
+  require_write(number == pg && largest == 0U && cached.origin == pg, "cached leaf names the staged page")
+  let (staged, reloaded) = must_write(read_write_node(tx, pg, true, false), "read staged leaf")
+  require_write(physical_equal(buffer, staged.bytes), "cache keys the exact staged buffer")
+  require_write(physical_equal(cached.cells, reloaded.cells), "read uses the cached leaf")
+  require_write(cached.cells.length() == 2, "cache represents just the requested range")
+  require_write(physical_equal(cached.cells[0], cells[1]) && physical_equal(cached.cells[1], cells[2]), "cache reuses the existing cell bytes")
+  must_write(tx.rollback(), "rollback leaf range")
+}
+
+test "T14_direct_leaf_write_reserves_four_bytes_for_short_cells" {
+  let (_, writer) = rebalance_writer(512)
+  let tx = must_write(writer.begin(), "begin short cell test")
+  let pg = must_write(allocate_page(tx), "allocate leaf")
+  let raw = raw_cell(tx, IndexLeaf, 1, 2)
+  let child = raw_cell(tx, IndexLeaf, 2, 2)
+  require_write(raw.length() == 3 && child.length() == 3, "three-byte cells exercise both direct sources")
+  let spans : FixedArray[Int64] = [3L, 1L << 48]
+  let empty = Bytes::new(0)
+  must_write(store_leaf_spans(tx, pg, spans, 0, 2, raw, [child], empty, empty, empty), "write short leaf spans")
+  let usable = tx.base.header.usable
+  let (_, node) = must_write(read_write_node(tx, pg, false, false), "read direct leaf")
+  let image = must_write(tx.read_page(pg), "read packed leaf image")
+  require_write(be16(image, 5) == usable - 8, "two short cells occupy eight bytes")
+  require_write(be16(image, 8) == usable - 4 && be16(image, 10) == usable - 8, "each short cell reserves four bytes")
+  for i, cell in [raw, child] {
+    require_write(equal_image(node.cells[i], cell), "short cell round trips exactly")
+  }
+  must_write(tx.rollback(), "rollback short cell test")
+}
+
+test "T15_review_guard_B2_B4_B11_B13_scan_leaf_spans_and_mark_cell_span" {
+  let (_, writer) = rebalance_writer(512)
+  let tx = must_write(writer.begin(), "begin T15")
+  let usable = tx.base.header.usable
+  let max_local = ((usable - 12) * 64 / 255 - 23).to_int64().to_uint64()
+  let pg = must_write(allocate_page(tx), "allocate T15 leaf")
+
+  // Valid base IndexLeaf with two short (3-byte, occupied=4-byte) and two normal cells.
+  let c0 = raw_cell(tx, IndexLeaf, 1, 2)
+  let c1 = raw_cell(tx, IndexLeaf, 2, 2)
+  let c2 = raw_cell(tx, IndexLeaf, 3, 10)
+  let c3 = raw_cell(tx, IndexLeaf, 4, 10)
+  require_write(c0.length() == 3 && c1.length() == 3, "short 3-byte index cells")
+  must_write(store_node(tx, pg, WriteNode::{ ..empty_write_node(IndexLeaf), cells: [c0, c1, c2, c3] }), "store valid index leaf")
+  let base_img = clone_bytes(must_write(tx.view().read_page(pg), "read base leaf"))
+
+  let check_corrupt = fn(img : Bytes, count : Int, msg : String) {
+    tx.stage(pg, img)
+    let page = must_write(read_node(tx.view(), pg, false, false), "read_node " + msg)
+    let spans : FixedArray[Int64] = FixedArray::make(count, 0L)
+    let cum : FixedArray[Int] = FixedArray::make(count + 1, 0)
+    require_write(scan_leaf_spans(page, usable, max_local, 0L, spans, 0, cum) is Err(Corrupt), msg)
+  }
+
+  // Non-IndexLeaf page kind is rejected with Corrupt.
+  let table_pg = must_write(allocate_page(tx), "allocate table leaf")
+  must_write(store_node(tx, table_pg, WriteNode::{ ..empty_write_node(TableLeaf), cells: [raw_cell(tx, TableLeaf, 1, 8)] }), "store table leaf")
+  let tpage = must_write(read_node(tx.view(), table_pg, true, false), "read table leaf")
+  let tspans : FixedArray[Int64] = FixedArray::make(1, 0L)
+  let tcum : FixedArray[Int] = FixedArray::make(2, 0)
+  require_write(scan_leaf_spans(tpage, usable, max_local, 0L, tspans, 0, tcum) is Err(Corrupt), "scan_leaf_spans rejects TableLeaf")
+
+  // B2: Short-cell 4-byte occupied-span overlap (len=3 at usable-4 and usable-7 overlap on byte usable-4).
+  let b2_short = Bytes::new(usable)
+  b2_short[0] = 10.to_byte()
+  put16(b2_short, 3, 2)
+  put16(b2_short, 5, usable - 7)
+  put16(b2_short, 8, usable - 4)
+  put16(b2_short, 10, usable - 7)
+  c0.blit_to(b2_short, 0, usable - 4, 3)
+  c1.blit_to(b2_short, 0, usable - 7, 3)
+  check_corrupt(b2_short, 2, "B2: short-cell 4-byte occupied overlap rejected")
+
+  // B2: Unordered cells with 1-byte overlap rejected via mark_cell_span.
+  let b2_unord = clone_bytes(base_img)
+  let p0_off = be16(base_img, 8)
+  let p1_off = be16(base_img, 10)
+  let p2_off = be16(base_img, 12)
+  let p3_off = be16(base_img, 14)
+  // Valid unordered swap must succeed first.
+  put16(b2_unord, 8, p1_off)
+  put16(b2_unord, 10, p0_off)
+  put16(b2_unord, 12, p3_off)
+  put16(b2_unord, 14, p2_off)
+  tx.stage(pg, b2_unord)
+  let ok_unord_page = must_write(read_node(tx.view(), pg, false, false), "read valid unordered leaf")
+  let ok_spans : FixedArray[Int64] = FixedArray::make(4, 0L)
+  let ok_cum : FixedArray[Int] = FixedArray::make(5, 0)
+  let end_pos = must_write(scan_leaf_spans(ok_unord_page, usable, max_local, 0L, ok_spans, 0, ok_cum), "valid unordered cells accepted")
+  require_write(end_pos == 4 && ok_cum[4] > 0, "valid unordered cells produce spans")
+  // Duplicate cell pointer in unordered layout triggers mark_cell_span overlap.
+  let b2_dup = clone_bytes(b2_unord)
+  put16(b2_dup, 12, p0_off)
+  check_corrupt(b2_dup, 4, "B2: duplicate unordered cell pointer rejected")
+
+  // B4: Cell pointer below content_start (and below header end) returns Corrupt without panic.
+  let b4_lo = clone_bytes(base_img)
+  let cs = be16(base_img, 5)
+  put16(b4_lo, 8, cs - 1)
+  check_corrupt(b4_lo, 4, "B4: at < content_start rejected")
+  let b4_hdr = clone_bytes(base_img)
+  put16(b4_hdr, 8, 4)
+  check_corrupt(b4_hdr, 4, "B4: at < header_end rejected")
+  // B4: Cell pointer above max_at (usable - 3 and usable) returns Corrupt without panic.
+  let b4_hi = clone_bytes(base_img)
+  put16(b4_hi, 8, usable - 3)
+  check_corrupt(b4_hi, 4, "B4: at > usable - 4 rejected")
+  let b4_oob = clone_bytes(base_img)
+  put16(b4_oob, 8, usable)
+  check_corrupt(b4_oob, 4, "B4: at == usable rejected")
+
+  // B11: Cell payload extends past usable (at + occ_len > usable) returns Corrupt.
+  let b11_img = Bytes::new(usable)
+  b11_img[0] = 10.to_byte()
+  put16(b11_img, 3, 1)
+  put16(b11_img, 5, usable - 6)
+  put16(b11_img, 8, usable - 6)
+  b11_img[usable - 6] = 10.to_byte()
+  check_corrupt(b11_img, 1, "B11: cell extending past usable rejected")
+
+  // B13: Truncated multi-byte varint at end of page returns Corrupt without panic.
+  let b13_varint = Bytes::new(usable)
+  b13_varint[0] = 10.to_byte()
+  put16(b13_varint, 3, 1)
+  put16(b13_varint, 5, usable - 4)
+  put16(b13_varint, 8, usable - 4)
+  b13_varint[usable - 4] = 0x81.to_byte()
+  b13_varint[usable - 3] = 0x81.to_byte()
+  b13_varint[usable - 2] = 0x81.to_byte()
+  b13_varint[usable - 1] = 0x81.to_byte()
+  check_corrupt(b13_varint, 1, "B13: truncated varint at page end rejected")
+
+  // B13: Overflow cell whose local payload + 4-byte overflow pointer exceeds usable returns Corrupt.
+  let b13_ovf = Bytes::new(usable)
+  b13_ovf[0] = 10.to_byte()
+  put16(b13_ovf, 3, 1)
+  put16(b13_ovf, 5, usable - 16)
+  put16(b13_ovf, 8, usable - 16)
+  // Varint encoding 256 (> max_local on 512-byte page): 0x82 0x00.
+  b13_ovf[usable - 16] = 0x82.to_byte()
+  b13_ovf[usable - 15] = 0x00.to_byte()
+  check_corrupt(b13_ovf, 1, "B13: overflow cell exceeding usable rejected")
+
+  must_write(tx.rollback(), "rollback T15")
+}
+
+test "T16_review_guard_B16_interior_max_at_usable_minus_4_rejected_without_oob" {
+  let (_, writer) = rebalance_writer(512)
+  let tx = must_write(writer.begin(), "begin T16")
+  let usable = tx.base.header.usable
+  require_write(usable == 512, "reserved == 0 so bytes[usable] would be out of bounds")
+  let right_child = must_write(allocate_page(tx), "right child")
+  let left_child = must_write(allocate_page(tx), "left child")
+  for cfg in [(true, 5), (false, 2)] {
+    let (table, kind_byte) = cfg
+    let pg = must_write(allocate_page(tx), "interior page")
+    let img = Bytes::new(usable)
+    img[0] = kind_byte.to_byte()
+    put16(img, 3, 1)
+    put16(img, 5, usable - 4)
+    put32(img, 8, right_child)
+    // Pointer 0 points to at = usable - 4: interior cell needs 4 child bytes + >=1 varint byte (max_at = usable - 5).
+    put16(img, 12, usable - 4)
+    put32(img, usable - 4, left_child)
+    tx.stage(pg, img)
+    require_write(read_write_node(tx, pg, table, false) is Err(Corrupt), "B16: interior at = usable - 4 rejected without reading bytes[usable]")
+  }
+  must_write(tx.rollback(), "rollback T16")
+}
+
+test "T17_review_guard_S16_three_page_rebalance_285_percent_threshold" {
+  // Part A: Direct index_triple_cuts_cum boundary at 285% (57/20) vs 290% (< 300%).
+  // Capacity = 1000 => 285% = 2850. Use 20-byte cells (2 + 18) so 3-way split fits up to 3000.
+  let cap = 1000
+  let cum_285 : FixedArray[Int] = FixedArray::make(143, 0)
+  for i in 0..<142 { cum_285[i + 1] = (i + 1) * 20 }
+  // total = 2840 <= 2850 (284%) -> stays 3-way (c == -1).
+  require_write(cum_285[142] * 20 <= cap * 57, "2840 <= 285% of 1000")
+  guard index_triple_cuts_cum(cum_285, cap) is Some((_, _, c_under)) else { panic("284% must split") }
+  require_write(c_under == -1, "S16: <= 285% stays 3-way")
+
+  // total = 2900 (290%): strictly > 285% and < 300%, and three_way_split_cum WOULD succeed,
+  // yet index_triple_cuts_cum MUST choose 4-way (c >= 0).
+  let cum_290 : FixedArray[Int] = FixedArray::make(146, 0)
+  for i in 0..<145 { cum_290[i + 1] = (i + 1) * 20 }
+  require_write(cum_290[145] * 20 > cap * 57 && cum_290[145] < cap * 3, "2900 in (285%, 300%)")
+  require_write(three_way_split_cum(cum_290, false, cap) is Some(_), "290% still fits in 3 pages if threshold were 300%")
+  guard index_triple_cuts_cum(cum_290, cap) is Some((_, _, c_over)) else { panic("290% must split") }
+  require_write(c_over >= 0, "S16: 290% triggers 4-way split (pins 285% vs 300%)")
+
+  // Part B: End-to-end replace_child on dirty IndexLeaf triple with total in (285%, 296%]:
+  // three_way_split_cum succeeds, yet 285% threshold forces a 4-page split.
+  let (_, writer) = rebalance_writer(1024)
+  let tx = must_write(writer.begin(), "begin T17B")
+  let parent_number = must_write(allocate_page(tx), "parent")
+  let p0 = must_write(allocate_page(tx), "p0")
+  let p1 = must_write(allocate_page(tx), "p1")
+  let p2 = must_write(allocate_page(tx), "p2")
+  let capacity = 1024 - node_header(IndexLeaf, p0)
+  let ids : FixedArray[Int] = [0]
+  // Aim for ~92% in p0, ~102% in over (p1), ~92% in p2 + 2 dividers => ~292% in (285%, 298%].
+  let make_fixed_cells = fn(target : Int) -> Array[Bytes] {
+    let out : Array[Bytes] = []
+    let mut used = 0
+    while true {
+      ids[0] = ids[0] + 1
+      let cell = raw_cell(tx, IndexLeaf, ids[0], 14)
+      let w = 2 + cell_size(IndexLeaf, cell)
+      if used + w > target { break }
+      out.push(cell)
+      used = used + w
+    }
+    out
+  }
+  let n0 = WriteNode::{ ..empty_write_node(IndexLeaf), cells: make_fixed_cells(capacity * 94 / 100) }
+  ids[0] = ids[0] + 1
+  let d0 = raw_cell(tx, IndexLeaf, ids[0], 14)
+  let n1_base_cells = make_fixed_cells(capacity - 16)
+  ids[0] = ids[0] + 1
+  let extra1 = raw_cell(tx, IndexLeaf, ids[0], 14)
+  ids[0] = ids[0] + 1
+  let extra2 = raw_cell(tx, IndexLeaf, ids[0], 14)
+  let n1_over = WriteNode::{ ..empty_write_node(IndexLeaf), cells: splice(n1_base_cells, n1_base_cells.length(), 0, [extra1, extra2]) }
+  ids[0] = ids[0] + 1
+  let d1 = raw_cell(tx, IndexLeaf, ids[0], 14)
+  let n2 = WriteNode::{ ..empty_write_node(IndexLeaf), cells: make_fixed_cells(capacity * 94 / 100) }
+  let joined = must_write(join_three_nodes(n0, d0, n1_over, d1, n2), "join S16")
+  let cum = build_cell_prefix(joined)
+  let total = cum[joined.cells.length()]
+  require_write(node_size(n1_over) > capacity, "n1_over overflows")
+  require_write(total * 20 > capacity * 57 && total < capacity * 3, "S16 total in (285%, 300%)")
+  require_write(three_way_split_cum(cum, false, capacity) is Some(_), "S16 fixture fits 3-way under 300%")
+  must_write(store_node(tx, p0, n0), "store p0")
+  must_write(store_node(tx, p1, WriteNode::{ ..empty_write_node(IndexLeaf), cells: n1_base_cells }), "store p1")
+  must_write(store_node(tx, p2, n2), "store p2")
+  let parent = WriteNode::{ ..empty_write_node(IndexInterior), cells: [d0, d1], children: [p0, p1, p2], origin: parent_number }
+  must_write(store_node(tx, parent_number, parent), "store parent")
+  warm_dirty_threshold(tx)
+  guard must_write(replace_child(tx, parent_number, parent, 1, n1_over, false, false), "replace_child S16") is Some(changed) else {
+    panic("parent must update")
+  }
+  require_write(changed.children.length() == 4, "S16: 292% dirty IndexLeaf triple splits to 4 pages (pins 285% vs 300%)")
+  let after_nodes : Array[WriteNode] = []
+  for pg in changed.children {
+    let (_, nd) = must_write(read_write_node(tx, pg, false, false), "read S16 child")
+    after_nodes.push(nd)
+  }
+  let before = pair_cells(IndexLeaf, [n0, n1_over, n2], [d0, d1])
+  let after = pair_cells(IndexLeaf, after_nodes, changed.cells)
+  require_write(after.length() == before.length(), "S16 preserves all cells")
+  for i, cell in after { require_write(equal_image(cell, before[i]), "S16 cell order preserved") }
+  must_write(tx.rollback(), "rollback T17B")
+}

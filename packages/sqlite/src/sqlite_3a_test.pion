@@ -1,0 +1,212 @@
+///| End-to-end `sqlite` integration tests for 3-A:
+///| - Derived-table streaming with real B-tree deferred seek, dual LIMIT/OFFSET,
+///|   `json_quote(sub.j)` subtype stripping (kills M1), and bad LIMIT priority (kills M2).
+///| - Pure passthrough CTE ORDER BY/LIMIT flattening, correlated scalar subquery fast path,
+///|   and DDL `ALTER TABLE` / `DROP INDEX` invalidation (kills M3 & M4).
+
+test "sqlite_3a derived stream json_quote subtype strip and dual limit offset" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec(
+    "CREATE TABLE room_item(hub TEXT, archived INT, id TEXT, pinned_at INT, active_at INT, ord INT, hidden INT, led INT, body TEXT);" +
+    "CREATE INDEX room_recent ON room_item(archived, pinned_at DESC, active_at DESC, hub, id);",
+  ))
+  must_db(db.exec("BEGIN"))
+  let ins = must_db(db.prepare("INSERT INTO room_item VALUES(?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"))
+  for i in 1..<201 {
+    let hub = if i % 2 == 0 { "h1" } else { "h2" }
+    let hidden = if i % 7 == 0 { 1L } else { 0L }
+    let led = if i % 11 == 0 { 1L } else { 0L }
+    must_db(ins.bind_text(1, hub))
+    must_db(ins.bind_text(2, "r" + (1000 + i).to_string()))
+    must_db(ins.bind_int64(3, (1000 - i).to_int64()))
+    must_db(ins.bind_int64(4, (2000 - i).to_int64()))
+    must_db(ins.bind_int64(5, i.to_int64()))
+    must_db(ins.bind_int64(6, hidden))
+    must_db(ins.bind_int64(7, led))
+    must_db(ins.bind_text(8, "payload-" + i.to_string()))
+    let _ = must_db(ins.step())
+    must_db(ins.reset())
+  }
+  must_db(ins.finalize())
+  must_db(db.exec("COMMIT"))
+  // M1: json('{"k":1}') crosses derived table boundary -> subtype stripped -> json_quote quotes it as string
+  let st_jq = must_db(db.prepare("SELECT json_quote(j) FROM (SELECT json('{\"k\":1}') AS j FROM room_item INDEXED BY room_recent WHERE archived = 0 ORDER BY pinned_at DESC LIMIT 3) LIMIT 1"))
+  guard must_db(st_jq.step()) is Row else { panic("M1: expected 1 row") }
+  let jq0 = must_db(st_jq.column_text(0))
+  guard must_db(st_jq.step()) is Done else { panic("M1: expected Done") }
+  must_db(st_jq.finalize())
+  if jq0 != "\"{\\\"k\\\":1}\"" {
+    panic("M1 violated: expected quoted JSON string across subquery boundary, got: " + jq0)
+  }
+  // Dual LIMIT/OFFSET + deferred seek streaming
+  let q =
+  "SELECT hub, id, ord FROM (" +
+  "  SELECT hub, archived, id, pinned_at, active_at, ord, hidden, led" +
+  "  FROM room_item INDEXED BY room_recent WHERE archived = 0 ORDER BY pinned_at DESC, active_at DESC LIMIT ?1 OFFSET ?2" +
+  ") WHERE coalesce(led, 0) = 0 AND coalesce(hidden, 0) = 0 AND hub = 'h1' LIMIT ?3 OFFSET ?4"
+  let st = must_db(db.prepare(q))
+  must_db(st.bind_int64(1, 150L))
+  must_db(st.bind_int64(2, 2L))
+  must_db(st.bind_int64(3, 5L))
+  must_db(st.bind_int64(4, 1L))
+  let rows : Array[String] = []
+  while must_db(st.step()) is Row {
+    rows.push(must_db(st.column_text(0)) + "|" + must_db(st.column_text(1)) + "|" + must_db(st.column_text(2)))
+  }
+  if rows.length() != 5 { panic("expected 5 rows, got " + rows.length().to_string()) }
+  // M2: bad LIMIT priority matches C SQLite 3.55.0:
+  // outer LIMIT 0 short-circuits before inner coroutine; outer LIMIT 'bad' with inner LIMIT 0 errors
+  must_db(st.reset())
+  must_db(st.bind_text(1, "bad"))
+  must_db(st.bind_int64(2, 0L))
+  must_db(st.bind_int64(3, 0L))
+  must_db(st.bind_int64(4, 0L))
+  guard must_db(st.step()) is Done else { panic("outer LIMIT 0 must short-circuit before inner LIMIT 'bad'") }
+  must_db(st.reset())
+  must_db(st.bind_int64(1, 0L))
+  must_db(st.bind_int64(2, 0L))
+  must_db(st.bind_text(3, "bad"))
+  must_db(st.bind_int64(4, 0L))
+  guard st.step() is Err(_) else { panic("M2 violated: outer LIMIT 'bad' must error even with inner LIMIT 0") }
+  let _ = st.finalize()
+  must_db(db.close())
+}
+
+test "sqlite_3a cte flatten scalar subquery and ddl invalidation" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec(
+    "CREATE TABLE room_item(hub TEXT, archived INT, id TEXT, ord INT);" +
+    "CREATE INDEX room_recent ON room_item(archived, ord, id);" +
+    "CREATE TABLE item_msg(hub TEXT, seq INT, body TEXT);" +
+    "CREATE INDEX ix_msg ON item_msg(hub, seq DESC);" +
+    "CREATE TABLE topic_meta(id TEXT, hub TEXT);" +
+    "CREATE INDEX ix_meta ON topic_meta(id);" +
+    "INSERT INTO room_item VALUES('h1', 0, 'r1', 2), ('h1', 0, 'r2', 1), ('h2', 0, 'r3', 3);" +
+    "INSERT INTO item_msg VALUES('h1', 10, 'a'), ('h1', 20, 'b');" +
+    "INSERT INTO topic_meta VALUES('t1', 'h1'), ('t2', 'h_empty');",
+  ))
+  let q =
+  "WITH picked AS (SELECT id FROM room_item INDEXED BY room_recent WHERE archived = ?1 ORDER BY ord, id LIMIT ?2) " +
+  "SELECT t.id, (SELECT seq FROM item_msg WHERE hub = t.hub ORDER BY seq DESC LIMIT 1), (SELECT id FROM picked) " +
+  "FROM (SELECT 1) s LEFT JOIN topic_meta t ON t.id = ?3"
+  let st = must_db(db.prepare(q))
+  for _ in 0..<10 {
+    must_db(st.reset())
+    must_db(st.bind_int64(1, 0L))
+    must_db(st.bind_int64(2, 1L))
+    must_db(st.bind_text(3, "t1"))
+    guard must_db(st.step()) is Row else { panic("expected row") }
+    let r = must_db(st.column_text(0)) + "|" + must_db(st.column_text(1)) + "|" + must_db(st.column_text(2))
+    if r != "t1|20|r2" { panic("unexpected row: " + r) }
+    guard must_db(st.step()) is Done else { panic("expected Done") }
+  }
+  // M4: ALTER TABLE invalidates plan_epoch cleanly
+  must_db(db.exec("ALTER TABLE topic_meta ADD COLUMN extra TEXT DEFAULT 'z'"))
+  for _ in 0..<5 {
+    must_db(st.reset())
+    must_db(st.bind_int64(1, 0L))
+    must_db(st.bind_int64(2, 1L))
+    must_db(st.bind_text(3, "t2"))
+    guard must_db(st.step()) is Row else { panic("expected row after alter") }
+    let is_null = must_db(st.column_type(1)) is Null
+    if !is_null || must_db(st.column_text(2)) != "r2" { panic("unexpected row after alter") }
+  }
+  // DROP INDEX room_recent -> must fail with error
+  must_db(db.exec("DROP INDEX room_recent"))
+  must_db(st.reset())
+  must_db(st.bind_int64(1, 0L))
+  must_db(st.bind_int64(2, 1L))
+  must_db(st.bind_text(3, "t1"))
+  guard st.step() is Err(_) else { panic("expected error after DROP INDEX room_recent") }
+  let _ = st.finalize()
+  must_db(db.close())
+}
+
+test "sqlite_3a P0-1 P0-2 P0-3 order-by alias shadowing and limit 0 offset bad" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec(
+    "CREATE TABLE t_ord(k INT, a INT, b INT);" +
+    "CREATE INDEX ix_ka ON t_ord(k, a);" +
+    "INSERT INTO t_ord VALUES(1, 1, 30), (1, 2, 10), (1, 3, 20);",
+  ))
+  // P0-1: scalar subquery with ORDER BY alias DESC (shadowing indexed col a) and ORDER BY 1 DESC
+  let st_s1 = must_db(db.prepare("SELECT (SELECT b AS a FROM t_ord WHERE k = 1 ORDER BY a DESC LIMIT 1)"))
+  guard must_db(st_s1.step()) is Row && must_db(st_s1.column_int64(0)) == 30L else { panic("P0-1 alias DESC mismatch") }
+  must_db(st_s1.finalize())
+  let st_s2 = must_db(db.prepare("SELECT (SELECT b FROM t_ord WHERE k = 1 ORDER BY 1 DESC LIMIT 1)"))
+  guard must_db(st_s2.step()) is Row && must_db(st_s2.column_int64(0)) == 30L else { panic("P0-1 pos 1 DESC mismatch") }
+  must_db(st_s2.finalize())
+  // P0-2: derived table inner ORDER BY alias shadowing indexed col a
+  let st_d1 = must_db(db.prepare("SELECT a FROM (SELECT b AS a FROM t_ord WHERE k = 1 ORDER BY a LIMIT 2) LIMIT 2"))
+  let got : Array[Int64] = []
+  while must_db(st_d1.step()) is Row { got.push(must_db(st_d1.column_int64(0))) }
+  must_db(st_d1.finalize())
+  if got != [10L, 20L] { panic("P0-2 derived alias ORDER BY mismatch") }
+  // P0-3: LIMIT 0 short-circuits OFFSET 'bad' on both outer and inner; LIMIT 1 OFFSET 'bad' on empty still errors
+  let st_l1 = must_db(db.prepare("SELECT a FROM (SELECT a FROM t_ord WHERE k = 1 ORDER BY a LIMIT 1) LIMIT 0 OFFSET 'bad'"))
+  guard must_db(st_l1.step()) is Done else { panic("P0-3 outer LIMIT 0 OFFSET 'bad' must return OK empty") }
+  must_db(st_l1.finalize())
+  let st_l2 = must_db(db.prepare("SELECT a FROM (SELECT a FROM t_ord WHERE k = 1 ORDER BY a LIMIT 0 OFFSET 'bad') LIMIT 1"))
+  guard must_db(st_l2.step()) is Done else { panic("P0-3 inner LIMIT 0 OFFSET 'bad' must return OK empty") }
+  must_db(st_l2.finalize())
+  let st_l3 = must_db(db.prepare("SELECT a FROM (SELECT a FROM t_ord WHERE k = 999 ORDER BY a LIMIT 1 OFFSET 'bad') LIMIT 1"))
+  guard st_l3.step() is Err(_) else { panic("P0-3 inner LIMIT 1 OFFSET 'bad' on empty range must error") }
+  let _ = st_l3.finalize()
+  must_db(db.close())
+}
+
+test "sqlite_3a R2 rowid residual where 0 and direct_remap boundaries" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec(
+    "CREATE TABLE u(k INT, v TEXT, w INT);" +
+    "CREATE INDEX u_k ON u(k);" +
+    "CREATE TABLE t_r2(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT, d INT);" +
+    "CREATE INDEX t_r2_a ON t_r2(a);" +
+    "CREATE TABLE small(id INTEGER PRIMARY KEY, x INT);" +
+    "INSERT INTO small VALUES(1, 2), (2, 4), (3, 6);" +
+    "INSERT INTO u(rowid, k, v, w) VALUES(1987, 2, 'v1', 1), (1974, 2, 'v2', 2), (1961, 2, 'v3', 3), (1948, 2, 'v4', 4);" +
+    "INSERT INTO t_r2 VALUES(2, 3, 1, 'c1', 10), (5, 3, 2, 'c2', 20), (8, 3, 3, 'c3', 30);",
+  ))
+  // P0-1: inner residual referencing rowid / _rowid_ / oid / alias.rowid / IPK rowid
+  let st_p0 = must_db(db.prepare("SELECT v, w FROM (SELECT v, w FROM u WHERE k = 2 AND rowid % 2 = 0 LIMIT '2') LIMIT 1"))
+  guard must_db(st_p0.step()) is Row && must_db(st_p0.column_text(0)) == "v4" && must_db(st_p0.column_int64(1)) == 4L else {
+    panic("P0-1 rowid residual mismatch")
+  }
+  must_db(st_p0.finalize())
+  let st_p0_alias = must_db(db.prepare("SELECT v FROM (SELECT v, w FROM u AS uu WHERE uu.k = 2 AND uu.rowid % 2 = 1 LIMIT 2) LIMIT 1"))
+  guard must_db(st_p0_alias.step()) is Row && must_db(st_p0_alias.column_text(0)) == "v3" else {
+    panic("P0-1 alias.rowid residual mismatch")
+  }
+  must_db(st_p0_alias.finalize())
+  let st_p0_ipk = must_db(db.prepare("SELECT c FROM (SELECT c, d FROM t_r2 WHERE a = 3 AND rowid % 2 = 0 LIMIT 2) LIMIT 2"))
+  let ipk_got : Array[String] = []
+  while must_db(st_p0_ipk.step()) is Row { ipk_got.push(must_db(st_p0_ipk.column_text(0))) }
+  must_db(st_p0_ipk.finalize())
+  if ipk_got != ["c1", "c3"] { panic("P0-1 IPK rowid residual mismatch") }
+  // P1-1: WHERE 0 with bad/float/null inner LIMIT returns empty without error
+  for q in [
+    "SELECT * FROM (SELECT v, w FROM u WHERE k = 2 LIMIT 2.5) WHERE 0",
+    "SELECT * FROM (SELECT v, w FROM u WHERE k = 2 LIMIT 'bad') WHERE 0",
+    "SELECT * FROM (SELECT v, w FROM u WHERE k = 2 LIMIT NULL) WHERE 0",
+  ] {
+    let st = must_db(db.prepare(q))
+    guard must_db(st.step()) is Done else { panic("P1-1 expected Done for: " + q) }
+    must_db(st.finalize())
+  }
+  // direct_remap safety: correlated subquery & outer expression projection
+  let st_corr = must_db(db.prepare("SELECT (SELECT max(x) FROM small WHERE x <= s.w), s.v FROM (SELECT v, w FROM u WHERE k = 2 LIMIT 4) s WHERE s.w >= 2"))
+  let corr_got : Array[String] = []
+  while must_db(st_corr.step()) is Row {
+    corr_got.push(must_db(st_corr.column_int64(0)).to_string() + "|" + must_db(st_corr.column_text(1)))
+  }
+  must_db(st_corr.finalize())
+  if corr_got != ["4|v4", "2|v3", "2|v2"] { panic("direct_remap correlated subquery mismatch") }
+  let st_expr = must_db(db.prepare("SELECT b, c, d + 1 FROM (SELECT a, b, c, d FROM t_r2 WHERE a = 3 LIMIT 3) WHERE d >= 20"))
+  let expr_got : Array[String] = []
+  while must_db(st_expr.step()) is Row {
+    expr_got.push(must_db(st_expr.column_int64(0)).to_string() + "|" + must_db(st_expr.column_text(1)) + "|" + must_db(st_expr.column_int64(2)).to_string())
+  }
+  must_db(st_expr.finalize())
+  if expr_got != ["2|c2|21", "3|c3|31"] { panic("direct_remap outer expr projection mismatch") }
+  must_db(db.close())
+}

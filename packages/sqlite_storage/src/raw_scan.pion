@@ -1,0 +1,1805 @@
+import "sqlite_verify_core"
+
+/// Read-only zero-copy view over a B-tree record payload (either borrowed from
+/// an in-page buffer or an assembled overflow buffer). Callers cannot obtain a
+/// mutable `Bytes` reference to the underlying page cache or dirty overlay.
+/// When borrowed from `TableCursor::scan_raw`, `IndexCursor::scan_range_raw`, or
+/// `Pager::find_table_payload_raw`, it is valid only for the current callback.
+pub struct RawPayload {
+  priv mut bytes : Option[Bytes]
+  priv mut start : Int
+  priv mut end : Int
+  priv mut record_len : Int
+}
+
+fn RawPayload::empty() -> RawPayload { RawPayload::{ bytes: None, start: 0, end: 0, record_len: 0 } }
+
+fn RawPayload::reset(self : RawPayload, bytes : Bytes, start : Int, end : Int, record_len : Int) -> Unit {
+  match self.bytes {
+    Some(prev) if physical_equal(prev, bytes) => ()
+    _ => self.bytes = Some(bytes)
+  }
+  self.start = start; self.end = end; self.record_len = record_len
+}
+
+fn RawPayload::clear(self : RawPayload) -> Unit {
+  self.bytes = None
+  self.start = 0; self.end = 0; self.record_len = 0
+}
+
+pub fn RawPayload::len(self : RawPayload) -> Int { self.end - self.start }
+
+pub fn RawPayload::record_len(self : RawPayload) -> Int { self.record_len }
+
+pub fn RawPayload::read_int(self : RawPayload, rel : Int, width : Int) -> Int64 {
+  guard self.bytes is Some(bytes) else { panic("RawPayload::read_int on empty payload") }
+  if rel < 0 || width <= 0 || self.start + rel + width > self.end { panic("RawPayload::read_int out of bounds") }
+  record_int(bytes, self.start + rel, width)
+}
+
+pub fn RawPayload::slice_imm(self : RawPayload, rel : Int, width : Int) -> ImmBytes {
+  if width == 0 { return ImmBytes::new() }
+  guard self.bytes is Some(bytes) else { panic("RawPayload::slice_imm on empty payload") }
+  if rel < 0 || width < 0 || self.start + rel + width > self.end { panic("RawPayload::slice_imm out of bounds") }
+  bytes.slice(self.start + rel, self.start + rel + width).take_imm()
+}
+
+pub fn RawPayload::slice_utf8_string(self : RawPayload, rel : Int, width : Int) -> String {
+  if width == 0 { return "" }
+  guard self.bytes is Some(bytes) else { panic("RawPayload::slice_utf8_string on empty payload") }
+  if rel < 0 || width < 0 || self.start + rel + width > self.end { panic("RawPayload::slice_utf8_string out of bounds") }
+  bytes.slice(self.start + rel, self.start + rel + width).to_string()
+}
+
+pub fn RawPayload::read_varint(self : RawPayload, rel : Int, limit : Int) -> Result[(UInt64, Int), StorageError] {
+  guard self.bytes is Some(bytes) else { return Err(Corrupt) }
+  if rel < 0 || limit < 0 || limit > self.end - self.start || rel >= limit { return Err(Corrupt) }
+  let (v, next) = read_varint_fast(bytes, self.start + rel, self.start + limit)?
+  Ok((v, next - self.start))
+}
+
+struct TableLookupCache {
+  pager : Pager; root : UInt; usable : Int; root_page : BtreePage
+  mut root_slot : Int; mut leaf : Option[BtreePage]; mut leaf_slot : Int
+  mut leaf_path : Option[Array[BtreePage]]; mut leaf_path_slots : Option[Array[Int]]
+  mut leaf_min : Int64; mut leaf_max : Int64; mut miss_streak : Int
+}
+
+/// Read-only payload cursor with in-place serial and body offsets.
+/// When borrowed from `TableCursor::scan_raw`, `IndexCursor::scan_range_raw`, or
+/// `Pager::find_table_payload_raw`, the cursor and its payload are valid only for
+/// the duration of the current callback invocation.
+pub struct RecordCursor {
+  priv payload : RawPayload
+  priv mut header_next : Int
+  priv mut header_end : Int
+  priv mut body_next : Int
+  pub mut serial : UInt64
+  pub mut body : Int
+  pub mut width : Int
+  priv mut lookup_root : UInt
+  priv mut lookup_cached : Bool
+  priv mut lookup_cache : Option[TableLookupCache]
+}
+
+pub fn RecordCursor::new() -> RecordCursor {
+  RecordCursor::{ payload: RawPayload::empty(), header_next: -1, header_end: 0, body_next: 0, serial: 0UL, body: 0, width: 0, lookup_root: 0U, lookup_cached: false, lookup_cache: None }
+}
+
+fn RecordCursor::from_range(bytes : Bytes, start : Int, end : Int, record_len : Int) -> RecordCursor {
+  let rec = RecordCursor::{ payload: RawPayload::{ bytes: Some(bytes), start, end, record_len }, header_next: -1, header_end: 0, body_next: 0, serial: 0UL, body: 0, width: 0, lookup_root: 0U, lookup_cached: false, lookup_cache: None }
+  rec.reset_header()
+  rec
+}
+
+pub fn RecordCursor::payload(self : RecordCursor) -> RawPayload { self.payload }
+
+fn RecordCursor::reset_header(self : RecordCursor) -> Unit {
+  let p = self.payload
+  guard p.bytes is Some(bytes) else {
+    self.header_next = -1; self.header_end = 0; self.body_next = 0
+    self.serial = 0UL; self.body = 0; self.width = 0
+    return
+  }
+  let mut size = 0UL
+  let next = read_record_varint(bytes, p.start, p.end, mut size)
+  let header_next = next - p.start
+  let avail = p.end - p.start
+  let valid = next >= 0 && size >= header_next.to_int64().to_uint64() &&
+  size <= avail.to_int64().to_uint64() && size <= p.record_len.to_int64().to_uint64()
+  if valid {
+    let header_end = size.to_int()
+    self.header_next = header_next; self.header_end = header_end; self.body_next = header_end
+  } else {
+    self.header_next = -1; self.header_end = 0; self.body_next = 0
+  }
+  self.serial = 0UL; self.body = 0; self.width = 0
+}
+
+pub fn RecordCursor::reset(self : RecordCursor, payload : RawPayload) -> Unit {
+  match payload.bytes {
+    Some(b) => self.payload.reset(b, payload.start, payload.end, payload.record_len)
+    None => self.payload.clear()
+  }
+  self.reset_header()
+}
+
+fn RecordCursor::reset_range(self : RecordCursor, bytes : Bytes, start : Int, end : Int, record_len : Int) -> Unit {
+  self.payload.reset(bytes, start, end, record_len)
+  self.reset_header()
+}
+
+pub fn RecordCursor::clear(self : RecordCursor) -> Unit {
+  if self.payload.bytes is Some(_) { self.payload.clear() }
+  if self.header_next >= 0 {
+    self.header_next = -1; self.header_end = 0; self.body_next = 0
+    self.serial = 0UL; self.body = 0; self.width = 0
+  }
+  self.lookup_root = 0U
+  if self.lookup_cached { self.lookup_cached = false; self.lookup_cache = None }
+}
+
+fn read_record_varint(bytes : Bytes, start : Int, end : Int, mut value : UInt64) -> Int {
+  value = 0UL
+  let stop = if end - start < 8 { end } else { start + 8 }
+  for at in start..<stop {
+    let byte = bytes[at].to_int()
+    value = (value << 7) | (byte & 127).to_int64().to_uint64()
+    if byte < 128 { return at + 1 }
+  }
+  if stop == end { return -1 }
+  value = (value << 8) | bytes[stop].to_int().to_int64().to_uint64()
+  stop + 1
+}
+
+pub fn RawPayload::record_cursor(self : RawPayload) -> RecordCursor {
+  guard self.bytes is Some(bytes) else {
+    return RecordCursor::{ payload: self, header_next: -1, header_end: 0, body_next: 0, serial: 0UL, body: 0, width: 0, lookup_root: 0U, lookup_cached: false, lookup_cache: None }
+  }
+  let mut size = 0UL
+  let next = read_record_varint(bytes, self.start, self.end, mut size)
+  let header_next = next - self.start
+  let valid = next >= 0 && size >= header_next.to_int64().to_uint64() &&
+  size <= self.len().to_int64().to_uint64() && size <= self.record_len.to_int64().to_uint64()
+  let header_end = if valid { size.to_int() } else { 0 }
+  RecordCursor::{
+    payload: self, header_next: if valid { header_next } else { -1 }, header_end,
+    body_next: header_end, serial: 0UL, body: 0, width: 0, lookup_root: 0U, lookup_cached: false, lookup_cache: None,
+  }
+}
+
+fn read_record_varint_multi(bytes : Bytes, at : Int, hend : Int, first : Int, mut serial : UInt64) -> Int {
+  if at + 1 < hend && bytes[at + 1].to_int() < 128 {
+    serial = (((first & 0x7F) << 7) | bytes[at + 1].to_int()).to_int64().to_uint64(); at + 2
+  } else {
+    read_record_varint(bytes, at, hend, mut serial)
+  }
+}
+
+/// Returns 1 for a column, 0 for a complete record, or -1 for malformed data.
+/// Check the available prefix before reading a column from an overflow record.
+pub fn RecordCursor::next_serial(self : RecordCursor) -> Int {
+  if self.header_next < 0 { return -1 }
+  let payload = self.payload
+  let record_len = payload.record_len
+  if self.header_next == self.header_end { return if self.body_next == record_len { 0 } else { -1 } }
+  guard payload.bytes is Some(bytes) else { return -1 }
+  let start = payload.start
+  let at = start + self.header_next
+  let hend = start + self.header_end
+  let first = bytes[at].to_int()
+  let mut serial = first.to_int64().to_uint64()
+  let next = if first < 128 { at + 1 } else { read_record_varint_multi(bytes, at, hend, first, mut serial) }
+  if next < 0 { return -1 }
+  let width = match serial {
+    0UL | 8UL | 9UL => 0UL
+    1UL | 2UL | 3UL | 4UL => serial
+    5UL => 6UL
+    6UL | 7UL => 8UL
+    10UL | 11UL => return -1
+    _ => (serial - 12UL) >> 1
+  }
+  if width > (record_len - self.body_next).to_int64().to_uint64() { return -1 }
+  self.header_next = next - start
+  self.serial = serial
+  self.body = self.body_next
+  self.width = width.to_int()
+  self.body_next = self.body_next + self.width
+  1
+}
+
+fn touch_cache_slot(cache : PageCache, page : BtreePage, slot : Int, reinsert : Bool) -> Int {
+  let want = page.number.to_uint64()
+  if slot >= 0 && slot < cache.tags.length() { let tag = cache.tags[slot]; if (tag & 0xFFFFFFFFUL) == want { if tag == want { cache.tags[slot] = want | 0x100000000UL }; return slot } }
+  let at = cache.find(page.number); if at >= 0 || !reinsert { return at }
+  cache.put_entry_at(CachedPage::{ number: page.number, bytes: page.bytes, node: Some(page) }, true)
+}
+
+fn update_leaf_cache(cache : TableLookupCache, page : BtreePage, slot : Int, path : Option[Array[BtreePage]]) -> Unit {
+  if page.count <= 0 { cache.leaf = None; cache.leaf_path = None; cache.leaf_path_slots = None; return }
+  let streak = cache.miss_streak + 1; cache.miss_streak = streak; if streak >= 4 && (streak & 3) != 0 { return }
+  let min_id = match rowid_at(page, 0, cache.usable) { Ok(v) => v; Err(Corrupt) | Err(Io(_)) => { cache.leaf = None; cache.leaf_path = None; cache.leaf_path_slots = None; return } }
+  let max_id = if page.count == 1 { min_id } else { match rowid_at(page, page.count - 1, cache.usable) { Ok(v) => v; Err(Corrupt) | Err(Io(_)) => { cache.leaf = None; cache.leaf_path = None; cache.leaf_path_slots = None; return } } }
+  if min_id <= max_id {
+    cache.leaf = Some(page); cache.leaf_slot = slot; cache.leaf_min = min_id; cache.leaf_max = max_id
+    match path { Some(mp) => { cache.leaf_path = Some(mp); cache.leaf_path_slots = Some(Array::make(mp.length(), -1)) }; None => { cache.leaf_path = None; cache.leaf_path_slots = None } }
+  } else { cache.leaf = None; cache.leaf_path = None; cache.leaf_path_slots = None }
+}
+
+fn find_table_child(page : BtreePage, rowid : Int64, usable : Int) -> Result[UInt, StorageError] {
+  let bytes = page.bytes; let pointers = page.pointer_start; let content = page.content_start; let count = page.count
+  let mut low = 0; let mut high = count
+  while low < high {
+    let mid = low + (high - low) / 2; let at = be16(bytes, pointers + 2 * mid)
+    if at < content || at > usable - 5 { return Err(Corrupt) }
+    let pos = at + 4; let b0 = bytes[pos].to_int()
+    let mid_rowid = if b0 < 128 { b0.to_int64() }
+    else if pos + 1 < usable && bytes[pos + 1].to_int() < 128 { (((b0 & 0x7F) << 7) | bytes[pos + 1].to_int()).to_int64() }
+    else { let mut v = 0UL; if read_record_varint(bytes, pos, usable, mut v) < 0 { return Err(Corrupt) }; v.to_int64() }
+    if mid_rowid < rowid { low = mid + 1 } else { high = mid }
+  }
+  if low == count { return Ok(page.right_child) }
+  let at = be16(bytes, pointers + 2 * low); if at < content || at > usable - 5 { return Err(Corrupt) }; Ok(be32(bytes, at))
+}
+
+fn search_table_leaf[T, E](
+  pager : Pager, page : BtreePage, rowid : Int64, usable : Int, needed_cols : Array[Bool],
+  cursor : RecordCursor, map_err : (StorageError) -> E, on_row : (RecordCursor) -> Result[T, E],
+  on_overflow : Option[(Pager, BtreePage, Int, UInt64, RecordCursor) -> Result[T, E]],
+) -> Result[Option[T], E] {
+  let bytes = page.bytes; let pointers = page.pointer_start; let content = page.content_start
+  let mut low = 0; let mut high = page.count
+  while low < high {
+    let mid = low + (high - low) / 2; let at = be16(bytes, pointers + 2 * mid)
+    if at < content || at > usable - 4 { return Err(map_err(Corrupt)) }
+    let mut cell_len = 0UL; let lb0 = bytes[at].to_int()
+    let pos = if lb0 < 128 { cell_len = lb0.to_int64().to_uint64(); at + 1 }
+    else if at + 1 < usable && bytes[at + 1].to_int() < 128 { cell_len = (((lb0 & 0x7F) << 7) | bytes[at + 1].to_int()).to_int64().to_uint64(); at + 2 }
+    else { let next = read_record_varint(bytes, at, usable, mut cell_len); if next < 0 { return Err(map_err(Corrupt)) }; next }
+    if pos >= usable { return Err(map_err(Corrupt)) }
+    let b0 = bytes[pos].to_int(); let mut mid_rowid = 0L; let mut payload_pos = pos + 1
+    if b0 < 128 { mid_rowid = b0.to_int64() }
+    else if pos + 1 < usable && bytes[pos + 1].to_int() < 128 { mid_rowid = (((b0 & 0x7F) << 7) | bytes[pos + 1].to_int()).to_int64(); payload_pos = pos + 2 }
+    else { let mut v = 0UL; payload_pos = read_record_varint(bytes, pos, usable, mut v); if payload_pos < 0 { return Err(map_err(Corrupt)) }; mid_rowid = v.to_int64() }
+    if mid_rowid < rowid { low = mid + 1 } else if mid_rowid > rowid { high = mid } else {
+      if cell_len <= (usable - 35).to_int64().to_uint64() {
+        let local = cell_len.to_int(); if payload_pos < 0 || payload_pos > usable - local { return Err(map_err(Corrupt)) }
+        cursor.reset_range(bytes, payload_pos, payload_pos + local, local); return Ok(Some(on_row(cursor)?))
+      }
+      if on_overflow is Some(run) { return Ok(Some(run(pager, page, payload_pos, cell_len, cursor)?)) }
+      let (ob, os, oe, rl) = match load_table_overflow_range(pager, page, payload_pos, cell_len, Some(needed_cols)) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+      cursor.reset_range(ob, os, oe, rl); return Ok(Some(on_row(cursor)?))
+    }
+  }
+  Ok(None)
+}
+
+fn Pager::descend_table_leaf(self : Pager, start : BtreePage, rowid : Int64, usable : Int, record_path : Bool, mut path : Option[Array[BtreePage]]) -> Result[BtreePage, StorageError] {
+  let mut page = start; let mut depth = 0
+  while depth < 64 {
+    if page.kind is TableLeaf { return Ok(page) }
+    if record_path && depth > 0 { match path { Some(arr) => arr.push(page); None => path = Some([page]) } }
+    let next = find_table_child(page, rowid, usable)?
+    if next <= 1U || next == page.number || next > self.page_count || (next >= 16385U && !valid_page_number(self.header.page_size, next)) { return Err(Corrupt) }
+    depth = depth + 1; if depth >= 64 { return Err(Corrupt) }
+    page = read_node(self, next, true, false)?
+  }
+  Err(Corrupt)
+}
+
+fn Pager::find_table_payload_cached[T, E](
+  self : Pager, root : UInt, rowid : Int64, needed_cols : Array[Bool],
+  cursor : RecordCursor, map_err : (StorageError) -> E, on_row : (RecordCursor) -> Result[T, E],
+  on_overflow : Option[(Pager, BtreePage, Int, UInt64, RecordCursor) -> Result[T, E]],
+) -> Result[Option[T], E] {
+  let cache = match cursor.lookup_cache {
+    Some(c) if physical_equal(c.pager, self) && c.root == root => {
+      if self.lease is Some(mark) && !mark.open { return Err(map_err(Io("SQLite WAL snapshot is closed"))) }
+      c.root_slot = touch_cache_slot(self.clean_pages, c.root_page, c.root_slot, true); c
+    }
+    Some(_) => { cursor.lookup_cache = None; return self.find_table_payload_uncached(root, rowid, needed_cols, cursor, map_err, on_row, on_overflow) }
+    None => {
+      if cursor.lookup_cached { return self.find_table_payload_uncached(root, rowid, needed_cols, cursor, map_err, on_row, on_overflow) }
+      if root > self.page_count || !valid_page_number(self.header.page_size, root) { return Err(map_err(Corrupt)) }
+      let usable = self.header.usable; if usable < 480 || usable > 65536 { return Err(map_err(Corrupt)) }
+      let root_page = match read_node(self, root, true, true) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
+      let root_slot = touch_cache_slot(self.clean_pages, root_page, self.clean_pages.last_slot, true)
+      let c = TableLookupCache::{ pager: self, root, usable, root_page, root_slot, leaf: None, leaf_slot: -1, leaf_path: None, leaf_path_slots: None, leaf_min: 0L, leaf_max: 0L, miss_streak: 0 }
+      cursor.lookup_cached = true; cursor.lookup_cache = Some(c); c
+    }
+  }
+  if cache.root_page.kind is TableLeaf { return search_table_leaf(self, cache.root_page, rowid, cache.usable, needed_cols, cursor, map_err, on_row, on_overflow) }
+  if cache.leaf is Some(leaf) && rowid >= cache.leaf_min && rowid <= cache.leaf_max {
+    cache.miss_streak = 0
+    if cache.leaf_path is Some(mp) && cache.leaf_path_slots is Some(ms) { for i in 0..<mp.length() { ms[i] = touch_cache_slot(self.clean_pages, mp[i], ms[i], true) } }
+    cache.leaf_slot = touch_cache_slot(self.clean_pages, leaf, cache.leaf_slot, false)
+    return search_table_leaf(self, leaf, rowid, cache.usable, needed_cols, cursor, map_err, on_row, on_overflow)
+  }
+  let mut path : Option[Array[BtreePage]] = None; let leaf = match self.descend_table_leaf(cache.root_page, rowid, cache.usable, true, mut path) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
+  update_leaf_cache(cache, leaf, self.clean_pages.last_slot, path)
+  search_table_leaf(self, leaf, rowid, cache.usable, needed_cols, cursor, map_err, on_row, on_overflow)
+}
+
+fn Pager::find_table_payload_uncached[T, E](
+  self : Pager, root : UInt, rowid : Int64, needed_cols : Array[Bool],
+  cursor : RecordCursor, map_err : (StorageError) -> E, on_row : (RecordCursor) -> Result[T, E],
+  on_overflow : Option[(Pager, BtreePage, Int, UInt64, RecordCursor) -> Result[T, E]],
+) -> Result[Option[T], E] {
+  if root > self.page_count || !valid_page_number(self.header.page_size, root) { return Err(map_err(Corrupt)) }
+  let usable = self.header.usable; if usable < 480 || usable > 65536 { return Err(map_err(Corrupt)) }
+  let root_page = match read_node(self, root, true, true) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
+  let mut no_path : Option[Array[BtreePage]] = None
+  let leaf = if root_page.kind is TableLeaf { root_page } else { match self.descend_table_leaf(root_page, rowid, usable, false, mut no_path) { Ok(p) => p; Err(e) => return Err(map_err(e)) } }
+  search_table_leaf(self, leaf, rowid, usable, needed_cols, cursor, map_err, on_row, on_overflow)
+}
+
+fn Pager::find_table_payload_direct[T, E](
+  self : Pager, root : UInt, rowid : Int64, needed_cols : Array[Bool],
+  cursor : RecordCursor, map_err : (StorageError) -> E, on_row : (RecordCursor) -> Result[T, E],
+  on_overflow : Option[(Pager, BtreePage, Int, UInt64, RecordCursor) -> Result[T, E]],
+) -> Result[Option[T], E] {
+  if root > self.page_count || !valid_page_number(self.header.page_size, root) { return Err(map_err(Corrupt)) }
+  let usable = self.header.usable; if usable < 480 || usable > 65536 { return Err(map_err(Corrupt)) }
+  let max_local = (usable - 35).to_int64().to_uint64(); let mut number = root; let mut depth = 0
+  while depth < 64 {
+    let bytes = match self.read_btree_page(number) { Ok(b) => b; Err(e) => return Err(map_err(e)) }; let offset = if number == 1U { 100 } else { 0 }; let tag = bytes[offset].to_int()
+    let interior = if tag == 13 { false } else if tag == 5 { true } else { return Err(map_err(Corrupt)) }
+    let count = be16(bytes, offset + 3); let pointers = offset + (if interior { 12 } else { 8 })
+    let top = be16(bytes, offset + 5); let content = if top == 0 { 65536 } else { top }; let freeblock = be16(bytes, offset + 1)
+    if content > usable || pointers + 2 * count > content || bytes[offset + 7].to_int() > 60 ||
+    (freeblock != 0 && (freeblock < content || freeblock > usable - 4)) || (count == 0 && (depth != 0 || (interior && number != 1U))) { return Err(map_err(Corrupt)) }
+    let min_cell = if interior { 5 } else { 4 }; let mut low = 0; let mut high = count; let mut hit_at = -1; let mut hit_len = 0UL; let mut hit_payload = 0
+    while low < high {
+      let mid = low + (high - low) / 2; let at = be16(bytes, pointers + 2 * mid); if at < content || at > usable - min_cell { return Err(map_err(Corrupt)) }
+      let mut cell_len = 0UL
+      let pos = if interior { at + 4 } else {
+        if at >= usable { return Err(map_err(Corrupt)) }; let lb0 = bytes[at].to_int()
+        if lb0 < 128 { cell_len = lb0.to_int64().to_uint64(); at + 1 }
+        else if at + 1 < usable && bytes[at + 1].to_int() < 128 { cell_len = (((lb0 & 0x7F) << 7) | bytes[at + 1].to_int()).to_int64().to_uint64(); at + 2 }
+        else { let next = read_record_varint(bytes, at, usable, mut cell_len); if next < 0 { return Err(map_err(Corrupt)) }; next }
+      }
+      if pos >= usable { return Err(map_err(Corrupt)) }; let b0 = bytes[pos].to_int(); let mut mid_rowid = 0L; let mut payload_pos = pos + 1
+      if b0 < 128 { mid_rowid = b0.to_int64() }
+      else if pos + 1 < usable && bytes[pos + 1].to_int() < 128 { mid_rowid = (((b0 & 0x7F) << 7) | bytes[pos + 1].to_int()).to_int64(); payload_pos = pos + 2 }
+      else { let mut v = 0UL; payload_pos = read_record_varint(bytes, pos, usable, mut v); if payload_pos < 0 { return Err(map_err(Corrupt)) }; mid_rowid = v.to_int64() }
+      if mid_rowid < rowid { low = mid + 1 } else { high = mid; if !interior && mid_rowid == rowid { hit_at = at; hit_len = cell_len; hit_payload = payload_pos } }
+    }
+    if !interior {
+      if low >= count || hit_at < 0 { return Ok(None) }
+      if hit_len <= max_local {
+        let local = hit_len.to_int(); if hit_payload < 0 || hit_payload > usable - local { return Err(map_err(Corrupt)) }
+        cursor.reset_range(bytes, hit_payload, hit_payload + local, local); return Ok(Some(on_row(cursor)?))
+      }
+      let page = BtreePage::new(number, bytes, TableLeaf, count, pointers, content, 0U, usable)
+      if on_overflow is Some(run) { return Ok(Some(run(self, page, hit_payload, hit_len, cursor)?)) }
+      let (ob, os, oe, rl) = match load_table_overflow_range(self, page, hit_payload, hit_len, Some(needed_cols)) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+      cursor.reset_range(ob, os, oe, rl); return Ok(Some(on_row(cursor)?))
+    }
+    let next = if low == count { be32(bytes, offset + 8) } else { let at = be16(bytes, pointers + 2 * low); if at < content || at > usable - 5 { return Err(map_err(Corrupt)) }; be32(bytes, at) }
+    if next <= 1U || next == number || next > self.page_count || !valid_page_number(self.header.page_size, next) { return Err(map_err(Corrupt)) }
+    number = next; depth = depth + 1
+  }
+  Err(map_err(Corrupt))
+}
+
+/// Looks up a single table row by `rowid`, resetting the caller-owned `cursor`
+/// in place. Callers that retain `cursor` past the lookup must call `cursor.clear()`.
+pub fn Pager::find_table_payload_raw[T, E](
+  self : Pager, root : UInt, rowid : Int64, needed_cols : Array[Bool],
+  cursor : RecordCursor, map_err : (StorageError) -> E, on_row : (RecordCursor) -> Result[T, E],
+) -> Result[Option[T], E] {
+  if self.page_count == 0U && root == 1U { return Ok(None) }
+  if self.dirty is None && self.shm_snap is None && self.clean_pages.max_capacity > 0 {
+    if cursor.lookup_root == root { return self.find_table_payload_cached(root, rowid, needed_cols, cursor, map_err, on_row, None) }
+    cursor.lookup_root = root; if cursor.lookup_cached { cursor.lookup_cached = false; cursor.lookup_cache = None }
+    return self.find_table_payload_uncached(root, rowid, needed_cols, cursor, map_err, on_row, None)
+  }
+  self.find_table_payload_direct(root, rowid, needed_cols, cursor, map_err, on_row, None)
+}
+
+fn Pager::find_table_payload_impl[T, E](
+  self : Pager, root : UInt, rowid : Int64, needed_cols : Array[Bool],
+  cursor : RecordCursor, map_err : (StorageError) -> E, on_row : (RecordCursor) -> Result[T, E],
+  on_overflow : Option[(Pager, BtreePage, Int, UInt64, RecordCursor) -> Result[T, E]],
+) -> Result[Option[T], E] {
+  if self.page_count == 0U && root == 1U { return Ok(None) }
+  if self.dirty is None && self.shm_snap is None && self.clean_pages.max_capacity > 0 {
+    if cursor.lookup_root == root { return self.find_table_payload_cached(root, rowid, needed_cols, cursor, map_err, on_row, on_overflow) }
+    cursor.lookup_root = root; if cursor.lookup_cached { cursor.lookup_cached = false; cursor.lookup_cache = None }
+    return self.find_table_payload_uncached(root, rowid, needed_cols, cursor, map_err, on_row, on_overflow)
+  }
+  self.find_table_payload_direct(root, rowid, needed_cols, cursor, map_err, on_row, on_overflow)
+}
+
+///| Outcome of a located record; a missing row is represented by None.
+pub enum SplitPayloadResult { SplitRejected; SplitEmitted }
+
+///| Bind the split decoder once, including its overflow continuation.
+pub fn bind_table_payload_split[E](
+  first : Array[Bool], rest : Array[Bool], map_err : (StorageError) -> E,
+  accept : (RecordCursor) -> Result[Bool, E], emit : (RecordCursor) -> Result[Unit, E],
+) -> (Pager, UInt, Int64, RecordCursor) -> Result[Option[SplitPayloadResult], E] {
+  let on_row = fn(rec : RecordCursor) -> Result[SplitPayloadResult, E] {
+    if !accept(rec)? { return Ok(SplitRejected) }
+    rec.reset(rec.payload()); emit(rec)?
+    Ok(SplitEmitted)
+  }
+  let on_overflow = Some(fn(pager : Pager, page : BtreePage, start : Int, length : UInt64, rec : RecordCursor) -> Result[SplitPayloadResult, E] {
+    let (size, local) = match cell_payload_layout(pager, page, start, length) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+    let first_page = be32(page.bytes, start + local)
+    match check_overflow_link(pager, page.number, first_page) { Ok(_) => (); Err(e) => return Err(map_err(e)) }
+    let (header_size, first_type) = match read_varint_fast(page.bytes, start, start + local) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+    if header_size < (first_type - start).to_int64().to_uint64() || header_size > length { return Err(map_err(Corrupt)) }
+    let header_len = header_size.to_int()
+    if header_len <= local {
+      let initial = match projected_payload_length(page.bytes, start, first_type, header_len, size, first) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+      if initial <= local {
+        rec.reset_range(page.bytes, start, start + local, size)
+        if !accept(rec)? { return Ok(SplitRejected) }
+        let extra = match projected_payload_length(page.bytes, start, first_type, header_len, size, rest) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+        if extra <= local { rec.reset(rec.payload()) }
+        else {
+          let chain = OverflowPayload::new(pager, page, start, local, size, first_page)
+          let data = match chain.read_prefix(extra) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+          rec.reset_range(data, 0, extra, size)
+        }
+        emit(rec)?; return Ok(SplitEmitted)
+      }
+    }
+    let chain = OverflowPayload::new(pager, page, start, local, size, first_page)
+    let (header, offset, type_at) = if header_len <= local { (page.bytes, start, first_type) } else {
+      match chain.read_prefix(header_len) { Ok(v) => (v, 0, first_type - start); Err(e) => return Err(map_err(e)) }
+    }
+    let initial = match projected_payload_length(header, offset, type_at, header_len, size, first) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+    let data = match chain.read_prefix(initial) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+    rec.reset_range(data, 0, initial, size)
+    if !accept(rec)? { return Ok(SplitRejected) }
+    let extra = match projected_payload_length(header, offset, type_at, header_len, size, rest) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+    if extra <= initial { rec.reset(rec.payload()) }
+    else {
+      let data = match chain.read_prefix(extra) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+      rec.reset_range(data, 0, extra, size)
+    }
+    emit(rec)?; Ok(SplitEmitted)
+  })
+  fn(pager, root, rowid, rec) { pager.find_table_payload_impl(root, rowid, first, rec, map_err, on_row, on_overflow) }
+}
+
+fn load_table_overflow_range(
+  pager : Pager, page : BtreePage, payload_start : Int, length : UInt64,
+  needed_cols : Option[Array[Bool]],
+) -> Result[(Bytes, Int, Int, Int), StorageError] {
+  match needed_cols {
+    Some(mask) => {
+      let (size, local) = cell_payload_layout(pager, page, payload_start, length)?
+      let first_page = be32(page.bytes, payload_start + local)
+      check_overflow_link(pager, page.number, first_page)?
+      let (header_size, first_type) = read_varint_fast(page.bytes, payload_start, payload_start + local)?
+      if header_size < (first_type - payload_start).to_int64().to_uint64() || header_size > length { return Err(Corrupt) }
+      let header_len = header_size.to_int()
+      if header_len <= local {
+        let prefix_len = projected_payload_length(page.bytes, payload_start, first_type, header_len, size, mask)?
+        if prefix_len <= local { return Ok((page.bytes, payload_start, payload_start + local, size)) }
+        let prefix = OverflowPayload::new(pager, page, payload_start, local, size, first_page).read_prefix(prefix_len)?
+        return Ok((prefix, 0, prefix_len, size))
+      }
+      let overflow = OverflowPayload::new(pager, page, payload_start, local, size, first_page)
+      let header = overflow.read_prefix(header_len)?
+      let prefix_len = projected_payload_length(header, 0, first_type - payload_start, header_len, size, mask)?
+      let prefix = if prefix_len == header_len { header } else { overflow.read_prefix(prefix_len)? }
+      Ok((prefix, 0, prefix_len, size))
+    }
+    None => {
+      let payload = assemble_payload(pager, page, payload_start, length)?
+      Ok((payload, 0, payload.length(), payload.length()))
+    }
+  }
+}
+
+/// Scans a rowid table B-tree in ascending rowid order, reusing one `RecordCursor`
+/// and `RawPayload` across rows. The cursor is valid only for the current callback
+/// and its payload reference is cleared before returning.
+pub fn TableCursor::scan_raw[E](
+  self : TableCursor,
+  needed_cols : Option[Array[Bool]],
+  map_err : (StorageError) -> E,
+  visit : (Int64, RecordCursor) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  let mut rec : Option[RecordCursor] = None
+  let res = self.scan_raw_body(needed_cols, mut rec, map_err, visit)
+  if rec is Some(r) { r.clear() }
+  res
+}
+
+fn TableCursor::scan_raw_body[E](
+  self : TableCursor,
+  needed_cols : Option[Array[Bool]],
+  mut rec : Option[RecordCursor],
+  map_err : (StorageError) -> E,
+  visit : (Int64, RecordCursor) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  let tree = self.tree
+  let pager = tree.pager
+  let usable = pager.header.usable
+  if usable < 480 || usable > 65536 { return Err(map_err(Corrupt)) }
+  let local_max = (usable - 35).to_int64().to_uint64()
+  match start_at_edge(tree, false) { Ok(_) => (); Err(e) => return Err(map_err(e)) }
+  while tree.depth != 0 {
+    let page = top_page(tree)
+    if page.kind.interior() {
+      match advance_parent(tree, false) { Ok(_) => (); Err(e) => return Err(map_err(e)) }
+      continue
+    }
+    if page.count > 0 {
+      let bytes = page.bytes
+      let mut slot = 0
+      while slot < page.count {
+        let at = match cell_start(page, slot, usable) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+        let (length, rowid_pos) = match read_varint_fast(bytes, at, usable) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+        let (rowid_u, payload_start) = match read_varint_fast(bytes, rowid_pos, usable) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+        let (rb, rs, re, rl) = if length <= local_max {
+          let local = length.to_int()
+          if payload_start < 0 || payload_start > usable - local { return Err(map_err(Corrupt)) }
+          (bytes, payload_start, payload_start + local, local)
+        } else {
+          match load_table_overflow_range(pager, page, payload_start, length, needed_cols) {
+            Ok(v) => v; Err(e) => return Err(map_err(e))
+          }
+        }
+        let cursor = match rec {
+          Some(r) => { r.reset_range(rb, rs, re, rl); r }
+          None => { let r = RecordCursor::from_range(rb, rs, re, rl); rec = Some(r); r }
+        }
+        if !visit(rowid_u.to_int64(), cursor)? { return Ok(()) }
+        slot = slot + 1
+      }
+    }
+    pop_node(tree)
+    match advance_parent(tree, false) { Ok(_) => (); Err(e) => return Err(map_err(e)) }
+  }
+  Ok(())
+}
+
+fn Pager::find_table_payload[T, E](
+  self : Pager, root : UInt, rowid : Int64, needed_cols : Option[Array[Bool]],
+  map_err : (StorageError) -> E, on_row : (Bytes, Int, Int, Int) -> Result[T, E],
+) -> Result[Option[T], E] {
+  if self.page_count == 0U && root == 1U { return Ok(None) }
+  if root > self.page_count || !valid_page_number(self.header.page_size, root) { return Err(map_err(Corrupt)) }
+  let usable = self.header.usable
+  if usable < 480 || usable > 65536 { return Err(map_err(Corrupt)) }
+  let max_local = (usable - 35).to_int64().to_uint64()
+  let mut number = root; let mut depth = 0
+  while depth < 64 {
+    let bytes = match self.read_btree_page(number) { Ok(b) => b; Err(e) => return Err(map_err(e)) }
+    let offset = if number == 1U { 100 } else { 0 }
+    let tag = bytes[offset].to_int()
+    let interior = if tag == 13 { false } else if tag == 5 { true } else { return Err(map_err(Corrupt)) }
+    let count = be16(bytes, offset + 3)
+    let pointers = offset + (if interior { 12 } else { 8 })
+    let top = be16(bytes, offset + 5)
+    let content = if top == 0 { 65536 } else { top }
+    let freeblock = be16(bytes, offset + 1)
+    if content > usable || pointers + 2 * count > content || bytes[offset + 7].to_int() > 60 ||
+    (freeblock != 0 && (freeblock < content || freeblock > usable - 4)) ||
+    (count == 0 && (depth != 0 || (interior && number != 1U))) { return Err(map_err(Corrupt)) }
+    let min_cell = if interior { 5 } else { 4 }
+    let mut low = 0; let mut high = count; let mut hit_at = -1; let mut hit_len = 0UL; let mut hit_payload = 0
+    while low < high {
+      let mid = low + (high - low) / 2
+      let at = be16(bytes, pointers + 2 * mid)
+      if at < content || at > usable - min_cell { return Err(map_err(Corrupt)) }
+      let mut cell_len = 0UL
+      let pos = if interior { at + 4 } else {
+        if at >= usable { return Err(map_err(Corrupt)) }
+        let lb0 = bytes[at].to_int()
+        if lb0 < 128 { cell_len = lb0.to_int64().to_uint64(); at + 1 }
+        else if at + 1 < usable && bytes[at + 1].to_int() < 128 {
+          cell_len = (((lb0 & 0x7F) << 7) | bytes[at + 1].to_int()).to_int64().to_uint64(); at + 2
+        } else { let next = read_record_varint(bytes, at, usable, mut cell_len); if next < 0 { return Err(map_err(Corrupt)) }; next }
+      }
+      if pos >= usable { return Err(map_err(Corrupt)) }
+      let b0 = bytes[pos].to_int()
+      let mut mid_rowid = 0L; let mut payload_pos = pos + 1
+      if b0 < 128 { mid_rowid = b0.to_int64() }
+      else if pos + 1 < usable && bytes[pos + 1].to_int() < 128 {
+        mid_rowid = (((b0 & 0x7F) << 7) | bytes[pos + 1].to_int()).to_int64(); payload_pos = pos + 2
+      } else { let mut value = 0UL; payload_pos = read_record_varint(bytes, pos, usable, mut value); if payload_pos < 0 { return Err(map_err(Corrupt)) }; mid_rowid = value.to_int64() }
+      if mid_rowid < rowid { low = mid + 1 }
+      else { high = mid; if !interior && mid_rowid == rowid { hit_at = at; hit_len = cell_len; hit_payload = payload_pos } }
+    }
+    if !interior {
+      if low >= count || hit_at < 0 { return Ok(None) }
+      if hit_len <= max_local {
+        let local = hit_len.to_int()
+        if hit_payload < 0 || hit_payload > usable - local { return Err(map_err(Corrupt)) }
+        return Ok(Some(on_row(bytes, hit_payload, hit_payload + local, local)?))
+      }
+      let page = BtreePage::new(number, bytes, TableLeaf, count, pointers, content, 0U, usable)
+      let (ob, os, oe, rl) = match load_table_overflow_range(self, page, hit_payload, hit_len, needed_cols) {
+        Ok(v) => v; Err(e) => return Err(map_err(e))
+      }
+      return Ok(Some(on_row(ob, os, oe, rl)?))
+    }
+    let next = if low == count { be32(bytes, offset + 8) } else {
+      let at = be16(bytes, pointers + 2 * low)
+      if at < content || at > usable - 5 { return Err(map_err(Corrupt)) }
+      be32(bytes, at)
+    }
+    if next <= 1U || next == number || next > self.page_count || !valid_page_number(self.header.page_size, next) { return Err(map_err(Corrupt)) }
+    number = next; depth = depth + 1
+  }
+  Err(map_err(Corrupt))
+}
+
+/// Returns a lazily allocated `RecordCursor` scoped to this `IndexCursor`.
+/// Cleared automatically when `scan_range_raw` or `scan_range_rowids` returns.
+/// Do not call inside a `scan_range_raw` visitor callback (it shares the cursor slot).
+pub fn IndexCursor::record_cursor(self : IndexCursor) -> RecordCursor {
+  match self.row_cursor {
+    Some(r) => r
+    None => { let r = RecordCursor::new(); self.row_cursor = Some(r); r }
+  }
+}
+
+fn retreat_index_parent(cursor : TreeCursor) -> Unit {
+  while cursor.depth > 0 {
+    let slot = top_slot(cursor)
+    if slot > 0 { set_top_slot(cursor, slot - 1); return }
+    pop_node(cursor)
+  }
+}
+
+fn finish_index_seek[E](cursor : TreeCursor, page : BtreePage, low : Int, reverse : Bool, map_err : (StorageError) -> E) -> Result[Unit, E] {
+  if reverse {
+    if low > 0 { set_slot(cursor, page, low - 1) } else { pop_node(cursor); retreat_index_parent(cursor) }
+  } else {
+    set_slot(cursor, page, low)
+    if low >= page.count {
+      pop_node(cursor)
+      match advance_parent(cursor, false) { Ok(_) => (); Err(e) => return Err(map_err(e)) }
+    }
+  }
+  Ok(())
+}
+
+fn step_index_interior[E](cursor : TreeCursor, page : BtreePage, slot : Int, usable : Int, reverse : Bool, map_err : (StorageError) -> E) -> Result[Unit, E] {
+  let next_slot = if reverse { slot } else { slot + 1 }
+  if !reverse { set_slot(cursor, page, next_slot) }
+  let child = match child_at(page, next_slot, usable) { Ok(c) => c; Err(e) => return Err(map_err(e)) }
+  match descend(cursor, child, reverse) { Ok(_) => Ok(()); Err(e) => Err(map_err(e)) }
+}
+
+/// Scans an index range, reusing one stack-local `RecordCursor` and `RawPayload`
+/// across rows. The cursor is valid only for the current callback and is cleared
+/// before returning.
+pub fn IndexCursor::scan_range_raw[E](
+  self : IndexCursor, seek_keys : Array[SqlValue], seek_terms : Array[IndexTerm],
+  prefix : Array[SqlValue], pterms : Array[IndexTerm], has_range : Bool,
+  lo : Option[(SqlValue, Bool)], hi : Option[(SqlValue, Bool)], rterm : IndexTerm,
+  reverse : Bool, seek_strict : Bool, map_err : (StorageError) -> E, visit : (RecordCursor) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  if seek_keys.length() != seek_terms.length() || prefix.length() != pterms.length() { return Err(map_err(Corrupt)) }
+  let ubuf = UnboxedProbeBuf::new()
+  ubuf.reset(prefix.length(), seek_keys.length())
+  for i in 0..<seek_keys.length() { ubuf.set_key_other(i, seek_keys[i], seek_terms[i]) }
+  for i in 0..<prefix.length() { ubuf.set_key_other(i, prefix[i], pterms[i]) }
+  if has_range {
+    ubuf.has_range = true; ubuf.rterm = rterm
+    if lo is Some((lv, incl)) { ubuf.set_bound_other(false, lv, incl) }
+    if hi is Some((uv, incl)) { ubuf.set_bound_other(true, uv, incl) }
+  }
+  self.scan_range_raw_unboxed(ubuf, reverse, seek_strict, map_err, visit)
+}
+
+/// Reusable unboxed probe key and range-bound buffer (tag: 0=Null, 1=Int, 2=Utf8, 3=Other).
+pub struct UnboxedProbeBuf {
+  pub mut seek_len : Int; pub mut prefix_len : Int
+  mut t0 : Int; mut t1 : Int; mut t2 : Int; mut t3 : Int
+  mut i0 : Int64; mut i1 : Int64; mut i2 : Int64; mut i3 : Int64
+  mut s0 : String; mut s1 : String; mut s2 : String; mut s3 : String
+  mut o0 : SqlValue; mut o1 : SqlValue; mut o2 : SqlValue; mut o3 : SqlValue
+  mut c0 : sqlite_verify_core::Collation; mut c1 : sqlite_verify_core::Collation
+  mut c2 : sqlite_verify_core::Collation; mut c3 : sqlite_verify_core::Collation
+  mut desc_mask : Int; mut ref_mask : Int
+  tags : Array[Int]; ints : Array[Int64]; texts : Array[String]; others : Array[SqlValue]; seek_terms : Array[IndexTerm]
+  pub mut has_range : Bool; pub mut rterm : IndexTerm
+  pub mut has_lo : Bool; pub mut lo_incl : Bool; mut lo_tag : Int; mut lo_int : Int64; mut lo_text : String; mut lo_other : SqlValue
+  pub mut has_hi : Bool; pub mut hi_incl : Bool; mut hi_tag : Int; mut hi_int : Int64; mut hi_text : String; mut hi_other : SqlValue
+  mut fast_mode : Int; mut skip_cols : Int; mut matched_cols : Int; mut had_overflow : Bool
+  pub mut min_rec_cols : Int
+}
+
+pub fn UnboxedProbeBuf::new() -> UnboxedProbeBuf {
+  let bc = sqlite_verify_core::Collation::Binary
+  let def = IndexTerm::{ collation: bc, descending: false }
+  UnboxedProbeBuf::{
+    seek_len: 0, prefix_len: 0,
+    t0: 0, t1: 0, t2: 0, t3: 0, i0: 0L, i1: 0L, i2: 0L, i3: 0L,
+    s0: "", s1: "", s2: "", s3: "", o0: Null, o1: Null, o2: Null, o3: Null,
+    c0: bc, c1: bc, c2: bc, c3: bc, desc_mask: 0, ref_mask: 0,
+    tags: [], ints: [], texts: [], others: [], seek_terms: [],
+    has_range: false, rterm: def, has_lo: false, lo_incl: false, lo_tag: 0, lo_int: 0L, lo_text: "", lo_other: Null,
+    has_hi: false, hi_incl: false, hi_tag: 0, hi_int: 0L, hi_text: "", hi_other: Null, fast_mode: 0,
+    skip_cols: 0, matched_cols: 0, had_overflow: false, min_rec_cols: 0,
+  }
+}
+
+pub fn UnboxedProbeBuf::reset(self : UnboxedProbeBuf, prefix_len : Int, seek_len : Int) -> Unit {
+  let need = if seek_len > prefix_len { seek_len } else { prefix_len }
+  if need > 4 {
+    let ov_need = need - 4
+    let def = IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false }
+    while self.tags.length() < ov_need {
+      self.tags.push(0); self.ints.push(0L); self.texts.push(""); self.others.push(Null); self.seek_terms.push(def)
+    }
+  }
+  self.prefix_len = prefix_len; self.seek_len = seek_len; self.desc_mask = 0
+  self.has_range = false; self.has_lo = false; self.has_hi = false; self.fast_mode = 0
+  self.skip_cols = 0; self.matched_cols = 0; self.had_overflow = false; self.min_rec_cols = 0
+}
+
+pub fn UnboxedProbeBuf::bind_terms_n(self : UnboxedProbeBuf, terms : Array[IndexTerm], count : Int) -> Unit {
+  let n = if count < terms.length() { count } else { terms.length() }
+  if n > 4 {
+    let ov_need = n - 4
+    let def = IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false }
+    while self.tags.length() < ov_need {
+      self.tags.push(0); self.ints.push(0L); self.texts.push(""); self.others.push(Null); self.seek_terms.push(def)
+    }
+  }
+  self.desc_mask = 0
+  for i in 0..<n {
+    let t = terms[i]
+    match i {
+      0 => { self.c0 = t.collation; if t.descending { self.desc_mask = self.desc_mask | 1 } }
+      1 => { self.c1 = t.collation; if t.descending { self.desc_mask = self.desc_mask | 2 } }
+      2 => { self.c2 = t.collation; if t.descending { self.desc_mask = self.desc_mask | 4 } }
+      3 => { self.c3 = t.collation; if t.descending { self.desc_mask = self.desc_mask | 8 } }
+      _ => self.seek_terms[i - 4] = t
+    }
+  }
+}
+
+pub fn UnboxedProbeBuf::bind_terms(self : UnboxedProbeBuf, terms : Array[IndexTerm]) -> Unit {
+  self.bind_terms_n(terms, terms.length())
+}
+
+pub fn UnboxedProbeBuf::reset_bound(self : UnboxedProbeBuf, prefix_len : Int, seek_len : Int) -> Unit {
+  self.prefix_len = prefix_len; self.seek_len = seek_len
+  self.has_range = false; self.has_lo = false; self.has_hi = false; self.fast_mode = 0
+  self.skip_cols = 0; self.matched_cols = 0; self.had_overflow = false; self.min_rec_cols = 0
+}
+
+pub fn UnboxedProbeBuf::set_val_null(self : UnboxedProbeBuf, i : Int) -> Unit {
+  match i { 0 => self.t0 = 0; 1 => self.t1 = 0; 2 => self.t2 = 0; 3 => self.t3 = 0; _ => self.tags[i - 4] = 0 }
+}
+
+pub fn UnboxedProbeBuf::set_val_int(self : UnboxedProbeBuf, i : Int, iv : Int64) -> Unit {
+  match i {
+    0 => { self.t0 = 1; self.i0 = iv }; 1 => { self.t1 = 1; self.i1 = iv }
+    2 => { self.t2 = 1; self.i2 = iv }; 3 => { self.t3 = 1; self.i3 = iv }
+    _ => { let k = i - 4; self.tags[k] = 1; self.ints[k] = iv }
+  }
+}
+
+pub fn UnboxedProbeBuf::set_val_text(self : UnboxedProbeBuf, i : Int, tv : String) -> Unit {
+  match i {
+    0 => { self.t0 = 2; self.s0 = tv; self.ref_mask = self.ref_mask | 1 }
+    1 => { self.t1 = 2; self.s1 = tv; self.ref_mask = self.ref_mask | 2 }
+    2 => { self.t2 = 2; self.s2 = tv; self.ref_mask = self.ref_mask | 4 }
+    3 => { self.t3 = 2; self.s3 = tv; self.ref_mask = self.ref_mask | 8 }
+    _ => { let k = i - 4; self.tags[k] = 2; self.texts[k] = tv; self.ref_mask = self.ref_mask | 4096 }
+  }
+}
+
+pub fn UnboxedProbeBuf::set_val_other(self : UnboxedProbeBuf, i : Int, ov : SqlValue) -> Unit {
+  match i {
+    0 => { self.t0 = 3; self.o0 = ov; self.ref_mask = self.ref_mask | 16 }
+    1 => { self.t1 = 3; self.o1 = ov; self.ref_mask = self.ref_mask | 32 }
+    2 => { self.t2 = 3; self.o2 = ov; self.ref_mask = self.ref_mask | 64 }
+    3 => { self.t3 = 3; self.o3 = ov; self.ref_mask = self.ref_mask | 128 }
+    _ => { let k = i - 4; self.tags[k] = 3; self.others[k] = ov; self.ref_mask = self.ref_mask | 4096 }
+  }
+}
+
+fn UnboxedProbeBuf::set_desc_bit(self : UnboxedProbeBuf, bit : Int, desc : Bool) -> Unit {
+  if desc { self.desc_mask = self.desc_mask | bit }
+  else if (self.desc_mask & bit) != 0 { self.desc_mask = self.desc_mask ^ bit }
+}
+
+fn UnboxedProbeBuf::set_term(self : UnboxedProbeBuf, i : Int, term : IndexTerm) -> Unit {
+  match i {
+    0 => { self.c0 = term.collation; self.set_desc_bit(1, term.descending) }
+    1 => { self.c1 = term.collation; self.set_desc_bit(2, term.descending) }
+    2 => { self.c2 = term.collation; self.set_desc_bit(4, term.descending) }
+    3 => { self.c3 = term.collation; self.set_desc_bit(8, term.descending) }
+    _ => self.seek_terms[i - 4] = term
+  }
+}
+
+pub fn UnboxedProbeBuf::set_key_null(self : UnboxedProbeBuf, i : Int, term : IndexTerm) -> Unit {
+  self.set_val_null(i); self.set_term(i, term)
+}
+
+pub fn UnboxedProbeBuf::set_key_int(self : UnboxedProbeBuf, i : Int, iv : Int64, term : IndexTerm) -> Unit {
+  self.set_val_int(i, iv); self.set_term(i, term)
+}
+
+pub fn UnboxedProbeBuf::set_key_text(self : UnboxedProbeBuf, i : Int, tv : String, term : IndexTerm) -> Unit {
+  self.set_val_text(i, tv); self.set_term(i, term)
+}
+
+pub fn UnboxedProbeBuf::set_key_other(self : UnboxedProbeBuf, i : Int, ov : SqlValue, term : IndexTerm) -> Unit {
+  self.set_val_other(i, ov); self.set_term(i, term)
+}
+
+pub fn UnboxedProbeBuf::set_key(self : UnboxedProbeBuf, i : Int, tag : Int, iv : Int64, tv : String, ov : SqlValue, term : IndexTerm) -> Unit {
+  match tag {
+    0 => self.set_key_null(i, term)
+    1 => self.set_key_int(i, iv, term)
+    2 => self.set_key_text(i, tv, term)
+    _ => self.set_key_other(i, ov, term)
+  }
+}
+
+pub fn UnboxedProbeBuf::set_bound_null(self : UnboxedProbeBuf, is_hi : Bool, incl : Bool) -> Unit {
+  if is_hi { self.has_hi = true; self.hi_incl = incl; self.hi_tag = 0 }
+  else { self.has_lo = true; self.lo_incl = incl; self.lo_tag = 0 }
+}
+
+pub fn UnboxedProbeBuf::set_bound_int(self : UnboxedProbeBuf, is_hi : Bool, iv : Int64, incl : Bool) -> Unit {
+  if is_hi { self.has_hi = true; self.hi_incl = incl; self.hi_tag = 1; self.hi_int = iv }
+  else { self.has_lo = true; self.lo_incl = incl; self.lo_tag = 1; self.lo_int = iv }
+}
+
+pub fn UnboxedProbeBuf::set_bound_text(self : UnboxedProbeBuf, is_hi : Bool, tv : String, incl : Bool) -> Unit {
+  if is_hi { self.has_hi = true; self.hi_incl = incl; self.hi_tag = 2; self.hi_text = tv; self.ref_mask = self.ref_mask | 1024 }
+  else { self.has_lo = true; self.lo_incl = incl; self.lo_tag = 2; self.lo_text = tv; self.ref_mask = self.ref_mask | 256 }
+}
+
+pub fn UnboxedProbeBuf::set_bound_other(self : UnboxedProbeBuf, is_hi : Bool, ov : SqlValue, incl : Bool) -> Unit {
+  if is_hi { self.has_hi = true; self.hi_incl = incl; self.hi_tag = 3; self.hi_other = ov; self.ref_mask = self.ref_mask | 2048 }
+  else { self.has_lo = true; self.lo_incl = incl; self.lo_tag = 3; self.lo_other = ov; self.ref_mask = self.ref_mask | 512 }
+}
+
+pub fn UnboxedProbeBuf::set_bound(self : UnboxedProbeBuf, is_hi : Bool, tag : Int, iv : Int64, tv : String, ov : SqlValue, incl : Bool) -> Unit {
+  match tag {
+    0 => self.set_bound_null(is_hi, incl)
+    1 => self.set_bound_int(is_hi, iv, incl)
+    2 => self.set_bound_text(is_hi, tv, incl)
+    _ => self.set_bound_other(is_hi, ov, incl)
+  }
+}
+
+pub fn UnboxedProbeBuf::clear_refs(self : UnboxedProbeBuf) -> Unit {
+  let m = self.ref_mask
+  if m == 0 { return }
+  if (m & 1) != 0 { self.s0 = "" }
+  if (m & 2) != 0 { self.s1 = "" }
+  if (m & 4) != 0 { self.s2 = "" }
+  if (m & 8) != 0 { self.s3 = "" }
+  if (m & 16) != 0 { self.o0 = Null }
+  if (m & 32) != 0 { self.o1 = Null }
+  if (m & 64) != 0 { self.o2 = Null }
+  if (m & 128) != 0 { self.o3 = Null }
+  if (m & 256) != 0 { self.lo_text = "" }
+  if (m & 512) != 0 { self.lo_other = Null }
+  if (m & 1024) != 0 { self.hi_text = "" }
+  if (m & 2048) != 0 { self.hi_other = Null }
+  if (m & 4096) != 0 {
+    for i in 0..<self.texts.length() { self.texts[i] = ""; self.others[i] = Null }
+  }
+  self.ref_mask = 0
+}
+
+fn UnboxedProbeBuf::slot_tag(self : UnboxedProbeBuf, col : Int) -> Int {
+  match col { 0 => self.t0; 1 => self.t1; 2 => self.t2; 3 => self.t3; _ => self.tags[col - 4] }
+}
+
+fn UnboxedProbeBuf::slot_int(self : UnboxedProbeBuf, col : Int) -> Int64 {
+  match col { 0 => self.i0; 1 => self.i1; 2 => self.i2; 3 => self.i3; _ => self.ints[col - 4] }
+}
+
+fn UnboxedProbeBuf::slot_desc(self : UnboxedProbeBuf, col : Int) -> Bool {
+  if col < 4 { (self.desc_mask & (1 << col)) != 0 } else { self.seek_terms[col - 4].descending }
+}
+
+fn compare_probe_col(
+  data : Bytes, body : Int, w : Int, s : UInt64, encoding : Option[sqlite_verify_core::TextEnc], ubuf : UnboxedProbeBuf, col : Int,
+) -> Int {
+  match col {
+    0 => compare_col_unboxed(data, body, w, s, encoding, ubuf.t0, ubuf.i0, ubuf.s0, ubuf.o0, ubuf.c0)
+    1 => compare_col_unboxed(data, body, w, s, encoding, ubuf.t1, ubuf.i1, ubuf.s1, ubuf.o1, ubuf.c1)
+    2 => compare_col_unboxed(data, body, w, s, encoding, ubuf.t2, ubuf.i2, ubuf.s2, ubuf.o2, ubuf.c2)
+    3 => compare_col_unboxed(data, body, w, s, encoding, ubuf.t3, ubuf.i3, ubuf.s3, ubuf.o3, ubuf.c3)
+    _ => {
+      let k = col - 4
+      let coll = ubuf.seek_terms[k].collation
+      compare_col_unboxed(data, body, w, s, encoding, ubuf.tags[k], ubuf.ints[k], ubuf.texts[k], ubuf.others[k], coll)
+    }
+  }
+}
+
+fn compare_bytes_str_binary(left : Bytes, start : Int, len : Int, right : String, right_len : Int) -> Int {
+  if len == 0 || right_len == 0 { return if len < right_len { -1 } else if len > right_len { 1 } else { 0 } }
+  simd_cmp_bytes(left, start, start + len, right, 0, right_len)
+}
+
+fn compare_col_unboxed(
+  data : Bytes, body : Int, w : Int, s : UInt64, encoding : Option[sqlite_verify_core::TextEnc],
+  tag : Int, iv : Int64, tv : String, ov : SqlValue, coll : sqlite_verify_core::Collation,
+) -> Int {
+  if tag == 3 { return match compare_encoded_column(data, body, w, s, encoding, ov, coll) { Ok(c) => c; Err(err) => { let _ = err; -2 } } }
+  if tag == 0 { return if s == 0UL || (s == 7UL && Double::from_bits(record_int(data, body, 8)).is_nan()) { 0 } else { 1 } }
+  if tag == 1 {
+    if s == 0UL { return -1 }
+    if s == 8UL { return compare_i64(0L, iv) }
+    if s == 9UL { return compare_i64(1L, iv) }
+    if s >= 1UL && s <= 6UL { return compare_i64(record_int(data, body, w), iv) }
+    if s == 7UL { let d = Double::from_bits(record_int(data, body, 8)); return if d.is_nan() { -1 } else { -sqlite_verify_core::compare_int_double(iv, d) } }
+    return 1
+  }
+  if s == 0UL || (s >= 1UL && s <= 9UL) { return -1 }
+  if (s & 1UL) == 0UL { return 1 }
+  guard encoding is Some(enc) else { return -2 }
+  match (enc, coll) {
+    (_, Binary) => compare_bytes_str_binary(data, body, w, tv, tv.length())
+    (Utf8, NoCase) => {
+      let rlen = tv.length(); let common = if w < rlen { w } else { rlen }
+      for i in 0..<common {
+        let a = data[body + i].to_int(); let b = tv.code_unit_at(i)
+        let la = ascii_lower_byte(a); let lb = ascii_lower_byte(b)
+        if la != lb { return if la < lb { -1 } else { 1 } }
+        if a == 0 { break }
+      }
+      if w < rlen { -1 } else if w > rlen { 1 } else { 0 }
+    }
+    (Utf8, RTrim) => {
+      let l_end = trimmed_bytes_slice_len(data, body, w); let mut r_end = tv.length()
+      while r_end > 0 && tv.code_unit_at(r_end - 1) == 32 { r_end = r_end - 1 }
+      compare_bytes_str_binary(data, body, l_end, tv, r_end)
+    }
+    _ => match compare_encoded_column(data, body, w, s, encoding, SqlValue::Text(ImmBytes::from_string(tv), enc), coll) {
+      Ok(c) => c; Err(err) => { let _ = err; -2 }
+    }
+  }
+}
+
+fn read_unboxed_serial_multi(data : Bytes, off : Int, hend : Int, f : Int, mut sv : UInt64) -> Int {
+  let next = if off + 1 < hend && data[off + 1].to_int() < 128 {
+    sv = (((f & 0x7F) << 7) | data[off + 1].to_int()).to_int64().to_uint64(); off + 2
+  } else {
+    read_record_varint(data, off, hend, mut sv)
+  }
+  if next < 0 || sv == 10UL || sv == 11UL || (sv >> 32) != 0UL { -1 } else { next }
+}
+
+fn read_unboxed_serial(data : Bytes, off : Int, hend : Int, mut sv : UInt64) -> Int {
+  let f = data[off].to_int()
+  if f < 128 {
+    if f == 10 || f == 11 { -1 } else { sv = f.to_int64().to_uint64(); off + 1 }
+  } else {
+    read_unboxed_serial_multi(data, off, hend, f, mut sv)
+  }
+}
+
+fn compare_record_unboxed_ti2(
+  data : Bytes, end : Int, at : Int, hend : Int, encoding : Option[sqlite_verify_core::TextEnc], ubuf : UnboxedProbeBuf,
+) -> Int {
+  let b = data[at].to_int(); let mut s0 = b; let mut off1 = at + 1
+  if b >= 128 {
+    if at + 1 < hend {
+      let low = data[at + 1].to_int()
+      if low < 128 { s0 = ((b & 127) << 7) | low; off1 = at + 2 } else { s0 = -1 }
+    } else { s0 = -1 }
+  }
+  let skip = ubuf.skip_cols
+  let mut w0 = 0
+  if s0 >= 13 && (s0 & 1) == 1 {
+    w0 = (s0 - 13) >> 1; if w0 > end - hend { return -2 }
+    if skip == 0 {
+      let ord = compare_bytes_str_binary(data, hend, w0, ubuf.s0, ubuf.s0.length())
+      if ord != 0 { ubuf.matched_cols = 0; return ord }
+    }
+  } else if s0 >= 12 && (s0 & 1) == 0 {
+    w0 = (s0 - 12) >> 1; if w0 > end - hend { return -2 }
+    if skip == 0 { ubuf.matched_cols = 0; return 1 }
+  } else if s0 >= 0 && s0 < 10 {
+    w0 = if s0 == 0 || s0 >= 8 { 0 } else if s0 <= 4 { s0 } else if s0 == 5 { 6 } else { 8 }
+    if w0 > end - hend { return -2 }
+    if skip == 0 { ubuf.matched_cols = 0; return -1 }
+  } else {
+    let mut sv0 = 0UL
+    off1 = read_unboxed_serial(data, at, hend, mut sv0)
+    if off1 < 0 { return -2 }
+    w0 = serial_width(sv0.to_int64()); if w0 < 0 || w0 > end - hend { return -2 }
+    if skip == 0 {
+      let c0 = compare_col_unboxed(data, hend, w0, sv0, encoding, 2, 0L, ubuf.s0, ubuf.o0, ubuf.c0)
+      if c0 == -2 { return -2 }
+      if c0 != 0 { ubuf.matched_cols = 0; return c0 }
+    }
+  }
+  if off1 >= hend { ubuf.matched_cols = 1; return -1 }
+  let body1 = hend + w0
+  let s1 = data[off1].to_int()
+  if s1 > 0 && s1 < 7 {
+    let w1 = if s1 <= 4 { s1 } else if s1 == 5 { 6 } else { 8 }
+    if w1 > end - body1 { return -2 }
+    if skip >= 2 { ubuf.matched_cols = 2; return 0 }
+    let v1 = record_int(data, body1, w1); let kv1 = ubuf.i1
+    if v1 != kv1 { ubuf.matched_cols = 1; return if v1 < kv1 { -1 } else { 1 } }
+    ubuf.matched_cols = 2; return 0
+  } else if s1 == 8 || s1 == 9 {
+    if skip >= 2 { ubuf.matched_cols = 2; return 0 }
+    let v1 = (s1 - 8).to_int64(); let kv1 = ubuf.i1
+    if v1 != kv1 { ubuf.matched_cols = 1; return if v1 < kv1 { -1 } else { 1 } }
+    ubuf.matched_cols = 2; return 0
+  } else {
+    let mut sv1 = 0UL; let next1 = read_unboxed_serial(data, off1, hend, mut sv1)
+    if next1 < 0 { return -2 }
+    let w1 = serial_width(sv1.to_int64()); if w1 < 0 || w1 > end - body1 { return -2 }
+    if skip >= 2 { ubuf.matched_cols = 2; return 0 }
+    let c1 = compare_col_unboxed(data, body1, w1, sv1, encoding, 1, ubuf.i1, "", ubuf.o1, ubuf.c1)
+    if c1 == -2 { return -2 }
+    if c1 != 0 { ubuf.matched_cols = 1; return c1 }
+    ubuf.matched_cols = 2; return 0
+  }
+}
+
+fn compare_record_unboxed_tii3(
+  data : Bytes, end : Int, at : Int, hend : Int, encoding : Option[sqlite_verify_core::TextEnc], ubuf : UnboxedProbeBuf,
+) -> Int {
+  let b = data[at].to_int(); let mut s0 = b; let mut off1 = at + 1
+  if b >= 128 {
+    if at + 1 < hend {
+      let low = data[at + 1].to_int()
+      if low < 128 { s0 = ((b & 127) << 7) | low; off1 = at + 2 } else { s0 = -1 }
+    } else { s0 = -1 }
+  }
+  let skip = ubuf.skip_cols
+  let mut w0 = 0
+  if s0 >= 13 && (s0 & 1) == 1 {
+    w0 = (s0 - 13) >> 1; if w0 > end - hend { return -2 }
+    if skip == 0 {
+      let ord = compare_bytes_str_binary(data, hend, w0, ubuf.s0, ubuf.s0.length())
+      if ord != 0 { ubuf.matched_cols = 0; return ord }
+    }
+  } else if s0 >= 12 && (s0 & 1) == 0 {
+    w0 = (s0 - 12) >> 1; if w0 > end - hend { return -2 }
+    if skip == 0 { ubuf.matched_cols = 0; return 1 }
+  } else if s0 >= 0 && s0 < 10 {
+    w0 = if s0 == 0 || s0 >= 8 { 0 } else if s0 <= 4 { s0 } else if s0 == 5 { 6 } else { 8 }
+    if w0 > end - hend { return -2 }
+    if skip == 0 { ubuf.matched_cols = 0; return -1 }
+  } else {
+    let mut sv0 = 0UL
+    off1 = read_unboxed_serial(data, at, hend, mut sv0)
+    if off1 < 0 { return -2 }
+    w0 = serial_width(sv0.to_int64()); if w0 < 0 || w0 > end - hend { return -2 }
+    if skip == 0 {
+      let c0 = compare_col_unboxed(data, hend, w0, sv0, encoding, 2, 0L, ubuf.s0, ubuf.o0, ubuf.c0)
+      if c0 == -2 { return -2 }
+      if c0 != 0 { ubuf.matched_cols = 0; return c0 }
+    }
+  }
+  if off1 >= hend { ubuf.matched_cols = 1; return -1 }
+  let body1 = hend + w0
+  let s1 = data[off1].to_int(); let mut off2 = off1 + 1; let mut w1 = 0
+  if s1 > 0 && s1 < 7 {
+    w1 = if s1 <= 4 { s1 } else if s1 == 5 { 6 } else { 8 }
+    if w1 > end - body1 { return -2 }
+    if skip < 2 {
+      let v1 = record_int(data, body1, w1); let kv1 = ubuf.i1
+      if v1 != kv1 { ubuf.matched_cols = 1; return if v1 < kv1 { -1 } else { 1 } }
+    }
+  } else if s1 == 8 || s1 == 9 {
+    if skip < 2 {
+      let v1 = (s1 - 8).to_int64(); let kv1 = ubuf.i1
+      if v1 != kv1 { ubuf.matched_cols = 1; return if v1 < kv1 { -1 } else { 1 } }
+    }
+  } else {
+    let mut sv1 = 0UL; off2 = read_unboxed_serial(data, off1, hend, mut sv1)
+    if off2 < 0 { return -2 }
+    w1 = serial_width(sv1.to_int64()); if w1 < 0 || w1 > end - body1 { return -2 }
+    if skip < 2 {
+      let c1 = compare_col_unboxed(data, body1, w1, sv1, encoding, 1, ubuf.i1, "", ubuf.o1, ubuf.c1)
+      if c1 == -2 { return -2 }
+      if c1 != 0 { ubuf.matched_cols = 1; return c1 }
+    }
+  }
+  if off2 >= hend { ubuf.matched_cols = 2; return -1 }
+  let body2 = body1 + w1
+  let s2 = data[off2].to_int()
+  if s2 > 0 && s2 < 7 {
+    let w2 = if s2 <= 4 { s2 } else if s2 == 5 { 6 } else { 8 }
+    if w2 > end - body2 { return -2 }
+    if skip >= 3 { ubuf.matched_cols = 3; return 0 }
+    let v2 = record_int(data, body2, w2); let kv2 = ubuf.i2
+    if v2 != kv2 { ubuf.matched_cols = 2; return if v2 < kv2 { -1 } else { 1 } }
+    ubuf.matched_cols = 3; return 0
+  } else if s2 == 8 || s2 == 9 {
+    if skip >= 3 { ubuf.matched_cols = 3; return 0 }
+    let v2 = (s2 - 8).to_int64(); let kv2 = ubuf.i2
+    if v2 != kv2 { ubuf.matched_cols = 2; return if v2 < kv2 { -1 } else { 1 } }
+    ubuf.matched_cols = 3; return 0
+  } else {
+    let mut sv2 = 0UL; let next2 = read_unboxed_serial(data, off2, hend, mut sv2)
+    if next2 < 0 { return -2 }
+    let w2 = serial_width(sv2.to_int64()); if w2 < 0 || w2 > end - body2 { return -2 }
+    if skip >= 3 { ubuf.matched_cols = 3; return 0 }
+    let c2 = compare_col_unboxed(data, body2, w2, sv2, encoding, 1, ubuf.i2, "", ubuf.o2, ubuf.c2)
+    if c2 == -2 { return -2 }
+    if c2 != 0 { ubuf.matched_cols = 2; return c2 }
+    ubuf.matched_cols = 3; return 0
+  }
+}
+
+fn compare_record_unboxed(
+  data : Bytes, start : Int, end : Int, encoding : Option[sqlite_verify_core::TextEnc], ubuf : UnboxedProbeBuf, rec_len : Int,
+) -> Int {
+  if start < 0 || start >= end || end > data.length() { return -2 }
+  let b0 = data[start].to_int(); let mut at = start + 1; let mut hsize = b0
+  if b0 >= 128 {
+    let mut hv = 0UL; let next = read_record_varint(data, start, end, mut hv)
+    if next < 0 || hv > (end - start).to_int64().to_uint64() { return -2 }
+    at = next; hsize = hv.to_int()
+  }
+  if hsize < at - start || hsize > end - start || hsize > rec_len { return -2 }
+  let hend = start + hsize; let mode = ubuf.fast_mode
+  if mode != 0 && at < hend {
+    if mode == 2 || mode == -2 {
+      let s = data[at].to_int()
+      if s > 0 && s < 7 {
+        let w = if s <= 4 { s } else if s == 5 { 6 } else { 8 }
+        if w > end - hend { return -2 }
+        let v = record_int(data, hend, w); let kv = ubuf.i0
+        return if v < kv { if mode > 0 { -1 } else { 1 } } else if v > kv { if mode > 0 { 1 } else { -1 } } else { 0 }
+      } else if s == 8 || s == 9 {
+        let v = (s - 8).to_int64(); let kv = ubuf.i0
+        return if v < kv { if mode > 0 { -1 } else { 1 } } else if v > kv { if mode > 0 { 1 } else { -1 } } else { 0 }
+      }
+    } else if mode == 1 || mode == -1 {
+      let mut s = data[at].to_int()
+      if s >= 128 { let low = if at + 1 < hend { data[at + 1].to_int() } else { 128 }; s = if low < 128 { ((s & 127) << 7) | low } else { 0 } }
+      if s >= 13 && (s & 1) == 1 {
+        let w = (s - 13) >> 1; if w > end - hend { return -2 }
+        let ord = compare_bytes_str_binary(data, hend, w, ubuf.s0, ubuf.s0.length())
+        return if mode < 0 { -ord } else { ord }
+      }
+    } else if mode == 3 {
+      return compare_record_unboxed_ti2(data, end, at, hend, encoding, ubuf)
+    } else if mode == 4 {
+      return compare_record_unboxed_tii3(data, end, at, hend, encoding, ubuf)
+    }
+  }
+  let mut skip = ubuf.skip_cols
+  let mut off = at; let mut body = hend
+  if skip > 0 {
+    if skip > ubuf.seek_len { skip = ubuf.seek_len }
+    let has_enc = encoding is Some(_)
+    for col in 0..<skip {
+      if off >= hend { ubuf.matched_cols = col; return -1 }
+      let mut sv = 0UL; let next = read_unboxed_serial(data, off, hend, mut sv)
+      if next < 0 { return -2 }
+      let w = serial_width(sv.to_int64()); if w < 0 || w > end - body { return -2 }
+      if !has_enc && sv >= 13UL && (sv & 1UL) == 1UL { return -2 }
+      off = next; body = body + w
+    }
+  }
+  for col in skip..<ubuf.seek_len {
+    if off >= hend { ubuf.matched_cols = col; return -1 }
+    let mut sv = 0UL; let next = read_unboxed_serial(data, off, hend, mut sv)
+    if next < 0 { return -2 }
+    let w = serial_width(sv.to_int64()); if w < 0 || w > end - body { return -2 }
+    let c = compare_probe_col(data, body, w, sv, encoding, ubuf, col)
+    if c == -2 { return -2 }
+    if c != 0 { ubuf.matched_cols = col; return if ubuf.slot_desc(col) { -c } else { c } }
+    off = next; body = body + w
+  }
+  ubuf.matched_cols = ubuf.seek_len
+  0
+}
+
+fn check_unboxed_against_decoded(pager : Pager, page : BtreePage, slot : Int, ubuf : UnboxedProbeBuf, got : Int) -> Unit {
+  let enc = match pager.header.encoding { Some(e) => e; None => sqlite_verify_core::TextEnc::Utf8 }
+  let karr : Array[SqlValue] = []; let tarr : Array[IndexTerm] = []
+  for i in 0..<ubuf.seek_len {
+    let tm = match i {
+      0 => IndexTerm::{ collation: ubuf.c0, descending: (ubuf.desc_mask & 1) != 0 }
+      1 => IndexTerm::{ collation: ubuf.c1, descending: (ubuf.desc_mask & 2) != 0 }
+      2 => IndexTerm::{ collation: ubuf.c2, descending: (ubuf.desc_mask & 4) != 0 }
+      3 => IndexTerm::{ collation: ubuf.c3, descending: (ubuf.desc_mask & 8) != 0 }
+      _ => ubuf.seek_terms[i - 4]
+    }
+    tarr.push(tm)
+    let tv = match i { 0 => ubuf.s0; 1 => ubuf.s1; 2 => ubuf.s2; 3 => ubuf.s3; _ => ubuf.texts[i - 4] }
+    let ov = match i { 0 => ubuf.o0; 1 => ubuf.o1; 2 => ubuf.o2; 3 => ubuf.o3; _ => ubuf.others[i - 4] }
+    karr.push(match ubuf.slot_tag(i) { 0 => Null; 1 => Int(ubuf.slot_int(i)); 2 => Text(ImmBytes::from_string(tv), enc); _ => ov })
+  }
+  match compare_index_slot(pager, page, slot, karr, tarr, false, 0) {
+    Ok(expected) => if (if got < 0 { -1 } else if got > 0 { 1 } else { 0 }) != (if expected < 0 { -1 } else if expected > 0 { 1 } else { 0 }) {
+      panic("unboxed probe compare mismatch")
+    }
+    Err(err) => { let _ = err }
+  }
+}
+
+fn compare_overflow_slot_unboxed(pager : Pager, page : BtreePage, start : Int, length : UInt64, ubuf : UnboxedProbeBuf) -> Int {
+  ubuf.had_overflow = true
+  let (size, local) = match cell_payload_layout(pager, page, start, length) { Ok(v) => v; Err(err) => { let _ = err; return -2 } }
+  let first_page = be32(page.bytes, start + local)
+  if check_overflow_link(pager, page.number, first_page) is Err(err) { let _ = err; return -2 }
+  let (hsize, ftype) = match read_varint_fast(page.bytes, start, start + local) { Ok(v) => v; Err(err) => { let _ = err; return -2 } }
+  if hsize < (ftype - start).to_int64().to_uint64() || hsize > length { return -2 }
+  let hlen = hsize.to_int()
+  if hlen <= local {
+    let plen = match key_prefix_length(page.bytes, start, ftype, hlen, size, ubuf.seek_len) { Ok(v) => v; Err(err) => { let _ = err; return -2 } }
+    if plen <= local { return compare_record_unboxed(page.bytes, start, start + local, pager.header.encoding, ubuf, size) }
+    let overflow = OverflowPayload::new(pager, page, start, local, size, first_page)
+    match overflow.read_prefix(plen) { Ok(p) => compare_record_unboxed(p, 0, plen, pager.header.encoding, ubuf, size); Err(err) => { let _ = err; -2 } }
+  } else {
+    let overflow = OverflowPayload::new(pager, page, start, local, size, first_page)
+    let hdr = match overflow.read_prefix(hlen) { Ok(v) => v; Err(err) => { let _ = err; return -2 } }
+    let plen = match key_prefix_length(hdr, 0, ftype - start, hlen, size, ubuf.seek_len) { Ok(v) => v; Err(err) => { let _ = err; return -2 } }
+    let buf = if plen == hlen { hdr } else { match overflow.read_prefix(plen) { Ok(v) => v; Err(err) => { let _ = err; return -2 } } }
+    compare_record_unboxed(buf, 0, plen, pager.header.encoding, ubuf, size)
+  }
+}
+
+fn compare_slot_unboxed(pager : Pager, page : BtreePage, slot : Int, ubuf : UnboxedProbeBuf) -> Int {
+  let usable = pager.header.usable
+  if slot < 0 || slot >= page.count || usable < 480 || usable > 65536 { return -2 }
+  let cell = be16(page.bytes, page.pointer_start + 2 * slot)
+  if cell < page.content_start || cell > page.last_cell { return -2 }
+  let at = cell + page.child_size
+  let b0 = page.bytes[at].to_int(); let mut length = b0.to_int64().to_uint64(); let mut start = at + 1
+  if b0 >= 128 { start = read_record_varint(page.bytes, at, usable, mut length); if start < 0 { return -2 } }
+  let cmp = if page.max_local >= 0 && length <= page.max_local.to_int64().to_uint64() {
+    let local = length.to_int()
+    if start > usable - local { return -2 }
+    compare_record_unboxed(page.bytes, start, start + local, pager.header.encoding, ubuf, local)
+  } else { compare_overflow_slot_unboxed(pager, page, start, length, ubuf) }
+  if check_probe_compare && cmp != -2 { check_unboxed_against_decoded(pager, page, slot, ubuf, cmp) }
+  cmp
+}
+
+fn eval_encoded_unboxed_bounds(
+  data : Bytes, start : Int, end : Int, encoding : Option[sqlite_verify_core::TextEnc], ubuf : UnboxedProbeBuf,
+  out_rowid : Option[FixedArray[Int64]],
+) -> Int {
+  let plen = ubuf.prefix_len
+  if plen == 0 && !ubuf.has_range && out_rowid is None { return 1 }
+  if start < 0 || start >= end || end > data.length() { return -2 }
+  let b0 = data[start].to_int(); let mut off = start + 1; let mut hsize = b0
+  if b0 >= 128 {
+    let mut hv = 0UL; let next = read_record_varint(data, start, end, mut hv)
+    if next < 0 || hv > (end - start).to_int64().to_uint64() { return -2 }
+    off = next; hsize = hv.to_int()
+  }
+  if hsize < off - start || hsize > end - start { return -2 }
+  let hend = start + hsize; let mut body = hend
+  for col in 0..<plen {
+    if off >= hend { return -2 }
+    let f = data[off].to_int()
+    if ubuf.slot_tag(col) == 1 && f >= 1 && f <= 9 && f != 7 {
+      if f <= 6 {
+        let w = if f <= 4 { f } else if f == 5 { 6 } else { 8 }
+        if w > end - body { return -2 }
+        if record_int(data, body, w) != ubuf.slot_int(col) { return -1 }
+        off = off + 1; body = body + w
+      } else { if (f - 8).to_int64() != ubuf.slot_int(col) { return -1 }; off = off + 1 }
+    } else {
+      let mut sv = 0UL; let next = read_unboxed_serial(data, off, hend, mut sv)
+      if next < 0 { return -2 }
+      let w = serial_width(sv.to_int64()); if w < 0 || w > end - body { return -2 }
+      let c = compare_probe_col(data, body, w, sv, encoding, ubuf, col)
+      if c == -2 { return -2 }
+      if c != 0 { return -1 }
+      off = next; body = body + w
+    }
+  }
+  if ubuf.has_range {
+    if off >= hend { return -2 }
+    let mut sv = 0UL; let next = read_unboxed_serial(data, off, hend, mut sv)
+    if next < 0 { return -2 }
+    let w = serial_width(sv.to_int64()); if w < 0 || w > end - body { return -2 }
+    if sv == 0UL || (sv == 7UL && Double::from_bits(record_int(data, body, 8)).is_nan()) { return 0 }
+    if ubuf.has_lo {
+      let ord = compare_col_unboxed(data, body, w, sv, encoding, ubuf.lo_tag, ubuf.lo_int, ubuf.lo_text, ubuf.lo_other, ubuf.rterm.collation)
+      if ord == -2 { return -2 }
+      if (if ubuf.lo_incl { ord < 0 } else { ord <= 0 }) { return if ubuf.rterm.descending { -1 } else { 0 } }
+    }
+    if ubuf.has_hi {
+      let ord = compare_col_unboxed(data, body, w, sv, encoding, ubuf.hi_tag, ubuf.hi_int, ubuf.hi_text, ubuf.hi_other, ubuf.rterm.collation)
+      if ord == -2 { return -2 }
+      if (if ubuf.hi_incl { ord > 0 } else { ord >= 0 }) { return if !ubuf.rterm.descending { -1 } else { 0 } }
+    }
+    off = next; body = body + w
+  }
+  if out_rowid is Some(out) {
+    let mut last_sv = 0UL; let mut last_w = 0; let mut has_col = false
+    let mut total_cols = plen + (if ubuf.has_range { 1 } else { 0 })
+    while off < hend {
+      let f = data[off].to_int()
+      if f < 10 {
+        let w = if f == 0 || f == 8 || f == 9 { 0 } else if f <= 4 { f } else if f == 5 { 6 } else { 8 }
+        if w > end - body { return -2 }
+        last_sv = f.to_int64().to_uint64(); last_w = w; off = off + 1; body = body + w; has_col = true
+      } else {
+        let mut sv = 0UL; let next = read_unboxed_serial(data, off, hend, mut sv)
+        if next < 0 { return -2 }
+        let w = serial_width(sv.to_int64()); if w < 0 || w > end - body { return -2 }
+        last_sv = sv; last_w = w; off = next; body = body + w; has_col = true
+      }
+      total_cols = total_cols + 1
+    }
+    if !has_col || body != end || total_cols < ubuf.min_rec_cols { return -2 }
+    out[0] = match last_sv { 8UL => 0L; 9UL => 1L; 1UL | 2UL | 3UL | 4UL | 5UL | 6UL => record_int(data, body - last_w, last_w); _ => return -2 }
+  }
+  1
+}
+
+pub fn IndexCursor::rebind_same_root(self : IndexCursor, pager : Pager, root : UInt) -> Bool {
+  if !physical_equal(self.tree.pager, pager) || self.tree.root != root || root > pager.page_count { return false }
+  self.tree.depth = 0; true
+}
+
+fn eval_slot_unboxed_st[E](
+  ic : IndexCursor, page : BtreePage, slot : Int, ubuf : UnboxedProbeBuf,
+  out_rowid : Option[FixedArray[Int64]], map_err : (StorageError) -> E,
+) -> Result[Int, E] {
+  let pager = ic.tree.pager; let usable = pager.header.usable
+  if usable < 480 || usable > 65536 || slot < 0 || slot >= page.count { return Err(map_err(Corrupt)) }
+  let bytes = page.bytes; let cell = be16(bytes, page.pointer_start + 2 * slot)
+  if cell < page.content_start || cell > page.last_cell { return Err(map_err(Corrupt)) }
+  let at = cell + page.child_size; let b0 = bytes[at].to_int()
+  let mut length = 0UL; let mut next = at + 1
+  if b0 < 128 { length = b0.to_int64().to_uint64() }
+  else if at + 1 < usable && bytes[at + 1].to_int() < 128 {
+    length = (((b0 & 0x7F) << 7) | bytes[at + 1].to_int()).to_int64().to_uint64(); next = at + 2
+  } else { match read_varint_fast(bytes, at, usable) { Ok((l, n)) => { length = l; next = n }; Err(e) => return Err(map_err(e)) } }
+  let mut rb = bytes; let mut rs = 0; let mut re = 0
+  if page.max_local >= 0 && length <= page.max_local.to_int64().to_uint64() {
+    let total = length.to_int(); if next < 0 || next > usable - total { return Err(map_err(Corrupt)) }
+    rs = next; re = next + total
+  } else {
+    let payload = match assemble_payload(pager, page, next, length) { Ok(b) => b; Err(e) => return Err(map_err(e)) }
+    rb = payload; rs = 0; re = payload.length()
+  }
+  let st = eval_encoded_unboxed_bounds(rb, rs, re, pager.header.encoding, ubuf, out_rowid)
+  if st == -2 { return Err(map_err(Corrupt)) }
+  if st == 1 && out_rowid is None {
+    match ic.row_cursor {
+      Some(c) => c.reset_range(rb, rs, re, re - rs)
+      None => ic.row_cursor = Some(RecordCursor::from_range(rb, rs, re, re - rs))
+    }
+  }
+  Ok(st)
+}
+
+fn IndexCursor::scan_raw_unboxed_ctx_body[C, E](
+  self : IndexCursor, u : UnboxedProbeBuf, rev : Bool, ss : Bool,
+  ctx : C, me : (StorageError) -> E, v : (C, RecordCursor) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  self.seek_range_unboxed(u, rev, ss, me)?
+  let c = self.tree; if c.depth == 0 { return Ok(()) }
+  let usable = c.pager.header.usable; let rc = self.record_cursor()
+  while c.depth > 0 {
+    let p = top_page(c); let mut s = top_slot(c)
+    if !p.kind.interior() {
+      if rev {
+        while s >= 0 {
+          let st = eval_slot_unboxed_st(self, p, s, u, None, me)?
+          if st == -1 || (st == 1 && !v(ctx, rc)?) { set_slot(c, p, s); return Ok(()) }
+          s = s - 1
+        }
+        pop_node(c); retreat_index_parent(c)
+      } else {
+        while s < p.count {
+          let st = eval_slot_unboxed_st(self, p, s, u, None, me)?
+          if st == -1 || (st == 1 && !v(ctx, rc)?) { set_slot(c, p, s); return Ok(()) }
+          s = s + 1
+        }
+        pop_node(c); match advance_parent(c, false) { Ok(_) => (); Err(e) => return Err(me(e)) }
+      }
+    } else {
+      let st = eval_slot_unboxed_st(self, p, s, u, None, me)?
+      if st == -1 || (st == 1 && !v(ctx, rc)?) { return Ok(()) }
+      step_index_interior(c, p, s, usable, rev, me)?
+    }
+  }
+  Ok(())
+}
+
+pub fn IndexCursor::scan_range_raw_unboxed_ctx[C, E](
+  self : IndexCursor, ubuf : UnboxedProbeBuf, reverse : Bool, seek_strict : Bool,
+  ctx : C, map_err : (StorageError) -> E, visit : (C, RecordCursor) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  let res = self.scan_raw_unboxed_ctx_body(ubuf, reverse, seek_strict, ctx, map_err, visit)
+  if self.row_cursor is Some(r) { r.clear() }; res
+}
+
+fn IndexCursor::scan_rowids_unboxed_ctx_body[C, E](
+  self : IndexCursor, u : UnboxedProbeBuf, rev : Bool, ss : Bool,
+  ctx : C, me : (StorageError) -> E, v : (C, Int64) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  self.seek_range_unboxed(u, rev, ss, me)?
+  let c = self.tree; if c.depth == 0 { return Ok(()) }
+  let usable = c.pager.header.usable; let out = Some(self.rowid_box)
+  while c.depth > 0 {
+    let p = top_page(c); let mut s = top_slot(c)
+    if !p.kind.interior() {
+      if rev {
+        while s >= 0 {
+          let st = eval_slot_unboxed_st(self, p, s, u, out, me)?
+          if st == -1 || (st == 1 && !v(ctx, self.rowid_box[0])?) { set_slot(c, p, s); return Ok(()) }
+          s = s - 1
+        }
+        pop_node(c); retreat_index_parent(c)
+      } else {
+        while s < p.count {
+          let st = eval_slot_unboxed_st(self, p, s, u, out, me)?
+          if st == -1 || (st == 1 && !v(ctx, self.rowid_box[0])?) { set_slot(c, p, s); return Ok(()) }
+          s = s + 1
+        }
+        pop_node(c); match advance_parent(c, false) { Ok(_) => (); Err(e) => return Err(me(e)) }
+      }
+    } else {
+      let st = eval_slot_unboxed_st(self, p, s, u, out, me)?
+      if st == -1 || (st == 1 && !v(ctx, self.rowid_box[0])?) { return Ok(()) }
+      step_index_interior(c, p, s, usable, rev, me)?
+    }
+  }
+  Ok(())
+}
+
+pub fn IndexCursor::scan_range_rowids_unboxed_ctx[C, E](
+  self : IndexCursor, ubuf : UnboxedProbeBuf, reverse : Bool, seek_strict : Bool,
+  ctx : C, map_err : (StorageError) -> E, visit : (C, Int64) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  let res = self.scan_rowids_unboxed_ctx_body(ubuf, reverse, seek_strict, ctx, map_err, visit)
+  if self.row_cursor is Some(r) { r.clear() }; res
+}
+
+fn IndexCursor::scan_raw_unboxed_body[E](
+  self : IndexCursor, u : UnboxedProbeBuf, rev : Bool, ss : Bool,
+  me : (StorageError) -> E, v : (RecordCursor) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  self.seek_range_unboxed(u, rev, ss, me)?
+  let c = self.tree; if c.depth == 0 { return Ok(()) }
+  let usable = c.pager.header.usable; let rc = self.record_cursor()
+  while c.depth > 0 {
+    let p = top_page(c); let mut s = top_slot(c)
+    if !p.kind.interior() {
+      if rev {
+        while s >= 0 {
+          let st = eval_slot_unboxed_st(self, p, s, u, None, me)?
+          if st == -1 || (st == 1 && !v(rc)?) { set_slot(c, p, s); return Ok(()) }
+          s = s - 1
+        }
+        pop_node(c); retreat_index_parent(c)
+      } else {
+        while s < p.count {
+          let st = eval_slot_unboxed_st(self, p, s, u, None, me)?
+          if st == -1 || (st == 1 && !v(rc)?) { set_slot(c, p, s); return Ok(()) }
+          s = s + 1
+        }
+        pop_node(c); match advance_parent(c, false) { Ok(_) => (); Err(e) => return Err(me(e)) }
+      }
+    } else {
+      let st = eval_slot_unboxed_st(self, p, s, u, None, me)?
+      if st == -1 || (st == 1 && !v(rc)?) { return Ok(()) }
+      step_index_interior(c, p, s, usable, rev, me)?
+    }
+  }
+  Ok(())
+}
+
+pub fn IndexCursor::scan_range_raw_unboxed[E](
+  self : IndexCursor, ubuf : UnboxedProbeBuf, reverse : Bool, seek_strict : Bool,
+  map_err : (StorageError) -> E, visit : (RecordCursor) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  let res = self.scan_raw_unboxed_body(ubuf, reverse, seek_strict, map_err, visit)
+  if self.row_cursor is Some(r) { r.clear() }; res
+}
+
+fn IndexCursor::scan_rowids_unboxed_body[E](
+  self : IndexCursor, u : UnboxedProbeBuf, rev : Bool, ss : Bool,
+  me : (StorageError) -> E, v : (Int64) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  self.seek_range_unboxed(u, rev, ss, me)?
+  let c = self.tree; if c.depth == 0 { return Ok(()) }
+  let usable = c.pager.header.usable; let out = Some(self.rowid_box)
+  while c.depth > 0 {
+    let p = top_page(c); let mut s = top_slot(c)
+    if !p.kind.interior() {
+      if rev {
+        while s >= 0 {
+          let st = eval_slot_unboxed_st(self, p, s, u, out, me)?
+          if st == -1 || (st == 1 && !v(self.rowid_box[0])?) { set_slot(c, p, s); return Ok(()) }
+          s = s - 1
+        }
+        pop_node(c); retreat_index_parent(c)
+      } else {
+        while s < p.count {
+          let st = eval_slot_unboxed_st(self, p, s, u, out, me)?
+          if st == -1 || (st == 1 && !v(self.rowid_box[0])?) { set_slot(c, p, s); return Ok(()) }
+          s = s + 1
+        }
+        pop_node(c); match advance_parent(c, false) { Ok(_) => (); Err(e) => return Err(me(e)) }
+      }
+    } else {
+      let st = eval_slot_unboxed_st(self, p, s, u, out, me)?
+      if st == -1 || (st == 1 && !v(self.rowid_box[0])?) { return Ok(()) }
+      step_index_interior(c, p, s, usable, rev, me)?
+    }
+  }
+  Ok(())
+}
+
+pub fn IndexCursor::scan_range_rowids_unboxed[E](
+  self : IndexCursor, ubuf : UnboxedProbeBuf, reverse : Bool, seek_strict : Bool,
+  map_err : (StorageError) -> E, visit : (Int64) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  let res = self.scan_rowids_unboxed_body(ubuf, reverse, seek_strict, map_err, visit)
+  if self.row_cursor is Some(r) { r.clear() }; res
+}
+
+fn bsearch_ntw(s : Int) -> Int {
+  if s == 0 || s == 8 || s == 9 { 0 } else if s < 5 { s } else if s == 5 { 6 }
+  else if s < 8 { 8 } else if s >= 12 && s < 128 && (s & 1) == 0 { (s - 12) >> 1 } else { -1 }
+}
+
+fn bsearch_ni(b : Bytes, p : Int, rem : Int, s : Int, kv : Int64) -> Int {
+  if s == 0 { -1 }
+  else if s == 7 && rem >= 8 { -sqlite_verify_core::compare_int_double(kv, Double::from_bits(b.read_i64_be(p))) }
+  else if s >= 12 && s < 128 && ((s - 12) >> 1) <= rem { 1 } else { 2 }
+}
+
+fn bsearch_i3(b : Bytes, p : Int) -> Int64 { (b.read_i16_be(p).to_int64() << 8) | b[p + 2].to_int().to_int64() }
+
+fn bsearch_index_page_t1(pager : Pager, page : BtreePage, ubuf : UnboxedProbeBuf, gr : Bool, desc : Bool) -> Int {
+  let n = page.count
+  if n == 0 { return 0 }
+  let u = pager.header.usable; let c0 = page.content_start; let lc = page.last_cell
+  if u < 480 || u > 65536 || lc < c0 { return -2 }
+  let b = page.bytes; let ps = page.pointer_start; let cs = page.child_size; let sp = (lc - c0).to_uint()
+  let me = if u < b.length() { u } else { b.length() }; let mb = if page.max_local < 127 { page.max_local } else { 127 }
+  let t0 = ubuf.s0; let t0l = t0.length(); let mut lo = 0; let mut hi = n
+  while lo < hi {
+    let m = lo + ((hi - lo) >> 1)
+    let ce = b.read_i16_be(ps + m + m).to_int() & 0xFFFF
+    if (ce - c0).to_uint() > sp { return -2 }
+    let at = ce + cs; let mut cmp = 2
+    if !ubuf.had_overflow && at + 4 <= me {
+      let h4 = b.read_u32_be(at); let b0 = (h4 >> 24).to_int(); let h0 = ((h4 >> 16) & 0xFFU).to_int()
+      if b0 >= 2 && b0 <= mb && at + 1 <= me - b0 && h0 >= 2 && h0 <= b0 {
+        let bs0 = ((h4 >> 8) & 0xFFU).to_int()
+        let s = if bs0 < 128 { bs0 } else if h0 >= 3 && (h4 & 0x80U) == 0U { ((bs0 & 127) << 7) | (h4 & 0x7FU).to_int() } else { 0 }
+        if s >= 13 && (s & 1) == 1 {
+          let w = (s - 13) >> 1; if w > b0 - h0 { return -2 }
+          let p = at + 1 + h0
+          cmp = if w == 0 || t0l == 0 {
+            if w < t0l { -1 } else if w > t0l { 1 } else { 0 }
+          } else { simd_cmp_bytes(b, p, p + w, t0, 0, t0l) }
+        } else {
+          let cw = bsearch_ntw(bs0)
+          if cw >= 0 && cw <= b0 - h0 { cmp = if bs0 < 10 { -1 } else { 1 } }
+        }
+        if cmp != 2 && desc { cmp = -cmp }
+      }
+    }
+    if cmp == 2 { cmp = compare_slot_unboxed(pager, page, m, ubuf); if cmp == -2 { return -2 } }
+    if cmp < 0 || (gr && cmp == 0) { lo = m + 1 } else { hi = m }
+  }
+  lo
+}
+
+fn bsearch_index_page_i1(pager : Pager, page : BtreePage, ubuf : UnboxedProbeBuf, gr : Bool, desc : Bool) -> Int {
+  let n = page.count
+  if n == 0 { return 0 }
+  let u = pager.header.usable; let c0 = page.content_start; let lc = page.last_cell
+  if u < 480 || u > 65536 || lc < c0 { return -2 }
+  let b = page.bytes; let ps = page.pointer_start; let cs = page.child_size; let sp = (lc - c0).to_uint()
+  let me = if u < b.length() { u } else { b.length() }; let mb = if page.max_local < 127 { page.max_local } else { 127 }
+  let kv = ubuf.i0; let mut lo = 0; let mut hi = n
+  while lo < hi {
+    let m = lo + ((hi - lo) >> 1)
+    let ce = b.read_i16_be(ps + m + m).to_int() & 0xFFFF
+    if (ce - c0).to_uint() > sp { return -2 }
+    let at = ce + cs; let mut cmp = 2
+    if !ubuf.had_overflow && at + 4 <= me {
+      let h4 = b.read_u32_be(at); let b0 = (h4 >> 24).to_int(); let h0 = ((h4 >> 16) & 0xFFU).to_int()
+      if b0 >= 2 && b0 <= mb && at + 1 <= me - b0 && h0 >= 2 && h0 <= b0 {
+        let p = at + 1 + h0; let rem = b0 - h0; let s = ((h4 >> 8) & 0xFFU).to_int()
+        let mut ok = true; let mut v = 0L
+        match s {
+          1 => if rem < 1 { return -2 } else { v = b.read_i8(p).to_int64() }
+          2 => if rem < 2 { return -2 } else { v = b.read_i16_be(p).to_int64() }
+          4 => if rem < 4 { return -2 } else { v = b.read_i32_be(p).to_int64() }
+          6 => if rem < 8 { return -2 } else { v = b.read_i64_be(p) }
+          8 => v = 0L; 9 => v = 1L
+          3 => if rem < 3 { return -2 } else { v = bsearch_i3(b, p) }
+          5 => if rem < 6 { return -2 } else { v = (b.read_i16_be(p).to_int64() << 32) | b.read_u32_be(p + 2).to_int64() }
+          _ => ok = false
+        }
+        cmp = if ok { if v < kv { -1 } else if v > kv { 1 } else { 0 } } else { bsearch_ni(b, p, rem, s, kv) }
+        if cmp != 2 && desc { cmp = -cmp }
+      }
+    }
+    if cmp == 2 { cmp = compare_slot_unboxed(pager, page, m, ubuf); if cmp == -2 { return -2 } }
+    if cmp < 0 || (gr && cmp == 0) { lo = m + 1 } else { hi = m }
+  }
+  lo
+}
+
+fn bsearch_index_page_ti(pager : Pager, page : BtreePage, ubuf : UnboxedProbeBuf, c2 : Bool) -> Int {
+  let n = page.count
+  if n == 0 { ubuf.matched_cols = 0; return 0 }
+  let u = pager.header.usable; let c0 = page.content_start; let lc = page.last_cell
+  if u < 480 || u > 65536 || lc < c0 { return -2 }
+  let b = page.bytes; let ps = page.pointer_start; let cs = page.child_size; let sp = (lc - c0).to_uint()
+  let me = if u < b.length() { u } else { b.length() }; let mb = if page.max_local < 127 { page.max_local } else { 127 }
+  let t0 = ubuf.s0; let t0l = t0.length(); let kv1 = ubuf.i1
+  let kv2 = if c2 { ubuf.i2 } else { 0L }
+  let mut lo = 0; let mut hi = n; let mut el = 0; let mut eh = 0
+  while lo < hi {
+    let m = lo + ((hi - lo) >> 1); let skip = if el < eh { el } else { eh }
+    let ce = b.read_i16_be(ps + m + m).to_int() & 0xFFFF
+    if (ce - c0).to_uint() > sp { return -2 }
+    let at = ce + cs
+    if !ubuf.had_overflow && at + 4 <= me {
+      let h4 = b.read_u32_be(at); let b0 = (h4 >> 24).to_int(); let h0 = ((h4 >> 16) & 0xFFU).to_int()
+      if b0 >= 2 && b0 <= mb && at + 1 <= me - b0 && h0 >= 2 && h0 <= b0 {
+        let bs0 = ((h4 >> 8) & 0xFFU).to_int()
+        let s0 = if bs0 < 128 { bs0 } else if h0 >= 3 && (h4 & 0x80U) == 0U { ((bs0 & 127) << 7) | (h4 & 0x7FU).to_int() } else { -1 }
+        if s0 >= 13 && (s0 & 1) == 1 {
+          let w0 = (s0 - 13) >> 1; let rem0 = b0 - h0; if w0 > rem0 { return -2 }
+          let hend = at + 1 + h0
+          if skip == 0 {
+            let ord = if w0 == 0 || t0l == 0 {
+              if w0 < t0l { -1 } else if w0 > t0l { 1 } else { 0 }
+            } else { simd_cmp_bytes(b, hend, hend + w0, t0, 0, t0l) }
+            if ord != 0 { if ord < 0 { lo = m + 1; el = 0 } else { hi = m; eh = 0 }; continue }
+          }
+          let r1 = if bs0 < 128 { 2 } else { 3 }
+          if r1 >= h0 { lo = m + 1; el = 1; continue }
+          let s1 = if bs0 < 128 { (h4 & 0xFFU).to_int() } else { b[at + 1 + r1].to_int() }
+          let p1 = hend + w0; let rem1 = rem0 - w0; let mut w1 = -1; let mut v1 = 0L
+          match s1 {
+            1 => if rem1 < 1 { return -2 } else { w1 = 1; v1 = b.read_i8(p1).to_int64() }
+            2 => if rem1 < 2 { return -2 } else { w1 = 2; v1 = b.read_i16_be(p1).to_int64() }
+            4 => if rem1 < 4 { return -2 } else { w1 = 4; v1 = b.read_i32_be(p1).to_int64() }
+            6 => if rem1 < 8 { return -2 } else { w1 = 8; v1 = b.read_i64_be(p1) }
+            8 => { w1 = 0; v1 = 0L }; 9 => { w1 = 0; v1 = 1L }
+            3 => if rem1 < 3 { return -2 } else { w1 = 3; v1 = bsearch_i3(b, p1) }
+            5 => if rem1 < 6 { return -2 } else { w1 = 6; v1 = (b.read_i16_be(p1).to_int64() << 32) | b.read_u32_be(p1 + 2).to_int64() }
+            _ => ()
+          }
+          if w1 >= 0 {
+            if skip < 2 && v1 != kv1 { if v1 < kv1 { lo = m + 1; el = 1 } else { hi = m; eh = 1 }; continue }
+            if !c2 { hi = m; eh = 2; continue }
+            let r2 = r1 + 1
+            if r2 >= h0 { lo = m + 1; el = 2; continue }
+            let s2 = b[at + 1 + r2].to_int(); let p2 = p1 + w1; let rem2 = rem1 - w1; let mut ok2 = true; let mut v2 = 0L
+            match s2 {
+              1 => if rem2 < 1 { return -2 } else { v2 = b.read_i8(p2).to_int64() }
+              2 => if rem2 < 2 { return -2 } else { v2 = b.read_i16_be(p2).to_int64() }
+              4 => if rem2 < 4 { return -2 } else { v2 = b.read_i32_be(p2).to_int64() }
+              6 => if rem2 < 8 { return -2 } else { v2 = b.read_i64_be(p2) }
+              8 => v2 = 0L; 9 => v2 = 1L
+              3 => if rem2 < 3 { return -2 } else { v2 = bsearch_i3(b, p2) }
+              5 => if rem2 < 6 { return -2 } else { v2 = (b.read_i16_be(p2).to_int64() << 32) | b.read_u32_be(p2 + 2).to_int64() }
+              _ => ok2 = false
+            }
+            if ok2 {
+              if skip >= 3 || v2 == kv2 { hi = m; eh = 3 }
+              else if v2 < kv2 { lo = m + 1; el = 2 } else { hi = m; eh = 2 }
+              continue
+            } else if skip < 3 {
+              let c = bsearch_ni(b, p2, rem2, s2, kv2)
+              if c != 2 && c != 0 { if c < 0 { lo = m + 1; el = 2 } else { hi = m; eh = 2 }; continue }
+            }
+          } else if skip < 2 {
+            let c = bsearch_ni(b, p1, rem1, s1, kv1)
+            if c != 2 && c != 0 { if c < 0 { lo = m + 1; el = 1 } else { hi = m; eh = 1 }; continue }
+          }
+        } else if skip == 0 {
+          let cw = bsearch_ntw(bs0)
+          if cw >= 0 && cw <= b0 - h0 {
+            if bs0 < 10 { lo = m + 1; el = 0 } else { hi = m; eh = 0 }; continue
+          }
+        }
+      }
+    }
+    ubuf.skip_cols = skip
+    let cmp = compare_slot_unboxed(pager, page, m, ubuf)
+    if cmp == -2 { return -2 }
+    if cmp < 0 { lo = m + 1; el = ubuf.matched_cols } else { hi = m; eh = ubuf.matched_cols }
+  }
+  ubuf.matched_cols = eh; lo
+}
+
+fn IndexCursor::seek_range_unboxed[E](
+  self : IndexCursor, ubuf : UnboxedProbeBuf, reverse : Bool, seek_strict : Bool,
+  map_err : (StorageError) -> E,
+) -> Result[Unit, E] {
+  let cursor = self.tree; let pager = cursor.pager; let usable = pager.header.usable
+  cursor.depth = 0
+  ubuf.skip_cols = 0; ubuf.matched_cols = 0; ubuf.had_overflow = false
+  if !root_exists(cursor) { return Ok(()) }
+  if ubuf.seek_len == 0 {
+    match descend(cursor, cursor.root, reverse) { Ok(_) => (); Err(e) => return Err(map_err(e)) }
+  } else {
+    ubuf.fast_mode = if ubuf.seek_len == 1 {
+      let sign = if (ubuf.desc_mask & 1) != 0 { -1 } else { 1 }
+      if ubuf.t0 == 2 && pager.header.encoding is Some(Utf8) && ubuf.c0 is Binary { sign }
+      else if ubuf.t0 == 1 && pager.header.encoding is Some(_) { 2 * sign } else { 0 }
+    } else if !reverse && !seek_strict && ubuf.seek_len == 2 && ubuf.t0 == 2 && ubuf.t1 == 1 &&
+    (ubuf.desc_mask & 3) == 0 && pager.header.encoding is Some(Utf8) && ubuf.c0 is Binary {
+      3
+    } else if !reverse && !seek_strict && ubuf.seek_len == 3 && ubuf.t0 == 2 && ubuf.t1 == 1 && ubuf.t2 == 1 &&
+    (ubuf.desc_mask & 7) == 0 && pager.header.encoding is Some(Utf8) && ubuf.c0 is Binary {
+      4
+    } else { 0 }
+    let use_prefix = !reverse && !seek_strict && (ubuf.fast_mode == 0 || ubuf.fast_mode == 3 || ubuf.fast_mode == 4) && !check_probe_compare
+    let go_right = reverse && !seek_strict; let mode = ubuf.fast_mode
+    let mut parent_prefix_exhausted = true
+    let mut number = cursor.root
+    while true {
+      let page = match push_node(cursor, number) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
+      let mut low = 0
+      if !use_prefix {
+        if !check_probe_compare && !ubuf.had_overflow && page.count > 1 && mode != 0 && mode >= -2 && mode <= 2 {
+          low = if mode == 1 || mode == -1 {
+            bsearch_index_page_t1(pager, page, ubuf, go_right, mode < 0)
+          } else { bsearch_index_page_i1(pager, page, ubuf, go_right, mode < 0) }
+          if low == -2 { return Err(map_err(Corrupt)) }
+        } else {
+          let mut high = page.count
+          while low < high {
+            let mid = low + (high - low) / 2
+            let cmp = compare_slot_unboxed(pager, page, mid, ubuf)
+            if cmp == -2 { return Err(map_err(Corrupt)) }
+            if (if go_right { cmp <= 0 } else { cmp < 0 }) { low = mid + 1 } else { high = mid }
+          }
+        }
+        if !page.kind.interior() { finish_index_seek(cursor, page, low, reverse, map_err)?; break }
+      } else {
+        let mut eq_hi = 0
+        if (mode == 3 || mode == 4) && !ubuf.had_overflow && page.count > 1 {
+          low = bsearch_index_page_ti(pager, page, ubuf, mode == 4)
+          if low == -2 { return Err(map_err(Corrupt)) }
+          eq_hi = ubuf.matched_cols
+        } else {
+          let mut high = page.count; let mut eq_lo = 0
+          while low < high {
+            let mid = low + (high - low) / 2
+            ubuf.skip_cols = if eq_lo < eq_hi { eq_lo } else { eq_hi }
+            let cmp = compare_slot_unboxed(pager, page, mid, ubuf)
+            if cmp == -2 { return Err(map_err(Corrupt)) }
+            if cmp < 0 { low = mid + 1; eq_lo = ubuf.matched_cols } else { high = mid; eq_hi = ubuf.matched_cols }
+          }
+        }
+        ubuf.skip_cols = 0
+        if !page.kind.interior() {
+          if ubuf.prefix_len > 0 && ubuf.seek_len >= ubuf.prefix_len && !ubuf.had_overflow {
+            if low < page.count {
+              if eq_hi < ubuf.prefix_len { cursor.depth = 0; return Ok(()) }
+            } else if parent_prefix_exhausted {
+              cursor.depth = 0; return Ok(())
+            }
+          }
+          finish_index_seek(cursor, page, low, false, map_err)?; break
+        }
+        if low < page.count {
+          parent_prefix_exhausted = !ubuf.had_overflow && ubuf.seek_len >= ubuf.prefix_len && eq_hi < ubuf.prefix_len
+        }
+      }
+      set_slot(cursor, page, low)
+      number = match child_at(page, low, usable) { Ok(c) => c; Err(e) => return Err(map_err(e)) }
+    }
+  }
+  Ok(())
+}

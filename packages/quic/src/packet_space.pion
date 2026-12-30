@@ -1,0 +1,727 @@
+///| Per-level packet numbers, received ACK ranges, and retransmittable data.
+
+val struct PacketInterval {
+  low : UInt64
+  high : UInt64
+}
+
+struct AckHistory {
+  mut ranges : Array[PacketInterval]
+  mut floor : UInt64
+  ///| The largest received packet number, valid when `has_largest`.
+  mut has_largest : Bool
+  mut largest_pn : UInt64
+  mut largest_received_at : Int64
+  mut pending : Int
+  // When an ACK is due, or `no_instant` (an `Int64`: set per received packet, must not allocate).
+  mut deadline : Int64
+  ///| RFC 9000 §13.4.1 counts of received ECN codepoints, reported once any mark arrives.
+  mut ect0 : UInt64
+  mut ect1 : UInt64
+  mut ce : UInt64
+  mut ecn_seen : Bool
+}
+
+fn AckHistory::new() -> AckHistory {
+  AckHistory::{
+    ranges: [], floor: 0UL, has_largest: false, largest_pn: 0UL, largest_received_at: 0L, pending: 0, deadline: no_instant,
+    ect0: 0UL, ect1: 0UL, ce: 0UL, ecn_seen: false,
+  }
+}
+
+fn AckHistory::count_ecn(self : AckHistory, ecn : EcnCodepoint) -> Unit {
+  match ecn {
+    EcnCodepoint::NotEct => ()
+    EcnCodepoint::Ect0 => { self.ect0 = self.ect0 + 1UL; self.ecn_seen = true }
+    EcnCodepoint::Ect1 => { self.ect1 = self.ect1 + 1UL; self.ecn_seen = true }
+    EcnCodepoint::Ce => {
+      self.ce = self.ce + 1UL
+      self.ecn_seen = true
+      // RFC 9000 §13.2.1: acknowledge CE-marked packets immediately.
+      if self.pending > 0 { self.deadline = self.largest_received_at }
+    }
+  }
+}
+
+fn AckHistory::largest(self : AckHistory) -> Option[UInt64] {
+  if self.has_largest { Some(self.largest_pn) } else { None }
+}
+
+fn AckHistory::has(self : AckHistory, pn : UInt64) -> Bool {
+  if pn < self.floor { return true }
+  for r in self.ranges {
+    if pn > r.high { return false }
+    if pn >= r.low { return true }
+  }
+  false
+}
+
+fn AckHistory::record(self : AckHistory, pn : UInt64, now : Int64, eliciting : Bool, delay : Int64) -> Unit {
+  let in_order = if self.has_largest { pn == self.largest_pn + 1UL } else { pn == 0UL }
+  if !self.has_largest || pn > self.ranges[0].high {
+    self.has_largest = true
+    self.largest_pn = pn
+    self.largest_received_at = now
+  }
+  if self.ranges.length() > 0 && pn >= self.ranges[0].low && pn <= self.ranges[0].high + 1UL {
+    // In-order or duplicate within the newest range: extend it in place. Ranges stay
+    // descending and non-adjacent, so nothing merges and the count is unchanged.
+    let first = self.ranges[0]
+    if pn > first.high { self.ranges[0] = PacketInterval::{ low: first.low, high: pn } }
+  } else {
+    self.record_slow(pn)
+  }
+  if eliciting {
+    self.pending = self.pending + 1
+    if !in_order || self.pending >= 2 || delay == 0L {
+      // Keep an already-due deadline rather than allocating a new one per packet.
+      let due = self.deadline != no_instant && self.deadline <= now
+      if !due { self.deadline = now }
+    } else if self.deadline == no_instant {
+      self.deadline = now + delay
+    }
+  }
+}
+
+fn AckHistory::record_slow(self : AckHistory, pn : UInt64) -> Unit {
+  let mut low = pn
+  let mut high = pn
+  let updated : Array[PacketInterval] = []
+  let mut inserted = false
+  // Descending, disjoint ranges. The floor makes evicted packet numbers replay-safe.
+  for r in self.ranges {
+    if r.low > high + 1UL {
+      updated.push(r)
+    } else if r.high + 1UL < low {
+      if !inserted {
+        updated.push(PacketInterval::{ low: low, high: high })
+        inserted = true
+      }
+      updated.push(r)
+    } else {
+      low = min_u64(low, r.low)
+      high = if high > r.high { high } else { r.high }
+    }
+  }
+  if !inserted { updated.push(PacketInterval::{ low: low, high: high }) }
+  // 32 ranges fit with a data frame or can be sent on their own.
+  if updated.length() > 32 && updated.pop() is Some(evicted) {
+    self.floor = evicted.high + 1UL
+  }
+  self.ranges = updated
+}
+
+fn AckHistory::frame(self : AckHistory, now : Int64, exponent : Int, app : Bool) -> Frame {
+  let first = self.ranges[0]
+  let ranges : Array[AckRange] = []
+  let mut previous = first.low
+  for i in 1..<self.ranges.length() {
+    let r = self.ranges[i]
+    ranges.push(AckRange::{ gap: previous - r.high - 2UL, ack_range_len: r.high - r.low })
+    previous = r.low
+  }
+  let elapsed = if app { max_i64(0L, now - self.largest_received_at) } else { 0L }
+  Frame::Ack(AckFrame::{
+    largest_acked: first.high,
+    first_ack_range: first.high - first.low,
+    ack_delay: elapsed.to_uint64() >> exponent,
+    ranges: ranges,
+    ecn: if self.ecn_seen { Some(EcnCounts::{ ect0: self.ect0, ect1: self.ect1, ecn_ce: self.ce }) } else { None },
+  })
+}
+
+///| The ACK Delay field of the ACK `frame` builds: the time since the largest packet arrived, in
+///| units of 2^`exponent` µs (0 outside the application space).
+fn AckHistory::delay_field(self : AckHistory, now : Int64, exponent : Int, app : Bool) -> UInt64 {
+  let elapsed = if app { max_i64(0L, now - self.largest_received_at) } else { 0L }
+  elapsed.to_uint64() >> exponent
+}
+
+///| Encoded size of the frame `frame(now, exponent, app)` builds (as PATH_ACK / PATH_ACK_ECN for
+///| `path` when nonzero) without building it: no `AckFrame`, range array or `Frame` per packet.
+///| -1 when the ACK encoder would refuse a value above the varint range.
+fn AckHistory::encoded_len(self : AckHistory, now : Int64, exponent : Int, app : Bool, path : UInt64) -> Int {
+  let ranges = self.ranges
+  let first = ranges[0]
+  let delay = self.delay_field(now, exponent, app)
+  let mut n = if path != 0UL { 1 + varint_size(path) } else { 1 }
+  n = n + varint_size(first.high) + varint_size(delay) + varint_size((ranges.length() - 1).to_int64().to_uint64()) +
+  varint_size(first.high - first.low)
+  let mut previous = first.low
+  for i in 1..<ranges.length() {
+    let r = ranges[i]
+    n = n + varint_size(previous - r.high - 2UL) + varint_size(r.high - r.low)
+    previous = r.low
+  }
+  if self.ecn_seen {
+    n = n + varint_size(self.ect0) + varint_size(self.ect1) + varint_size(self.ce)
+    if path == 0UL && (self.ect0 > varint_max || self.ect1 > varint_max || self.ce > varint_max) { return -1 }
+  }
+  if path == 0UL && (delay > varint_max || first.high > varint_max) { return -1 }
+  n
+}
+
+///| Write the frame `frame(now, exponent, app)` builds at `out[at]` (PATH_ACK / PATH_ACK_ECN for
+///| `path` when nonzero), byte for byte what `write_frame` / `put_path_ack` write for it, after
+///| `encoded_len` accepted it. Returns the offset after it.
+fn AckHistory::write_into(self : AckHistory, out : Bytes, at : Int, now : Int64, exponent : Int, app : Bool, path : UInt64) -> Int {
+  let ranges = self.ranges
+  let first = ranges[0]
+  let mut p = at
+  if path != 0UL {
+    p = put_varint(out, p, if self.ecn_seen { 0x3fUL } else { 0x3eUL })
+    p = put_varint(out, p, path)
+  } else {
+    out[p] = (if self.ecn_seen { 0x03 } else { 0x02 }).to_byte()
+    p = p + 1
+  }
+  p = put_varint(out, p, first.high)
+  p = put_varint(out, p, self.delay_field(now, exponent, app))
+  p = put_varint(out, p, (ranges.length() - 1).to_int64().to_uint64())
+  p = put_varint(out, p, first.high - first.low)
+  let mut previous = first.low
+  for i in 1..<ranges.length() {
+    let r = ranges[i]
+    p = put_varint(out, p, previous - r.high - 2UL)
+    p = put_varint(out, p, r.high - r.low)
+    previous = r.low
+  }
+  if self.ecn_seen {
+    p = put_varint(out, p, self.ect0)
+    p = put_varint(out, p, self.ect1)
+    p = put_varint(out, p, self.ce)
+  }
+  p
+}
+
+fn ack_covers(ack : AckFrame, pn : UInt64) -> Bool {
+  let mut high = ack.largest_acked
+  let mut low = high - ack.first_ack_range
+  if pn > high { return false }
+  if pn >= low { return true }
+  for r in ack.ranges {
+    high = low - r.gap - 2UL
+    low = high - r.ack_range_len
+    if pn > high { return false }
+    if pn >= low { return true }
+  }
+  false
+}
+
+///| Shared delivery state for duplicated transmissions, including PTO probes.
+struct Transmission {
+  frame : Frame
+  reliable : Bool
+  stream_bytes : Int
+  mut delivered : Bool
+  mut queued : Bool
+  mut is_repair : Bool
+  small_initial : Bool
+  ///| A STREAM chunk whose bytes are `src[src_start, src_start + stream_bytes)` and whose
+  ///| header is stored inline. For lazy chunks `frame` is a placeholder PING.
+  lazy : Bool
+  stream_id : UInt64
+  stream_offset : UInt64
+  stream_fin : Bool
+  src : Bytes
+  src_start : Int
+  ///| An encoded extension frame (multipath, address discovery, NAT traversal) sent instead of
+  ///| `frame` (then a placeholder PING), or empty.
+  ext : Bytes
+}
+
+///| The bytes a STREAM transmission carries.
+fn Transmission::stream_data(self : Transmission) -> Bytes {
+  if self.lazy { return self.src.slice(self.src_start, self.src_start + self.stream_bytes) }
+  match self.frame {
+    Frame::Stream(sf) => sf.data
+    // Not a stream frame and not lazy: `src` is the space's empty placeholder.
+    _ => self.src
+  }
+}
+
+struct SentPacket {
+  mut number : UInt64
+  mut sent_at : Int64
+  mut size : Int64
+  mut eliciting : Bool
+  mut generation : Int64
+  mut item : Option[Transmission]
+  mut extra : Option[Array[Transmission]]
+  mut bbr3_inflight_at_send : Int64
+  mut bbr3_lost_at_send : Int64
+  mut delivered_at_send : Int64
+  mut delivered_time_at_send : Int64
+  mut first_sent_at : Int64
+  mut is_app_limited : Bool
+  ///| Sent with ECT(0).
+  mut ecn_marked : Bool
+  ///| Congestion controller generation: packets from an abandoned path release nothing.
+  mut path_generation : Int
+}
+
+///| Each physical slot owns a distinct reusable record. Only the live interval
+///| [head, head + len) modulo capacity may hold transmission references.
+struct SentRing {
+  mut slots : Array[SentPacket]
+  mut head : Int
+  mut len : Int
+}
+
+fn SentRing::new() -> SentRing {
+  SentRing::{ slots: [], head: 0, len: 0 }
+}
+
+fn SentRing::get(self : SentRing, i : Int) -> SentPacket {
+  self.slots[(self.head + i) & (self.slots.length() - 1)]
+}
+
+fn SentRing::grow(self : SentRing) -> Unit {
+  let capacity = if self.len == 0 { 4 } else { self.len * 2 }
+  let slots : Array[SentPacket] = Array::with_capacity(capacity)
+  for i in 0..<self.len { slots.push(self.get(i)) }
+  for _ in self.len..<capacity {
+    slots.push(SentPacket::{
+      number: 0UL, sent_at: 0L, size: 0L, eliciting: false, generation: 0L, item: None, extra: None,
+      bbr3_inflight_at_send: 0L, bbr3_lost_at_send: 0L,
+      delivered_at_send: 0L, delivered_time_at_send: 0L, first_sent_at: 0L,
+      is_app_limited: false, ecn_marked: false, path_generation: 0,
+    })
+  }
+  self.slots = slots
+  self.head = 0
+}
+
+fn SentRing::reserve(self : SentRing) -> SentPacket {
+  if self.len == self.slots.length() { self.grow() }
+  let slot = self.get(self.len)
+  self.len += 1
+  slot
+}
+
+// The caller has already cleared all released items.
+fn SentRing::advance(self : SentRing, n : Int) -> Unit {
+  if n == 0 { return }
+  self.head = (self.head + n) & (self.slots.length() - 1)
+  self.len -= n
+}
+
+val struct AckOnlyPacket {
+  number : UInt64
+  sent_at : Int64
+  generation : Int64
+  path_generation : Int
+}
+
+struct PacketSpace {
+  mut next_pn : UInt64
+  mut largest_acked : Option[UInt64]
+  mut history : AckHistory
+  mut sent : SentRing
+  mut ack_only : Array[AckOnlyPacket]
+  mut pending : Array[Transmission]
+  mut pending_head : Int
+  mut fifo_stream_bytes : Int
+  mut fifo_stream_chunks : Int
+  fair : Option[FairQueue]
+  crypto_rx : Reassembly
+  mut crypto_offset : UInt64
+  mut loss_time : Option[Int64]
+  // When the last ack-eliciting packet was sent, or `no_instant` (an `Int64`, not an `Option`:
+  // it is set on every ack-eliciting packet and must not allocate).
+  mut last_eliciting : Int64
+  mut retired : Bool
+  ///| A zero-length placeholder for non-lazy transmissions (per space: a top-level `Bytes` would be
+  ///| mutable shared state).
+  empty : Bytes
+  ///| `detect_loss` scratch: the packets one ACK acknowledges and the indices it leaves outstanding.
+  ///| Empty between calls.
+  acked_scratch : Array[SentPacket]
+  mut bbr3_loss_scratch : Option[Array[SentPacket]]
+  kept_scratch : Array[Int]
+}
+
+fn PacketSpace::new() -> PacketSpace {
+  PacketSpace::{
+    next_pn: 0UL, largest_acked: None, history: AckHistory::new(), sent: SentRing::new(), ack_only: [],
+    pending: [], pending_head: 0, fifo_stream_bytes: 0, fifo_stream_chunks: 0, fair: None, crypto_rx: Reassembly::new(), crypto_offset: 0UL,
+    loss_time: None, last_eliciting: no_instant, retired: false, empty: Bytes::new(0),
+    acked_scratch: [], bbr3_loss_scratch: None, kept_scratch: [],
+  }
+}
+
+fn PacketSpace::new_app() -> PacketSpace {
+  PacketSpace::{
+    next_pn: 0UL, largest_acked: None, history: AckHistory::new(), sent: SentRing::new(), ack_only: [],
+    pending: [], pending_head: 0, fifo_stream_bytes: 0, fifo_stream_chunks: 0, fair: Some(FairQueue::new()), crypto_rx: Reassembly::new(), crypto_offset: 0UL,
+    loss_time: None, last_eliciting: no_instant, retired: false, empty: Bytes::new(0),
+    acked_scratch: [], bbr3_loss_scratch: None, kept_scratch: [],
+  }
+}
+
+///| No instant: the value of an unset time field (all real instants are non-negative).
+let no_instant : Int64 = -4611686018427387904L
+
+fn PacketSpace::enqueue(self : PacketSpace, frame : Frame, reliable : Bool, stream_bytes : Int) -> Unit {
+  let item = Transmission::{
+    frame: frame, reliable: reliable, stream_bytes: stream_bytes, delivered: false, queued: true, is_repair: false,
+    small_initial: false, lazy: false, stream_id: 0UL, stream_offset: 0UL, stream_fin: false, src: self.empty, src_start: 0, ext: self.empty,
+  }
+  self.enqueue_transmission(item)
+}
+
+fn PacketSpace::enqueue_transmission(self : PacketSpace, item : Transmission) -> Unit {
+  match self.fair {
+    Some(fq) => fq.enqueue_transmission(item)
+    None => self.enqueue_fifo(item)
+  }
+}
+
+fn PacketSpace::requeue_transmission(self : PacketSpace, item : Transmission, bbr3_order : Bool) -> Unit {
+  match self.fair {
+    Some(fq) => fq.requeue_transmission(item)
+    None => if bbr3_order && item.stream_position() is Some((id, offset)) {
+      self.fifo_stream_bytes += item.stream_payload_bytes()
+      self.fifo_stream_chunks += 1
+      self.requeue_stream_by_offset(item, id, offset)
+    } else {
+      self.enqueue_fifo(item)
+    }
+  }
+}
+
+///| Reuse a same-size snapshot only after it left the FIFO. A burst still queues distinct
+///| snapshots in order with all other frames. DATAGRAMs never enter the retransmission list.
+fn PacketSpace::enqueue_datagram(self : PacketSpace, data : Bytes, spare : Array[Transmission]) -> Unit {
+  let n = data.length()
+  if spare.pop() is Some(t) && t.frame is Frame::Datagram(false, buf) && buf.length() == n {
+    data.blit_to(buf, 0, 0, n)
+    t.delivered = false
+    t.queued = true
+    t.is_repair = false
+    match self.fair {
+      Some(fq) => fq.enqueue_datagram(t)
+      None => self.pending.push(t)
+    }
+    return
+  }
+  self.enqueue(Frame::Datagram(false, data.slice(0, n)), false, 0)
+}
+
+///| Queue a STREAM chunk of `src[start, start + length)` without copying it.
+fn PacketSpace::enqueue_chunk(self : PacketSpace, id : UInt64, offset : UInt64, fin : Bool, src : Bytes, start : Int, length : Int, small_initial : Bool = false) -> Unit {
+  let item = Transmission::{
+    frame: Frame::Ping, reliable: true, stream_bytes: length, delivered: false, queued: true, is_repair: false,
+    small_initial: small_initial, lazy: true, stream_id: id, stream_offset: offset, stream_fin: fin, src: src, src_start: start, ext: self.empty,
+  }
+  match self.fair {
+    Some(fq) => fq.enqueue_stream(id, item)
+    None => self.enqueue_fifo(item)
+  }
+}
+
+fn PacketSpace::enqueue_fifo(self : PacketSpace, item : Transmission) -> Unit {
+  self.pending.push(item)
+  if item.lazy || item.frame is Frame::Stream(_) {
+    self.fifo_stream_bytes += item.stream_payload_bytes()
+    self.fifo_stream_chunks += 1
+  }
+}
+
+fn Transmission::stream_payload_bytes(self : Transmission) -> Int {
+  if self.lazy { return self.stream_bytes }
+  match self.frame {
+    Frame::Stream(frame) => frame.data.length()
+    _ => 0
+  }
+}
+
+///| The occupied FIFO suffix bounds live controls even while it contains tombstones.
+fn PacketSpace::unsent_non_stream_slots(self : PacketSpace) -> Int {
+  match self.fair {
+    Some(fq) =>
+    (fq.control_pending.items.length() - fq.control_pending.head) +
+    (fq.repair_control.items.length() - fq.repair_control.head)
+    None => max_i64(0L, (self.pending.length() - self.pending_head - self.fifo_stream_chunks).to_int64()).to_int()
+  }
+}
+
+fn PacketSpace::unsent_stream_chunks(self : PacketSpace) -> Int {
+  match self.fair {
+    Some(fq) => fq.unsent_stream_chunks
+    None => self.fifo_stream_chunks
+  }
+}
+
+fn PacketSpace::unsent_stream_bytes(self : PacketSpace) -> Int {
+  match self.fair {
+    Some(fq) => fq.unsent_stream_bytes
+    None => self.fifo_stream_bytes
+  }
+}
+
+///| The original flight can be ACKed while a repair is still queued.
+fn PacketSpace::forget_queued_delivery(self : PacketSpace, item : Transmission) -> Unit {
+  if !item.queued { return }
+  item.queued = false
+  if !item.lazy && !(item.frame is Frame::Stream(_)) { return }
+  let payload = item.stream_payload_bytes()
+  match self.fair {
+    Some(fq) => {
+      fq.unsent_stream_bytes -= payload
+      fq.unsent_stream_chunks -= 1
+    }
+    None => {
+      self.fifo_stream_bytes -= payload
+      self.fifo_stream_chunks -= 1
+    }
+  }
+}
+
+fn PacketSpace::peek(self : PacketSpace) -> Option[Transmission] {
+  if self.fair is Some(fq) { return fq.peek() }
+  while self.pending_head < self.pending.length() {
+    let queued = self.pending[self.pending_head]
+    if !queued.delivered { return Some(queued) }
+    self.pending_head = self.pending_head + 1
+  }
+  self.pending.clear()
+  self.pending_head = 0
+  None
+}
+
+///| Whether `peek` would return a transmission, without returning it.
+fn PacketSpace::has_pending(self : PacketSpace) -> Bool {
+  if self.fair is Some(fq) { return fq.peek() is Some(_) }
+  while self.pending_head < self.pending.length() {
+    if !self.pending[self.pending_head].delivered { return true }
+    self.pending_head = self.pending_head + 1
+  }
+  self.pending.clear()
+  self.pending_head = 0
+  false
+}
+
+///| Split the queued STREAM chunk at the head into two halves with their own delivery state.
+///| The original stays referenced by in-flight packets but no longer accounts for its bytes.
+fn PacketSpace::split_head(self : PacketSpace, frame_budget : Int = 0) -> Bool {
+  if self.fair is Some(fq) { return fq.split_head(frame_budget, self.empty) }
+  let item = self.pending[self.pending_head]
+  if item.lazy {
+    if item.stream_bytes < 2 { return false }
+    let room = frame_budget - (lazy_stream_frame_len(item.stream_id, item.stream_offset, 64) - 64)
+    let half = if frame_budget <= 0 { item.stream_bytes / 2 } else {
+      min_i64(room.to_int64(), (item.stream_bytes - 1).to_int64()).to_int()
+    }
+    if half <= 0 { return false }
+    let first = Transmission::{ ..item, stream_bytes: half, stream_fin: false }
+    let second = Transmission::{
+      ..item, stream_bytes: item.stream_bytes - half, src_start: item.src_start + half,
+      stream_offset: item.stream_offset + half.to_int64().to_uint64(),
+    }
+    self.replace_head(item, first, second)
+    return true
+  }
+  let sf = match item.frame {
+    Frame::Stream(f) => f
+    _ => return false
+  }
+  let data = item.stream_data()
+  let len = data.length()
+  if len < 2 { return false }
+  let half = len / 2
+  let first = Transmission::{
+    frame: Frame::Stream(StreamFrame::{ ..sf, fin: false, data: data.slice(0, half) }),
+    reliable: true, stream_bytes: if item.stream_bytes > 0 { half } else { 0 }, delivered: false, queued: true, is_repair: item.is_repair,
+    small_initial: item.small_initial, lazy: false, stream_id: 0UL, stream_offset: 0UL, stream_fin: false, src: self.empty, src_start: 0, ext: self.empty,
+  }
+  let second = Transmission::{
+    frame: Frame::Stream(StreamFrame::{ ..sf, offset: sf.offset + half.to_int64().to_uint64(), data: data.slice(half, len) }),
+    reliable: true, stream_bytes: if item.stream_bytes > 0 { item.stream_bytes - half } else { 0 }, delivered: false, queued: true, is_repair: item.is_repair,
+    small_initial: item.small_initial, lazy: false, stream_id: 0UL, stream_offset: 0UL, stream_fin: false, src: self.empty, src_start: 0, ext: self.empty,
+  }
+  self.replace_head(item, first, second)
+  true
+}
+
+fn PacketSpace::replace_head(self : PacketSpace, item : Transmission, first : Transmission, second : Transmission) -> Unit {
+  item.delivered = true
+  item.queued = false
+  self.fifo_stream_chunks += 1
+  if self.pending_head > 0 {
+    // The previous slot belongs to the consumed prefix. The in-flight records own
+    // their original references independently of these queue slots.
+    self.pending[self.pending_head] = second
+    self.pending_head -= 1
+    self.pending[self.pending_head] = first
+    return
+  }
+  let rebuilt : Array[Transmission] = []
+  for i in 0..<self.pending.length() {
+    if i == self.pending_head {
+      rebuilt.push(first)
+      rebuilt.push(second)
+    } else {
+      rebuilt.push(self.pending[i])
+    }
+  }
+  self.pending.clear()
+  for t in rebuilt { self.pending.push(t) }
+}
+
+fn PacketSpace::take(self : PacketSpace) -> Unit {
+  if self.fair is Some(fq) {
+    fq.take()
+    return
+  }
+  self.forget_queued_delivery(self.pending[self.pending_head])
+  self.pending_head = self.pending_head + 1
+  // Release retained references when the consumed prefix outweighs the queue (amortized O(1)):
+  // the rest moves once into an exactly sized array (not out and back through a temporary).
+  let n = self.pending.length()
+  if self.pending_head >= 128 && 2 * self.pending_head >= n {
+    let rest : Array[Transmission] = Array::with_capacity(n - self.pending_head)
+    for i in self.pending_head..<n { rest.push(self.pending[i]) }
+    self.pending = rest
+    self.pending_head = 0
+  }
+}
+
+// Keep recent ACK-only send times for RTT samples without treating them as in flight.
+fn PacketSpace::remember_ack_only(self : PacketSpace, pn : UInt64, sent_at : Int64, generation : Int64, path_generation : Int) -> Unit {
+  let packet = AckOnlyPacket::{ number: pn, sent_at: sent_at, generation: generation, path_generation: path_generation }
+  let slot = (pn & 63UL).to_int()
+  while self.ack_only.length() <= slot {
+    self.ack_only.push(no_ack_only_packet())
+  }
+  self.ack_only[slot] = packet
+}
+
+fn no_ack_only_packet() -> AckOnlyPacket {
+  AckOnlyPacket::{ number: packet_num_max + 1UL, sent_at: 0L, generation: -1L, path_generation: -1 }
+}
+
+fn PacketSpace::take_acked_ack_only(self : PacketSpace, ack : AckFrame) -> Array[AckOnlyPacket] {
+  let acked : Array[AckOnlyPacket] = []
+  for i in 0..<self.ack_only.length() {
+    let p = self.ack_only[i]
+    if p.number <= ack.largest_acked && ack_covers(ack, p.number) {
+      acked.push(p)
+      self.ack_only[i] = no_ack_only_packet()
+    }
+  }
+  acked
+}
+
+///| Number of packets in flight.
+fn PacketSpace::in_flight_count(self : PacketSpace) -> Int {
+  self.sent.len
+}
+
+fn PacketSpace::sent_at(self : PacketSpace, i : Int) -> SentPacket {
+  self.sent.get(i)
+}
+
+///| Borrowed records, valid until the next mutation of the queue.
+fn PacketSpace::live_sent(self : PacketSpace) -> Array[SentPacket] {
+  let out : Array[SentPacket] = []
+  for i in 0..<self.sent.len { out.push(self.sent.get(i)) }
+  out
+}
+
+fn SentRing::clear(self : SentRing) -> Unit {
+  for i in 0..<self.len {
+    let packet = self.get(i)
+    packet.item = None
+    packet.extra = None
+  }
+  self.head = 0
+  self.len = 0
+}
+
+fn PacketSpace::clear_sent(self : PacketSpace) -> Unit {
+  self.sent.clear()
+}
+
+fn PacketSpace::cancel_stream(self : PacketSpace, id : UInt64) -> Int {
+  match self.fair {
+    Some(fq) => fq.cancel_stream(id)
+    None => {
+      let mut cancelled = 0
+      for i in self.pending_head..<self.pending.length() {
+        let item = self.pending[i]
+        if !item.delivered && ((item.lazy && item.stream_id == id) || (item.frame is Frame::Stream(f) && f.stream_id == id)) {
+          item.delivered = true
+          self.forget_queued_delivery(item)
+          cancelled = cancelled + item.stream_bytes
+        }
+      }
+      cancelled
+    }
+  }
+}
+
+fn PacketSpace::clear_pending(self : PacketSpace) -> Unit {
+  self.fifo_stream_bytes = 0
+  self.fifo_stream_chunks = 0
+  self.pending.clear()
+  self.pending_head = 0
+  if self.fair is Some(fq) { fq.clear() }
+}
+
+fn PacketSpace::pending_snapshot(self : PacketSpace) -> Array[Transmission] {
+  match self.fair {
+    Some(fq) => fq.snapshot_pending()
+    None => {
+      let out : Array[Transmission] = []
+      for i in self.pending_head..<self.pending.length() {
+        let t = self.pending[i]
+        if !t.delivered { out.push(t) }
+      }
+      out
+    }
+  }
+}
+
+fn PacketSpace::discard(self : PacketSpace, cc : dyn CongestionControl, generation : Int) -> Unit {
+  for i in 0..<self.sent.len {
+    let packet = self.sent.get(i)
+    if packet.path_generation == generation { cc.on_packet_discarded(packet.size) }
+  }
+  self.clear_sent()
+  self.ack_only.clear()
+  self.clear_pending()
+  self.last_eliciting = no_instant
+  self.loss_time = None
+}
+
+fn earlier(a : Option[Int64], b : Int64) -> Option[Int64] {
+  match a {
+    Some(t) => Some(min_i64(t, b))
+    None => Some(b)
+  }
+}
+
+fn Transmission::stream_position(self : Transmission) -> Option[(UInt64, UInt64)] {
+  if self.lazy { return Some((self.stream_id, self.stream_offset)) }
+  match self.frame {
+    Frame::Stream(frame) => Some((frame.stream_id, frame.offset))
+    _ => None
+  }
+}
+
+fn Transmission::follows_stream_offset(self : Transmission, id : UInt64, offset : UInt64) -> Bool {
+  if self.lazy { return self.stream_id == id && self.stream_offset > offset }
+  self.frame is Frame::Stream(frame) && frame.stream_id == id && frame.offset > offset
+}
+
+fn PacketSpace::requeue_stream_by_offset(self : PacketSpace, item : Transmission, id : UInt64, offset : UInt64) -> Unit {
+  for i in self.pending_head..<self.pending.length() {
+    let next = self.pending[i]
+    if !next.delivered && next.follows_stream_offset(id, offset) {
+      self.pending.insert(i, item)
+      return
+    }
+  }
+  self.pending.push(item)
+}

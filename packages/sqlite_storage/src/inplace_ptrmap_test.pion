@@ -1,0 +1,183 @@
+import "fs"
+import "sqlite_verify_core"
+
+fn make_test_blob(size : Int, seed : Int) -> SqlValue {
+  let out = Bytes::new(size)
+  for i in 0..<size { out[i] = ((seed + i * 29) & 0xFF).to_byte() }
+  SqlValue::Blob(out.to_imm())
+}
+
+fn assert_integrity_ok(world : World, path : String) -> Unit {
+  c_sql(world, path,
+    "CREATE TEMP TABLE assertion(ok CHECK(ok IS 1));\n" +
+    "INSERT INTO assertion SELECT count(*)=1 AND min(integrity_check)='ok' FROM pragma_integrity_check;")
+}
+
+fn assert_interior_separators_ptrmap(tx : WriteTxn, index : UInt) -> Int {
+  let (_, root_node) = must_write(read_write_node(tx, index, false, true), "read index root")
+  require_write(root_node.kind is IndexInterior, "index root must be interior")
+  let mut checked_count = 0
+  for cell in root_node.cells {
+    match must_write(cell_overflow_page(tx.base.header.usable, cell, false), "sep ovfl") {
+      Some(ov) => {
+        let (kind, parent) = must_write(ptrmap_get(tx, ov), "ptrmap_get sep ovfl")
+        require_write(kind == ptrmap_overflow1 && parent == index, "separator ovfl1 ptrmap must point to index root")
+        checked_count = checked_count + 1
+      }
+      None => require_write(false, "expected overflow separator key")
+    }
+  }
+  checked_count
+}
+
+test "auto_vacuum index interior delete promotes overflowing predecessor key cleanly" (world : World) {
+  let dir = write_fixture_dir(world)
+  let path = fs::join(dir, "av-idx-pred.db")
+  let storage = must_write(FileStorage::open_writable(world, path), "open file")
+  let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "open writer")
+  let tx = must_write(writer.begin(), "begin")
+  must_write(tx.set_auto_vacuum_mode(1), "set auto_vacuum=FULL")
+  let table = must_write(tx.allocate_table_btree(), "alloc table")
+  let index = must_write(tx.allocate_index_btree(), "alloc index")
+  must_write(tx.insert_row(1U, 1L, [utf8_value("table"), utf8_value("t"), utf8_value("t"),
+    Int(table.to_int64()), utf8_value("CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB)")], false), "schema table")
+  must_write(tx.insert_row(1U, 2L, [utf8_value("index"), utf8_value("idx_b"), utf8_value("t"),
+    Int(index.to_int64()), utf8_value("CREATE INDEX idx_b ON t(b)")], false), "schema index")
+  let terms = [
+    IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false },
+    IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false },
+  ]
+  // 220-byte keys exceed 512-byte index max_local (~100B), so every index entry has an overflow chain.
+  // Insert 36 entries to build a 2-level index tree with multiple populated leaves.
+  let keys : Array[SqlValue] = []
+  for i in 0..<36 {
+    let buf = Bytes::new(220)
+    buf[0] = (i / 10 + 48).to_byte()
+    buf[1] = (i % 10 + 48).to_byte()
+    for j in 2..<220 { buf[j] = ((i * 17 + j) & 0xFF).to_byte() }
+    let key_val = SqlValue::Blob(buf.to_imm())
+    keys.push(key_val)
+    let id = (i + 1).to_int64()
+    must_write(tx.insert_row(table, id, [Null, key_val], false), "insert table row")
+    must_write(tx.insert_entry(index, [key_val, Int(id)], terms), "insert index entry")
+  }
+  // Verify every separator key pushed into the existing interior root by leaf splits has valid ptrmap (kills m18).
+  let split_seps = assert_interior_separators_ptrmap(tx, index)
+  require_write(split_seps >= 2, "at least two separator keys after leaf splits")
+
+  // Locate an exact separator key stored in root and delete it to promote its overflowing predecessor.
+  let root_page = must_write(read_node(tx.view(), index, false, true), "read index root")
+  let mut sep_idx = -1
+  let mut sep_slot = -1
+  for i in 0..<36 {
+    let id = (i + 1).to_int64()
+    let probe = [keys[i], Int(id)]
+    let mode = choose_index_compare(probe, terms, tx.base.header.encoding)
+    let (slot, found) = must_write(lower_slot(tx.view(), root_page, IndexValues(probe, terms, mode)), "probe root")
+    if found {
+      sep_idx = i
+      sep_slot = slot
+      break
+    }
+  }
+  require_write(sep_idx >= 0, "found separator key in index root")
+  let sep_id = (sep_idx + 1).to_int64()
+  require_write(must_write(tx.delete_row(table, sep_id), "delete sep table row"), "table row existed")
+  require_write(must_write(tx.delete_entry(index, [keys[sep_idx], Int(sep_id)], terms), "delete sep index entry"), "index entry existed")
+
+  let (_, root_after) = must_write(read_write_node(tx, index, false, true), "read root after delete")
+  require_write(root_after.kind is IndexInterior && sep_slot < root_after.cells.length(), "root still interior")
+  let _ = assert_interior_separators_ptrmap(tx, index)
+
+  // Delete entries from adjacent leaves to trigger leaf merge/redistribution producing new separator keys in root (kills m14).
+  for i in 0..<24 {
+    if i != sep_idx {
+      let id = (i + 1).to_int64()
+      require_write(must_write(tx.delete_row(table, id), "delete merge table row"), "merge table row existed")
+      require_write(must_write(tx.delete_entry(index, [keys[i], Int(id)], terms), "delete merge index entry"), "merge index entry existed")
+    }
+  }
+  let merge_seps = assert_interior_separators_ptrmap(tx, index)
+  require_write(merge_seps >= 1 && merge_seps < split_seps, "separator count shrunk after leaf merges")
+
+  must_write(tx.commit(Delete), "commit")
+  must_write(storage.close(), "close")
+  assert_integrity_ok(world, path)
+  require_write(fs::remove_all(world, dir) is Ok(_), "cleanup")
+}
+
+test "wal writer begin initializes cached has_ptrmap from auto_vacuum page 1" (world : World) {
+  let dir = write_fixture_dir(world)
+  let path = fs::join(dir, "av-wal-ptrmap.db")
+  let storage = must_write(FileStorage::open_writable(world, path), "open file")
+  let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "open writer")
+  let tx0 = must_write(writer.begin(), "begin rollback")
+  must_write(tx0.set_auto_vacuum_mode(1), "set auto_vacuum=FULL")
+  let table = must_write(tx0.allocate_table_btree(), "alloc table")
+  must_write(tx0.insert_row(1U, 1L, [utf8_value("table"), utf8_value("t"), utf8_value("t"),
+    Int(table.to_int64()), utf8_value("CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB)")], false), "schema")
+  must_write(tx0.insert_row(table, 1L, [Null, make_test_blob(600, 1)], false), "seed row")
+  must_write(tx0.commit(Delete), "commit rollback")
+  must_write(storage.close(), "close rollback")
+
+  // Reopen via WalWriter and verify tx.has_ptrmap is initialized true on WAL begin (kills m21).
+  let wal_file = must_write(FileStorage::open_writable(world, path), "reopen for WAL")
+  let wal = must_write(WalWriter::open(wal_file as dyn WalStorage, 512), "open WalWriter")
+  let tx = must_write(wal.begin(), "begin WAL")
+  require_write(tx.has_ptrmap, "WAL WriteTxn must initialize has_ptrmap=true from page 1")
+  must_write(tx.insert_row(table, 2L, [Null, make_test_blob(700, 2)], false), "WAL overflow insert")
+  must_write(tx.commit_wal(), "commit WAL")
+  must_write(wal.close(), "close WAL")
+  must_write(wal_file.close(), "close file")
+  assert_integrity_ok(world, path)
+  require_write(fs::remove_all(world, dir) is Ok(_), "cleanup")
+}
+
+test "auto_vacuum modes and page sizes including 65536 pass C integrity_check" (world : World) {
+  let dir = write_fixture_dir(world)
+  for page_size in [512, 4096, 65536] {
+    for mode in [0, 1, 2] {
+      let path = fs::join(dir, "av-" + page_size.to_string() + "-" + mode.to_string() + ".db")
+      let storage = must_write(FileStorage::open_writable(world, path), "open file")
+      let writer = must_write(WritePager::open(storage as dyn WritableStorage, page_size), "open writer")
+      let tx = must_write(writer.begin(), "begin")
+      if mode != 0 {
+        must_write(tx.set_auto_vacuum_mode(mode), "set mode")
+      }
+      let table = must_write(tx.allocate_table_btree(), "alloc table")
+      must_write(tx.insert_row(1U, 1L, [utf8_value("table"), utf8_value("t"), utf8_value("t"),
+        Int(table.to_int64()), utf8_value("CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB)")], false), "schema")
+      // Local inserts + overflow inserts + same-length replaces + inplace deletes (including 1->0 empty on 65536B).
+      must_write(tx.insert_row(table, 1L, [Null, make_test_blob(40, 1)], false), "insert 1")
+      require_write(must_write(tx.delete_row(table, 1L), "delete only row on 65536B"), "deleted 1")
+      let ov_size = if page_size == 65536 { 70000 } else { page_size + 200 }
+      for i in 1..<25 {
+        let payload = if i % 6 == 0 { make_test_blob(ov_size, i) } else { make_test_blob(40, i) }
+        must_write(tx.insert_row(table, i.to_int64(), [Null, payload], false), "insert row")
+      }
+      // Same-length replace on local rows.
+      for i in 1..<25 {
+        if i % 6 != 0 && i % 2 == 0 {
+          must_write(tx.insert_row(table, i.to_int64(), [Null, make_test_blob(40, i + 100)], true), "replace local")
+        }
+      }
+      // Delete half including some overflow rows, with nested savepoint rollback.
+      let sp = tx.savepoint()
+      for i in 1..<13 {
+        require_write(must_write(tx.delete_row(table, i.to_int64()), "delete in sp"), "existed")
+      }
+      must_write(tx.rollback_to(sp), "rollback sp")
+      must_write(tx.release(sp), "release sp")
+      for i in 1..<10 {
+        require_write(must_write(tx.delete_row(table, i.to_int64()), "delete final"), "existed")
+      }
+      if mode == 2 {
+        let _ = must_write(tx.incremental_vacuum(0L), "incr vacuum")
+      }
+      must_write(tx.commit(Delete), "commit")
+      must_write(storage.close(), "close")
+      assert_integrity_ok(world, path)
+    }
+  }
+  require_write(fs::remove_all(world, dir) is Ok(_), "cleanup")
+}

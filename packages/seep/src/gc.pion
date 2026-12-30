@@ -1,0 +1,161 @@
+import "base64"
+import "crypto"
+import "dstate_sync"
+
+pub struct RetiredObjects {
+  priv domain : Bytes
+  priv epoch : Bytes
+  priv names : Array[String]
+}
+
+pub fn RetiredObjects::paths(self : RetiredObjects) -> Array[String] {
+  let copy : Array[String] = []
+  for name in self.names { copy.push(name) }
+  copy
+}
+
+///| Local blobs to drop: held, but neither referenced by the durable state nor pinned.
+pub fn BlindCollector::local_candidates(
+  durable : dstate_sync::SyncStore, held : Array[Bytes], pins : Array[Bytes],
+) -> Array[Bytes] {
+  let protected : Map[String, Bool] = Map::new()
+  for digest in durable.live_blob_digests() { protected.set(base64::hex_encode(digest.to_bytes()), true) }
+  for digest in pins { protected.set(base64::hex_encode(digest), true) }
+  let result : Array[Bytes] = []
+  for digest in held {
+    let key = base64::hex_encode(digest)
+    if digest.length() == 32 && protected.get(key).is_none() {
+      result.push(owned(digest))
+      protected.set(key, true)
+    }
+  }
+  result
+}
+
+fn safe_leaf(name : String) -> Bool {
+  let text = name.to_bytes()
+  if text.length() == 0 || text.length() > 256 { return false }
+  let mut last_slash = true
+  for i in 0..<text.length() {
+    let c = text[i].to_int()
+    if c == 47 {
+      if last_slash { return false }
+      last_slash = true
+    } else {
+      if !(c >= 97 && c <= 122 || c >= 48 && c <= 57) { return false }
+      last_slash = false
+    }
+  }
+  !last_slash
+}
+
+///| One writer's consent to give up a whole storage generation. Sealing is meant
+///| for an administrator resetting the store or moving to another bucket; everyday
+///| reclamation is the collector's work.
+pub struct SealApproval {
+  priv sig_alg : Int
+  priv writer : Bytes
+  priv signature : Bytes
+}
+
+pub struct SealedGen {
+  priv keys : BlindKeys
+  priv retired_prefix : String
+}
+
+pub fn BlindKeys::generation_root(self : BlindKeys, generation : Int64) -> Result[String, SeepError] {
+  if generation <= 0L { return Err(SeepError::State) }
+  let out = Writer::new(8)
+  out.i64(generation)
+  Ok(blind_root + "e/" + self.tag("generation", out.finish()?) + "/")
+}
+
+fn seal_payload(keys : BlindKeys, roster : SignedRoster, old : Int64, checkpoint : Bytes, sig_alg : Int) -> Result[Bytes, SeepError] {
+  if checkpoint.length() != 32 || old <= 0L || old == 9223372036854775807L {
+    return Err(SeepError::InvalidFrame)
+  }
+  let bytes = Writer::new(256)
+  bytes.raw(label("seep/3/seal-generation"))
+  bytes.byte(sig_alg)
+  bytes.raw(keys.domain.id)
+  bytes.raw(roster.group)
+  bytes.raw(roster.tip())
+  bytes.raw(keys.epoch)
+  bytes.i64(old)
+  bytes.i64(old + 1L)
+  bytes.raw(checkpoint)
+  bytes.finish()
+}
+
+///| A writer approves after stopping writes in the old namespace and verifying that
+///| its full durable view and referenced packs are covered by the new checkpoint.
+pub fn sign_seal(
+  keys : BlindKeys, roster : SignedRoster, writer : DeviceIdentity, old : Int64,
+  durable_checkpoint : Bytes, randomness : Bytes,
+) -> Result[SealApproval, SeepError] {
+  guard roster.can_write(writer.card.fingerprint) else {
+    return Err(SeepError::Authentication)
+  }
+  let payload = seal_payload(keys, roster, old, durable_checkpoint, sig_alg_ed25519)?
+  Ok(SealApproval::{sig_alg: sig_alg_ed25519, writer: writer.card.fingerprint, signature: writer.sign_ed25519(payload)?})
+}
+
+///| Certification requires an approval from every active writer in this exact epoch
+///| and roster. The durable root is supplied by the host after reading the checkpoint back.
+pub fn SealedGen::verify(
+  keys : BlindKeys, roster : SignedRoster, old : Int64, durable_checkpoint : Bytes,
+  approvals : Array[SealApproval],
+) -> Result[SealedGen, SeepError] {
+  if keys.epoch != roster.epoch_id() || keys.domain.id != roster.domain.id || roster.needs_epoch() {
+    return Err(SeepError::State)
+  }
+  let payload = seal_payload(keys, roster, old, durable_checkpoint, sig_alg_ed25519)?
+  let verified : Map[String, Bool] = Map::new()
+  for approval in approvals {
+    let name = base64::hex_encode(approval.writer)
+    guard approval.sig_alg == sig_alg_ed25519 && roster.member(approval.writer) is Some(member) && member.can_write() &&
+    verified.get(name).is_none() && member.card.verify_ed25519(payload, approval.signature) else {
+      return Err(SeepError::Authentication)
+    }
+    verified.set(name, true)
+  }
+  for member in roster.full_members_sorted() {
+    if verified.get(base64::hex_encode(member.card.fingerprint)).is_none() { return Err(SeepError::Authentication) }
+  }
+  Ok(SealedGen::{keys, retired_prefix: keys.generation_root(old)?})
+}
+
+pub fn SealedGen::retire(self : SealedGen, old_objects : Array[String]) -> RetiredObjects {
+  let names : Array[String] = []
+  for name in old_objects {
+    if safe_leaf(name) && name.starts_with(self.retired_prefix) && !name.starts_with(self.keys.roster_dir()) {
+      names.push(name)
+    }
+  }
+  RetiredObjects::{domain: self.keys.domain.id, epoch: self.keys.epoch, names}
+}
+
+///| Delete what the retired object layout left behind: names under `g/` of the form it
+///| used, and nothing else. Each listed page is deleted before the next. Returns how many deletions were requested. Repeat it until it returns 0,
+///| since listings may be stale. Call it once no member uses the old layout.
+pub fn remove_retired_layout[S : BlindStore](store : S) -> Result[Int, SeepError] {
+  if !store.can_delete() { return Err(SeepError::State) }
+  let cursors : Map[String, Bool] = Map::new()
+  let mut cursor : Option[String] = None
+  let mut removed = 0
+  while true {
+    let page = store.list("g/", cursor, blind_list_limit)?
+    if page.names.length() > blind_list_limit || page.names.length() == 0 && page.next.is_some() { return Err(SeepError::Storage) }
+    for name in page.names {
+      if name.starts_with("g/") && safe_leaf(name) {
+        store.delete(name)?
+        removed = removed + 1
+      }
+    }
+    guard page.next is Some(next) else { break }
+    if cursors.get(next).is_some() { return Err(SeepError::Storage) }
+    cursors.set(next, true)
+    cursor = Some(next)
+  }
+  Ok(removed)
+}

@@ -1,0 +1,310 @@
+import "sqlite_sql"
+
+pub let fts_v3_default_skip_stride : Int = 128
+
+pub val struct FtsV3SkipEntry {
+  prev_doc_id : Int64
+  page_offset : UInt
+  in_page_offset : Int
+  byte_offset : Int
+  doc_index : Int
+}
+
+fn skip_delta_id(prev : Int64, delta : UInt64) -> Result[Int64, sqlite_sql::SqlError] {
+  let id = (prev.reinterpret_as_uint64() + delta).reinterpret_as_int64()
+  if id <= prev { Err(fts_v3_error()) } else { Ok(id) }
+}
+
+fn skip_order(a : FtsV3SkipEntry, b : FtsV3SkipEntry) -> Bool {
+  a.prev_doc_id < b.prev_doc_id && a.byte_offset < b.byte_offset && a.doc_index < b.doc_index &&
+  (a.page_offset < b.page_offset || (a.page_offset == b.page_offset && a.in_page_offset < b.in_page_offset))
+}
+
+fn skip_valid(a : FtsV3SkipEntry) -> Bool {
+  a.doc_index > 0 && a.in_page_offset >= 0 && a.byte_offset > 0 &&
+  if a.page_offset == 0U { a.in_page_offset == a.byte_offset }
+  else if a.page_offset == 1U { a.in_page_offset <= a.byte_offset }
+  else { a.in_page_offset < a.byte_offset }
+}
+
+pub fn fts_v3_encode_skip_table(entries : Array[FtsV3SkipEntry]) -> Result[Bytes, sqlite_sql::SqlError] {
+  if entries.length() == 0 { return Ok(Bytes::new(0)) }
+  let buf : Array[Byte] = [3.to_byte()]
+  leaf_put_size(buf, entries.length())
+  let mut index = 0
+  for i, entry in entries {
+    if !skip_valid(entry) || (i > 0 && !skip_order(entries[i - 1], entry)) { return Err(fts_v3_error()) }
+    let id = if i == 0 { fts_v3_zigzag_encode(entry.prev_doc_id) } else {
+      entry.prev_doc_id.reinterpret_as_uint64() - entries[i - 1].prev_doc_id.reinterpret_as_uint64()
+    }
+    fts_v3_put_varint(buf, id)
+    fts_v3_put_varint(buf, entry.page_offset.to_int64().to_uint64())
+    leaf_put_size(buf, entry.in_page_offset)
+    leaf_put_size(buf, entry.byte_offset)
+    leaf_put_size(buf, entry.doc_index - index)
+    index = entry.doc_index
+  }
+  Ok(fts_v3_bytes(buf))
+}
+
+pub fn fts_v3_decode_skip_table(data : Bytes) -> Result[Array[FtsV3SkipEntry], sqlite_sql::SqlError] {
+  if data.length() == 0 { return Ok([]) }
+  if data[0].to_int() != 3 { return Err(fts_v3_error()) }
+  let (count, start) = fts_v3_get_varint(data, 1)?
+  if count == 0UL || count > ((data.length() - start) / 5).to_int64().to_uint64() { return Err(fts_v3_error()) }
+  let entries : Array[FtsV3SkipEntry] = []
+  let mut cursor = start
+  let mut index = 0
+  for i in 0..<count.to_int() {
+    let (head, p) = fts_v3_get_varint(data, cursor)?
+    let (page, q) = fts_v3_get_varint(data, p)?
+    if page > 0xffffffffUL { return Err(fts_v3_error()) }
+    let (offset, r) = leaf_read_size(data, q, 2147483647)?
+    let (byte_offset, s) = leaf_read_size(data, r, 2147483647)?
+    let (delta, end) = leaf_read_size(data, s, 2147483647 - index)?
+    let id = if i == 0 { fts_v3_zigzag_decode(head) } else { skip_delta_id(entries[i - 1].prev_doc_id, head)? }
+    index = index + delta
+    let entry : FtsV3SkipEntry = {
+      prev_doc_id: id, page_offset: page.to_int().to_uint(), in_page_offset: offset, byte_offset: byte_offset, doc_index: index,
+    }
+    if !skip_valid(entry) || (i > 0 && !skip_order(entries[i - 1], entry)) { return Err(fts_v3_error()) }
+    entries.push(entry)
+    cursor = end
+  }
+  if cursor != data.length() { return Err(fts_v3_error()) }
+  Ok(entries)
+}
+
+pub struct FtsV3PostingCursor {
+  priv pgno : UInt
+  priv total_len : Int
+  priv mut doc_index : Int
+  priv fetch : (UInt) -> Result[Option[Bytes], sqlite_sql::SqlError]
+  priv skip : Array[FtsV3SkipEntry]
+  priv mut page : Bytes
+  priv mut page_offset : UInt
+  priv mut start : Int
+  priv mut pos : Int
+  priv mut left : Int
+  priv mut docs_left : Int
+  priv mut prev : Option[Int64]
+  priv mut current_doc : Option[FtsV3DocPosting]
+  priv mut failed : Bool
+}
+
+fn FtsV3PostingCursor::load(self : FtsV3PostingCursor, offset : UInt, in_page : Int, left : Int)
+-> Result[Unit, sqlite_sql::SqlError] {
+  if offset == 0U || offset > 0xffffffffU - self.pgno { return Err(fts_v3_error()) }
+  let (page, start) = if offset == self.page_offset { (self.page, self.start) } else {
+    let page = leaf_fetch_page(self.pgno + offset, self.fetch)?
+    if page.length() < 2 || page[0].to_int() != 2 { return Err(fts_v3_error()) }
+    let (len, start) = leaf_read_size(page, 1, self.total_len)?
+    if len != page.length() - start { return Err(fts_v3_error()) }
+    (page, start)
+  }
+  let len = page.length() - start
+  if in_page >= len || len - in_page > left { return Err(fts_v3_error()) }
+  self.page = page
+  self.start = start
+  self.pos = start + in_page
+  self.page_offset = offset
+  self.left = left
+  Ok(())
+}
+
+fn FtsV3PostingCursor::ensure_byte(self : FtsV3PostingCursor) -> Result[Unit, sqlite_sql::SqlError] {
+  if self.left == 0 { return Err(fts_v3_error()) }
+  if self.pos == self.page.length() { self.load(self.page_offset + 1U, 0, self.left)? }
+  Ok(())
+}
+
+// Read a SQLite varint across page boundaries without a scratch buffer.
+fn FtsV3PostingCursor::read_varint(self : FtsV3PostingCursor) -> Result[UInt64, sqlite_sql::SqlError] {
+  let mut value = 0UL
+  let mut leading = 0
+  for i in 0..<9 {
+    self.ensure_byte()?
+    let byte = self.page[self.pos].to_int()
+    self.pos = self.pos + 1
+    self.left = self.left - 1
+    if i == 0 { leading = byte }
+    if i == 8 {
+      let full = (value << 8) | byte.to_int64().to_uint64()
+      if full < (1UL << 56) { return Err(fts_v3_error()) }
+      return Ok(full)
+    }
+    value = (value << 7) | (byte & 127).to_int64().to_uint64()
+    if byte < 128 {
+      if i > 0 && leading == 128 { return Err(fts_v3_error()) }
+      return Ok(value)
+    }
+  }
+  Err(fts_v3_error())
+}
+
+fn FtsV3PostingCursor::read_id(self : FtsV3PostingCursor) -> Result[Int64, sqlite_sql::SqlError] {
+  let head = self.read_varint()?
+  match self.prev { None => Ok(fts_v3_zigzag_decode(head)); Some(id) => skip_delta_id(id, head) }
+}
+
+fn FtsV3PostingCursor::read_positions(
+  self : FtsV3PostingCursor, id : Int64, out : Option[Array[FtsV3Pos]],
+) -> Result[Unit, sqlite_sql::SqlError] {
+  let mut col = 0
+  let mut pos = -1
+  while true {
+    let value = self.read_varint()?
+    if value == 0UL {
+      if pos < 0 { return Err(fts_v3_error()) }
+      self.docs_left = self.docs_left - 1
+      self.doc_index = self.doc_index + 1
+      if self.docs_left == 0 && self.left != 0 { return Err(fts_v3_error()) }
+      self.prev = Some(id)
+      return Ok(())
+    }
+    if value == 1UL {
+      if col != 0 && pos < 0 { return Err(fts_v3_error()) }
+      let next = self.read_varint()?
+      if next > 2147483647UL || next <= col.to_int64().to_uint64() { return Err(fts_v3_error()) }
+      col = next.to_int()
+      pos = -1
+    } else {
+      if value > (2147483648L - pos.to_int64()).to_uint64() { return Err(fts_v3_error()) }
+      pos = (pos.to_int64() + (value - 1UL).reinterpret_as_int64()).to_int()
+      match out { Some(points) => points.push({ col: col, pos: pos }); None => () }
+    }
+  }
+  Err(fts_v3_error())
+}
+
+///| Skip entries must describe the same immutable segment as the leaf entry.
+///| The cursor checks the data it reads. A full scan checks skipped pages and anchor semantics.
+pub fn fts_v3_open_posting_cursor(
+  pgno : UInt, entry : FtsV3LeafEntry, skip : Array[FtsV3SkipEntry],
+  fetch : (UInt) -> Result[Option[Bytes], sqlite_sql::SqlError],
+) -> Result[FtsV3PostingCursor, sqlite_sql::SqlError] {
+  let inline = entry.inline_payload.length()
+  if pgno == 0U || entry.total_len <= 0 || inline > entry.total_len { return Err(fts_v3_error()) }
+  let cursor : FtsV3PostingCursor = {
+    pgno: pgno, total_len: entry.total_len, doc_index: 0, fetch: fetch, skip: skip, page: entry.inline_payload,
+    page_offset: 0U, start: 0, pos: 0, left: entry.total_len, docs_left: 0, prev: None, current_doc: None, failed: false,
+  }
+  let count = cursor.read_varint()?
+  if count > (cursor.left / 3).to_int64().to_uint64() || (count == 0UL && cursor.left != 0) { return Err(fts_v3_error()) }
+  cursor.docs_left = count.to_int()
+  let mut prev_byte = cursor.total_len - cursor.left
+  let mut prev_doc = 0
+  for i, a in skip {
+    if !skip_valid(a) || (i > 0 && !skip_order(skip[i - 1], a)) || a.doc_index >= cursor.docs_left ||
+    a.byte_offset < prev_byte || a.byte_offset >= cursor.total_len || a.page_offset > 0xffffffffU - pgno ||
+    a.doc_index - prev_doc > (a.byte_offset - prev_byte) / 3 ||
+    cursor.docs_left - a.doc_index > (cursor.total_len - a.byte_offset) / 3 ||
+    (i > 0 && a.prev_doc_id.reinterpret_as_uint64() - skip[i - 1].prev_doc_id.reinterpret_as_uint64() < (a.doc_index - prev_doc).to_int64().to_uint64()) ||
+    (if a.page_offset == 0U { a.byte_offset >= inline }
+      else if a.page_offset == 1U { a.byte_offset - a.in_page_offset != inline }
+      else { a.byte_offset - a.in_page_offset <= inline }) {
+      return Err(fts_v3_error())
+    }
+    prev_byte = a.byte_offset
+    prev_doc = a.doc_index
+  }
+  Ok(cursor)
+}
+
+fn FtsV3PostingCursor::scan(self : FtsV3PostingCursor, target : Int64) -> Result[Option[FtsV3DocPosting], sqlite_sql::SqlError] {
+  self.current_doc = None
+  while self.docs_left > 0 {
+    let id = self.read_id()?
+    if id >= target {
+      let positions : Array[FtsV3Pos] = []
+      self.read_positions(id, Some(positions))?
+      let doc : FtsV3DocPosting = { doc_id: id, positions: positions }
+      self.current_doc = Some(doc)
+      return Ok(Some(doc))
+    }
+    self.read_positions(id, None)?
+  }
+  Ok(None)
+}
+
+fn FtsV3PostingCursor::checked_scan(
+  self : FtsV3PostingCursor, target : Int64,
+) -> Result[Option[FtsV3DocPosting], sqlite_sql::SqlError] {
+  if self.failed { return Err(fts_v3_error()) }
+  self.failed = true
+  let doc = self.scan(target)?
+  self.failed = false
+  Ok(doc)
+}
+
+///| Advances past the current document. A successful EOF remains at EOF.
+pub fn FtsV3PostingCursor::next(self : FtsV3PostingCursor) -> Result[Option[FtsV3DocPosting], sqlite_sql::SqlError] {
+  self.checked_scan(0x8000000000000000UL.reinterpret_as_int64())
+}
+
+fn FtsV3PostingCursor::jump(self : FtsV3PostingCursor, target : Int64) -> Result[Unit, sqlite_sql::SqlError] {
+  let mut low = 0
+  let mut high = self.skip.length()
+  while low < high {
+    let mid = low + (high - low) / 2
+    if self.skip[mid].prev_doc_id < target { low = mid + 1 } else { high = mid }
+  }
+  if low == 0 { return Ok(()) }
+  let a = self.skip[low - 1]
+  if a.doc_index <= self.doc_index { return Ok(()) }
+  let left = self.total_len - a.byte_offset
+  let skipped = a.doc_index - self.doc_index
+  if a.byte_offset < self.total_len - self.left || a.page_offset < self.page_offset ||
+  skipped >= self.docs_left || skipped > (a.byte_offset - (self.total_len - self.left)) / 3 ||
+  self.docs_left - skipped > left / 3 {
+    return Err(fts_v3_error())
+  }
+  match self.prev {
+    Some(id) => if a.prev_doc_id <= id || a.prev_doc_id.reinterpret_as_uint64() - id.reinterpret_as_uint64() < skipped.to_int64().to_uint64() { return Err(fts_v3_error()) }
+    None => ()
+  }
+  if a.page_offset == 0U {
+    self.pos = a.in_page_offset
+    self.left = left
+  } else {
+    self.load(a.page_offset, a.in_page_offset, left)?
+  }
+  self.docs_left = self.docs_left - skipped
+  self.doc_index = a.doc_index
+  self.prev = Some(a.prev_doc_id)
+  Ok(())
+}
+
+///| Returns the current document if it qualifies, otherwise advances to the first qualifying document.
+pub fn FtsV3PostingCursor::seek_ge(self : FtsV3PostingCursor, target : Int64) -> Result[Option[FtsV3DocPosting], sqlite_sql::SqlError] {
+  if self.failed { return Err(fts_v3_error()) }
+  match self.current_doc { Some(doc) => if doc.doc_id >= target { return Ok(Some(doc)) }; None => () }
+  self.failed = true
+  self.jump(target)?
+  self.failed = false
+  self.checked_scan(target)
+}
+
+///| Builds anchors by validating a stream in leaf/continuation order, without materializing postings.
+pub fn fts_v3_build_skip_entries(
+  pgno : UInt, entry : FtsV3LeafEntry, fetch : (UInt) -> Result[Option[Bytes], sqlite_sql::SqlError], stride : Int,
+) -> Result[Array[FtsV3SkipEntry], sqlite_sql::SqlError] {
+  if stride < 1 { return Err(fts_v3_error()) }
+  let cursor = fts_v3_open_posting_cursor(pgno, entry, [], fetch)?
+  let entries : Array[FtsV3SkipEntry] = []
+  for i in 0..<cursor.docs_left {
+    if i > 0 && i % stride == 0 {
+      cursor.ensure_byte()?
+      match cursor.prev {
+        Some(id) => entries.push({
+          prev_doc_id: id, page_offset: cursor.page_offset, in_page_offset: cursor.pos - cursor.start,
+          byte_offset: cursor.total_len - cursor.left, doc_index: i,
+        })
+        None => return Err(fts_v3_error())
+      }
+    }
+    let id = cursor.read_id()?
+    cursor.read_positions(id, None)?
+  }
+  Ok(entries)
+}

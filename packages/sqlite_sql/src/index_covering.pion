@@ -1,0 +1,225 @@
+fn covering_select(selection : Option[(SelectStmt, Array[Option[CoveringExpressions]])]) -> Option[SelectStmt] {
+  match selection { Some((stmt, _)) => Some(stmt); None => None }
+}
+
+// Slots after the ordinary table columns contain the requested index keys.
+struct CoveringExpressions {
+  cols : Array[BoundCol]
+  keys : Array[(Int, Expr)]
+}
+
+fn call_is_subtype_insensitive(name : String, arity : Int, ext : Option[CatalogExtHooks]) -> Bool {
+  if ext is Some(hooks) && (ext_has_scalar(hooks, name, arity) || ext_has_aggregate(hooks, name, arity) ||
+    (hooks.call_scalar_ext is Some(_) && hooks.has_scalar_ext is None)) {
+    return false
+  }
+  match ascii_lower_string(name) {
+    "abs" | "char" | "coalesce" | "format" | "hex" | "ifnull" | "iif" | "instr"
+    | "length" | "likelihood" | "likely" | "lower" | "ltrim" | "max" | "min"
+    | "nullif" | "octet_length" | "printf" | "quote" | "replace" | "round"
+    | "rtrim" | "sign" | "substr" | "substring" | "trim" | "typeof" | "unicode"
+    | "unlikely" | "upper" => true
+    _ => false
+  }
+}
+
+fn expr_contains_candidate(expr : Expr, candidates : Array[(Int, Expr)], cols : Array[BoundCol]) -> Bool {
+  for item in candidates {
+    if exprs_same_in_scope(expr, item.1, cols) { return true }
+  }
+  let found = [false]
+  let visit = fn(child : Expr) {
+    if !found[0] && expr_contains_candidate(child, candidates, cols) {
+      found[0] = true
+    }
+  }
+  visit_expr_parts(expr, visit, fn(_) { () }, fn(_) { () })
+  found[0]
+}
+
+fn expression_index_projection[C : ReadCatalog](
+  catalog : C, sel : SelectStmt, schema : TableSchema, ix : IndexMeta, alias : String, cols : Array[BoundCol],
+  ext : Option[CatalogExtHooks] = None,
+  in_scope_ctes : Array[String] = [],
+) -> Option[(Array[Bool], CoveringExpressions)] {
+  guard sel.from is Some(RefTable(_, _, _, _)) && sel.group_by.length() == 0 &&
+  sel.having is None && sel.windows.length() == 0 else { return None }
+  let candidates : Array[(Int, Expr)] = []
+  for i, key in ix.columns {
+    let expr = strip_outer_collate(key.expr)
+    if expr is Column(_, _) { continue }
+    guard index_order_collation(key, cols) is Some(stored_coll) &&
+    expr_collation(expr, cols) is Ok(expr_coll) &&
+    collations_equal(stored_coll, expr_coll.unwrap_or(sqlite_verify_core::Collation::Binary)) else { continue }
+    candidates.push((i, expr))
+  }
+  if candidates.length() == 0 { return None }
+  let key_needed : Array[Bool] = []
+  for _ in ix.columns { key_needed.push(false) }
+  let safe = [true]
+  let mark = fn(expr : Expr) -> Bool {
+    for item in candidates {
+      let (slot, key) = item
+      if exprs_same_in_scope(expr, key, cols) {
+        key_needed[slot] = true
+        return true
+      }
+    }
+    // Functions can inspect argument subtypes, which are discarded by index records.
+    // A subquery may also read this row through outer column bindings.
+    match expr {
+      Call(name, false, args, false) =>
+      if !call_is_subtype_insensitive(name, args.length(), ext) {
+        for arg in args {
+          if expr_contains_candidate(arg, candidates, cols) {
+            safe[0] = false
+            break
+          }
+        }
+      }
+      Call(_, _, _, _) | WindowCall(_, _, _, _, _, _, _) | Subquery(_) | Exists(_, _) | InSubquery(_, _, _) =>
+      safe[0] = false
+      _ => ()
+    }
+    false
+  }
+  let mask : Array[Bool] = []
+  for _ in cols { mask.push(false) }
+  mark_select_table_cols(catalog, sel, alias, cols, mask, ix.where_clause, covered=mark, selected=Some(ix), in_scope_ctes=in_scope_ctes)
+  guard safe[0] && index_covers_needed_cols(schema, ix, cols, mask) else { return None }
+  let keys : Array[(Int, Expr)] = []
+  for item in candidates {
+    let (slot, key) = item
+    if key_needed[slot] { keys.push((cols.length() + slot, key)) }
+  }
+  if keys.length() == 0 { return None }
+  for needed in key_needed { mask.push(needed) }
+  Some((mask, CoveringExpressions::{ cols, keys }))
+}
+
+fn residual_index_where(
+  where_clause : Option[Expr], partial : Option[Expr], alias : String, cols : Array[BoundCol],
+  join_scope : Option[Array[BoundCol]] = None,
+) -> Option[Expr] {
+  guard where_clause is Some(w) && partial is Some(p) else { return where_clause }
+  let terms : Array[Expr] = []
+  let guaranteed : Array[Expr] = []
+  collect_and_conjuncts(w, terms)
+  collect_and_conjuncts(p, guaranteed)
+  let mut residual : Option[Expr] = None
+  let mut stripped = false
+  for term in terms {
+    let in_scope = match join_scope {
+      Some(bound_cols) => !expr_refs_column(term, fn(qualifier, name) {
+        match resolve_column_index(bound_cols, qualifier, name) {
+          Ok(Some(slot)) => !ascii_eq_ignore_case(bound_cols[slot].table_alias, alias)
+          _ => true
+        }
+      }, nested=Some(fn(_) { true }))
+      None => true
+    }
+    if !in_scope || !partial_where_implied(term, guaranteed, alias, cols) {
+      residual = combine_opt_and(residual, Some(term))
+    } else { stripped = true }
+  }
+  // Keep the expression itself when nothing went, so that its bound form and program still serve.
+  if stripped { residual } else { where_clause }
+}
+
+///| WHERE terms still to check after a right probe, with their bound form and, if they outlive one execution, their program.
+struct CompiledResidual { raw : Expr; bound : Expr; slot : Option[ProgSlot] }
+enum RightStrip { StripNone; StripToEmpty; StripTo(CompiledResidual) }
+
+// Whether a bound term reads columns of `alias` alone. A name left unbound or a subquery may read anything.
+fn bound_term_reads_only(term : Expr, alias : String, cols : Array[BoundCol]) -> Bool {
+  match term {
+    BoundColumn(slot) | ColumnSlot(slot, _, _) => slot >= 0 && slot < cols.length() && ascii_eq_ignore_case(cols[slot].table_alias, alias)
+    Column(_, _) | Subquery(_) | Exists(_, _) | InSubquery(_, _, _) => false
+    Binary(_, lhs, rhs) => bound_term_reads_only(lhs, alias, cols) && bound_term_reads_only(rhs, alias, cols)
+    _ => {
+      let only = [true]
+      visit_expr_parts(term, fn(part) { if only[0] && !bound_term_reads_only(part, alias, cols) { only[0] = false } }, fn(_) { only[0] = false }, fn(_) { only[0] = false })
+      only[0]
+    }
+  }
+}
+
+// Drop the terms that rows of a partial index already satisfy. Binding keeps the
+// shape of the top-level AND, so `raw` and `bound` are split term by term.
+fn strip_bound_partial_where(
+  raw : Expr, bound : Expr, partial : Expr, alias : String, right_cols : Array[BoundCol], schema_cols : Array[BoundCol], lasting : Bool,
+) -> RightStrip {
+  let (raw_terms, bound_terms, guaranteed) : (Array[Expr], Array[Expr], Array[Expr]) = ([], [], [])
+  collect_and_conjuncts(raw, raw_terms); collect_and_conjuncts(bound, bound_terms); collect_and_conjuncts(partial, guaranteed)
+  if raw_terms.length() != bound_terms.length() { return StripNone }
+  let mut rem_raw : Option[Expr] = None; let mut rem_bound : Option[Expr] = None; let mut stripped = false
+  for i, term in raw_terms {
+    if bound_term_reads_only(bound_terms[i], alias, schema_cols) && partial_where_implied(term, guaranteed, alias, right_cols) { stripped = true } else {
+      rem_raw = combine_opt_and(rem_raw, Some(term)); rem_bound = combine_opt_and(rem_bound, Some(bound_terms[i]))
+    }
+  }
+  if !stripped { return StripNone }
+  match (rem_raw, rem_bound) { (Some(raw), Some(bound)) => StripTo(CompiledResidual::{ raw, bound, slot: if lasting { Some(ProgSlot::new()) } else { None } }); _ => StripToEmpty }
+}
+
+fn scan_covering_expressions[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, cols : Array[BoundCol], plan : IndexPlan,
+  selection : Option[(SelectStmt, Array[Option[CoveringExpressions]])], where_clause : Option[Expr],
+  limit : Option[Int64], params : QueryParams, ctx : EvalCtx,
+) -> Result[Option[BoundSource], SqlError] {
+  guard selection is Some((stmt, output)) && ctx.ext.seek_index_covering is Some(seek) &&
+  !(plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)) &&
+  (!plan.reverse || ctx.ext.seek_index_range_reverse is Some(_)) else { return Ok(None) }
+  for ix in catalog.list_indexes(schema.name) {
+    if !ascii_eq_ignore_case(ix.name, plan.index_name) { continue }
+    let required = SelectStmt::{ ..stmt, where_clause, order_by: if plan.order_by_satisfied { [] } else { stmt.order_by } }
+    let in_scope_ctes = ctx_cte_names(ctx)
+    let (mask, covering_opt) = match expression_index_projection(catalog, required, schema, ix, alias, cols, ext=Some(ctx.ext), in_scope_ctes=in_scope_ctes) {
+      Some((m, cov)) => (m, Some(cov))
+      None => {
+        guard (plan.order_by_satisfied || ix.where_clause is Some(_)) &&
+        required.from is Some(RefTable(_, _, _, _)) && required.group_by.length() == 0 &&
+        required.having is None && required.windows.length() == 0 else { return Ok(None) }
+        let plain : Array[Bool] = []
+        for _ in cols { plain.push(false) }
+        mark_select_table_cols(catalog, required, alias, cols, plain, ix.where_clause, selected=Some(ix), in_scope_ctes=in_scope_ctes)
+        guard index_covers_needed_cols(schema, ix, cols, plain) else { return Ok(None) }
+        (plain, None)
+      }
+    }
+    let predicate = match index_scan_residual(plan, residual_index_where(where_clause, ix.where_clause, alias, cols), ctx.ext) {
+      Some(expr) => Some(WhereFilter::new(prebind_expr_slots(expr, cols), cols))
+      None => None
+    }
+    let key_ctx = match covering_opt {
+      Some(cov) => EvalCtx::{ ..ctx, covering_expressions: Some(cov) }
+      None => ctx
+    }
+    let rows : Array[EvalRow] = []
+    let has_rowid = !schema.without_rowid
+    let compatible = [true]
+    let visit = fn(row : Row) -> Result[Bool, SqlError] {
+      if row.values.length() != mask.length() {
+        // Older covering hooks can still supply an ordinary row.
+        compatible[0] = false
+        return Ok(false)
+      }
+      if limit is Some(cap) && rows.length().to_int64() >= cap { return Ok(false) }
+      tick_vm_step(ctx.ext)?
+      let candidate = EvalRow::{ values: row.values, table_rowids: [(alias, has_rowid, row.rowid)] }
+      if predicate is None || (predicate is Some(filter) && filter.test(catalog, candidate, params, key_ctx)?) {
+        rows.push(candidate)
+      }
+      Ok(!(limit is Some(cap) && rows.length().to_int64() >= cap))
+    }
+    if plan.reverse && ctx.ext.seek_index_range_reverse is Some(reverse_seek) {
+      reverse_seek(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, Some(mask), visit)?
+    } else {
+      seek(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, mask, visit)?
+    }
+    if !compatible[0] { return Ok(None) }
+    if covering_opt is Some(cov) { output[0] = Some(cov) }
+    return Ok(Some(BoundSource::{ cols, rows, table_rowid_flags: [(alias, has_rowid)], row_subtypes: [] }))
+  }
+  Ok(None)
+}

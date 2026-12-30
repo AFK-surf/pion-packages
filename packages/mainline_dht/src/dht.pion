@@ -1,0 +1,999 @@
+///| A Mainline DHT node as a sans-IO state machine: upstream `core.rs`
+///| (+ `core/handle_request.rs`, `core/handle_response.rs`) and the
+///| `actor.rs` loop around it. The host owns the UDP socket and the clocks:
+///| it feeds datagrams, read errors and ticks in, sends what
+///| `poll_transmit` returns, performs `poll_action`s (rebinding the socket)
+///| and reads results from `poll_event`.
+
+/// Refresh the routing table every 15 minutes.
+pub let refresh_table_interval_ms : Int64 = 900000L
+
+/// Ping the routing table every 5 minutes.
+pub let ping_table_interval_ms : Int64 = 300000L
+
+/// Iterative queries cached for later puts and size estimates.
+pub let max_cached_iterative_queries : Int = 1000
+
+/// Maintenance cadence (upstream's 1 s interval).
+pub let maintenance_interval_ms : Int64 = 1000L
+
+/// Node configuration.
+pub struct DhtConfig {
+  pub bootstrap : Array[Addr]
+  pub server_mode : Bool
+  pub public_ip : Option[UInt]
+  pub local_port : Int
+  pub server_settings : ServerSettings
+  /// Behave as a pre-signed-peers node (version RS 0.5: ignores
+  /// `get_signed_peers` / `announce_signed_peer`).
+  pub legacy : Bool
+}
+
+pub fn DhtConfig::new(bootstrap : Array[Addr], local_port : Int) -> DhtConfig {
+  DhtConfig::{ bootstrap: bootstrap, server_mode: false, public_ip: None, local_port: local_port, server_settings: ServerSettings::default(), legacy: false }
+}
+
+pub fn DhtConfig::server(self : DhtConfig) -> DhtConfig {
+  DhtConfig::{ ..self, server_mode: true }
+}
+
+pub fn DhtConfig::legacy(self : DhtConfig) -> DhtConfig {
+  DhtConfig::{ ..self, legacy: true }
+}
+
+pub fn supports_signed_peers(version : Option[Bytes]) -> Bool {
+  match version {
+    Some(v) => v.length() == 4 && v[0].to_int() == 82 && v[1].to_int() == 83 && (v[2].to_int() > 0 || (v[2].to_int() == 0 && v[3].to_int() >= 6))
+    None => false
+  }
+}
+
+struct Cached {
+  closest_responding_nodes : Array[Node]
+  dht_size_estimate : Double
+  responders_dht_size_estimate : Double
+  subnets : Int
+  is_find_node : Bool
+  is_signed_peers : Bool
+}
+
+/// What a host learns from the node.
+pub enum DhtEvent {
+  /// A value found by lookup `handle`.
+  GetResponse(Int, Response)
+  /// Lookup `handle` finished; the closest responding nodes.
+  GetDone(Int, Array[Node])
+  /// Store `handle` finished: the target, or why it failed.
+  PutDone(Int, Result[Id, PutError])
+}
+
+struct Getter {
+  handle : Int
+  target : Id
+}
+
+struct Putter {
+  handle : Int
+  target : Id
+}
+
+struct Followed {
+  target : Id
+  name : String
+  asked : Int64
+  mut answers : Int
+}
+
+pub struct Dht {
+  mut socket : KrpcSocket
+  bootstrap : Array[Addr]
+  mut routing_table : RoutingTable
+  mut signed_peers_routing_table : RoutingTable
+  mut cached : Lru[Cached]
+  mut iterative_queries : Array[IterativeQuery]
+  mut put_queries : Array[PutQuery]
+  mut last_table_refresh : Int64
+  mut last_table_ping : Int64
+  mut server : Server
+  mut public_address : Option[Addr]
+  mut firewalled : Bool
+  mut server_mode : Bool
+  legacy : Bool
+  rng : Rng
+  mut getters : Array[Getter]
+  mut putters : Array[Putter]
+  mut events : Array[DhtEvent]
+  mut next_handle : Int
+  mut names : Array[(Id, String)]
+  mut followed : Array[Followed]
+  mut next_tick : Int64
+}
+
+/// A node at `now` (monotonic ms); `seed` is 32 bytes from the host CSPRNG;
+/// `dht` numbers it in diagnostic lines.
+pub fn Dht::new(config : DhtConfig, seed : Bytes, now : Int64, dht : Int) -> Option[Dht] {
+  let rng = Rng::from_seed(seed)?
+  let id = match config.public_ip {
+    Some(ip) => Id::from_ipv4(netaddr_v4(ip), rng)
+    None => Id::random(rng)
+  }
+  let version = if config.legacy {
+    let mut v = version_bytes()
+    v[3] = (5).to_byte()
+    v
+  } else {
+    version_bytes()
+  }
+  Some(Dht::{
+    socket: KrpcSocket::new_with_version(config.server_mode, config.local_port, dht, version),
+    bootstrap: config.bootstrap,
+    routing_table: RoutingTable::new(id),
+    signed_peers_routing_table: RoutingTable::new(id),
+    cached: Lru::new(max_cached_iterative_queries),
+    iterative_queries: [],
+    put_queries: [],
+    last_table_refresh: now,
+    last_table_ping: now,
+    server: Server::new(config.server_settings, rng, now),
+    public_address: None,
+    firewalled: true,
+    server_mode: config.server_mode,
+    legacy: config.legacy,
+    rng: rng,
+    getters: [],
+    putters: [],
+    events: [],
+    next_handle: 1,
+    names: [],
+    followed: [],
+    next_tick: now,
+  })
+}
+
+fn netaddr_v4(ip : UInt) -> netaddr::Ipv4Addr {
+  netaddr::Ipv4Addr::{ bits: ip }
+}
+
+// ---------------------------------------------------------------------------
+// getters
+// ---------------------------------------------------------------------------
+
+pub fn Dht::id(self : Dht) -> Id {
+  self.routing_table.id()
+}
+
+pub fn Dht::routing_table(self : Dht) -> RoutingTable {
+  self.routing_table
+}
+
+pub fn Dht::signed_peers_routing_table(self : Dht) -> RoutingTable {
+  self.signed_peers_routing_table
+}
+
+pub fn Dht::routing_table_size(self : Dht) -> Int {
+  self.routing_table.size()
+}
+
+pub fn Dht::local_port(self : Dht) -> Int {
+  self.socket.local_port()
+}
+
+pub fn Dht::firewalled(self : Dht) -> Bool {
+  self.firewalled
+}
+
+pub fn Dht::server_mode(self : Dht) -> Bool {
+  self.server_mode
+}
+
+pub fn Dht::public_address(self : Dht) -> Option[Addr] {
+  self.public_address
+}
+
+pub fn Dht::socket(self : Dht) -> KrpcSocket {
+  self.socket
+}
+
+/// Unique addresses of both routing tables' fresh nodes.
+pub fn Dht::to_bootstrap(self : Dht, now : Int64) -> Array[Addr] {
+  let mut out : Array[Addr] = []
+  for list in [self.routing_table.to_bootstrap(now), self.signed_peers_routing_table.to_bootstrap(now)] {
+    for a in list {
+      let mut dup = false
+      for b in out {
+        if b.eq(a) {
+          dup = true
+        }
+      }
+      if !dup {
+        out.push(a)
+      }
+    }
+  }
+  out
+}
+
+/// The DHT size estimate and its standard deviation.
+pub fn Dht::dht_size_estimate(self : Dht) -> (Int, Double) {
+  self.routing_table.dht_size_estimate()
+}
+
+// ---------------------------------------------------------------------------
+// host IO
+// ---------------------------------------------------------------------------
+
+pub fn Dht::poll_transmit(mut self : Dht) -> Option[(Bytes, Addr)] {
+  self.socket.poll_transmit()
+}
+
+/// Results waiting for the host (oldest dropped past `max_events`).
+pub let max_events : Int = 4096
+
+fn Dht::emit(mut self : Dht, e : DhtEvent) -> Unit {
+  if self.events.length() >= max_events {
+    let _ = self.events.remove(0)
+  }
+  self.events.push(e)
+}
+
+pub fn Dht::poll_event(mut self : Dht) -> Option[DhtEvent] {
+  if self.events.length() == 0 {
+    return None
+  }
+  Some(self.events.remove(0))
+}
+
+pub fn Dht::poll_action(mut self : Dht) -> Option[SocketAction] {
+  self.socket.poll_action()
+}
+
+/// When to call `tick` next; reading must also wait for `can_read`.
+pub fn Dht::poll_timeout(self : Dht, now : Int64) -> Int64 {
+  let t = self.next_tick
+  let r = self.socket.read_after()
+  // a read backoff only matters while it lies ahead
+  if r > now && r < t { r } else { t }
+}
+
+pub fn Dht::can_read(self : Dht, now : Int64) -> Bool {
+  self.socket.can_read(now)
+}
+
+pub fn Dht::on_read_error(mut self : Dht, now : Int64, kind : String, os_error : Int) -> Unit {
+  self.socket.on_read_error(now, kind, os_error)
+}
+
+pub fn Dht::on_rebound(mut self : Dht, now : Int64, port : Option[Int]) -> Unit {
+  self.socket.on_rebound(now, port)
+}
+
+/// See `DiagLog::said`.
+pub fn Dht::said(mut self : Dht, keep : Bool) -> (Array[Said], Int) {
+  self.socket.said(keep)
+}
+
+/// A datagram from `from`. `now_us` is Unix time in microseconds (checks
+/// signed announcements). Call `tick` after a batch of inputs.
+pub fn Dht::handle_datagram(mut self : Dht, now : Int64, now_us : Int64, from : Addr, bytes : Bytes) -> Unit {
+  let msg = match self.socket.on_datagram(now, from, bytes) {
+    Some(m) => m
+    None => return
+  }
+  match msg.message_type {
+    MessageType::Request(r) => {
+      if self.legacy {
+        match r.request_type {
+          RequestTypeSpecific::GetSignedPeers(_) => return
+          RequestTypeSpecific::Put(p) => match p.put_request_type {
+            PutRequestSpecific::AnnounceSignedPeer(_) => return
+            _ => ()
+          }
+          _ => ()
+        }
+      }
+      self.handle_request(now, now_us, from, msg.read_only, msg.version, msg.transaction_id, r)
+    }
+    _ => match self.handle_response(now, from, msg) {
+      Some((target, resp)) => {
+        let mut any = false
+        for g in self.getters {
+          if g.target.eq(target) {
+            any = true
+            self.emit(DhtEvent::GetResponse(g.handle, resp))
+          }
+        }
+        if any {
+          self.lookup_answered(now, target)
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// requests (core/handle_request.rs)
+// ---------------------------------------------------------------------------
+
+fn Dht::handle_request(mut self : Dht, now : Int64, now_us : Int64, from : Addr, read_only : Bool, version : Option[Bytes], tid : UInt, r : RequestSpecific) -> Unit {
+  // In server mode, a find_node from a writable node may teach us a node:
+  // only while we have no bootstrap (we are the first node), or into the
+  // signed-peers table for nodes claiming to support it.
+  if self.server_mode && !read_only {
+    match r.request_type {
+      RequestTypeSpecific::FindNode(_) => {
+        // the requester's own id (upstream took the lookup target)
+        let node = Node::new(r.requester_id, from, now)
+        let signed = supports_signed_peers(version)
+        if self.bootstrap.length() == 0 {
+          let _ = self.routing_table.add(node, now)
+          if signed {
+            let _ = self.signed_peers_routing_table.add(node, now)
+          }
+        } else if signed {
+          let _ = self.signed_peers_routing_table.add(node, now)
+        }
+      }
+      _ => ()
+    }
+  }
+  let mut repopulate = false
+  match self.public_address {
+    Some(ours) => match r.request_type {
+      RequestTypeSpecific::Ping => if ours.eq(from) {
+        // our own ping to our alleged address: it is ours, not firewalled
+        self.firewalled = false
+        if !self.id().is_valid_for_ip(ours.ip) {
+          let new_id = Id::from_ipv4(netaddr_v4(ours.ip), self.rng)
+          self.routing_table.reset_id(new_id, now)
+          self.signed_peers_routing_table.reset_id(new_id, now)
+          repopulate = true
+        }
+      }
+      _ => ()
+    }
+    None => ()
+  }
+  if self.server_mode {
+    let resp = self.server.handle_request(self.routing_table, self.signed_peers_routing_table, from, r, now, now_us)
+    match resp {
+      MessageType::Response(rs) => self.socket.response(from, tid, rs)
+      MessageType::Error(e) => self.socket.error(from, tid, e)
+      MessageType::Request(_) => ()
+    }
+  }
+  if repopulate {
+    self.populate(now)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// responses (core/handle_response.rs)
+// ---------------------------------------------------------------------------
+
+fn Dht::handle_response(mut self : Dht, now : Int64, from : Addr, msg : Message) -> Option[(Id, Response)] {
+  // a node claiming read-only is not stored, even if it answers
+  if msg.read_only {
+    return None
+  }
+  for i in 0..<self.put_queries.length() {
+    let mut q = self.put_queries[i]
+    if q.inflight(msg.transaction_id) {
+      match msg.message_type {
+        MessageType::Response(ResponseSpecific::Ping(_)) => q.success()
+        MessageType::Error(e) => q.error(e)
+        _ => ()
+      }
+      return None
+    }
+  }
+  let mut should_add = false
+  let mut result : Option[(Id, Response)] = None
+  for i in 0..<self.iterative_queries.length() {
+    let mut q = self.iterative_queries[i]
+    if !q.inflight(msg.transaction_id) {
+      continue
+    }
+    // the socket only lets through answers from the asked address
+    should_add = true
+    match msg.closer_nodes() {
+      Some(nodes) => {
+        for n in nodes {
+          q.add_candidate(n)
+        }
+      }
+      None => ()
+    }
+    match msg.token() {
+      Some((rid, tok)) => q.add_responding_node(Node::new_with_token(rid, from, tok, now))
+      None => ()
+    }
+    match msg.requester_ip {
+      Some(ip) => q.add_address_vote(ip)
+      None => ()
+    }
+    let target = q.target()
+    match msg.message_type {
+      MessageType::Response(ResponseSpecific::GetPeers(a)) => {
+        let r = Response::Peers(a.values)
+        q.response(r)
+        result = Some((target, r))
+      }
+      MessageType::Response(ResponseSpecific::GetSignedPeers(a)) => {
+        let mut verified : Array[SignedAnnounce] = []
+        let mut malicious = false
+        for p in a.peers {
+          match SignedAnnounce::from_dht_response(target, p.k, p.t, p.sig) {
+            Ok(s) => verified.push(s)
+            Err(_) => {
+              malicious = true
+              break
+            }
+          }
+        }
+        if malicious {
+          should_add = false
+        } else {
+          let r = Response::SignedPeers(verified)
+          q.response(r)
+          result = Some((target, r))
+        }
+      }
+      MessageType::Response(ResponseSpecific::GetImmutable(a)) => if validate_immutable(a.v, target) {
+        let r = Response::Immutable(a.v)
+        q.response(r)
+        result = Some((target, r))
+      }
+      MessageType::Response(ResponseSpecific::GetMutable(a)) => {
+        let salt = match q.request.request_type {
+          RequestTypeSpecific::GetValue(g) => g.salt
+          _ => None
+        }
+        match MutableItem::from_dht_message(target, a.k, a.v, a.seq, a.sig, salt) {
+          Ok(item) => {
+            let r = Response::Mutable(item)
+            q.response(r)
+            result = Some((target, r))
+          }
+          Err(_) => ()
+        }
+      }
+      _ => ()
+    }
+    break
+  }
+  if should_add {
+    match msg.author_id() {
+      Some(id) => {
+        let _ = self.routing_table.add(Node::new(id, from, now), now)
+        if supports_signed_peers(msg.version) {
+          let _ = self.signed_peers_routing_table.add(Node::new(id, from, now), now)
+        }
+      }
+      None => ()
+    }
+  }
+  result
+}
+
+// ---------------------------------------------------------------------------
+// get / put (actor.rs)
+// ---------------------------------------------------------------------------
+
+fn Dht::find_query(self : Dht, target : Id) -> Int {
+  for i in 0..<self.iterative_queries.length() {
+    if self.iterative_queries[i].target().eq(target) {
+      return i
+    }
+  }
+  -1
+}
+
+fn Dht::find_put(self : Dht, target : Id) -> Int {
+  for i in 0..<self.put_queries.length() {
+    if self.put_queries[i].target.eq(target) {
+      return i
+    }
+  }
+  -1
+}
+
+/// Cached closest responding nodes for `target`, if some token is fresh.
+pub fn Dht::cached_closest_nodes(mut self : Dht, target : Id, now : Int64) -> Option[Array[Node]] {
+  match self.cached.get(target) {
+    Some(c) => {
+      let nodes = c.closest_responding_nodes
+      if nodes.length() == 0 {
+        return None
+      }
+      for n in nodes {
+        if n.valid_token(now) {
+          return Some(nodes)
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+fn Dht::closest_from_tables(self : Dht, request : GetRequestSpecific) -> Array[Node] {
+  let target = request.target()
+  match request {
+    GetRequestSpecific::FindNode(_) => {
+      let mut a = self.routing_table.closest_secure(target)
+      for n in self.signed_peers_routing_table.closest_secure(target) {
+        a.push(n)
+      }
+      a
+    }
+    GetRequestSpecific::GetSignedPeers(_) => self.signed_peers_routing_table.closest_secure(target)
+    _ => self.routing_table.closest_secure(target)
+  }
+}
+
+/// Starts (or joins) a lookup; returns what an active lookup or an outgoing
+/// put already has for the target.
+fn Dht::get_inner(mut self : Dht, now : Int64, request : GetRequestSpecific, extra : Array[Addr]) -> Array[Response] {
+  let target = request.target()
+  let mut responses : Array[Response] = []
+  let p = self.find_put(target)
+  if p >= 0 {
+    match self.put_queries[p].request {
+      PutRequestSpecific::PutMutable(a) => responses.push(Response::Mutable(MutableItem::from_put(a)))
+      PutRequestSpecific::AnnounceSignedPeer(a) => responses.push(Response::SignedPeers([SignedAnnounce::{ key: a.k, timestamp: a.t, signature: a.sig }]))
+      _ => ()
+    }
+  }
+  let qi = self.find_query(target)
+  if qi >= 0 {
+    for r in self.iterative_queries[qi].responses() {
+      responses.push(r)
+    }
+    return responses
+  }
+  let mut query = IterativeQuery::new(self.id(), target, request)
+  for n in self.closest_from_tables(request) {
+    query.add_candidate(n)
+  }
+  match self.cached_closest_nodes(target, now) {
+    Some(nodes) => {
+      for n in nodes {
+        query.add_candidate(n)
+      }
+    }
+    None => ()
+  }
+  let mut to_visit = query.closest_candidates()
+  let c = query.closest()
+  if c.length() == 0 || c.length() < self.bootstrap.length() {
+    for b in self.bootstrap {
+      to_visit.push(b)
+    }
+  }
+  for e in extra {
+    to_visit.push(e)
+  }
+  for a in to_visit {
+    query.visit(mut self.socket, a, now)
+  }
+  self.iterative_queries.push(query)
+  responses
+}
+
+/// Starts a lookup reported under the returned handle: `GetResponse`s, then
+/// `GetDone`. Values already known come back at once as well.
+pub fn Dht::get(mut self : Dht, now : Int64, request : GetRequestSpecific) -> (Int, Array[Response]) {
+  let target = request.target()
+  self.lookup_asked(now, target)
+  let responses = self.get_inner(now, request, [])
+  let h = self.next_handle
+  self.next_handle = self.next_handle + 1
+  self.getters.push(Getter::{ handle: h, target: target })
+  (h, responses)
+}
+
+fn Dht::check_concurrency(mut self : Dht, request : PutRequestSpecific) -> Result[Unit, ConcurrencyError] {
+  match request {
+    PutRequestSpecific::PutMutable(a) => {
+      let i = self.find_put(a.target)
+      if i < 0 {
+        return Ok(())
+      }
+      match self.put_queries[i].request {
+        PutRequestSpecific::PutMutable(inflight) => {
+          if bytes_eq(a.sig, inflight.sig) {
+            return Ok(())
+          }
+          if a.seq <= inflight.seq {
+            return Err(ConcurrencyError::NotMostRecent)
+          }
+          match a.cas {
+            None => {
+              let _ = self.put_queries.remove(i)
+            }
+            Some(c) => if c == inflight.seq {
+              let _ = self.put_queries.remove(i)
+            } else {
+              return Err(ConcurrencyError::CasFailed)
+            }
+          }
+          Ok(())
+        }
+        _ => Ok(())
+      }
+    }
+    _ => Ok(())
+  }
+}
+
+/// Stores `request` at the closest nodes (and at `extra_nodes`, which need a
+/// valid token), looking them up first unless a fresh lookup is cached.
+/// Reported as `PutDone(handle, _)`.
+pub fn Dht::put(mut self : Dht, now : Int64, request : PutRequestSpecific, extra_nodes : Array[Node]) -> Result[Int, PutError] {
+  match self.check_concurrency(request) {
+    Ok(_) => ()
+    Err(e) => return Err(PutError::Concurrency(e))
+  }
+  let target = request.target()
+  let mut query = PutQuery::new(request, extra_nodes)
+  match self.cached_closest_nodes(target, now) {
+    Some(nodes) => match query.start(mut self.socket, nodes, self.rng, now) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    None => {
+      let _ = self.get_inner(now, GetRequestSpecific::for_put(request), [])
+    }
+  }
+  let i = self.find_put(target)
+  if i >= 0 {
+    self.put_queries[i] = query
+  } else {
+    self.put_queries.push(query)
+  }
+  let h = self.next_handle
+  self.next_handle = self.next_handle + 1
+  self.putters.push(Putter::{ handle: h, target: target })
+  Ok(h)
+}
+
+/// Pings `to` (also used to confirm an alleged public address).
+pub fn Dht::ping(mut self : Dht, now : Int64, to : Addr) -> Unit {
+  let req = RequestSpecific::{ requester_id: self.id(), request_type: RequestTypeSpecific::Ping }
+  let _ = self.socket.request(to, req, now)
+}
+
+fn Dht::populate(mut self : Dht, now : Int64) -> Unit {
+  if self.bootstrap.length() == 0 {
+    return
+  }
+  let _ = self.get_inner(now, GetRequestSpecific::FindNode(self.id()), [])
+}
+
+fn Dht::set_server_mode(mut self : Dht, on : Bool) -> Unit {
+  self.server_mode = on
+  self.socket.set_server_mode(on)
+}
+
+fn Dht::periodic_node_maintenance(mut self : Dht, now : Int64) -> Unit {
+  if self.routing_table.is_empty() {
+    self.populate(now)
+  }
+  if now - self.last_table_refresh > refresh_table_interval_ms {
+    self.last_table_refresh = now
+    if !self.server_mode && !self.firewalled {
+      // adaptive mode: long enough not firewalled
+      self.set_server_mode(true)
+    }
+    self.populate(now)
+  }
+  if now - self.last_table_ping > ping_table_interval_ms {
+    self.last_table_ping = now
+    let mut to_ping : Array[Addr] = []
+    for which in 0..<2 {
+      let mut table = if which == 0 { self.routing_table } else { self.signed_peers_routing_table }
+      let mut stale : Array[Id] = []
+      for n in table.nodes() {
+        if n.is_stale(now) {
+          stale.push(n.id)
+        } else if n.should_ping(now) {
+          to_ping.push(n.addr)
+        }
+      }
+      for id in stale {
+        table.remove(id)
+      }
+    }
+    for a in to_ping {
+      self.ping(now, a)
+    }
+  }
+}
+
+fn Dht::closest_from_done(self : Dht, q : IterativeQuery) -> Array[Node] {
+  match q.request.request_type {
+    RequestTypeSpecific::FindNode(_) => {
+      let mut out : Array[Node] = []
+      let mut i = 0
+      for n in q.closest().nodes() {
+        if i >= max_bucket_size_k {
+          break
+        }
+        out.push(n)
+        i = i + 1
+      }
+      out
+    }
+    RequestTypeSpecific::GetSignedPeers(_) => q.responders().take_until_secure(self.signed_peers_routing_table.responders_based_dht_size_estimate(), self.signed_peers_routing_table.average_subnets())
+    _ => q.responders().take_until_secure(self.routing_table.responders_based_dht_size_estimate(), self.routing_table.average_subnets())
+  }
+}
+
+/// Undoes exactly what `cache_query` added (upstream decrements only the
+/// size estimate of a find_node entry, leaking its responder stats).
+fn Dht::decrement_cached(mut self : Dht, c : Cached) -> Unit {
+  if c.is_signed_peers {
+    self.signed_peers_routing_table.decrement_responders_stats(c.dht_size_estimate, c.responders_dht_size_estimate, c.subnets)
+  } else {
+    self.routing_table.decrement_responders_stats(c.dht_size_estimate, c.responders_dht_size_estimate, c.subnets)
+  }
+}
+
+fn Dht::cache_query(mut self : Dht, q : IterativeQuery, closest_responding : Array[Node]) -> Unit {
+  if self.cached.length() >= max_cached_iterative_queries {
+    match self.cached.pop_lru() {
+      Some((_, c)) => self.decrement_cached(c)
+      None => ()
+    }
+  }
+  let closest = q.closest()
+  let responders = q.responders()
+  if closest.length() == 0 {
+    // clearly offline
+    return
+  }
+  let (is_find, is_signed) = match q.request.request_type {
+    RequestTypeSpecific::FindNode(_) => (true, false)
+    RequestTypeSpecific::GetSignedPeers(_) => (false, true)
+    _ => (false, false)
+  }
+  let c = Cached::{
+    closest_responding_nodes: closest_responding,
+    dht_size_estimate: closest.dht_size_estimate(),
+    responders_dht_size_estimate: responders.dht_size_estimate(),
+    subnets: responders.subnets_count(),
+    is_find_node: is_find,
+    is_signed_peers: is_signed,
+  }
+  match self.cached.put(q.target(), c) {
+    Some((_, prev)) => self.decrement_cached(prev)
+    None => ()
+  }
+  if is_signed {
+    self.signed_peers_routing_table.increment_responders_stats(c.dht_size_estimate, c.responders_dht_size_estimate, c.subnets)
+  } else {
+    self.routing_table.increment_responders_stats(c.dht_size_estimate, c.responders_dht_size_estimate, c.subnets)
+  }
+}
+
+/// Advances queries and maintenance; call after inputs and at
+/// `poll_timeout` (at least once a second).
+pub fn Dht::tick(mut self : Dht, now : Int64) -> Unit {
+  self.next_tick = now + maintenance_interval_ms
+  self.periodic_node_maintenance(now)
+  // done puts
+  let mut done_puts : Array[(Id, Option[PutError])] = []
+  for q in self.put_queries {
+    match q.check(self.socket, now) {
+      Ok(true) => done_puts.push((q.target, None))
+      Ok(false) => ()
+      Err(e) => done_puts.push((q.target, Some(e)))
+    }
+  }
+  for i in 0..<self.iterative_queries.length() {
+    let mut q = self.iterative_queries[i]
+    q.visit_closest(mut self.socket, now)
+  }
+  // done lookups
+  let mut done_gets : Array[(Id, Array[Node])] = []
+  for q in self.iterative_queries {
+    if q.is_done(self.socket, now) {
+      done_gets.push((q.target(), self.closest_from_done(q)))
+    }
+  }
+  // start the puts waiting on them
+  for d in done_gets {
+    let i = self.find_put(d.0)
+    if i >= 0 {
+      let mut pq = self.put_queries[i]
+      match pq.start(mut self.socket, d.1, self.rng, now) {
+        Ok(_) => ()
+        Err(e) => done_puts.push((d.0, Some(e)))
+      }
+    }
+  }
+  // cleanup, address votes
+  let mut ping_alleged : Option[Addr] = None
+  for d in done_gets {
+    let i = self.find_query(d.0)
+    if i >= 0 {
+      let q = self.iterative_queries.remove(i)
+      self.cache_query(q, d.1)
+      match q.best_address() {
+        Some(a) => {
+          let changed = match self.public_address {
+            Some(p) => !p.eq(a)
+            None => true
+          }
+          self.public_address = Some(a)
+          // upstream assigns before comparing, so its confirmation ping never
+          // goes out; here a changed address is confirmed by pinging it
+          if changed {
+            self.firewalled = true
+            ping_alleged = Some(a)
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  for d in done_puts {
+    let i = self.find_put(d.0)
+    if i >= 0 {
+      let _ = self.put_queries.remove(i)
+    }
+  }
+  match ping_alleged {
+    Some(a) => self.ping(now, a)
+    None => ()
+  }
+  for d in done_gets {
+    self.lookup_done(now, d.0)
+    let mut kept : Array[Getter] = []
+    for g in self.getters {
+      if g.target.eq(d.0) {
+        self.emit(DhtEvent::GetDone(g.handle, d.1))
+      } else {
+        kept.push(g)
+      }
+    }
+    self.getters = kept
+  }
+  for d in done_puts {
+    let mut kept : Array[Putter] = []
+    for p in self.putters {
+      if p.target.eq(d.0) {
+        self.emit(DhtEvent::PutDone(p.handle, match d.1 { Some(e) => Err(e); None => Ok(d.0) }))
+      } else {
+        kept.push(p)
+      }
+    }
+    self.putters = kept
+  }
+}
+
+// ---------------------------------------------------------------------------
+// convenience requests (dht.rs)
+// ---------------------------------------------------------------------------
+
+pub fn Dht::find_node(mut self : Dht, now : Int64, target : Id) -> Int {
+  self.get(now, GetRequestSpecific::FindNode(target)).0
+}
+
+pub fn Dht::get_peers(mut self : Dht, now : Int64, info_hash : Id) -> Int {
+  self.get(now, GetRequestSpecific::GetPeers(info_hash)).0
+}
+
+pub fn Dht::get_signed_peers(mut self : Dht, now : Int64, info_hash : Id) -> Int {
+  self.get(now, GetRequestSpecific::GetSignedPeers(info_hash)).0
+}
+
+pub fn Dht::get_immutable(mut self : Dht, now : Int64, target : Id) -> Int {
+  self.get(now, GetRequestSpecific::GetValue(GetValueRequestArguments::{ target: target, seq: None, salt: None })).0
+}
+
+/// Mutable items of `public_key` / `salt`, newer than `more_recent_than`.
+pub fn Dht::get_mutable(mut self : Dht, now : Int64, public_key : Bytes, salt : Option[Bytes], more_recent_than : Option[Int64]) -> (Int, Array[Response]) {
+  let target = target_from_key(public_key, salt)
+  self.named(target, public_key)
+  self.get(now, GetRequestSpecific::GetValue(GetValueRequestArguments::{ target: target, seq: more_recent_than, salt: salt }))
+}
+
+/// Announces this node as a peer of `info_hash`: on `port`, or (None) on
+/// the port the request comes from.
+pub fn Dht::announce_peer(mut self : Dht, now : Int64, info_hash : Id, port : Option[Int]) -> Result[Int, PutError] {
+  let (p, implied) = match port {
+    Some(p) => (p, None)
+    None => (0, Some(true))
+  }
+  self.put(now, PutRequestSpecific::AnnouncePeer(AnnouncePeerRequestArguments::{ info_hash: info_hash, port: p, implied_port: implied }), [])
+}
+
+pub fn Dht::announce_signed_peer(mut self : Dht, now : Int64, now_us : Int64, info_hash : Id, signer : SigningKey) -> Result[Int, PutError] {
+  let a = SignedAnnounce::new_with_timestamp(signer, info_hash, now_us)
+  self.put(now, PutRequestSpecific::AnnounceSignedPeer(AnnounceSignedPeerRequestArguments::{ info_hash: info_hash, t: a.timestamp, k: a.key, sig: a.signature }), [])
+}
+
+pub fn Dht::put_immutable(mut self : Dht, now : Int64, v : Bytes) -> Result[Int, PutError] {
+  self.put(now, PutRequestSpecific::PutImmutable(PutImmutableRequestArguments::{ target: hash_immutable(v), v: v }), [])
+}
+
+pub fn Dht::put_mutable(mut self : Dht, now : Int64, item : MutableItem, cas : Option[Int64]) -> Result[Int, PutError] {
+  self.put(now, PutRequestSpecific::PutMutable(PutMutableRequestArguments::from_item(item, cas)), [])
+}
+
+// ---------------------------------------------------------------------------
+// lookup diagnostics (bounded, rate-limited lines per lookup)
+// ---------------------------------------------------------------------------
+
+let followed_max : Int = 32
+
+fn Dht::named(mut self : Dht, target : Id, public_key : Bytes) -> Unit {
+  if !self.socket.log.is_keeping() {
+    return
+  }
+  for n in self.names {
+    if n.0.eq(target) {
+      return
+    }
+  }
+  if self.names.length() >= followed_max {
+    let _ = self.names.remove(0)
+  }
+  let digits = "0123456789abcdef"
+  let mut sb = StringBuilder::with_capacity(8)
+  let n = if public_key.length() < 4 { public_key.length() } else { 4 }
+  for i in 0..<n {
+    let v = public_key[i].to_int()
+    sb.write_substring(digits, v >> 4, (v >> 4) + 1)
+    sb.write_substring(digits, v & 15, (v & 15) + 1)
+  }
+  self.names.push((target, sb.to_string()))
+}
+
+fn Dht::lookup_asked(mut self : Dht, now : Int64, target : Id) -> Unit {
+  let mut name = ""
+  for n in self.names {
+    if n.0.eq(target) {
+      name = n.1
+    }
+  }
+  if name.length() == 0 {
+    return
+  }
+  for f in self.followed {
+    if f.target.eq(target) {
+      self.socket.say(now, "lookup " + name + " asked again, joining the one going")
+      return
+    }
+  }
+  if self.followed.length() >= followed_max {
+    let _ = self.followed.remove(0)
+  }
+  self.socket.say(now, "lookup " + name + " asked")
+  self.followed.push(Followed::{ target: target, name: name, asked: now, answers: 0 })
+}
+
+fn Dht::lookup_answered(mut self : Dht, now : Int64, target : Id) -> Unit {
+  for f in self.followed {
+    if f.target.eq(target) {
+      f.answers = f.answers + 1
+      if f.answers == 1 {
+        self.socket.say(now, "lookup " + f.name + " first answer after " + (now - f.asked).to_string() + "ms")
+      }
+      return
+    }
+  }
+}
+
+fn Dht::lookup_done(mut self : Dht, now : Int64, target : Id) -> Unit {
+  for i in 0..<self.followed.length() {
+    let f = self.followed[i]
+    if f.target.eq(target) {
+      let _ = self.followed.remove(i)
+      self.socket.say(now, "lookup " + f.name + " done after " + (now - f.asked).to_string() + "ms: " + f.answers.to_string() + " answer(s)")
+      return
+    }
+  }
+}

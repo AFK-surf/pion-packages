@@ -1,0 +1,469 @@
+///| White-box & correctness tests for 3-A:
+///| - 3A-T1: Derived-table streaming (dual LIMIT/OFFSET matrix, bad LIMIT priority,
+///|   subtype stripping across subquery boundary, early-stop load count <= 25).
+///| - 3A-T2: Pure passthrough CTE/subquery ORDER BY/LIMIT flattening, alias capture,
+///|   correlated scalar subquery single-value fast path, DROP INDEX & ALTER TABLE invalidation.
+///| - 3A-T3: DeferredRowStore cross-step slot-map caching & plan_epoch invalidation.
+
+test "derived_stream 3A-T1 dual limit offset matrix and bad limit priority" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE room_item(hub TEXT, archived INT, id TEXT, pinned_at INT, active_at INT, ord INT, hidden INT, led INT, body TEXT)",
+    "CREATE INDEX room_recent ON room_item(archived, pinned_at DESC, active_at DESC, hub, id)",
+  ] { let _ = must_exec(cat, sql) }
+  for i in 1..<31 {
+    let hidden = if i % 3 == 0 { 1 } else { 0 }
+    let led = if i % 5 == 0 { 1 } else { 0 }
+    let hub = if i % 2 == 0 { "h1" } else { "h2" }
+    let id = "r" + (100 + i).to_string()
+    let sql = "INSERT INTO room_item VALUES('" + hub + "', 0, '" + id + "', " + (100 - i).to_string() + ", " + (200 - i).to_string() + ", " + i.to_string() + ", " + hidden.to_string() + ", " + led.to_string() + ", 'body-" + i.to_string() + "')"
+    let _ = must_exec(cat, sql)
+  }
+  let q =
+  "SELECT hub, id, ord FROM (" +
+  "  SELECT hub, archived, id, pinned_at, active_at, ord, hidden, led" +
+  "  FROM room_item INDEXED BY room_recent" +
+  "  WHERE archived = ?1 ORDER BY pinned_at DESC, active_at DESC LIMIT ?2 OFFSET ?3" +
+  ") WHERE coalesce(led, 0) = 0 AND coalesce(hidden, 0) = 0 AND hub = 'h1' LIMIT ?4 OFFSET ?5"
+  guard parse_stmt(q) is Ok(Select(stmt)) else { panic("parse failed") }
+  let ext = cat.ext_hooks()
+  guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic("prepare failed") }
+  let inner_limits = [0L, 1L, 5L, 20L, -1L]
+  let inner_offsets = [0L, 2L]
+  let outer_limits = [0L, 1L, 3L, 25L, -1L]
+  let outer_offsets = [0L, 1L]
+  for il in inner_limits {
+    for io in inner_offsets {
+      for ol in outer_limits {
+        for oo in outer_offsets {
+          let p = QueryParams::from_positional([Value::Integer(0L), Value::Integer(il), Value::Integer(io), Value::Integer(ol), Value::Integer(oo)])
+          guard execute_select_with_plan(cat, stmt, p, ext, plan) is Ok(got) else { panic("stream exec failed") }
+          // Reference via execute_select_full (bypasses top-level derived_stream)
+          let ref_ctx = EvalCtx::empty().with_ext(ext)
+          guard execute_select_full(cat, stmt, p, ref_ctx, []) is Ok((exp, _, _)) else { panic("ref exec failed") }
+          if astra_rows_str(got.rows) != astra_rows_str(exp.rows) {
+            panic("mismatch il=" + il.to_string() + " io=" + io.to_string() + " ol=" + ol.to_string() + " oo=" + oo.to_string() + "\ngot:\n" + astra_rows_str(got.rows) + "\nexp:\n" + astra_rows_str(exp.rows))
+          }
+        }
+      }
+    }
+  }
+  // M2: Bad LIMIT priority matches C SQLite 3.55.0:
+  // outer_limit=0 short-circuits before inner coroutine; outer_limit='bad' with inner_limit=0 errors;
+  // inner_limit='bad' with outer_limit=1 errors even on empty inner scan.
+  let p_bad_in = QueryParams::from_positional([Value::Integer(0L), Value::Text("bad"), Value::Integer(0L), Value::Integer(0L), Value::Integer(0L)])
+  guard execute_select_with_plan(cat, stmt, p_bad_in, ext, plan) is Ok(r_o0) && r_o0.rows.length() == 0 else {
+    panic("expected 0 rows when outer_limit=0 and inner_limit='bad' (C 3.55.0)")
+  }
+  let p_bad_out = QueryParams::from_positional([Value::Integer(0L), Value::Integer(0L), Value::Integer(0L), Value::Text("bad"), Value::Integer(0L)])
+  guard execute_select_with_plan(cat, stmt, p_bad_out, ext, plan) is Err(_) else {
+    panic("expected error when outer_limit='bad' and inner_limit=0")
+  }
+  let p_bad_empty = QueryParams::from_positional([Value::Integer(999L), Value::Text("bad"), Value::Integer(0L), Value::Integer(1L), Value::Integer(0L)])
+  guard execute_select_with_plan(cat, stmt, p_bad_empty, ext, plan) is Err(_) else {
+    panic("expected error when inner_limit='bad' on empty range with outer_limit=1")
+  }
+}
+
+test "derived_stream 3A-T1 subtype stripped across subquery boundary and early stop" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE room_item(hub TEXT, archived INT, id TEXT, pinned_at INT, active_at INT, ord INT, hidden INT, led INT, body TEXT)",
+    "CREATE INDEX room_recent ON room_item(archived, pinned_at DESC, active_at DESC, hub, id)",
+  ] { let _ = must_exec(cat, sql) }
+  for i in 1..<121 {
+    let _ = must_exec(cat, "INSERT INTO room_item VALUES('h1', 0, 'r" + (1000 + i).to_string() + "', " + (1000 - i).to_string() + ", " + (2000 - i).to_string() + ", " + i.to_string() + ", 0, 0, 'b')")
+  }
+  // Custom scalar functions: tag_sub(x) attaches subtype 74 ('J'), get_sub(x) returns observed subtype.
+  let sub_ext = CatalogExtHooks::{
+    ..cat.ext_hooks(),
+    has_scalar_ext: Some(fn(name, arity) {
+      arity == 1 && (ascii_eq_ignore_case(name, "tag_sub") || ascii_eq_ignore_case(name, "get_sub"))
+    }),
+    call_scalar_ext: Some(fn(name, args) {
+      if ascii_eq_ignore_case(name, "tag_sub") && args.length() == 1 {
+        Some(Ok((args[0].0, 74)))
+      } else if ascii_eq_ignore_case(name, "get_sub") && args.length() == 1 {
+        Some(Ok((Value::Integer(args[0].1.to_int64()), 0)))
+      } else {
+        None
+      }
+    }),
+  }
+  let q_sub = "SELECT get_sub(j) FROM (SELECT tag_sub(id) AS j FROM room_item INDEXED BY room_recent WHERE archived = 0 ORDER BY pinned_at DESC LIMIT 5) LIMIT 2"
+  guard parse_stmt(q_sub) is Ok(Select(st_sub)) else { panic("parse sub failed") }
+  guard prepare_select_plan(cat, st_sub, sub_ext) is Ok(pl_sub) else { panic("prep sub failed") }
+  guard execute_select_with_plan(cat, st_sub, QueryParams::empty(), sub_ext, pl_sub) is Ok(res_sub) else { panic("exec sub failed") }
+  // M1: subtype must be stripped to 0 across subquery boundary
+  if astra_rows_str(res_sub.rows) != "I:0\nI:0" {
+    panic("expected subtype stripped to 0, got: " + astra_rows_str(res_sub.rows))
+  }
+  // Early stop check: inner LIMIT 100, outer LIMIT 10 -> scanned rows <= 25
+  let scan_calls = [0]
+  let def_ext = CatalogExtHooks::{
+    ..cat.ext_hooks(),
+    seek_index_covering: Some(fn(index_name, prefix, _lo, _hi, _needed, visit) {
+      let rows : Array[Row] = []
+      let _ = cat.seek_index(index_name, prefix, fn(r) { rows.push(r); Ok(true) })?
+      for r in rows {
+        scan_calls[0] = scan_calls[0] + 1
+        let keep = visit(r)?
+        if !keep { break }
+      }
+      Ok(())
+    }),
+  }
+  let q_early =
+  "SELECT hub, id, ord FROM (" +
+  "  SELECT hub, archived, id, pinned_at, active_at, ord, hidden, led" +
+  "  FROM room_item INDEXED BY room_recent WHERE archived = 0 ORDER BY pinned_at DESC, active_at DESC LIMIT 100" +
+  ") WHERE coalesce(led, 0) = 0 AND coalesce(hidden, 0) = 0 LIMIT 10"
+  guard parse_stmt(q_early) is Ok(Select(st_e)) else { panic("parse early failed") }
+  guard prepare_select_plan(cat, st_e, def_ext) is Ok(pl_e) else { panic("prep early failed") }
+  // Warm up 2-exec gate, then verify steady-state streaming early-stop
+  guard execute_select_with_plan(cat, st_e, QueryParams::empty(), def_ext, pl_e) is Ok(_) else { panic("warmup early failed") }
+  scan_calls[0] = 0
+  guard execute_select_with_plan(cat, st_e, QueryParams::empty(), def_ext, pl_e) is Ok(res_e) else { panic("exec early failed") }
+  if res_e.rows.length() != 10 { panic("expected 10 rows, got " + res_e.rows.length().to_string()) }
+  if scan_calls[0] < 10 || scan_calls[0] > 25 { panic("expected early-stop scans in 10..25, got " + scan_calls[0].to_string()) }
+}
+
+test "derived_stream R2 P0-1 P1-1 P1-2 and direct_remap safety boundaries" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE u(k INT, v TEXT, w INT)",
+    "CREATE INDEX u_k ON u(k)",
+    "CREATE TABLE t_ipk(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT, d INT)",
+    "CREATE INDEX t_ipk_a ON t_ipk(a)",
+    "CREATE TABLE small(id INTEGER PRIMARY KEY, x INT)",
+    "INSERT INTO small VALUES(1, 2), (2, 4), (3, 6)",
+  ] { let _ = must_exec(cat, sql) }
+  for i in 1..<11 {
+    let rid = 2000 - i * 13
+    let _ = must_exec(cat, "INSERT INTO u(rowid, k, v, w) VALUES(" + rid.to_string() + ", 2, 'v" + i.to_string() + "', " + (i % 5).to_string() + ")")
+    let _ = must_exec(cat, "INSERT INTO t_ipk VALUES(" + (i * 3 - 1).to_string() + ", 3, " + (i % 4).to_string() + ", 'c" + i.to_string() + "', " + i.to_string() + ")")
+  }
+  let ext = cat.ext_hooks()
+  // P0-1: inner residual referencing rowid / _rowid_ / oid / alias.rowid / IPK rowid
+  let p0_queries = [
+    "SELECT * FROM (SELECT v, w FROM u WHERE k = 2 AND rowid % 2 = 0 LIMIT '2') LIMIT 1",
+    "SELECT * FROM (SELECT v, w FROM u WHERE k = 2 AND _rowid_ > 1920 LIMIT 3) LIMIT 2",
+    "SELECT * FROM (SELECT v, w FROM u WHERE k = 2 AND oid < 1950 LIMIT 3) LIMIT 2",
+    "SELECT * FROM (SELECT v, w FROM u AS uu WHERE uu.k = 2 AND uu.rowid % 3 = 0 LIMIT 4) LIMIT 2",
+    "SELECT * FROM (SELECT c, d FROM t_ipk WHERE a = 3 AND rowid % 2 = 0 LIMIT 4) LIMIT 2",
+  ]
+  for q in p0_queries {
+    guard parse_stmt(q) is Ok(Select(st)) else { panic("parse p0 failed: " + q) }
+    guard prepare_select_plan(cat, st, ext) is Ok(pl) else { panic("prep p0 failed: " + q) }
+    guard execute_select_full(cat, st, QueryParams::empty(), EvalCtx::empty().with_ext(ext), []) is Ok((exp, _, _)) else { panic("ref p0 failed: " + q) }
+    for _ in 0..<2 {
+      guard execute_select_with_plan(cat, st, QueryParams::empty(), ext, pl) is Ok(got) else { panic("exec p0 failed: " + q) }
+      if astra_rows_str(got.rows) != astra_rows_str(exp.rows) {
+        panic("P0-1 mismatch for " + q + "\ngot:\n" + astra_rows_str(got.rows) + "\nexp:\n" + astra_rows_str(exp.rows))
+      }
+    }
+  }
+  // P1-1: WHERE 0 must not evaluate inner LIMIT (bad/float/null/param) and must invoke inner UDF 0 times
+  let udf_calls = [0]
+  let cnt_ext = CatalogExtHooks::{
+    ..ext,
+    has_scalar_ext: Some(fn(name, arity) { arity == 1 && ascii_eq_ignore_case(name, "cnt") }),
+    call_scalar_ext: Some(fn(name, args) {
+      if ascii_eq_ignore_case(name, "cnt") && args.length() == 1 {
+        udf_calls[0] = udf_calls[0] + 1
+        Some(Ok((args[0].0, 0)))
+      } else { None }
+    }),
+  }
+  for q in [
+    "SELECT * FROM (SELECT cnt(w) AS cw, v FROM u WHERE k = 2 LIMIT 2.5) WHERE 0",
+    "SELECT * FROM (SELECT cnt(w) AS cw, v FROM u WHERE k = 2 LIMIT 'bad') WHERE 0",
+    "SELECT * FROM (SELECT cnt(w) AS cw, v FROM u WHERE k = 2 LIMIT NULL) WHERE 0",
+    "SELECT * FROM (SELECT cnt(w) AS cw, v FROM u WHERE k = 2 LIMIT ?1) WHERE 0",
+  ] {
+    guard parse_stmt(q) is Ok(Select(st)) else { panic("parse p1-1 failed: " + q) }
+    guard prepare_select_plan(cat, st, cnt_ext) is Ok(pl) else { panic("prep p1-1 failed: " + q) }
+    let p = QueryParams::from_positional([Value::Text("bad")])
+    // Run 2 executions so the 2nd exec passes the derived_stream_state warmup gate and exercises build_derived_stream_plan (WHERE 0 guard).
+    for exec_i in 0..<2 {
+      guard execute_select_with_plan(cat, st, p, cnt_ext, pl) is Ok(r) && r.rows.length() == 0 else {
+        panic("P1-1 expected empty Ok on exec " + exec_i.to_string() + " for: " + q)
+      }
+    }
+  }
+  if udf_calls[0] != 0 { panic("P1-1 violated: expected 0 UDF calls under WHERE 0, got " + udf_calls[0].to_string()) }
+  // P2-6: non-static outer LIMIT evaluating to 0 bypasses the static-const/param fast check and must
+  // short-circuit at outer_limit == Some(0) on both 1st and 2nd exec (before evaluating bad inner LIMIT or UDF),
+  // and subsequent non-zero exec must still reuse the cached derived_stream_plan cleanly.
+  for q in [
+    "SELECT * FROM (SELECT cnt(w) AS cw, v FROM u WHERE k = 2 LIMIT 'bad') LIMIT (0 + 0)",
+    "SELECT * FROM (SELECT cnt(w) AS cw, v FROM u WHERE k = 2 LIMIT 5) LIMIT (1 - 1)",
+  ] {
+    guard parse_stmt(q) is Ok(Select(st)) else { panic("parse p2-6 failed: " + q) }
+    guard prepare_select_plan(cat, st, cnt_ext) is Ok(pl) else { panic("prep p2-6 failed: " + q) }
+    for exec_i in 0..<2 {
+      guard execute_select_with_plan(cat, st, QueryParams::empty(), cnt_ext, pl) is Ok(r) && r.rows.length() == 0 else {
+        panic("P2-6 expected empty Ok on exec " + exec_i.to_string() + " for: " + q)
+      }
+    }
+  }
+  if udf_calls[0] != 0 { panic("P2-6 violated: expected 0 UDF calls under non-static LIMIT 0, got " + udf_calls[0].to_string()) }
+  let q_lim_reuse = "SELECT v, w FROM (SELECT v, w FROM u WHERE k = 2 LIMIT 5) LIMIT (?1 - 1)"
+  guard parse_stmt(q_lim_reuse) is Ok(Select(st_lr)) else { panic("parse p2-6 reuse failed") }
+  guard prepare_select_plan(cat, st_lr, ext) is Ok(pl_lr) else { panic("prep p2-6 reuse failed") }
+  let p_zero = QueryParams::from_positional([Value::Integer(1L)])
+  let p_two = QueryParams::from_positional([Value::Integer(3L)])
+  for exec_i in 0..<2 {
+    guard execute_select_with_plan(cat, st_lr, p_zero, ext, pl_lr) is Ok(r0) && r0.rows.length() == 0 else {
+      panic("P2-6 reuse expected 0 rows on exec " + exec_i.to_string())
+    }
+  }
+  guard execute_select_full(cat, st_lr, p_two, EvalCtx::empty().with_ext(ext), []) is Ok((exp_lr, _, _)) else {
+    panic("ref p2-6 reuse failed")
+  }
+  guard execute_select_with_plan(cat, st_lr, p_two, ext, pl_lr) is Ok(got_lr) else {
+    panic("exec p2-6 reuse non-zero failed")
+  }
+  if astra_rows_str(got_lr.rows) != astra_rows_str(exp_lr.rows) {
+    panic("P2-6 reuse mismatch\ngot:\n" + astra_rows_str(got_lr.rows) + "\nexp:\n" + astra_rows_str(exp_lr.rows))
+  }
+  // P1-2: malformed record during inner row decode must propagate even with outer filter / OFFSET
+  let err_ext = CatalogExtHooks::{
+    ..ext,
+    seek_index_covering: Some(fn(_idx, _pre, _lo, _hi, _mask, _visit) {
+      Err(SqlError::Runtime("database disk image is malformed"))
+    }),
+  }
+  for q in [
+    "SELECT b, c FROM (SELECT a, b, c FROM t_ipk WHERE a = 3) WHERE a = 999",
+    "SELECT b, c FROM (SELECT a, b, c FROM t_ipk WHERE a = 3) LIMIT 1 OFFSET 5",
+  ] {
+    guard parse_stmt(q) is Ok(Select(st)) else { panic("parse p1-2 failed: " + q) }
+    guard prepare_select_plan(cat, st, err_ext) is Ok(pl) else { panic("prep p1-2 failed: " + q) }
+    guard execute_select_with_plan(cat, st, QueryParams::empty(), err_ext, pl) is Err(SqlError::Runtime(_)) else {
+      panic("P1-2 violated: expected malformed error propagation for: " + q)
+    }
+  }
+  // direct_remap safety boundaries: outer correlated subquery & outer expression projection
+  for q in [
+    "SELECT (SELECT max(x) FROM small WHERE x <= s.w), s.v FROM (SELECT v, w FROM u WHERE k = 2 LIMIT 5) s WHERE s.w >= 1",
+    "SELECT b, c, d + 1 FROM (SELECT a, b, c, d FROM t_ipk WHERE a = 3 LIMIT 6) WHERE d > 2 LIMIT 4",
+    // Z2: inner projection referencing rowid (non-direct_remap, non-all_bound)
+    "SELECT rid, v FROM (SELECT rowid AS rid, v FROM u WHERE k = 2 LIMIT 4) s LIMIT 3",
+    // Z20: inner ORDER BY not satisfied by index (!can_stream_top fallback)
+    "SELECT v, w FROM (SELECT v, w FROM u WHERE k = 2 ORDER BY w DESC LIMIT 3) s LIMIT 2",
+    // Z21: scalar subquery residual referencing rowid
+    "SELECT x, (SELECT u.v FROM u WHERE u.k = 2 AND u.rowid % 2 = small.id % 2 LIMIT 1) FROM small ORDER BY id",
+  ] {
+    guard parse_stmt(q) is Ok(Select(st)) else { panic("parse remap failed: " + q) }
+    guard prepare_select_plan(cat, st, ext) is Ok(pl) else { panic("prep remap failed: " + q) }
+    guard execute_select_full(cat, st, QueryParams::empty(), EvalCtx::empty().with_ext(ext), []) is Ok((exp, _, _)) else { panic("ref remap failed: " + q) }
+    for _ in 0..<2 {
+      guard execute_select_with_plan(cat, st, QueryParams::empty(), ext, pl) is Ok(got) else { panic("exec remap failed: " + q) }
+      if astra_rows_str(got.rows) != astra_rows_str(exp.rows) {
+        panic("direct_remap/Z-guard mismatch for " + q + "\ngot:\n" + astra_rows_str(got.rows) + "\nexp:\n" + astra_rows_str(exp.rows))
+      }
+    }
+  }
+  // Z25: inner empty range early return (NULL param triggers AccessEmpty on streaming path)
+  guard parse_stmt("SELECT v FROM (SELECT v, w FROM u WHERE k = ?1 LIMIT 3) s WHERE s.w >= 0 LIMIT 2") is Ok(Select(st_z25)) else { panic("parse z25 failed") }
+  guard prepare_select_plan(cat, st_z25, ext) is Ok(pl_z25) else { panic("prep z25 failed") }
+  let p_hit = QueryParams::from_positional([Value::Integer(2L)])
+  let p_null = QueryParams::from_positional([Value::Null])
+  for _ in 0..<2 {
+    guard execute_select_with_plan(cat, st_z25, p_hit, ext, pl_z25) is Ok(r_hit) && r_hit.rows.length() == 2 else { panic("Z25 warmup hit failed") }
+  }
+  guard execute_select_with_plan(cat, st_z25, p_null, ext, pl_z25) is Ok(r_empty) && r_empty.rows.length() == 0 else {
+    panic("Z25 violated: NULL param must return 0 rows on streaming path")
+  }
+}
+
+test "cte_inline 3A-T2 pure passthrough order limit flatten and M3 guard" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE room_item(hub TEXT, archived INT, id TEXT, ord INT)",
+    "CREATE INDEX room_recent ON room_item(archived, ord, id)",
+    "CREATE TABLE item_msg(hub TEXT, seq INT, body TEXT)",
+    "CREATE INDEX ix_msg ON item_msg(hub, seq DESC)",
+    "CREATE TABLE topic_meta(id TEXT, hub TEXT)",
+    "CREATE INDEX ix_meta ON topic_meta(id)",
+    "INSERT INTO room_item VALUES('h1', 0, 'r1', 2), ('h1', 0, 'r2', 1), ('h2', 0, 'r3', 3)",
+    "INSERT INTO item_msg VALUES('h1', 10, 'a'), ('h1', 20, 'b')",
+    "INSERT INTO topic_meta VALUES('t1', 'h1'), ('t2', 'h_empty')",
+  ] { let _ = must_exec(cat, sql) }
+  // 1. Pure passthrough derived subquery with ORDER BY + LIMIT flattens into single RefTable
+  let q_flat = "SELECT id FROM (SELECT id FROM room_item INDEXED BY room_recent WHERE archived = 0 ORDER BY ord, id LIMIT 1)"
+  guard parse_stmt(q_flat) is Ok(Select(st_flat)) else { panic("parse flat failed") }
+  let inlined = try_flatten_from_subquery(st_flat)
+  guard inlined.from is Some(RefTable(_, _, _, _)) else {
+    panic("expected pure passthrough subquery with ORDER BY/LIMIT to flatten into RefTable")
+  }
+  // 2. M3: Outer with WHERE must NOT flatten inner LIMIT
+  let q_m3 = "SELECT id FROM (SELECT id FROM room_item ORDER BY ord, id LIMIT 2) WHERE id = 'r1'"
+  guard parse_stmt(q_m3) is Ok(Select(st_m3)) else { panic("parse m3 failed") }
+  let inlined_m3 = try_flatten_from_subquery(st_m3)
+  guard inlined_m3.from is Some(RefSubquery(_, _)) else {
+    panic("M3 violated: outer WHERE must not flatten inner LIMIT")
+  }
+  let ext = cat.ext_hooks()
+  guard prepare_select_plan(cat, st_m3, ext) is Ok(pl_m3) else { panic("prep m3 failed") }
+  guard execute_select_with_plan(cat, st_m3, QueryParams::empty(), ext, pl_m3) is Ok(r_m3) else { panic("exec m3 failed") }
+  if astra_rows_str(r_m3.rows) != "T:r1" { panic("unexpected m3 result: " + astra_rows_str(r_m3.rows)) }
+  // 3. Correlated scalar subquery + empty result + DROP INDEX + ALTER TABLE invalidation
+  let q_cor =
+  "WITH picked AS (SELECT id FROM room_item INDEXED BY room_recent WHERE archived = ?1 ORDER BY ord, id LIMIT ?2) " +
+  "SELECT t.id, (SELECT seq FROM item_msg WHERE hub = t.hub ORDER BY seq DESC LIMIT 1), (SELECT id FROM picked) " +
+  "FROM (SELECT 1) s LEFT JOIN topic_meta t ON t.id = ?3"
+  guard parse_stmt(q_cor) is Ok(Select(st_cor)) else { panic("parse cor failed") }
+  guard prepare_select_plan(cat, st_cor, ext) is Ok(pl_cor) else { panic("prep cor failed") }
+  let p1 = QueryParams::from_positional([Value::Integer(0L), Value::Integer(1L), Value::Text("t1")])
+  let p2 = QueryParams::from_positional([Value::Integer(0L), Value::Integer(1L), Value::Text("t2")])
+  for _ in 0..<5 {
+    guard execute_select_with_plan(cat, st_cor, p1, ext, pl_cor) is Ok(r1) else { panic("exec p1 failed") }
+    if astra_rows_str(r1.rows) != "T:t1\tI:20\tT:r2" { panic("unexpected p1: " + astra_rows_str(r1.rows)) }
+    guard execute_select_with_plan(cat, st_cor, p2, ext, pl_cor) is Ok(r2) else { panic("exec p2 failed") }
+    if astra_rows_str(r2.rows) != "T:t2\tNULL\tT:r2" { panic("unexpected p2: " + astra_rows_str(r2.rows)) }
+  }
+  // ALTER TABLE invalidates plan_epoch cleanly
+  let _ = must_exec(cat, "ALTER TABLE topic_meta ADD COLUMN extra TEXT DEFAULT 'z'")
+  for _ in 0..<5 {
+    guard execute_select_with_plan(cat, st_cor, p1, ext, pl_cor) is Ok(r1) else { panic("exec after alter failed") }
+    if astra_rows_str(r1.rows) != "T:t1\tI:20\tT:r2" { panic("unexpected after alter: " + astra_rows_str(r1.rows)) }
+  }
+  // DROP INDEX room_recent -> must fail with index error (no stale cache hit)
+  let _ = must_exec(cat, "DROP INDEX room_recent")
+  guard execute_select_with_plan(cat, st_cor, p1, ext, pl_cor) is Err(_) else {
+    panic("expected Err after DROP INDEX room_recent")
+  }
+}
+
+test "deferred 3A-T3 cross-step slot map cache and plan_epoch invalidation" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE t(id INT, v TEXT)")
+  let _ = must_exec(cat, "CREATE INDEX ix_t ON t(id)")
+  let _ = must_exec(cat, "INSERT INTO t VALUES(1, 'a')")
+  guard parse_stmt("SELECT id, v FROM t WHERE id = 1") is Ok(Select(stmt)) else { panic("parse failed") }
+  guard prepare_select_plan(cat, stmt, cat.ext_hooks()) is Ok(plan) else { panic("prepare failed") }
+  let core = plan.cores[0]
+  let make_col = fn(tbl : String, name : String) -> BoundCol {
+    BoundCol::{
+      table_alias: tbl, col_name: name, affinity: AffNone,
+      collation: sqlite_verify_core::Collation::Binary,
+      hidden_unqualified: false, hidden_star: false, het_compound_scalar: false,
+    }
+  }
+  let t1_cols = [make_col("t1", "id"), make_col("t1", "v")]
+  let t2_cols = [make_col("t2", "id"), make_col("t2", "w")]
+  let joined_cols = [make_col("t1", "id"), make_col("t1", "v"), make_col("t2", "id"), make_col("t2", "w")]
+  let mut total_builds = 0
+  for step in 0..<100 {
+    let store = DeferredRowStore::for_core(cat, core)
+    let _ = store.register_table("t1", t1_cols, [true, false])
+    let _ = store.register_table("t2", t2_cols, [true, false])
+    let m = store.resolve_slot_map(joined_cols)
+    if m[1] is None || m[3] is None { panic("expected uncovered slots mapped at step " + step.to_string()) }
+    total_builds = total_builds + store.slot_map_builds
+  }
+  if total_builds != 1 {
+    panic("expected exactly 1 cold slot_map_build across 100 steps, got " + total_builds.to_string())
+  }
+  // M4: DDL bumps plan_epoch -> core slot plans must be invalidated and rebuilt once
+  let _ = must_exec(cat, "ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'z'")
+  let store_after = DeferredRowStore::for_core(cat, core)
+  let _ = store_after.register_table("t1", t1_cols, [true, false])
+  let _ = store_after.register_table("t2", t2_cols, [true, false])
+  let _ = store_after.resolve_slot_map(joined_cols)
+  if store_after.slot_map_builds != 1 {
+    panic("M4 violated: expected slot_map_builds == 1 after ALTER TABLE plan_epoch bump, got " + store_after.slot_map_builds.to_string())
+  }
+}
+
+test "derived_stream 2-touch prepare_index_probe reuse, owner invalidation, and custom hook fallback" {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE room_item(hub TEXT, archived INT, id TEXT, pinned_at INT, active_at INT, ord INT, hidden INT, led INT, body TEXT)",
+    "CREATE INDEX room_recent ON room_item(archived, pinned_at DESC, active_at DESC, hub, id)",
+  ] { let _ = must_exec(cat, sql) }
+  for i in 1..<11 {
+    let _ = must_exec(
+      cat,
+      "INSERT INTO room_item VALUES('h1', 0, 'r" + i.to_string() + "', " + (100 - i).to_string() + ", " + (200 - i).to_string() + ", " + i.to_string() + ", 0, 0, 'b" + i.to_string() + "')",
+    )
+  }
+  let q =
+  "SELECT id, ord FROM (" +
+  "  SELECT hub, archived, id, pinned_at, active_at, ord, hidden, led" +
+  "  FROM room_item INDEXED BY room_recent" +
+  "  WHERE archived = ?1 ORDER BY pinned_at DESC, active_at DESC LIMIT 5" +
+  ") WHERE hidden = 0 LIMIT 3"
+  guard parse_stmt(q) is Ok(Select(stmt)) else { panic("parse failed") }
+  let qp = QueryParams::from_positional([Value::Integer(0L)])
+  let base_ext = cat.ext_hooks()
+  let prep1 = [0]
+  let run1 = [0]
+  let ext1 = CatalogExtHooks::{
+    ..base_ext,
+    prepare_index_probe: Some(fn(_cur, idx, _needed, preserve_pk, rev, reuse_row) {
+      if preserve_pk || rev || !reuse_row {
+        panic("unexpected prepare_index_probe flags")
+      }
+      prep1[0] = prep1[0] + 1
+      Some(fn(eq_prefix, lo, hi, vis) {
+        run1[0] = run1[0] + 1
+        let ctx = EvalCtx::empty().with_ext(base_ext)
+        default_seek_index_range(cat, idx, eq_prefix, lo, hi, vis, ctx)
+      })
+    }),
+  }
+  guard prepare_select_plan(cat, stmt, ext1) is Ok(plan) else { panic("prepare failed") }
+  // 1st execution: cold one-shot must NOT call prepare_index_probe
+  guard execute_select_with_plan(cat, stmt, qp, ext1, plan) is Ok(r1) else { panic("exec 1 failed") }
+  guard prep1[0] == 0 && run1[0] == 0 else {
+    panic("expected 0 prepare_index_probe calls on 1st one-shot exec, got prep=" + prep1[0].to_string())
+  }
+  // 2nd..4th executions: prepare once, run 3 times
+  for _ in 0..<3 {
+    guard execute_select_with_plan(cat, stmt, qp, ext1, plan) is Ok(rn) else { panic("exec warm failed") }
+    if astra_rows_str(rn.rows) != astra_rows_str(r1.rows) {
+      panic("warm mismatch: " + astra_rows_str(rn.rows))
+    }
+  }
+  guard prep1[0] == 1 && run1[0] == 3 else {
+    panic("expected prep1==1 run1==3, got prep=" + prep1[0].to_string() + " run=" + run1[0].to_string())
+  }
+  // Owner mismatch: switching to ext2 must invalidate cached handle and prepare on ext2
+  let prep2 = [0]
+  let run2 = [0]
+  let ext2 = CatalogExtHooks::{
+    ..base_ext,
+    prepare_index_probe: Some(fn(_cur, idx, _needed, _preserve_pk, _rev, _reuse_row) {
+      prep2[0] = prep2[0] + 1
+      Some(fn(eq_prefix, lo, hi, vis) {
+        run2[0] = run2[0] + 1
+        let ctx = EvalCtx::empty().with_ext(base_ext)
+        default_seek_index_range(cat, idx, eq_prefix, lo, hi, vis, ctx)
+      })
+    }),
+  }
+  guard execute_select_with_plan(cat, stmt, qp, ext2, plan) is Ok(r2) else { panic("exec ext2 failed") }
+  if astra_rows_str(r2.rows) != astra_rows_str(r1.rows) { panic("ext2 result mismatch") }
+  guard prep2[0] == 1 && run2[0] == 1 && run1[0] == 3 else {
+    panic("owner mismatch did not invalidate cached probe")
+  }
+  // Custom seek_index_covering hook (prepare_index_probe returns None) must fall back to seek_index_covering
+  let cov_hits = [0]
+  let ext_cov = CatalogExtHooks::{
+    ..base_ext,
+    prepare_index_probe: Some(fn(_cur, _idx, _needed, _preserve_pk, _rev, _reuse_row) { None }),
+    seek_index_covering: Some(fn(idx, eq_prefix, lo, hi, _mask, vis) {
+      cov_hits[0] = cov_hits[0] + 1
+      let ctx = EvalCtx::empty().with_ext(base_ext)
+      default_seek_index_range(cat, idx, eq_prefix, lo, hi, vis, ctx)
+    }),
+  }
+  guard execute_select_with_plan(cat, stmt, qp, ext_cov, plan) is Ok(rcov) else { panic("exec cov fallback failed") }
+  if astra_rows_str(rcov.rows) != astra_rows_str(r1.rows) { panic("cov fallback result mismatch") }
+  guard cov_hits[0] == 1 else {
+    panic("expected custom seek_index_covering fallback once, got " + cov_hits[0].to_string())
+  }
+}

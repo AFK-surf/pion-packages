@@ -1,0 +1,359 @@
+// Typed accessor decoding and image extraction. Every byte range is checked in
+// 64-bit arithmetic before any read or allocation.
+
+///| Elements of an accessor without a buffer view (all zero but for sparse
+///| substitutes) are allocated eagerly; cap them at 64 Mi components.
+let max_dense_components : Int64 = 67108864L
+
+///| Byte layout of one element. Matrix columns of 1- and 2-byte components start
+///| on 4-byte boundaries (MAT2 of U8, MAT3 of U8 / I16 / U16 carry padding).
+val struct Layout {
+  nc : Int
+  rows : Int
+  cs : Int
+  col_stride : Int
+  elem_size : Int
+}
+
+fn layout(t : AccessorType, ct : ComponentType) -> Layout {
+  let cs = ct.size()
+  let nc = t.components()
+  let rows = match t {
+    Mat2 => 2
+    Mat3 => 3
+    Mat4 => 4
+    _ => nc
+  }
+  let cols = nc / rows
+  let col_bytes = rows * cs
+  let col_stride = if cols > 1 { (col_bytes + 3) / 4 * 4 } else { col_bytes }
+  Layout::{ nc, rows, cs, col_stride, elem_size: col_stride * cols }
+}
+
+fn comp_offset(l : Layout, k : Int) -> Int {
+  k / l.rows * l.col_stride + k % l.rows * l.cs
+}
+
+///| The bytes of buffer view `index`: its buffer and the absolute start and length.
+fn view_bytes(asset : GltfAsset, index : Int, what : String) -> Result[(ImmBytes, Int, Int), GltfError] {
+  let d = asset.document
+  if index < 0 || index >= d.buffer_views.length() {
+    return Err(GltfError::IndexOutOfRange(what + " bufferView " + index.to_string()))
+  }
+  let v = d.buffer_views[index]
+  if v.buffer < 0 || v.buffer >= asset.buffers.length() {
+    return Err(GltfError::IndexOutOfRange(what + " buffer " + v.buffer.to_string()))
+  }
+  match asset.buffers[v.buffer] {
+    None => {
+      let uri = match d.buffers[v.buffer].uri {
+        Some(u) => u
+        None => ""
+      }
+      Err(GltfError::ExternalUri(uri))
+    }
+    Some(data) => {
+      let end = v.byte_offset.to_int64() + v.byte_length.to_int64()
+      if v.byte_offset < 0 || end > data.length().to_int64() || end > d.buffers[v.buffer].byte_length.to_int64() {
+        return Err(GltfError::OutOfBounds(what + " bufferView " + index.to_string() + " ends past its buffer"))
+      }
+      Ok((data, v.byte_offset, v.byte_length))
+    }
+  }
+}
+
+///| Replaced elements of a sparse accessor: their indices and where the
+///| tightly packed values start.
+struct SparsePlan {
+  indices : Array[Int]
+  data : ImmBytes
+  base : Int
+}
+
+struct Plan {
+  acc : Accessor
+  lay : Layout
+  data : Option[ImmBytes]
+  base : Int
+  stride : Int
+  sparse : Option[SparsePlan]
+}
+
+fn read_index(data : ImmBytes, off : Int, ct : ComponentType) -> Int64 {
+  match ct {
+    U8 => data[off].to_int().to_int64()
+    U16 => (data[off].to_int() | (data[off + 1].to_int() << 8)).to_int64()
+    _ =>
+    data[off].to_int().to_int64() |
+    (data[off + 1].to_int().to_int64() << 8) |
+    (data[off + 2].to_int().to_int64() << 16) |
+    (data[off + 3].to_int().to_int64() << 24)
+  }
+}
+
+fn plan_sparse(asset : GltfAsset, acc : Accessor, lay : Layout, s : AccessorSparse, what : String) -> Result[SparsePlan, GltfError] {
+  let (idata, istart, ilen) = view_bytes(asset, s.indices_buffer_view, what + ".sparse.indices")?
+  let isz = s.indices_component_type.size()
+  if s.indices_byte_offset < 0 || s.count < 1 || s.count > acc.count {
+    return Err(GltfError::InvalidValue(what + ".sparse count or byteOffset"))
+  }
+  if s.indices_byte_offset.to_int64() + s.count.to_int64() * isz.to_int64() > ilen.to_int64() {
+    return Err(GltfError::OutOfBounds(what + ".sparse.indices exceed their bufferView"))
+  }
+  let (vdata, vstart, vlen) = view_bytes(asset, s.values_buffer_view, what + ".sparse.values")?
+  if s.values_byte_offset < 0 ||
+  s.values_byte_offset.to_int64() + s.count.to_int64() * lay.elem_size.to_int64() > vlen.to_int64() {
+    return Err(GltfError::OutOfBounds(what + ".sparse.values exceed their bufferView"))
+  }
+  let indices : Array[Int] = Array::with_capacity(s.count)
+  let ibase = istart + s.indices_byte_offset
+  let mut prev = -1L
+  for j in 0..<s.count {
+    let v = read_index(idata, ibase + j * isz, s.indices_component_type)
+    if v <= prev || v >= acc.count.to_int64() {
+      return Err(GltfError::InvalidValue(what + ".sparse index " + v.to_string() + " is out of order or range"))
+    }
+    indices.push(v.to_int())
+    prev = v
+  }
+  Ok(SparsePlan::{ indices, data: vdata, base: vstart + s.values_byte_offset })
+}
+
+fn plan(asset : GltfAsset, index : Int) -> Result[Plan, GltfError] {
+  let d = asset.document
+  if index < 0 || index >= d.accessors.length() {
+    return Err(GltfError::IndexOutOfRange("accessor " + index.to_string() + " (have " + d.accessors.length().to_string() + ")"))
+  }
+  let acc = d.accessors[index]
+  let what = "accessors[" + index.to_string() + "]"
+  let lay = layout(acc.accessor_type, acc.component_type)
+  if acc.count < 1 || acc.byte_offset < 0 {
+    return Err(GltfError::InvalidValue(what + " count or byteOffset"))
+  }
+  let (data, base, stride) = match acc.buffer_view {
+    Some(bv) => {
+      let (buf, start, len) = view_bytes(asset, bv, what)?
+      let stride = match d.buffer_views[bv].byte_stride {
+        Some(s) => s
+        None => lay.elem_size
+      }
+      if stride < lay.elem_size {
+        return Err(GltfError::InvalidValue(what + " byteStride " + stride.to_string() + " is smaller than its element"))
+      }
+      let last = acc.byte_offset.to_int64() + (acc.count - 1).to_int64() * stride.to_int64() + lay.elem_size.to_int64()
+      if last > len.to_int64() {
+        return Err(GltfError::OutOfBounds(what + " needs " + last.to_string() + " bytes of a " + len.to_string() + "-byte bufferView"))
+      }
+      (Some(buf), start + acc.byte_offset, stride)
+    }
+    None => {
+      if acc.count.to_int64() * lay.nc.to_int64() > max_dense_components {
+        return Err(GltfError::LimitExceeded(what + " has too many components without a bufferView"))
+      }
+      (None, 0, lay.elem_size)
+    }
+  }
+  let sparse = match acc.sparse {
+    Some(s) => Some(plan_sparse(asset, acc, lay, s, what)?)
+    None => None
+  }
+  Ok(Plan::{ acc, lay, data, base, stride, sparse })
+}
+
+fn i8_of(v : Int) -> Int {
+  if v >= 128 { v - 256 } else { v }
+}
+
+fn i16_of(v : Int) -> Int {
+  if v >= 32768 { v - 65536 } else { v }
+}
+
+///| One component as `Float`, normalized when asked (glTF 2.0 3.11: signed
+///| values map with `max(c / (2^(n-1) - 1), -1)`, unsigned with `c / (2^n - 1)`).
+fn comp_f32(data : ImmBytes, off : Int, ct : ComponentType, normalized : Bool) -> Float {
+  match ct {
+    F32 => data.read_f32_le(off)
+    U8 => {
+      let v = data[off].to_int()
+      if normalized { (v.to_double() / 255.0).to_float() } else { v.to_float() }
+    }
+    I8 => {
+      let v = i8_of(data[off].to_int())
+      if normalized {
+        let f = v.to_double() / 127.0
+        (if f < -1.0 { -1.0 } else { f }).to_float()
+      } else {
+        v.to_float()
+      }
+    }
+    U16 => {
+      let v = data[off].to_int() | (data[off + 1].to_int() << 8)
+      if normalized { (v.to_double() / 65535.0).to_float() } else { v.to_float() }
+    }
+    I16 => {
+      let v = i16_of(data[off].to_int() | (data[off + 1].to_int() << 8))
+      if normalized {
+        let f = v.to_double() / 32767.0
+        (if f < -1.0 { -1.0 } else { f }).to_float()
+      } else {
+        v.to_float()
+      }
+    }
+    U32 => read_index(data, off, ct).to_double().to_float()
+  }
+}
+
+///| Decodes accessor `index` to `count * components` floats in element order
+///| (matrices column-major, column padding dropped). Honors the buffer view's
+///| `byteStride`, `normalized` integer components and sparse substitution.
+pub fn read_accessor_f32(asset : GltfAsset, index : Int) -> Result[Array[Float], GltfError] {
+  let p = plan(asset, index)?
+  let lay = p.lay
+  let nc = lay.nc
+  let ct = p.acc.component_type
+  let norm = p.acc.normalized
+  let total = p.acc.count * nc
+  let out : Array[Float] = Array::make(total, Float::from_bits(0))
+  match p.data {
+    Some(data) => {
+      let packed = lay.col_stride * (nc / lay.rows) == nc * lay.cs
+      for e in 0..<p.acc.count {
+        let off = p.base + e * p.stride
+        let o = e * nc
+        if packed && ct.code() == 5126 {
+          for k in 0..<nc {
+            out[o + k] = data.read_f32_le(off + k * 4)
+          }
+        } else if packed {
+          for k in 0..<nc {
+            out[o + k] = comp_f32(data, off + k * lay.cs, ct, norm)
+          }
+        } else {
+          for k in 0..<nc {
+            out[o + k] = comp_f32(data, off + comp_offset(lay, k), ct, norm)
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  match p.sparse {
+    Some(s) => {
+      for j in 0..<s.indices.length() {
+        let off = s.base + j * lay.elem_size
+        let o = s.indices[j] * nc
+        for k in 0..<nc {
+          out[o + k] = comp_f32(s.data, off + comp_offset(lay, k), ct, norm)
+        }
+      }
+    }
+    None => ()
+  }
+  Ok(out)
+}
+
+fn comp_u32(data : ImmBytes, off : Int, ct : ComponentType, what : String) -> Result[Int, GltfError] {
+  let v = read_index(data, off, ct)
+  if v > 2147483647L {
+    return Err(GltfError::LimitExceeded(what + " value " + v.to_string() + " exceeds 2^31 - 1"))
+  }
+  Ok(v.to_int())
+}
+
+///| Decodes an UNSIGNED_BYTE / UNSIGNED_SHORT / UNSIGNED_INT accessor (indices,
+///| `JOINTS_n`) to `count * components` integers, raw (the `normalized` flag is
+///| not applied). Values above 2^31 - 1 are rejected.
+pub fn read_accessor_u32(asset : GltfAsset, index : Int) -> Result[Array[Int], GltfError] {
+  let p = plan(asset, index)?
+  let what = "accessors[" + index.to_string() + "]"
+  let ct = p.acc.component_type
+  match ct {
+    U8 | U16 | U32 => ()
+    _ => return Err(GltfError::InvalidValue(what + " componentType " + ct.code().to_string() + " is not unsigned"))
+  }
+  let lay = p.lay
+  let nc = lay.nc
+  let out : Array[Int] = Array::make(p.acc.count * nc, 0)
+  match p.data {
+    Some(data) => {
+      for e in 0..<p.acc.count {
+        let off = p.base + e * p.stride
+        for k in 0..<nc {
+          let at = off + comp_offset(lay, k)
+          out[e * nc + k] = match ct {
+            U16 => data[at].to_int() | (data[at + 1].to_int() << 8)
+            U8 => data[at].to_int()
+            _ => comp_u32(data, at, ct, what)?
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  match p.sparse {
+    Some(s) => {
+      for j in 0..<s.indices.length() {
+        let off = s.base + j * lay.elem_size
+        for k in 0..<nc {
+          out[s.indices[j] * nc + k] = comp_u32(s.data, off + comp_offset(lay, k), ct, what)?
+        }
+      }
+    }
+    None => ()
+  }
+  Ok(out)
+}
+
+///| Media type from the leading bytes (PNG, JPEG, WebP, GIF, KTX2), or "".
+fn sniff_mime(b : Bytes) -> String {
+  let n = b.length()
+  if n >= 8 && b[0].to_int() == 0x89 && b[1].to_int() == 0x50 && b[2].to_int() == 0x4E && b[3].to_int() == 0x47 {
+    "image/png"
+  } else if n >= 3 && b[0].to_int() == 0xFF && b[1].to_int() == 0xD8 && b[2].to_int() == 0xFF {
+    "image/jpeg"
+  } else if n >= 12 && b[0].to_int() == 0x52 && b[1].to_int() == 0x49 && b[8].to_int() == 0x57 && b[9].to_int() == 0x45 {
+    "image/webp"
+  } else if n >= 4 && b[0].to_int() == 0x47 && b[1].to_int() == 0x49 && b[2].to_int() == 0x46 {
+    "image/gif"
+  } else if n >= 12 && b[0].to_int() == 0xAB && b[1].to_int() == 0x4B && b[2].to_int() == 0x54 && b[3].to_int() == 0x58 {
+    "image/ktx2"
+  } else {
+    ""
+  }
+}
+
+///| The encoded bytes and media type of image `index`, from its buffer view or
+///| its `data:` URI. The media type is `mimeType`, else the data URI's, else
+///| sniffed from the bytes (`application/octet-stream` when unknown). An image
+///| behind an external URI is `Err(ExternalUri(uri))`.
+pub fn resolve_image_bytes(asset : GltfAsset, index : Int) -> Result[(Bytes, String), GltfError] {
+  let d = asset.document
+  if index < 0 || index >= d.images.length() {
+    return Err(GltfError::IndexOutOfRange("image " + index.to_string() + " (have " + d.images.length().to_string() + ")"))
+  }
+  let img = d.images[index]
+  let (bytes, uri_mime) = match img.buffer_view {
+    Some(bv) => {
+      let (buf, start, len) = view_bytes(asset, bv, "images[" + index.to_string() + "]")?
+      let out = Bytes::new(len)
+      buf.blit_to(out, start, 0, len)
+      (out, "")
+    }
+    None =>
+    match img.uri {
+      Some(uri) =>
+      if uri.starts_with("data:") {
+        let (m, b) = decode_data_uri(uri)?
+        (b, m)
+      } else {
+        return Err(GltfError::ExternalUri(uri))
+      }
+      None => return Err(GltfError::MissingField("images[" + index.to_string() + "].uri"))
+    }
+  }
+  let mime = match img.mime_type {
+    Some(m) => m
+    None => if uri_mime != "" { uri_mime } else { sniff_mime(bytes) }
+  }
+  Ok((bytes, if mime == "" { "application/octet-stream" } else { mime }))
+}

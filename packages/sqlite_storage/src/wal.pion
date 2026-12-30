@@ -1,0 +1,297 @@
+// The WAL checksum is two rolling 32-bit sums over pairs of input words.
+// Magic selects the input word order. Stored checksums are always big-endian.
+fn checksum(data : Bytes, offset : Int, length : Int, little : Bool, start : (UInt, UInt)) -> (UInt, UInt) {
+  let (a, b) = start
+  let mut first = a
+  let mut second = b
+  let words = length / 8
+  if little {
+    for i in 0..<words {
+      let at = offset + 8 * i
+      let pair = data.read_u64_le(at)
+      let x = pair.to_int().to_uint()
+      let y = (pair >> 32).to_int().to_uint()
+      first = first + x + second
+      second = second + y + first
+    }
+  } else {
+    for i in 0..<words {
+      let at = offset + 8 * i
+      let pair = data.read_u64_be(at)
+      let x = (pair >> 32).to_int().to_uint()
+      let y = pair.to_int().to_uint()
+      first = first + x + second
+      second = second + y + first
+    }
+  }
+  (first, second)
+}
+
+let wal_header_size : Int = 32
+let wal_frame_header_size : Int = 24
+let wal_magic_little : UInt = 0x377f0682U
+let wal_magic_big : UInt = 0x377f0683U
+let wal_format : UInt = 3007000U
+
+val struct WalHeader {
+  little : Bool
+  checkpoint_seq : UInt
+  salt1 : UInt
+  salt2 : UInt
+}
+
+val struct WalFrame {
+  page : UInt
+  db_size : UInt
+  rolling : (UInt, UInt)
+}
+
+struct WalScan {
+  header : Option[WalHeader]
+  frames : Array[WalFrame]
+}
+
+struct WalCommitEnd {
+  header : WalHeader
+  frames : Int
+  rolling : Option[(UInt, UInt)]
+}
+
+fn committed_wal_end(header : Option[WalHeader], frames : Array[WalFrame]) -> Option[WalCommitEnd] {
+  guard header is Some(stamp) else { return None }
+  let count = frames.length()
+  Some(WalCommitEnd::{ header: stamp, frames: count, rolling: if count == 0 { None } else { Some(frames[count - 1].rolling) } })
+}
+
+fn wal_frame_offset(index : Int, page_size : Int) -> Int64 {
+  wal_header_size.to_int64() + index.to_int64() * (wal_frame_header_size + page_size).to_int64()
+}
+
+fn wal_payload_offset(index : Int, page_size : Int) -> Int64 {
+  wal_frame_offset(index, page_size) + wal_frame_header_size.to_int64()
+}
+
+fn wal_frame_header_valid(bytes : Bytes, at : Int, stamp : WalHeader) -> Bool {
+  let page = bytes.read_u32_be(at)
+  page != 0U && page <= 4294967294U && bytes.read_u32_be(at + 4) != 4294967295U &&
+  bytes.read_u32_be(at + 8) == stamp.salt1 && bytes.read_u32_be(at + 12) == stamp.salt2
+}
+
+fn verify_wal_frame(meta : Bytes, at : Int, data : Bytes, payload : Int, page_size : Int, stamp : WalHeader, prior : (UInt, UInt), codec : Option[dyn PageCodec]) -> Result[Option[WalFrame], StorageError] {
+  let rolling = checksum(data, payload, page_size, stamp.little, checksum(meta, at, 8, stamp.little, prior))
+  if rolling != (meta.read_u32_be(at + 16), meta.read_u32_be(at + 20)) { return Ok(None) }
+  if codec is Some(_) {
+    let _ = decode_page(codec, WalPage(meta.slice(at, at + wal_frame_header_size)), data.slice(payload, payload + page_size))?
+  }
+  Ok(Some(WalFrame::{ page: meta.read_u32_be(at), db_size: meta.read_u32_be(at + 4), rolling }))
+}
+
+fn read_wal_frame(storage : dyn Storage, page_size : Int, at : Int64, stamp : WalHeader, prior : (UInt, UInt), codec : Option[dyn PageCodec]) -> Result[Option[WalFrame], StorageError] {
+  let meta = exact_read(storage, true, at, wal_frame_header_size)?
+  if !wal_frame_header_valid(meta, 0, stamp) { return Ok(None) }
+  let data = exact_read(storage, true, at + wal_frame_header_size.to_int64(), page_size)?
+  verify_wal_frame(meta, 0, data, 0, page_size, stamp, prior, codec)
+}
+
+fn same_wal_header(a : WalHeader, b : WalHeader) -> Bool {
+  a.little == b.little && a.checkpoint_seq == b.checkpoint_seq && a.salt1 == b.salt1 && a.salt2 == b.salt2
+}
+
+fn decode_wal_header(bytes : Bytes, page_size : Int) -> Result[Option[(WalHeader, (UInt, UInt))], StorageError] {
+  let magic = bytes.read_u32_be(0)
+  if magic != wal_magic_little && magic != wal_magic_big { return Ok(None) }
+  let little = magic == wal_magic_little
+  let rolling = checksum(bytes, 0, 24, little, (0U, 0U))
+  if rolling != (bytes.read_u32_be(24), bytes.read_u32_be(28)) { return Ok(None) }
+  if bytes.read_u32_be(4) != wal_format || bytes.read_u32_be(8) != page_size.to_uint() { return Err(Corrupt) }
+  Ok(Some((WalHeader::{
+    little, checkpoint_seq: bytes.read_u32_be(12), salt1: bytes.read_u32_be(16), salt2: bytes.read_u32_be(20),
+  }, rolling)))
+}
+
+fn consume_wal_batch(buf : Bytes, start_offset : Int, count : Int, page_size : Int, stamp : WalHeader, start_rolling : (UInt, UInt), start_committed : Int, codec : Option[dyn PageCodec], frames : Array[WalFrame]) -> Result[(Bool, (UInt, UInt), Int), StorageError] {
+  let frame_length = wal_frame_header_size + page_size
+  let mut rolling = start_rolling
+  let mut committed = start_committed
+  let mut offset = start_offset
+  for _ in 0..<count {
+    if !wal_frame_header_valid(buf, offset, stamp) { return Ok((true, rolling, committed)) }
+    guard verify_wal_frame(buf, offset, buf, offset + wal_frame_header_size, page_size, stamp, rolling, codec)? is Some(frame) else {
+      return Ok((true, rolling, committed))
+    }
+    if frames.length() == 2147483647 { return Err(Corrupt) }
+    frames.push(frame)
+    rolling = frame.rolling
+    if frame.db_size != 0U { committed = frames.length() }
+    offset = offset + frame_length
+  }
+  Ok((false, rolling, committed))
+}
+
+fn scan_wal_frames_from(storage : dyn Storage, page_size : Int, frame_count : Int64, start_frame : Int, stamp : WalHeader, start_rolling : (UInt, UInt), codec : Option[dyn PageCodec], frames : Array[WalFrame], start_committed : Int = -1) -> Result[Unit, StorageError] {
+  let mut read_frames = start_frame.to_int64()
+  let mut committed = if start_committed >= 0 { start_committed } else { frames.length() }
+  if read_frames >= frame_count {
+    frames.truncate(committed)
+    return Ok(())
+  }
+  let frame_length = wal_frame_header_size + page_size
+  let batch_frames = 1 + 65535 / frame_length
+  let total_new = frame_count - read_frames
+  let buf_frames = if total_new < batch_frames.to_int64() { total_new.to_int() } else { batch_frames }
+  let scratch = Bytes::new(buf_frames * frame_length)
+  let mut rolling = start_rolling
+  while read_frames < frame_count {
+    let remaining = frame_count - read_frames
+    let count = if remaining < buf_frames.to_int64() { remaining.to_int() } else { buf_frames }
+    let file_off = wal_header_size.to_int64() + read_frames * frame_length.to_int64()
+    storage.read_wal_into(file_off, scratch, 0, count * frame_length)?
+    read_frames = read_frames + count.to_int64()
+    let (done, next_rolling, next_committed) = consume_wal_batch(scratch, 0, count, page_size, stamp, rolling, committed, codec, frames)?
+    rolling = next_rolling
+    committed = next_committed
+    if done { break }
+  }
+  frames.truncate(committed)
+  Ok(())
+}
+
+fn scan_wal_frames(storage : dyn Storage, page_size : Int, length : Int64, codec : Option[dyn PageCodec]) -> Result[WalScan, StorageError] {
+  let frames : Array[WalFrame] = []
+  let empty = WalScan::{ header: None, frames }
+  if length < wal_header_size.to_int64() { return Ok(empty) }
+  let frame_length = wal_frame_header_size + page_size
+  let frame_count = (length - wal_header_size.to_int64()) / frame_length.to_int64()
+  let batch_frames = 1 + 65535 / frame_length
+  let first_count = if frame_count < batch_frames.to_int64() { frame_count.to_int() } else { batch_frames }
+  let first_bytes = wal_header_size + first_count * frame_length
+  let first = Bytes::new(first_bytes)
+  storage.read_wal_into(0L, first, 0, first_bytes)?
+  guard decode_wal_header(first, page_size)? is Some((stamp, start_rolling)) else { return Ok(empty) }
+  let (done, rolling, committed) = consume_wal_batch(first, wal_header_size, first_count, page_size, stamp, start_rolling, 0, codec, frames)?
+  if done || first_count.to_int64() >= frame_count {
+    frames.truncate(committed)
+  } else {
+    scan_wal_frames_from(storage, page_size, frame_count, first_count, stamp, rolling, codec, frames, start_committed=committed)?
+  }
+  Ok(WalScan::{ header: Some(stamp), frames })
+}
+
+// Within a WAL epoch, SQLite appends after the last committed frame. RESTART
+// can leave space for those writes already on disk. Check that suffix when
+// the physical file version and salts still match the snapshot.
+fn Pager::wal_has_new_commit(self : Pager, length : Int64) -> Result[Bool, StorageError] {
+  let size = self.header.page_size
+  let frame_length = (wal_frame_header_size + size).to_int64()
+  guard self.wal_commit_end is Some(end) else {
+    if length < wal_header_size.to_int64() + frame_length { return Ok(false) }
+    return Ok(scan_wal_frames(self.storage, size, length, self.codec)?.frames.length() > 0)
+  }
+  let mut at = wal_frame_offset(end.frames, size)
+  if frame_length > length - at { return Ok(false) }
+  let mut rolling = match end.rolling {
+    Some(saved) => saved
+    None => {
+      let header = encode_wal_header(end.header, size)
+      (header.read_u32_be(24), header.read_u32_be(28))
+    }
+  }
+  while frame_length <= length - at {
+    guard read_wal_frame(self.storage, size, at, end.header, rolling, self.codec)? is Some(frame) else { return Ok(false) }
+    if frame.db_size != 0U { return Ok(true) }
+    rolling = frame.rolling
+    at = at + frame_length
+  }
+  Ok(false)
+}
+
+// Whether this pager still shows the last commit, for a WAL of the length it was
+// opened with. A restart keeps the length but changes the salts, and the new
+// commits may be shorter than the old ones. An empty WAL tells nothing: commits
+// may have come and gone through a truncating checkpoint.
+pub fn Pager::wal_frame_count(self : Pager) -> Int {
+  match self.wal_commit_end { Some(end) => end.frames; None => 0 }
+}
+
+pub fn Pager::same_nonempty_wal_commit(self : Pager, other : Pager) -> Bool {
+  match (self.wal_commit_end, other.wal_commit_end) {
+    (Some(a), Some(b)) => a.frames > 0 && a.frames == b.frames && same_wal_header(a.header, b.header)
+    _ => false
+  }
+}
+
+pub fn Pager::is_wal_unchanged(self : Pager, length : Int64) -> Result[Bool, StorageError] {
+  guard length > 0L && self.wal_commit_end is Some(end) && end.frames > 0 else { return Ok(false) }
+  if length < wal_frame_offset(end.frames, self.header.page_size) { return Ok(false) }
+  self.is_wal_current(length)
+}
+
+fn Pager::is_wal_current(self : Pager, length : Int64) -> Result[Bool, StorageError] {
+  guard length > 0L && self.wal_commit_end is Some(end) else { return Ok(false) }
+  let header = exact_read(self.storage, true, 0L, wal_header_size)?
+  if header.to_imm() != encode_wal_header(end.header, self.header.page_size).to_imm() { return Ok(false) }
+  Ok(!self.wal_has_new_commit(length)?)
+}
+
+fn last_frames(frames : Array[WalFrame], page_size : Int) -> Map[UInt, Int] {
+  let latest : Map[UInt, Int] = Map::new()
+  for i, frame in frames {
+    if valid_page_number(page_size, frame.page) { latest.set(frame.page, i) }
+  }
+  latest
+}
+
+fn wal_offsets(latest : Map[UInt, Int], page_size : Int) -> Map[UInt, Int64] {
+  let offsets : Map[UInt, Int64] = Map::new()
+  for page in latest.keys() {
+    if latest.get(page) is Some(i) { offsets.set(page, wal_payload_offset(i, page_size)) }
+  }
+  offsets
+}
+
+fn encode_wal_header(header : WalHeader, page_size : Int) -> Bytes {
+  let bytes = Bytes::new(wal_header_size)
+  put32(bytes, 0, if header.little { wal_magic_little } else { wal_magic_big })
+  put32(bytes, 4, wal_format)
+  put32(bytes, 8, page_size.to_uint())
+  put32(bytes, 12, header.checkpoint_seq)
+  put32(bytes, 16, header.salt1)
+  put32(bytes, 20, header.salt2)
+  let (a, b) = checksum(bytes, 0, 24, header.little, (0U, 0U))
+  put32(bytes, 24, a)
+  put32(bytes, 28, b)
+  bytes
+}
+
+fn encode_wal_frame(header : WalHeader, page : UInt, db_size : UInt, payload : Bytes, rolling : (UInt, UInt)) -> (Bytes, (UInt, UInt)) {
+  let frame = wal_frame_header(header, page, db_size, payload.length())
+  finish_wal_frame(header, frame, payload, rolling)
+}
+
+/// `encode_wal_frame` in place. `frame` is exactly as long as the encoded frame, and each of
+/// its bytes is overwritten, so what an earlier frame left there does not matter.
+fn encode_wal_frame_into(frame : Bytes, header : WalHeader, page : UInt, db_size : UInt, payload : Bytes, rolling : (UInt, UInt)) -> (UInt, UInt) {
+  put_wal_frame_header(frame, header, page, db_size)
+  finish_wal_frame(header, frame, payload, rolling).1
+}
+
+fn wal_frame_header(header : WalHeader, page : UInt, db_size : UInt, payload_length : Int) -> Bytes {
+  let frame = Bytes::new(wal_frame_header_size + payload_length)
+  put_wal_frame_header(frame, header, page, db_size)
+  frame
+}
+
+fn put_wal_frame_header(frame : Bytes, header : WalHeader, page : UInt, db_size : UInt) -> Unit {
+  put32(frame, 0, page)
+  put32(frame, 4, db_size)
+  put32(frame, 8, header.salt1)
+  put32(frame, 12, header.salt2)
+}
+
+fn finish_wal_frame(header : WalHeader, frame : Bytes, payload : Bytes, rolling : (UInt, UInt)) -> (Bytes, (UInt, UInt)) {
+  let (a, b) = checksum(payload, 0, payload.length(), header.little, checksum(frame, 0, 8, header.little, rolling))
+  put32(frame, 16, a)
+  put32(frame, 20, b)
+  payload.blit_to(frame, 0, wal_frame_header_size, payload.length())
+  (frame, (a, b))
+}

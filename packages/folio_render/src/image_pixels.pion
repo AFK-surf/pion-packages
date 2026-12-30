@@ -1,0 +1,808 @@
+///| PDF image samples, Decode arrays, alpha, and matte removal. Based on
+///| hayro-interpret 0.9.0's `x_object/decode/`, Copyright The Hayro Authors,
+///| Apache-2.0 OR MIT. See THIRD_PARTY_NOTICES.md.
+
+import "folio_interpret"
+import "folio_syntax"
+import "icc"
+
+///| The separately sampled opacity of an image, with its own size and interpolation flag.
+pub struct ImageAlpha {
+  pub width : Int
+  pub height : Int
+  pub data : Bytes
+  pub interpolate : Bool
+}
+
+///| An image prepared for rasterization. RGB rows are packed, top to bottom, with
+///| straight colours. A stencil uses a single solid RGB triplet and its alpha plane.
+pub struct ImagePixels {
+  pub width : Int
+  pub height : Int
+  pub rgb : Bytes
+  pub stencil : Bool
+  pub interpolate : Bool
+  pub alpha : Option[ImageAlpha]
+}
+
+struct PreparedImage {
+  pixels : ImagePixels
+  recovered : Bool
+  luma : Bool
+  ///| `pixels.rgb` is the decoder's own buffer (the identity shortcut), not a plane made for this image.
+  shared : Bool
+  mut packed_alpha : Option[Packed1BitAlpha]
+  mut packed_color : Option[PackedImageColor]
+  ///| When set, `pixels.rgb` holds four packed bytes (RGBA, A = 255) per pixel.
+  opaque_rgba : Bool
+}
+
+struct Packed1BitAlpha {
+  image : DecodedImage
+  lut : Bytes
+}
+
+struct PackedImageColor {
+  image : DecodedImage
+  luma : Bool
+  lut : Bytes
+  table : FixedArray[Int]
+}
+
+fn packed_1bit_alpha_lut(decode : Array[Float], invert : Bool) -> Bytes {
+  let lut = Bytes::new(2)
+  lut[0] = alpha_sample_byte(0, sample_one, decode, invert)
+  lut[1] = alpha_sample_byte(1, sample_one, decode, invert)
+  lut
+}
+
+fn image_stencil(d : folio_syntax::Dict) -> Bool {
+  d.get_bool("IM").unwrap_or(d.get_bool("ImageMask").unwrap_or(false))
+}
+
+fn image_interpolate(d : folio_syntax::Dict) -> Bool {
+  d.get_bool("I").unwrap_or(d.get_bool("Interpolate").unwrap_or(false))
+}
+
+fn decode_image_stream(
+  doc : folio_syntax::Document,
+  stream : folio_syntax::Stream,
+  components : Int,
+  stencil : Bool,
+  resolve_jpx_color : Bool,
+  target : (Int, Int),
+  limits : Limits,
+) -> Result[DecodedImage, RenderError] {
+  let encoded = match doc.encoded_image_of(stream) {
+    Ok(image) => image
+    Err(e) if e.kind is folio_syntax::ErrorKind::LimitExceeded => return Err(RenderError::LimitExceeded)
+    Err(e) => return Err(RenderError::Interpret(folio_interpret::InterpretError::Syntax(e)))
+  }
+  let image = if stencil && encoded.bits_per_component == 0 {
+    folio_syntax::EncodedImage::{
+      codec: encoded.codec, width: encoded.width, height: encoded.height, bits_per_component: 1, data: encoded.data,
+    }
+  } else { encoded }
+  decode_image_samples(image, components, resolve_jpx_color, target, limits)
+}
+
+fn raw_image_sample(image : DecodedImage, x : Int, y : Int, component : Int) -> Int {
+  let i = x.to_int64() * image.components.to_int64() + component.to_int64()
+  let row = y * image.stride
+  if image.bits_per_component == 8 {
+    image.data[row + i.to_int()].to_int()
+  } else {
+    read_sample_bits(image.data, row.to_int64() * 8L + i * image.bits_per_component.to_int64(), image.bits_per_component).to_int()
+  }
+}
+
+fn image_decode_array(
+  dict : folio_syntax::Dict,
+  space : ImageColorSpace,
+  max : Int,
+) -> Result[Array[Float], RenderError] {
+  let key = if dict.contains_key("D") { "D" } else { "Decode" }
+  if !dict.contains_key(key) { return Ok(space.default_decode(max)) }
+  let decode = values(dict, key)
+  if decode.length() == space.components() * 2 && finite_values(decode) {
+    Ok(decode)
+  } else {
+    Err(RenderError::Image(ImageError::MalformedSamples))
+  }
+}
+
+///| Whether the samples of `image` can be read a row at a time (`row_samples_into`): 1, 2, 4 or 8 bits, whole
+///| samples per byte, and bit offsets within a row that fit an `Int`.
+fn byte_packed_samples(image : DecodedImage) -> Bool {
+  let bpc = image.bits_per_component
+  (bpc == 1 || bpc == 2 || bpc == 4 || bpc == 8) && image.stride < 268435456 &&
+  image.width.to_int64() * image.components.to_int64() * bpc.to_int64() < 2147483647L &&
+  image.stride.to_int64() * 8L >= image.width.to_int64() * image.components.to_int64() * bpc.to_int64() &&
+  image.data.length().to_int64() >= image.stride.to_int64() * image.height.to_int64()
+}
+
+///| `out[o + x] = lut[raw sample (x, y, component)]` for the row `y` of a `byte_packed_samples` image: the
+///| samples `raw_image_sample` reads, without its per-sample 64-bit bit arithmetic.
+fn row_samples_into(image : DecodedImage, y : Int, component : Int, lut : Bytes, out : Bytes, o : Int) -> Unit {
+  let data = image.data
+  let row = y * image.stride
+  let comps = image.components
+  let width = image.width
+  let bpc = image.bits_per_component
+  if bpc == 8 {
+    let mut i = row + component
+    for x in 0..<width {
+      out[o + x] = lut[data[i].to_int()]
+      i = i + comps
+    }
+  } else if bpc == 1 && comps == 1 {
+    let whole = width >> 3
+    if o >= 0 && row >= 0 && o.to_int64() + width.to_int64() <= out.length().to_int64() &&
+    row.to_int64() + whole.to_int64() <= data.length().to_int64() {
+      // Checked above: the loads read `data[row..row + whole)` and the stores write `out[o..o + 8 * whole)`, with
+      // `8 * whole <= width`. Each byte becomes 8 output bytes at once: its bits are spread to one bit per byte
+      // lane (pixel 0, the most significant bit, in the lowest byte), widened to a lane mask and used to pick
+      // `lut[1]` or `lut[0]` per lane. The lowest byte lands at `dst` because the store is little-endian, as on
+      // every target Folio builds for (wasm32, x86-64, arm64).
+      let low = lut[0].to_int().to_int64() * 0x0101010101010101L
+      let high = lut[1].to_int().to_int64() * 0x0101010101010101L
+      let dp = unsafe { bytes_data_ptr(data) }
+      let op = unsafe { bytes_data_ptr(out) }
+      let mut src = row.to_int64()
+      let mut dst = o.to_int64()
+      for _ in 0..<whole {
+        let bits = (unsafe { ptr_read_u8(dp, src) }.to_int64() * 0x0101010101010101L) & 0x0102040810204080L
+        let set = (((bits + 0x7F7F7F7F7F7F7F7FL) | bits) >> 7) & 0x0101010101010101L
+        let mask = set * 0xFFL
+        unsafe { ptr_write_i64(op, dst, (high & mask) | (low & (mask ^ -1L))) }
+        src = src + 1L
+        dst = dst + 8L
+      }
+      let _ = (data, out)
+    } else {
+      for b in 0..<whole {
+        let v = data[row + b].to_int()
+        let p = o + b * 8
+        out[p] = lut[(v >> 7) & 1]
+        out[p + 1] = lut[(v >> 6) & 1]
+        out[p + 2] = lut[(v >> 5) & 1]
+        out[p + 3] = lut[(v >> 4) & 1]
+        out[p + 4] = lut[(v >> 3) & 1]
+        out[p + 5] = lut[(v >> 2) & 1]
+        out[p + 6] = lut[(v >> 1) & 1]
+        out[p + 7] = lut[v & 1]
+      }
+    }
+    for x in (whole * 8)..<width {
+      out[o + x] = lut[(data[row + (x >> 3)].to_int() >> (7 - (x & 7))) & 1]
+    }
+  } else {
+    let mask = (1 << bpc) - 1
+    for x in 0..<width {
+      let bit = (x * comps + component) * bpc
+      out[o + x] = lut[(data[row + (bit >> 3)].to_int() >> (8 - bpc - (bit & 7))) & mask]
+    }
+  }
+}
+
+fn alpha_sample_byte(value : Int, max : Float, decode : Array[Float], invert : Bool) -> Byte {
+  let decoded = interpolate_sample(value.to_float(), sample_zero, max, decode[0], decode[1])
+  sample_byte(if invert { sample_one - decoded } else { decoded })
+}
+
+fn materialize_alpha(
+  image : DecodedImage,
+  decode : Array[Float],
+  component : Int,
+  interpolate : Bool,
+  invert : Bool,
+) -> ImageAlpha {
+  let max = ((1 << image.bits_per_component) - 1).to_float()
+  if !invert && image.bits_per_component == 8 && image.components == 1 && component == 0 &&
+  image.stride == image.width && image.data.length() == image.width * image.height &&
+  decode.length() >= 2 && decode[0] == sample_zero && decode[1] == sample_one {
+    let mut id = true
+    for v in 0..<256 {
+      if alpha_sample_byte(v, max, decode, false) != v.to_byte() {
+        id = false
+        break
+      }
+    }
+    if id {
+      return ImageAlpha::{ width: image.width, height: image.height, data: image.data, interpolate }
+    }
+  }
+  let alpha = Bytes::new(image.width * image.height)
+  if byte_packed_samples(image) {
+    // At most 256 raw values: each is decoded once, and the rows are expanded through the table.
+    let values = 1 << image.bits_per_component
+    let lut = Bytes::new(values)
+    for raw in 0..<values {
+      lut[raw] = alpha_sample_byte(raw, max, decode, invert)
+    }
+    for y in 0..<image.height {
+      row_samples_into(image, y, component, lut, alpha, y * image.width)
+    }
+  } else {
+    for y in 0..<image.height {
+      for x in 0..<image.width {
+        alpha[y * image.width + x] = alpha_sample_byte(raw_image_sample(image, x, y, component), max, decode, invert)
+      }
+    }
+  }
+  ImageAlpha::{ width: image.width, height: image.height, data: alpha, interpolate }
+}
+
+fn decode_external_alpha(
+  doc : folio_syntax::Document,
+  mask : folio_syntax::Stream,
+  target : (Int, Int),
+  limits : Limits,
+  allow_packed : Bool,
+) -> Result[(ImageAlpha, Bool, Option[Packed1BitAlpha]), RenderError] {
+  let d = mask.dict()
+  let stencil = image_stencil(d)
+  let image = decode_image_stream(doc, mask, 1, stencil, true, target, limits)?
+  if image.components != 1 { return Err(RenderError::Image(ImageError::MalformedSamples)) }
+  let decode = image_decode_array(d, ImageColorSpace::Gray, (1 << image.bits_per_component) - 1)?
+  let interp = image_interpolate(d)
+  if allow_packed && image.bits_per_component == 1 && byte_packed_samples(image) &&
+  image.width > 0 && image.height > 0 {
+    let lut = packed_1bit_alpha_lut(decode, stencil)
+    let alpha = ImageAlpha::{ width: image.width, height: image.height, data: Bytes::new(0), interpolate: interp }
+    return Ok((alpha, image.recovered, Some(Packed1BitAlpha::{ image, lut })))
+  }
+  Ok((materialize_alpha(image, decode, 0, interp, stencil), image.recovered, None))
+}
+
+fn color_key_bounds(dict : folio_syntax::Dict, components : Int) -> Result[Array[Int], RenderError] {
+  let out : Array[Int] = []
+  match dict.get_array("Mask") {
+    Some(mask) => {
+      let nums = mask.numbers()
+      if nums.length() != 2 * components { return Err(RenderError::Image(ImageError::MalformedSamples)) }
+      for n in nums {
+        if !n.is_integer() || n.as_i64() < 0L || n.as_i64() > 65535L {
+          return Err(RenderError::Image(ImageError::MalformedSamples))
+        }
+        out.push(n.as_i64().to_int())
+      }
+      for i in 0..<components {
+        if out[i * 2] > out[i * 2 + 1] { return Err(RenderError::Image(ImageError::MalformedSamples)) }
+      }
+    }
+    None => ()
+  }
+  Ok(out)
+}
+
+///| hayro `unpremultiply`; a gray plane (`luma`) uses the matte's first component, as `ImageData::Luma` does.
+fn unblend_image_matte(rgb : Bytes, luma : Bool, opacity : ImageAlpha, matte : (Byte, Byte, Byte)) -> Unit {
+  let (r, g, b) = matte
+  let colors = [r.to_int().to_float(), g.to_int().to_float(), b.to_int().to_float()]
+  let channels = if luma { 1 } else { 3 }
+  for i in 0..<opacity.data.length() {
+    let a = opacity.data[i].to_int()
+    if a == 0 { continue }
+    let scale = sample_255 / a.to_float()
+    for c in 0..<channels {
+      let j = i * channels + c
+      let m = colors[c]
+      let sample = m + (rgb[j].to_int().to_float() - m) * scale
+      rgb[j] = clamp_sample(sample, sample_zero, sample_255).to_int().to_byte()
+    }
+  }
+}
+
+fn stencil_rgb(rgba : (Int, Int, Int, Int)) -> (Byte, Byte, Byte) {
+  let (r, g, b, _) = rgba
+  (r.to_byte(), g.to_byte(), b.to_byte())
+}
+
+fn prepare_stencil(
+  doc : folio_syntax::Document,
+  cmyk : DeviceCmyk,
+  event : folio_interpret::ImagePaint,
+  image : DecodedImage,
+  interpolate : Bool,
+  allow_packed : Bool,
+) -> Result[(ImagePixels, Option[Packed1BitAlpha]), RenderError] {
+  if image.components != 1 { return Err(RenderError::Image(ImageError::MalformedSamples)) }
+  let (r, g, b) = match event.stencil_paint {
+    folio_interpret::StencilPaint::Solid(folio_interpret::Paint::Solid(r, g, b, _)) =>
+    (sample_byte(r.to_float()), sample_byte(g.to_float()), sample_byte(b.to_float()))
+    folio_interpret::StencilPaint::Solid(folio_interpret::Paint::Color(c)) => stencil_rgb(vector_color_rgba8(doc, cmyk, None, c)?)
+    folio_interpret::StencilPaint::Cmyk(components) => {
+      let c = folio_interpret::ColorPaint::{ space: folio_interpret::PaintSpace::DeviceCmyk, components, opacity: sample_one }
+      stencil_rgb(vector_color_rgba8(doc, cmyk, None, c)?)
+    }
+    folio_interpret::StencilPaint::Unsupported(feature) => return Err(RenderError::Unsupported(feature))
+  }
+  let decode = image_decode_array(event.stream.dict(), ImageColorSpace::Gray, (1 << image.bits_per_component) - 1)?
+  let rgb = Bytes::new(3)
+  rgb[0] = r
+  rgb[1] = g
+  rgb[2] = b
+  if allow_packed && image.bits_per_component == 1 && byte_packed_samples(image) &&
+  image.width > 0 && image.height > 0 {
+    let lut = packed_1bit_alpha_lut(decode, true)
+    let alpha = ImageAlpha::{ width: image.width, height: image.height, data: Bytes::new(0), interpolate }
+    let pixels = ImagePixels::{ width: image.width, height: image.height, rgb, stencil: true, interpolate, alpha: Some(alpha) }
+    return Ok((pixels, Some(Packed1BitAlpha::{ image, lut })))
+  }
+  let alpha = materialize_alpha(image, decode, 0, interpolate, true)
+  Ok((ImagePixels::{ width: image.width, height: image.height, rgb, stencil: true, interpolate, alpha: Some(alpha) }, None))
+}
+
+///| Every 8-bit gray value converts to itself (`table` holds packed RGB).
+fn identity_gray_table(table : FixedArray[Int]) -> Bool {
+  if table.length() != 256 { return false }
+  for v in 0..<256 {
+    if table[v] != (v | (v << 8) | (v << 16)) { return false }
+  }
+  true
+}
+
+///| DeviceRGB with this decode array maps every 8-bit sample to itself (`sample_byte` of the decoded value).
+fn identity_rgb_decode(decode : Array[Float]) -> Bool {
+  if decode.length() != 6 { return false }
+  for c in 0..<3 {
+    for v in 0..<256 {
+      let x = interpolate_sample(v.to_float(), sample_zero, sample_255, decode[c * 2], decode[c * 2 + 1])
+      if sample_byte(x).to_int() != v { return false }
+    }
+  }
+  true
+}
+
+///| Decode a page image into colour and opacity planes. Drawing consumes the image event's
+///| transform and opacity separately so independently sampled masks retain their PDF dimensions.
+pub fn prepare_image(
+  doc : folio_syntax::Document,
+  event : folio_interpret::ImagePaint,
+  limits : Limits,
+) -> Result[ImagePixels, RenderError] {
+  Ok(prepare_image_at_resolution(doc, DeviceCmyk::new(), None, event, (0, 0), limits, None)?.pixels)
+}
+
+///| With `gray_plane`, an image in a luma space (whose red, green and blue are always equal, hayro's `ToLuma`)
+///| keeps one byte per pixel in `rgb` and is returned with `luma` set; otherwise `rgb` has three.
+fn prepare_image_at_resolution(
+  doc : folio_syntax::Document,
+  cmyk : DeviceCmyk,
+  image_icc : Option[ImageIccCache],
+  event : folio_interpret::ImagePaint,
+  target : (Int, Int),
+  limits : Limits,
+  raster_transform : Option[folio_interpret::Affine],
+) -> Result[PreparedImage, RenderError] {
+  prepare_image_at_resolution_with(doc, cmyk, image_icc, event, target, limits, raster_transform, ColorScratch::new())
+}
+
+fn prepare_image_at_resolution_with(
+  doc : folio_syntax::Document,
+  cmyk : DeviceCmyk,
+  image_icc : Option[ImageIccCache],
+  event : folio_interpret::ImagePaint,
+  target : (Int, Int),
+  limits : Limits,
+  raster_transform : Option[folio_interpret::Affine],
+  cs : ColorScratch,
+) -> Result[PreparedImage, RenderError] {
+  prepare_image_at_resolution_with_mask_mode(doc, cmyk, image_icc, event, target, limits, raster_transform, cs, false)
+}
+
+fn prepare_image_at_resolution_with_mask_mode(
+  doc : folio_syntax::Document,
+  cmyk : DeviceCmyk,
+  image_icc : Option[ImageIccCache],
+  event : folio_interpret::ImagePaint,
+  target : (Int, Int),
+  limits : Limits,
+  raster_transform : Option[folio_interpret::Affine],
+  cs : ColorScratch,
+  skip_smask : Bool,
+) -> Result[PreparedImage, RenderError] {
+  let gray_plane = raster_transform is Some(_)
+  let dict = event.stream.dict()
+  let stencil = image_stencil(dict)
+  let interpolate = image_interpolate(dict)
+  let explicit_space = if stencil {
+    Some(ImageColorSpace::Gray)
+  } else {
+    let value = match dict.get("CS") {
+      Some(obj) => Some(obj)
+      None => dict.get("ColorSpace")
+    }
+    match value {
+      Some(obj) => Some(parse_image_space(doc, cmyk, image_icc, event.resources.color_spaces, obj, 0)?)
+      None => None
+    }
+  }
+  let count = match explicit_space {
+    Some(s) => s.components()
+    None => 1
+  }
+  let indexed = explicit_space is Some(ImageColorSpace::Indexed(_))
+  if stencil {
+    let image = decode_image_stream(doc, event.stream, count, true, true, target, limits)?
+    let (pixels, packed_alpha) = prepare_stencil(doc, cmyk, event, image, interpolate, gray_plane)?
+    return Ok(PreparedImage::{ pixels, recovered: image.recovered, luma: false, shared: false, packed_alpha, packed_color: None, opaque_rgba: false })
+  }
+  let stream_mask = match dict.get_stream("SMask") {
+    Some(stream) => Some(stream)
+    None => dict.get_stream("Mask")
+  }
+  let embedded_mask = dict.get_i32("SMaskInData").unwrap_or(0)
+  let (w, h, recovered0, rgb, key_alpha, alpha_emb, packed_color, luma, shared, opaque_rgba, space, color_components) =
+  prepare_color_plane(doc, cmyk, event, dict, explicit_space, count, indexed, interpolate, gray_plane, raster_transform, target, limits, stream_mask, embedded_mask, cs)?
+  let mut recovered = recovered0
+  let (alpha, packed_alpha) = match alpha_emb {
+    Some(a) => (Some(a), None)
+    None =>
+    if skip_smask { (None, None) } else {
+      match stream_mask {
+        Some(mask) => {
+          let has_matte = mask.dict().contains_key("Matte")
+          let (alpha, mask_recovered, packed_alpha) = decode_external_alpha(doc, mask, target, limits, gray_plane && !has_matte)?
+          recovered = recovered || mask_recovered
+          let matte = values(mask.dict(), "Matte")
+          if matte.length() == color_components && alpha.width == w && alpha.height == h {
+            unblend_image_matte(rgb, luma, alpha, space.matte_rgb(matte)?)
+          }
+          (Some(alpha), packed_alpha)
+        }
+        None => if key_alpha.length() == 0 {
+          (None, None)
+        } else {
+          (Some(ImageAlpha::{ width: w, height: h, data: key_alpha, interpolate }), None)
+        }
+      }
+    }
+  }
+  let out_pixels = ImagePixels::{ width: w, height: h, rgb, stencil: false, interpolate, alpha }
+  Ok(PreparedImage::{
+    pixels: out_pixels,
+    recovered,
+    luma,
+    shared,
+    packed_alpha,
+    packed_color,
+    opaque_rgba,
+  })
+}
+
+///| Decode the color image stream and convert its color samples before external alpha decoding,
+///| so `image.data` (e.g. a raw CMYK buffer) is released before any SMask buffer is allocated.
+fn prepare_color_plane(
+  doc : folio_syntax::Document,
+  cmyk : DeviceCmyk,
+  event : folio_interpret::ImagePaint,
+  dict : folio_syntax::Dict,
+  explicit_space : Option[ImageColorSpace],
+  count : Int,
+  indexed : Bool,
+  interpolate : Bool,
+  gray_plane : Bool,
+  raster_transform : Option[folio_interpret::Affine],
+  target : (Int, Int),
+  limits : Limits,
+  stream_mask : Option[folio_syntax::Stream],
+  embedded_mask : Int,
+  cs : ColorScratch,
+) -> Result[(Int, Int, Bool, Bytes, Bytes, Option[ImageAlpha], Option[PackedImageColor], Bool, Bool, Bool, ImageColorSpace, Int), RenderError] {
+  let image = decode_image_stream(doc, event.stream, count, false, !indexed, target, limits)?
+  let color_components = image.components - (if image.has_alpha { 1 } else { 0 })
+  let space = match explicit_space {
+    Some(s) => s
+    None => device_image_space(color_components, cmyk)?
+  }
+  if color_components != space.components() { return Err(RenderError::Image(ImageError::MalformedSamples)) }
+
+  let pixels = image.width * image.height
+  if pixels > 715827882 { return Err(RenderError::LimitExceeded) }
+  // When using external or embedded alpha, the colour key is ignored.
+  let bounds = if stream_mask is None && embedded_mask == 0 { color_key_bounds(dict, color_components)? } else { [] }
+  let key_alpha = Bytes::new(if bounds.is_empty() { 0 } else { pixels })
+  let luma = gray_plane && space.is_luma()
+  let max = (1 << image.bits_per_component) - 1
+  // JPX decodes to bytes. An indexed stream uses the original integer indices.
+  let index_bits = image.indexed_precision
+  let index_max = if indexed && image.bits_per_component == 8 && index_bits > 0 && index_bits <= 16 {
+    (1 << index_bits) - 1
+  } else { max }
+  let decode = image_decode_array(dict, space, index_max)?
+  let sample_space = space.image_samples()
+  let samples = cs.floats
+  let keyed = !bounds.is_empty()
+  // With one component of at most 8 bits the colour depends on the raw sample alone: convert each of the
+  // `max + 1` values once (as hayro's decode table does) instead of once per pixel. `-1` marks a value whose
+  // conversion fails; the error is raised only when a pixel uses it, as before.
+  let table : FixedArray[Int] = if color_components == 1 && image.bits_per_component <= 8 {
+    let t : FixedArray[Int] = FixedArray::make(max + 1, 0)
+    for raw in 0..=max {
+      let value = if index_max != max { (raw * index_max + max / 2) / max } else { raw }
+      samples[0] = interpolate_sample(value.to_float(), sample_zero, index_max.to_float(), decode[0], decode[1])
+      t[raw] = sample_space.rgb_packed(samples, 0, cs)
+    }
+    t
+  } else { FixedArray::make(0, 0) }
+  let tabled = table.length() > 0
+  // 8-bit samples whose conversion is the identity (DeviceRGB, or a gray plane, with the default decode) are
+  // already the colour plane: it is shared instead of copied, when nothing writes to it (no colour key, no
+  // `/Matte` to unblend). The identity is checked on all 256 values, so the shortcut cannot change a pixel.
+  let unblends = embedded_mask != 0 || (match stream_mask { Some(m) => m.dict().contains_key("Matte"); None => false })
+  let direct = !keyed && !unblends && image.bits_per_component == 8 && !image.has_alpha &&
+  image.components == color_components && image.stride == image.width * color_components &&
+  image.data.length() == pixels * color_components &&
+  (if luma { tabled && identity_gray_table(table) } else { sample_space is ImageColorSpace::Rgb && identity_rgb_decode(decode) })
+  // Tabled samples are read a row at a time. A gray plane whose table converts every value expands each row
+  // straight through the table's gray bytes.
+  let packed_rows = tabled && !direct && byte_packed_samples(image)
+  let mut convertible = packed_rows
+  for v in 0..<table.length() {
+    if table[v] < 0 { convertible = false }
+  }
+  let gray_rows = convertible && luma && !keyed
+  let rgb_rows = convertible && !luma && !keyed
+  let stream_color = gray_plane && !direct && !unblends && (gray_rows || rgb_rows) &&
+  (image.bits_per_component == 1 || (indexed && !luma && image.components == 1 && image.bits_per_component == 8)) &&
+  stream_mask is None && image.width > 0 && image.height > 0
+  // Opaque converted RGB can go straight to the paint when neither axis needs downsampling.
+  let opaque_rgba = !luma && !direct && !stream_color && !rgb_rows && !keyed &&
+  stream_mask is None && embedded_mask == 0 && pixels <= limits.max_pixels && pixels <= 536870911 &&
+  (match raster_transform {
+    Some(transform) => {
+      let d = image_pixel_transform(transform, image.width, image.height)
+      let (xs, ys) = image_axis_scales(d)
+      xs >= sample_one && ys >= sample_one
+    }
+    None => false
+  })
+  let inplace_cmyk_rgba = gray_plane && opaque_rgba && !direct && !stream_color && !rgb_rows && !luma &&
+  !keyed && !unblends && color_components == 4 && image.bits_per_component == 8 && !image.has_alpha &&
+  image.stride == image.width * 4 && image.data.length() == pixels * 4
+  let rgb = if direct || inplace_cmyk_rgba { image.data } else if stream_color { Bytes::new(0) } else {
+    Bytes::new(pixels * (if luma { 1 } else if opaque_rgba { 4 } else { 3 }))
+  }
+  // A decoded 8-bit RGB plane needs no per-channel interpolation when
+  // all 256 byte values round-trip through each decode interval.
+  let rgb_batch = match sample_space {
+    ImageColorSpace::Icc(t, 3, _, _) if !keyed && !luma && !image.has_alpha && image.bits_per_component == 8 &&
+    image.components == 3 && index_max == max && image.width > 0 && image.height > 0 &&
+    image.stride == image.width * 3 && image.data.length() == pixels * 3 && identity_rgb_decode(decode) => {
+      convert_icc_rgb(t, image.data, pixels, rgb, opaque_rgba)
+      true
+    }
+    _ => false
+  }
+  let cmyk_batch = match sample_space {
+    ImageColorSpace::Icc(t, 4, _, _) if !direct && !stream_color && !luma && !keyed &&
+    color_components == 4 && image.bits_per_component == 8 && !image.has_alpha &&
+    image.components == 4 && index_max == max && decode.length() == 8 &&
+    image.width > 0 && image.height > 0 && cmyk_batch_worthwhile(image.width, pixels, decode) &&
+    image.stride.to_int64() >= image.width.to_int64() * 4L &&
+    image.data.length().to_int64() >= image.stride.to_int64() * image.height.to_int64() => Some(t)
+    _ => None
+  }
+  match cmyk_batch {
+    Some(t) => convert_cmyk_batch_rows(t, image, decode, rgb, opaque_rgba)?
+    None => ()
+  }
+  let rgba_ptr = unsafe { bytes_data_ptr(rgb) }
+  let lut = Bytes::new(if packed_rows { table.length() } else { 0 })
+  for v in 0..<lut.length() {
+    lut[v] = (if gray_rows { table[v] & 255 } else { v }).to_byte()
+  }
+  let raw_row = Bytes::new(if packed_rows && !gray_rows && !stream_color { image.width } else { 0 })
+  for y in 0..<(if direct || stream_color || rgb_batch || cmyk_batch is Some(_) { 0 } else { image.height }) {
+    if gray_rows {
+      row_samples_into(image, y, 0, lut, rgb, y * image.width)
+      continue
+    }
+    if packed_rows { row_samples_into(image, y, 0, lut, raw_row, 0) }
+    if rgb_rows {
+      let mut o = y * image.width * 3
+      let mut x = 0
+      if rgb.length().to_int64() >= (y.to_int64() + 1L) * image.width.to_int64() * 3L && raw_row.length() >= image.width {
+        // Checked above: the row `rgb[o..o + 3 * width)` lies inside `rgb`. Each pixel but the last is stored as
+        // one 4-byte word whose fourth byte (0) the next pixel overwrites; `table` packs R in the low byte, so this
+        // relies on little-endian stores (wasm32, x86-64 and arm64).
+        let rp = unsafe { bytes_data_ptr(rgb) }
+        while x + 1 < image.width {
+          unsafe { ptr_write_i32(rp, o.to_int64(), table[raw_row[x].to_int()]) }
+          o = o + 3
+          x += 1
+        }
+        let _ = rgb
+      }
+      while x < image.width {
+        let packed = table[raw_row[x].to_int()]
+        rgb[o] = (packed & 255).to_byte()
+        rgb[o + 1] = ((packed >> 8) & 255).to_byte()
+        rgb[o + 2] = ((packed >> 16) & 255).to_byte()
+        o = o + 3
+        x += 1
+      }
+      continue
+    }
+    for x in 0..<image.width {
+      let mut transparent = keyed
+      let mut packed = 0
+      if tabled {
+        let raw = if packed_rows { raw_row[x].to_int() } else { raw_image_sample(image, x, y, 0) }
+        packed = table[raw]
+        if keyed {
+          let value = if index_max != max { (raw * index_max + max / 2) / max } else { raw }
+          if value < bounds[0] || value > bounds[1] { transparent = false }
+        }
+      } else {
+        for c in 0..<color_components {
+          let raw = raw_image_sample(image, x, y, c)
+          let value = if index_max != max { (raw * index_max + max / 2) / max } else { raw }
+          samples[c] = interpolate_sample(value.to_float(), sample_zero, index_max.to_float(), decode[c * 2], decode[c * 2 + 1])
+          if transparent && (value < bounds[c * 2] || value > bounds[c * 2 + 1]) { transparent = false }
+        }
+        packed = sample_space.rgb_packed(samples, 0, cs)
+      }
+      if packed < 0 { return Err(RenderError::Unsupported("tint-function")) }
+      let i = y * image.width + x
+      if luma {
+        rgb[i] = (packed & 255).to_byte()
+      } else if opaque_rgba {
+        // rgb has exactly four bytes per pixel here. The packed word places R first on little-endian targets.
+        unsafe { ptr_write_i32(rgba_ptr, i.to_int64() * 4L, packed | 0xFF000000) }
+      } else {
+        rgb[i * 3] = (packed & 255).to_byte()
+        rgb[i * 3 + 1] = ((packed >> 8) & 255).to_byte()
+        rgb[i * 3 + 2] = ((packed >> 16) & 255).to_byte()
+      }
+      if keyed { key_alpha[i] = (if transparent { 0 } else { 255 }).to_byte() }
+    }
+  }
+  // The Rust worker traps where a Type 4 tint function panics; Folio reports the image as unsupported instead.
+  if sample_space.trapped() { return Err(RenderError::Unsupported(function_trap)) }
+  let recovered = image.recovered
+  let alpha_emb = if embedded_mask != 0 {
+    if !image.has_alpha || (embedded_mask != 1 && embedded_mask != 2) {
+      return Err(RenderError::Image(ImageError::MalformedSamples))
+    }
+    let a = materialize_alpha(image, [sample_zero, sample_one], color_components, interpolate, false)
+    if embedded_mask == 2 { unblend_image_matte(rgb, luma, a, (0.to_byte(), 0.to_byte(), 0.to_byte())) }
+    Some(a)
+  } else {
+    None
+  }
+  let packed_color = if stream_color { Some(PackedImageColor::{ image, luma, lut, table }) } else { None }
+  Ok((image.width, image.height, recovered, rgb, key_alpha, alpha_emb, packed_color, luma, direct, opaque_rgba, space, color_components))
+}
+
+///| Converts an 8-bit 4-channel CMYK ICC image into `rgb` (`opaque_rgba` ? RGBA : RGB) using
+///| `icc::Transform::transform_cmyk_batch`. Supports in-place conversion when `rgb` aliases `image.data`
+///| with `opaque_rgba == true` and `image.stride == image.width * 4`.
+fn convert_cmyk_batch_rows(
+  transform : icc::Transform,
+  image : DecodedImage,
+  decode : Array[Float],
+  rgb : Bytes,
+  opaque_rgba : Bool,
+) -> Result[Unit, RenderError] {
+  let w = image.width
+  let h = image.height
+  let row_in_bytes = w * 4
+  let out_bpp = if opaque_rgba { 4 } else { 3 }
+  let row_out_bytes = w * out_bpp
+  let (mode, lut) = cmyk_decode_plan(decode)
+  if mode == 0 {
+    for y in 0..<h {
+      match transform.transform_cmyk_batch(image.data, y * image.stride, rgb, y * row_out_bytes, w, opaque_rgba) {
+        Ok(_) => ()
+        Err(e) => return Err(RenderError::Color(e))
+      }
+    }
+    return Ok(())
+  }
+  let src = image.data
+  let cmyk_row = Bytes::new(row_in_bytes)
+  let row_len64 = w.to_int64() * 4L
+  let stride64 = image.stride.to_int64()
+  let max_src = (h.to_int64() - 1L) * stride64 + row_len64
+  if w <= 0 || h <= 0 || stride64 < row_len64 || row_len64 > cmyk_row.length().to_int64() || max_src > src.length().to_int64() {
+    return Err(RenderError::Image(ImageError::MalformedSamples))
+  }
+  let sp = unsafe { bytes_data_ptr(src) }
+  let rp = unsafe { bytes_data_ptr(cmyk_row) }
+  if mode == 1 {
+    let whole8 = row_len64 & -8L
+    for y in 0..<h {
+      let row_off = y.to_int64() * stride64
+      let mut i = 0L
+      while i < whole8 {
+        unsafe { ptr_write_i64(rp, i, ptr_read_i64(sp, row_off + i) ^ -1L) }
+        i = i + 8L
+      }
+      while i < row_len64 {
+        unsafe { ptr_write_i32(rp, i, ptr_read_i32(sp, row_off + i) ^ -1) }
+        i = i + 4L
+      }
+      match transform.transform_cmyk_batch(cmyk_row, 0, rgb, y * row_out_bytes, w, opaque_rgba) {
+        Ok(_) => ()
+        Err(e) => {
+          let _ = (src, cmyk_row)
+          return Err(RenderError::Color(e))
+        }
+      }
+    }
+    let _ = (src, cmyk_row)
+    return Ok(())
+  }
+  if lut.length() < 1024 {
+    return Err(RenderError::Image(ImageError::MalformedSamples))
+  }
+  let lp = unsafe { bytes_data_ptr(lut) }
+  for y in 0..<h {
+    let row_off = y.to_int64() * stride64
+    let mut i = 0L
+    while i < row_len64 {
+      let c0 = unsafe { ptr_read_u8(lp, ptr_read_u8(sp, row_off + i).to_int64()) }
+      let c1 = unsafe { ptr_read_u8(lp, 256L + ptr_read_u8(sp, row_off + i + 1L).to_int64()) }
+      let c2 = unsafe { ptr_read_u8(lp, 512L + ptr_read_u8(sp, row_off + i + 2L).to_int64()) }
+      let c3 = unsafe { ptr_read_u8(lp, 768L + ptr_read_u8(sp, row_off + i + 3L).to_int64()) }
+      unsafe { ptr_write_i32(rp, i, c0 | (c1 << 8) | (c2 << 16) | (c3 << 24)) }
+      i = i + 4L
+    }
+    match transform.transform_cmyk_batch(cmyk_row, 0, rgb, y * row_out_bytes, w, opaque_rgba) {
+      Ok(_) => ()
+      Err(e) => {
+        let _ = (src, cmyk_row, lut)
+        return Err(RenderError::Color(e))
+      }
+    }
+  }
+  let _ = (src, cmyk_row, lut)
+  Ok(())
+}
+
+///| Local to one transform. Compare all 24 input bits on every hit so
+///| collisions only change the amount of work, never the colour.
+fn convert_icc_rgb(t : icc::Transform, data : Bytes, pixels : Int, dst : Bytes, rgba : Bool) -> Unit {
+  let cache = FixedArray::make(if pixels >= 4096 { 4096 } else { 256 }, -1L)
+  let mask = cache.length() - 1
+  let step = if rgba { 4 } else { 3 }
+  if pixels <= 0 { return }
+  if pixels > data.length() / 3 || pixels > dst.length() / step {
+    abort("convert_icc_rgb: truncated plane")
+  }
+  let sp = unsafe { bytes_data_ptr(data) }
+  let dp = unsafe { bytes_data_ptr(dst) }
+  let mut o = 0L
+  for i in 0..<pixels {
+    // The extra byte for a packed RGB load/store belongs to the next
+    // pixel, except at the very end of a three-channel plane.
+    let pos = i.to_int64() * 3L
+    let key = if i + 1 < pixels {
+      unsafe { ptr_read_i32(sp, pos) } & 0xFFFFFF
+    } else {
+      pack_rgb(unsafe { ptr_read_u8(sp, pos) }, unsafe { ptr_read_u8(sp, pos + 1L) }, unsafe { ptr_read_u8(sp, pos + 2L) })
+    }
+    let slot = ((key * 0x9E3779B1) >> 20) & mask
+    let entry = cache[slot]
+    let color = if (entry >> 32).to_int() == key {
+      entry.to_int()
+    } else {
+      let (rr, gg, bb) = t.transform_rgb_pixel((key & 255).to_byte(), ((key >> 8) & 255).to_byte(), (key >> 16).to_byte())
+      let c = pack_rgb(rr.to_int(), gg.to_int(), bb.to_int())
+      cache[slot] = (key.to_int64() << 32) | c.to_int64()
+      c
+    }
+    if rgba || i + 1 < pixels {
+      unsafe { ptr_write_i32(dp, o, color | 0xFF000000) }
+    } else {
+      unsafe { ptr_write_u8(dp, o, color & 255) }
+      unsafe { ptr_write_u8(dp, o + 1L, (color >> 8) & 255) }
+      unsafe { ptr_write_u8(dp, o + 2L, color >> 16) }
+    }
+    o += step.to_int64()
+  }
+  let _ = (data, dst)
+}

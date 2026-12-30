@@ -1,0 +1,481 @@
+///| Allocation-free helpers for the per-packet send and receive paths. Each mirrors a verified
+///| codec function (`packet_number_encoded_len`, `write_varint`, `read_varint`, `write_frame`
+///| and `decode_frame` for STREAM / DATAGRAM) and is checked against it in `fastpath_test.pion`.
+
+///| `packet_number_encoded_len`, or 0 when the number cannot be encoded.
+fn pn_len_fast(full_pn : UInt64, largest_acked : Option[UInt64]) -> Int {
+  if full_pn > packet_num_max { return 0 }
+  let unacked = match largest_acked {
+    None => {
+      if full_pn <= 0xffUL { return 1 }
+      if full_pn <= 0xffffUL { return 2 }
+      if full_pn <= 0xffffffUL { return 3 }
+      if full_pn <= 0xffffffffUL { return 4 }
+      return 0
+    }
+    Some(la) => {
+      if la > full_pn { return 0 }
+      full_pn - la
+    }
+  }
+  if unacked < 128UL { 1 } else if unacked < 32768UL { 2 } else if unacked < 8388608UL { 3 } else if unacked < 2147483648UL { 4 } else { 0 }
+}
+
+fn pn_mask(len : Int) -> UInt64 {
+  if len == 1 { 0xFFUL } else if len == 2 { 0xFFFFUL } else if len == 3 { 0xFFFFFFUL } else { 0xFFFFFFFFUL }
+}
+
+fn varint_size(v : UInt64) -> Int {
+  if v < 64UL { 1 } else if v < 16384UL { 2 } else if v < 1073741824UL { 4 } else { 8 }
+}
+
+///| Write a varint known to be at most `varint_max`; returns the next offset.
+fn put_varint(out : Bytes, at : Int, v : UInt64) -> Int {
+  if v < 64UL {
+    out[at] = v.to_int().to_byte()
+    return at + 1
+  }
+  if v < 16384UL {
+    out.write_u16_be(at, v.to_int() | 0x4000)
+    return at + 2
+  }
+  if v < 1073741824UL {
+    out.write_u32_be(at, v.to_uint() | 0x80000000U)
+    return at + 4
+  }
+  out.write_u64_be(at, v | 0xc000000000000000UL)
+  at + 8
+}
+
+///| A varint reader that keeps the decoded value in a field instead of returning a tuple.
+struct VarCursor {
+  mut value : UInt64
+  ///| The frame `decode_data_frame_into` decoded.
+  mut frame : Frame
+  ///| The (never written) range list of every decoded single-range ACK: no empty array per ACK.
+  no_ranges : Array[AckRange]
+}
+
+fn VarCursor::new() -> VarCursor {
+  VarCursor::{ value: 0UL, frame: Frame::Ping, no_ranges: [] }
+}
+
+///| Read a varint at `at`; returns the next offset or -1 when truncated.
+fn VarCursor::read(self : VarCursor, data : Bytes, at : Int, end : Int) -> Int {
+  if at >= end { return -1 }
+  let first = data[at].to_int() & 0xff
+  let n = 1 << (first >> 6)
+  if end - at < n { return -1 }
+  let mut v = (first & 0x3f).to_int64().to_uint64()
+  for i in 1..<n { v = (v << 8) | (data[at + i].to_int() & 0xff).to_int64().to_uint64() }
+  self.value = v
+  at + n
+}
+
+///| Encoded size of a STREAM frame with a length field, or -1 when `write_frame` would refuse it.
+fn stream_frame_len(sf : StreamFrame) -> Int {
+  let dlen = sf.data.length().to_int64().to_uint64()
+  if sf.stream_id > varint_max || sf.offset > varint_max || dlen > varint_max - sf.offset { return -1 }
+  let mut n = 1 + varint_size(sf.stream_id) + varint_size(dlen) + sf.data.length()
+  if sf.offset > 0UL { n = n + varint_size(sf.offset) }
+  n
+}
+
+///| `write_frame` for a STREAM frame with a length field, copying the data with one blit.
+fn put_stream_frame(out : Bytes, at : Int, sf : StreamFrame) -> Int {
+  let kind = 0x0a | (if sf.offset > 0UL { 0x04 } else { 0 }) | (if sf.fin { 0x01 } else { 0 })
+  out[at] = kind.to_byte()
+  let mut p = put_varint(out, at + 1, sf.stream_id)
+  if sf.offset > 0UL { p = put_varint(out, p, sf.offset) }
+  p = put_varint(out, p, sf.data.length().to_int64().to_uint64())
+  sf.data.blit_to(out, 0, p, sf.data.length())
+  p + sf.data.length()
+}
+
+///| Write non-STREAM/DATAGRAM frames directly without allocating; falls back to `encode_frame` + blit.
+///| Guards match `frame_encoded_len` so invalid frames still return its error before writing.
+fn put_frame_other(out : Bytes, at : Int, frame : Frame) -> Result[Int, QuicError] {
+  match frame {
+    Frame::Ping => { out[at] = 0x01.to_byte(); return Ok(at + 1) }
+    Frame::HandshakeDone => { out[at] = 0x1e.to_byte(); return Ok(at + 1) }
+    Frame::Padding(n) => if n >= 1 {
+      for i in 0..<n { out[at + i] = 0.to_byte() }
+      return Ok(at + n)
+    }
+    Frame::Crypto(off, d) => {
+      let dlen = d.length().to_int64().to_uint64()
+      if off <= varint_max && dlen <= varint_max - off {
+        out[at] = 0x06.to_byte()
+        let mut p = put_varint(out, at + 1, off)
+        p = put_varint(out, p, dlen)
+        d.blit_to(out, 0, p, d.length())
+        return Ok(p + d.length())
+      }
+    }
+    Frame::NewToken(tok) => {
+      let tlen = tok.length().to_int64().to_uint64()
+      if tok.length() > 0 && tlen <= varint_max {
+        out[at] = 0x07.to_byte()
+        let p = put_varint(out, at + 1, tlen)
+        tok.blit_to(out, 0, p, tok.length())
+        return Ok(p + tok.length())
+      }
+    }
+    Frame::MaxData(v) => if v <= varint_max { out[at] = 0x10.to_byte(); return Ok(put_varint(out, at + 1, v)) }
+    Frame::DataBlocked(v) => if v <= varint_max { out[at] = 0x14.to_byte(); return Ok(put_varint(out, at + 1, v)) }
+    Frame::RetireConnectionId(v) => if v <= varint_max { out[at] = 0x19.to_byte(); return Ok(put_varint(out, at + 1, v)) }
+    Frame::MaxStreamData(sid, v) => if sid <= varint_max && v <= varint_max {
+      out[at] = 0x11.to_byte()
+      let p = put_varint(out, at + 1, sid)
+      return Ok(put_varint(out, p, v))
+    }
+    Frame::StreamDataBlocked(sid, v) => if sid <= varint_max && v <= varint_max {
+      out[at] = 0x15.to_byte()
+      let p = put_varint(out, at + 1, sid)
+      return Ok(put_varint(out, p, v))
+    }
+    Frame::MaxStreams(bidi, v) => if v <= max_streams_limit {
+      out[at] = (if bidi { 0x12 } else { 0x13 }).to_byte()
+      return Ok(put_varint(out, at + 1, v))
+    }
+    Frame::StreamsBlocked(bidi, v) => if v <= max_streams_limit {
+      out[at] = (if bidi { 0x16 } else { 0x17 }).to_byte()
+      return Ok(put_varint(out, at + 1, v))
+    }
+    Frame::ResetStream(sid, code, sz) => if sid <= varint_max && code <= varint_max && sz <= varint_max {
+      out[at] = 0x04.to_byte()
+      let mut p = put_varint(out, at + 1, sid)
+      p = put_varint(out, p, code)
+      return Ok(put_varint(out, p, sz))
+    }
+    Frame::StopSending(sid, code) => if sid <= varint_max && code <= varint_max {
+      out[at] = 0x05.to_byte()
+      let p = put_varint(out, at + 1, sid)
+      return Ok(put_varint(out, p, code))
+    }
+    Frame::NewConnectionId(ncid) => {
+      let clen = ncid.connection_id.length()
+      if ncid.sequence_number <= varint_max && ncid.retire_prior_to <= ncid.sequence_number &&
+      clen >= 1 && clen <= 20 && ncid.stateless_reset_token.length() == 16 {
+        out[at] = 0x18.to_byte()
+        let mut p = put_varint(out, at + 1, ncid.sequence_number)
+        p = put_varint(out, p, ncid.retire_prior_to)
+        out[p] = clen.to_byte()
+        ncid.connection_id.blit_to(out, 0, p + 1, clen)
+        p = p + 1 + clen
+        ncid.stateless_reset_token.blit_to(out, 0, p, 16)
+        return Ok(p + 16)
+      }
+    }
+    Frame::PathChallenge(d) => if d.length() == 8 {
+      out[at] = 0x1a.to_byte()
+      d.blit_to(out, 0, at + 1, 8)
+      return Ok(at + 9)
+    }
+    Frame::PathResponse(d) => if d.length() == 8 {
+      out[at] = 0x1b.to_byte()
+      d.blit_to(out, 0, at + 1, 8)
+      return Ok(at + 9)
+    }
+    Frame::ConnectionClose(cc) => {
+      let rlen = cc.reason_phrase.length().to_int64().to_uint64()
+      if cc.error_code <= varint_max && rlen <= varint_max && (cc.is_app || cc.frame_type <= varint_max) {
+        out[at] = (if cc.is_app { 0x1d } else { 0x1c }).to_byte()
+        let mut p = put_varint(out, at + 1, cc.error_code)
+        if !cc.is_app { p = put_varint(out, p, cc.frame_type) }
+        p = put_varint(out, p, rlen)
+        cc.reason_phrase.blit_to(out, 0, p, cc.reason_phrase.length())
+        return Ok(p + cc.reason_phrase.length())
+      }
+    }
+    _ => ()
+  }
+  let wire = encode_frame(frame)?
+  wire.blit_to(out, 0, at, wire.length())
+  Ok(at + wire.length())
+}
+
+///| Write `frame` at `at`: STREAM frames with a length field and DATAGRAM frames by blit,
+///| other common frames directly in `put_frame_other`.
+fn put_frame(out : Bytes, at : Int, frame : Frame) -> Result[Int, QuicError] {
+  match frame {
+    Frame::Stream(sf) => if sf.has_length && stream_frame_len(sf) >= 0 { return Ok(put_stream_frame(out, at, sf)) }
+    Frame::Datagram(has_len, d) => {
+      out[at] = (if has_len { 0x31 } else { 0x30 }).to_byte()
+      let p = if has_len { put_varint(out, at + 1, d.length().to_int64().to_uint64()) } else { at + 1 }
+      d.blit_to(out, 0, p, d.length())
+      return Ok(p + d.length())
+    }
+    _ => ()
+  }
+  put_frame_other(out, at, frame)
+}
+
+///| Encoded size of PATH_ACK / PATH_ACK_ECN for `path` carrying `ack` (`multipath.pion`).
+fn path_ack_len(path : UInt64, ack : AckFrame) -> Int {
+  let mut n = varint_size(if ack.ecn is Some(_) { 0x3fUL } else { 0x3eUL }) + varint_size(path) + varint_size(ack.largest_acked) +
+  varint_size(ack.ack_delay) + varint_size(ack.ranges.length().to_int64().to_uint64()) + varint_size(ack.first_ack_range)
+  for r in ack.ranges { n = n + varint_size(r.gap) + varint_size(r.ack_range_len) }
+  match ack.ecn {
+    Some(c) => n = n + varint_size(c.ect0) + varint_size(c.ect1) + varint_size(c.ecn_ce)
+    None => ()
+  }
+  n
+}
+
+///| Write PATH_ACK / PATH_ACK_ECN for `path` at `at` (values from our own ACK history).
+fn put_path_ack(out : Bytes, at : Int, path : UInt64, ack : AckFrame) -> Int {
+  let mut p = put_varint(out, at, if ack.ecn is Some(_) { 0x3fUL } else { 0x3eUL })
+  p = put_varint(out, p, path)
+  p = put_varint(out, p, ack.largest_acked)
+  p = put_varint(out, p, ack.ack_delay)
+  p = put_varint(out, p, ack.ranges.length().to_int64().to_uint64())
+  p = put_varint(out, p, ack.first_ack_range)
+  for r in ack.ranges {
+    p = put_varint(out, p, r.gap)
+    p = put_varint(out, p, r.ack_range_len)
+  }
+  match ack.ecn {
+    Some(c) => {
+      p = put_varint(out, p, c.ect0)
+      p = put_varint(out, p, c.ect1)
+      p = put_varint(out, p, c.ecn_ce)
+    }
+    None => ()
+  }
+  p
+}
+
+fn datagram_frame_len(has_len : Bool, data : Bytes) -> Int {
+  let n = data.length()
+  1 + n + (if has_len { varint_size(n.to_int64().to_uint64()) } else { 0 })
+}
+
+///| `frame_encoded_len` with the STREAM and DATAGRAM cases computed directly.
+fn frame_len_fast(frame : Frame) -> Result[Int, QuicError] {
+  match frame {
+    Frame::Stream(sf) => if sf.has_length {
+      let n = stream_frame_len(sf)
+      if n >= 0 { return Ok(n) }
+    }
+    Frame::Datagram(has_len, d) => return Ok(datagram_frame_len(has_len, d))
+    _ => ()
+  }
+  frame_encoded_len(frame, false)
+}
+
+///| `decode_frame` for STREAM (0x08..=0x0f) and DATAGRAM (0x30, 0x31) frames at `at`, or `None`
+///| for any other frame type or a malformed frame (left to `decode_frame` for its error).
+///| On success `cursor.value` holds the offset after the frame.
+fn decode_data_frame_into(cursor : VarCursor, data : Bytes, at : Int, end : Int) -> Bool {
+  let kind = data[at].to_int() & 0xff
+  if kind >= 0x08 && kind <= 0x0f {
+    let mut p = cursor.read(data, at + 1, end)
+    if p < 0 { return false }
+    let sid = cursor.value
+    let mut off = 0UL
+    if (kind & 0x04) != 0 {
+      p = cursor.read(data, p, end)
+      if p < 0 { return false }
+      off = cursor.value
+    }
+    let has_len = (kind & 0x02) != 0
+    let mut dlen = end - p
+    if has_len {
+      p = cursor.read(data, p, end)
+      if p < 0 || cursor.value > (end - p).to_int64().to_uint64() { return false }
+      dlen = cursor.value.to_int64().to_int()
+    }
+    if dlen.to_int64().to_uint64() > varint_max - off { return false }
+    cursor.value = (p + dlen).to_int64().to_uint64()
+    cursor.frame = Frame::Stream(StreamFrame::{
+      stream_id: sid, offset: off, fin: (kind & 0x01) != 0, has_length: has_len, data: data.slice(p, p + dlen),
+    })
+    return true
+  }
+  if kind == 0x02 || kind == 0x03 {
+    return decode_ack_fast(cursor, data, at + 1, end, kind == 0x03)
+  }
+  if kind == 0x30 || kind == 0x31 {
+    let mut p = at + 1
+    let mut dlen = end - p
+    if kind == 0x31 {
+      p = cursor.read(data, p, end)
+      if p < 0 || cursor.value > (end - p).to_int64().to_uint64() { return false }
+      dlen = cursor.value.to_int64().to_int()
+    }
+    cursor.value = (p + dlen).to_int64().to_uint64()
+    cursor.frame = Frame::Datagram(kind == 0x31, data.slice(p, p + dlen))
+    return true
+  }
+  false
+}
+
+///| `decode_data_frame_into` returning the frame (`cursor.value` still holds the end offset).
+fn decode_data_frame(cursor : VarCursor, data : Bytes, at : Int, end : Int) -> Option[Frame] {
+  if decode_data_frame_into(cursor, data, at, end) { Some(cursor.frame) } else { None }
+}
+
+///| `decode_ack_frame` + `validate_ack` without intermediate tuples.
+fn decode_ack_fast(cursor : VarCursor, data : Bytes, start : Int, end : Int, has_ecn : Bool) -> Bool {
+  let mut p = cursor.read(data, start, end)
+  if p < 0 { return false }
+  let largest = cursor.value
+  p = cursor.read(data, p, end)
+  if p < 0 { return false }
+  let delay = cursor.value
+  p = cursor.read(data, p, end)
+  if p < 0 || cursor.value > max_ack_ranges.to_int64().to_uint64() { return false }
+  let count = cursor.value.to_int64().to_int()
+  p = cursor.read(data, p, end)
+  if p < 0 || cursor.value > largest { return false }
+  let first = cursor.value
+  let ranges : Array[AckRange] = if count == 0 { cursor.no_ranges } else { [] }
+  let mut smallest = largest - first
+  for _ in 0..<count {
+    p = cursor.read(data, p, end)
+    if p < 0 { return false }
+    let gap = cursor.value
+    p = cursor.read(data, p, end)
+    if p < 0 { return false }
+    let len = cursor.value
+    if smallest < 2UL || gap > smallest - 2UL { return false }
+    let next_largest = smallest - gap - 2UL
+    if len > next_largest { return false }
+    smallest = next_largest - len
+    ranges.push(AckRange::{ gap: gap, ack_range_len: len })
+  }
+  let mut ecn : Option[EcnCounts] = None
+  if has_ecn {
+    p = cursor.read(data, p, end)
+    if p < 0 { return false }
+    let ect0 = cursor.value
+    p = cursor.read(data, p, end)
+    if p < 0 { return false }
+    let ect1 = cursor.value
+    p = cursor.read(data, p, end)
+    if p < 0 { return false }
+    ecn = Some(EcnCounts::{ ect0: ect0, ect1: ect1, ecn_ce: cursor.value })
+  }
+  cursor.value = p.to_int64().to_uint64()
+  cursor.frame = Frame::Ack(AckFrame::{ largest_acked: largest, ack_delay: delay, first_ack_range: first, ranges: ranges, ecn: ecn })
+  true
+}
+
+///| `decode_extension_frame` for PATH_ACK / PATH_ACK_ECN without intermediate tuples: the frame,
+///| with `cursor.value` set to the next offset. `None` for any other frame or any error (the caller
+///| then decodes it with `decode_extension_frame`, which reports the error).
+fn decode_path_ack_fast(cursor : VarCursor, data : Bytes, at : Int, end : Int) -> Option[ExtensionFrame] {
+  let mut p = cursor.read(data, at, end)
+  if p < 0 { return None }
+  let kind = cursor.value
+  if kind != frame_path_ack && kind != frame_path_ack_ecn { return None }
+  p = cursor.read(data, p, end)
+  if p < 0 || cursor.value > max_path_id_value { return None }
+  let path = cursor.value
+  if !decode_ack_fast(cursor, data, p, end, kind == frame_path_ack_ecn) { return None }
+  match cursor.frame {
+    Frame::Ack(ack) => Some(ExtensionFrame::PathAck(path, ack))
+    _ => None
+  }
+}
+
+///| FNV-1a over `data[at, at + len)`: a route key for a connection ID without copying it.
+fn cid_hash(data : Bytes, at : Int, len : Int) -> UInt64 {
+  let mut h = 14695981039346656037UL
+  for i in 0..<len {
+    h = (h ^ (data[at + i].to_int() & 0xff).to_int64().to_uint64()) * 1099511628211UL
+  }
+  // Mix in the length so IDs that prefix each other differ.
+  (h ^ len.to_int64().to_uint64()) * 1099511628211UL
+}
+
+///| Whether `data[at, at + len)` equals `id`.
+fn bytes_equal_at(id : Bytes, data : Bytes, at : Int, len : Int) -> Bool {
+  if id.length() != len || at < 0 || at + len > data.length() { return false }
+  if len == 8 { return id.read_u64_be(0) == data.read_u64_be(at) }
+  for i in 0..<len {
+    if id[i] != data[at + i] { return false }
+  }
+  true
+}
+
+///| `decode_packet_number` without allocating; a value above `packet_num_max` means invalid.
+fn decode_pn_fast(has_largest : Bool, largest : UInt64, truncated : UInt64, nbits : Int) -> UInt64 {
+  let invalid = packet_num_max + 1UL
+  if nbits != 8 && nbits != 16 && nbits != 24 && nbits != 32 { return invalid }
+  let win = 1UL << nbits
+  if truncated >= win { return invalid }
+  let expected = if has_largest {
+    if largest > packet_num_max { return invalid }
+    largest + 1UL
+  } else { 0UL }
+  let hwin = win >> 1
+  let mask = win - 1UL
+  let upper = packet_num_max + 1UL
+  let candidate = (expected & (mask ^ 0xFFFFFFFFFFFFFFFFUL)) | truncated
+  let mut result = candidate
+  if expected >= hwin && candidate <= expected - hwin && candidate < upper - win {
+    result = candidate + win
+  } else if candidate > expected + hwin && candidate >= win {
+    result = candidate - win
+  }
+  if result > packet_num_max { invalid } else { result }
+}
+
+///| `stream_frame_len` for a STREAM frame whose `length` data bytes live elsewhere.
+fn lazy_stream_frame_len(id : UInt64, offset : UInt64, length : Int) -> Int {
+  let n = 1 + varint_size(id) + varint_size(length.to_int64().to_uint64()) + length
+  if offset > 0UL { n + varint_size(offset) } else { n }
+}
+
+///| `put_stream_frame` with the data taken from `src[start, start + length)`.
+fn put_lazy_stream_frame(out : Bytes, at : Int, id : UInt64, offset : UInt64, fin : Bool, src : Bytes, start : Int, length : Int) -> Int {
+  let kind = 0x0a | (if offset > 0UL { 0x04 } else { 0 }) | (if fin { 0x01 } else { 0 })
+  out[at] = kind.to_byte()
+  let mut p = put_varint(out, at + 1, id)
+  if offset > 0UL { p = put_varint(out, p, offset) }
+  p = put_varint(out, p, length.to_int64().to_uint64())
+  src.blit_to(out, start, p, length)
+  p + length
+}
+
+fn rotl64(x : UInt64, b : Int) -> UInt64 {
+  (x << b) | (x >> (64 - b))
+}
+
+///| SipHash-2-4 of `data[at, at + len)` under the 128-bit key `(k0, k1)`: route keys that an
+///| attacker who does not know the key cannot make collide.
+fn siphash24(k0 : UInt64, k1 : UInt64, data : Bytes, at : Int, len : Int) -> UInt64 {
+  let mut v0 = k0 ^ 0x736f6d6570736575UL
+  let mut v1 = k1 ^ 0x646f72616e646f6dUL
+  let mut v2 = k0 ^ 0x6c7967656e657261UL
+  let mut v3 = k1 ^ 0x7465646279746573UL
+  let blocks = len / 8
+  for b in 0..<(blocks + 1) {
+    let mut m = 0UL
+    if b < blocks {
+      m = data.read_u64_le(at + b * 8)
+    } else {
+      let rest = len - blocks * 8
+      for i in 0..<rest { m = m | ((data[at + b * 8 + i].to_int() & 0xff).to_int64().to_uint64() << (8 * i)) }
+      m = m | ((len & 0xff).to_int64().to_uint64() << 56)
+    }
+    v3 = v3 ^ m
+    for _ in 0..<2 {
+      v0 = v0 + v1; v1 = rotl64(v1, 13); v1 = v1 ^ v0; v0 = rotl64(v0, 32)
+      v2 = v2 + v3; v3 = rotl64(v3, 16); v3 = v3 ^ v2
+      v0 = v0 + v3; v3 = rotl64(v3, 21); v3 = v3 ^ v0
+      v2 = v2 + v1; v1 = rotl64(v1, 17); v1 = v1 ^ v2; v2 = rotl64(v2, 32)
+    }
+    v0 = v0 ^ m
+  }
+  v2 = v2 ^ 0xffUL
+  for _ in 0..<4 {
+    v0 = v0 + v1; v1 = rotl64(v1, 13); v1 = v1 ^ v0; v0 = rotl64(v0, 32)
+    v2 = v2 + v3; v3 = rotl64(v3, 16); v3 = v3 ^ v2
+    v0 = v0 + v3; v3 = rotl64(v3, 21); v3 = v3 ^ v0
+    v2 = v2 + v1; v1 = rotl64(v1, 17); v1 = v1 ^ v2; v2 = rotl64(v2, 32)
+  }
+  v0 ^ v1 ^ v2 ^ v3
+}

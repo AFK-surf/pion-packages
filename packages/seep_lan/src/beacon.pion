@@ -1,0 +1,427 @@
+import "base64"
+import "crypto"
+import "netaddr"
+
+pub struct BeaconConfig {
+  ///| Least time between two answers to probes from one address, per role.
+  pub reply_throttle_ms : Int64
+  pub peer_ttl_ms : Int64
+  ///| How long an answer to one of our frames stays acceptable.
+  pub challenge_ttl_ms : Int64
+  ///| Sources accepted besides private, link-local and unique-local addresses.
+  pub extra_sources : Array[netaddr::IpPrefix]
+}
+
+pub fn BeaconConfig::default() -> BeaconConfig {
+  BeaconConfig::{reply_throttle_ms: 1000L, peer_ttl_ms: 60000L, challenge_ttl_ms: 5000L, extra_sources: []}
+}
+
+pub struct GroupRole {
+  ///| Accepted epoch keys, current first. Probes use the first one.
+  pub keys : Array[BeaconKey]
+  pub self_id : Bytes
+  ///| Members to answer. Anyone else holding an old key is ignored.
+  pub members : Array[Bytes]
+  pub port : Int
+}
+
+pub struct InviteRole {
+  pub key : BeaconKey
+  ///| 32 random bytes for this run, never a device fingerprint.
+  pub self_id : Bytes
+  pub port : Int
+}
+
+pub struct PublicRole {
+  pub mode : BeaconMode
+  pub app_tag : Bytes
+  pub port : Int
+  pub handle : Bytes
+  pub name : String
+  pub needs_key : Bool
+}
+
+pub enum BeaconRole {
+  Group(GroupRole)
+  Invite(InviteRole)
+  ///| Answers browsers; sends nothing by itself.
+  Advertise(PublicRole)
+  ///| Looks for `PublicNearby` invitations or `LanRelay` relays of one application.
+  Browse(BeaconMode, Bytes)
+}
+
+pub struct LanPeer {
+  pub mode : BeaconMode
+  pub id : Bytes
+  pub address : netaddr::IpAddr
+  pub port : Int
+  pub name : String
+  pub needs_key : Bool
+}
+
+pub enum BeaconEvent {
+  Found(LanPeer)
+  Lost(LanPeer)
+}
+
+pub enum BeaconTarget {
+  ///| Multicast / broadcast on every selected interface.
+  Broadcast
+  Unicast(netaddr::IpAddr, Int)
+}
+
+pub struct BeaconTransmit {
+  pub target : BeaconTarget
+  pub payload : Bytes
+}
+
+///| A frame of ours that may still be answered.
+struct Challenge {
+  role : Int
+  expires_ms : Int64
+}
+
+struct PeerEntry {
+  peer : LanPeer
+  expires_ms : Int64
+}
+
+let burst_offsets : Array[Int64] = [0L, 500L, 1500L]
+let challenge_limit : Int = 1024
+let throttle_limit : Int = 256
+let mode_peer_limit : Int = 128
+let seen_limit : Int = 1024
+let seen_window_ms : Int64 = 60000L
+
+///| Beacon endpoint without sockets, clock or randomness. The host owns a UDP
+///| socket on the discovery port, sends `Broadcast` frames on every selected
+///| interface and feeds received datagrams back.
+///|
+///| Nothing is sent unless the host calls `probe` or a valid probe arrives, so an
+///| idle device is silent. An address is reported only after it returned the
+///| nonce of a frame sent to it or to the network within `challenge_ttl_ms`:
+///| recorded traffic replayed from elsewhere discovers nothing. The device that
+///| was probed learns the other side by asking back in its answer.
+pub struct LanBeacon {
+  priv config : BeaconConfig
+  priv seed : Bytes
+  priv mut counter : Int64
+  priv mut roles : Array[BeaconRole]
+  priv mut bursts : Array[Int64]
+  priv mut peers : Array[PeerEntry]
+  priv challenges : Map[String, Challenge]
+  priv throttle : Map[String, Int64]
+  ///| Two generations of nonces already processed.
+  priv mut seen : Map[String, Bool]
+  priv mut seen_before : Map[String, Bool]
+  priv mut seen_since_ms : Int64
+  priv mut outbox : Array[BeaconTransmit]
+  priv mut events : Array[BeaconEvent]
+}
+
+///| `seed` is 32 fresh random bytes per instance. All nonces derive from it, so
+///| reusing one would repeat them.
+pub fn LanBeacon::new(config : BeaconConfig, seed : Bytes) -> Result[LanBeacon, LanError] {
+  if seed.length() != 32 || config.reply_throttle_ms < 0L || config.peer_ttl_ms <= 0L || config.challenge_ttl_ms <= 0L {
+    return Err(LanError::InvalidArgument)
+  }
+  Ok(LanBeacon::{
+    config, seed: owned(seed), counter: 0L, roles: [], bursts: [], peers: [], challenges: Map::new(), throttle: Map::new(),
+    seen: Map::new(), seen_before: Map::new(), seen_since_ms: 0L, outbox: [], events: [],
+  })
+}
+
+fn role_is_valid(role : BeaconRole) -> Bool {
+  match role {
+    Group(group) => {
+      for key in group.keys {
+        if key.mode != BeaconMode::GroupPeer { return false }
+      }
+      for id in group.members {
+        if id.length() != 32 { return false }
+      }
+      group.keys.length() > 0 && group.self_id.length() == 32 && group.port >= 0 && group.port <= 65535
+    }
+    Invite(invite) => {
+      invite.key.mode == BeaconMode::InviteDirect && invite.self_id.length() == 32 && invite.port >= 0 && invite.port <= 65535
+    }
+    Advertise(service) => {
+      let zero = Bytes::new(public_nonce_bytes)
+      service_reply(service, zero, zero).is_valid()
+    }
+    Browse(mode, tag) => mode.is_public() && tag.length() == app_tag_bytes
+  }
+}
+
+fn service_reply(service : PublicRole, echo : Bytes, nonce : Bytes) -> PublicBeacon {
+  PublicBeacon::{
+    mode: service.mode, kind: BeaconKind::Reply, needs_key: service.needs_key, app_tag: service.app_tag, port: service.port,
+    handle: service.handle, echo, nonce, name: service.name,
+  }
+}
+
+///| Replace what this device looks for and answers. Everything found before is
+///| reported lost; call `probe` to look again.
+pub fn LanBeacon::set_roles(self : LanBeacon, roles : Array[BeaconRole]) -> Result[Unit, LanError] {
+  for role in roles {
+    if !role_is_valid(role) { return Err(LanError::InvalidArgument) }
+  }
+  self.network_changed()
+  self.roles = roles.copy()
+  Ok(())
+}
+
+///| Look for peers now and twice more within 1.5 s, against packet loss. Call it
+///| when the user opens a pairing view, on wake-up, or while a member is missing.
+pub fn LanBeacon::probe(self : LanBeacon, now_ms : Int64) -> Unit {
+  self.bursts = []
+  for offset in burst_offsets { self.bursts.push(now_ms + offset) }
+  self.handle_timeout(now_ms)
+}
+
+fn LanBeacon::fresh_nonce(self : LanBeacon, size : Int) -> Bytes {
+  while true {
+    let input = Bytes::new(40)
+    self.seed.blit_to(input, 0, 0, 32)
+    for i in 0..<8 { input[32 + i] = ((self.counter >> (8 * i)) & 255L).to_int().to_byte() }
+    self.counter = self.counter + 1L
+    let nonce = crypto::blake3_derive_key_xof("seep/4 lan-beacon nonce", input, size)
+    if !has_magic(nonce) { return nonce }
+  }
+  panic("unreachable")
+}
+
+///| Await answers to a frame of ours. `false` at the limit: do not send it then.
+fn LanBeacon::expect(self : LanBeacon, role : Int, nonce : Bytes, now_ms : Int64) -> Bool {
+  if !self.has_challenge_room(now_ms) { return false }
+  self.challenges.set(base64::hex_encode(nonce), Challenge::{role, expires_ms: now_ms + self.config.challenge_ttl_ms})
+  true
+}
+
+fn LanBeacon::answers(self : LanBeacon, echo : Bytes, now_ms : Int64) -> Option[Int] {
+  guard self.challenges.get(base64::hex_encode(echo)) is Some(challenge) && now_ms < challenge.expires_ms else { return None }
+  Some(challenge.role)
+}
+
+fn LanBeacon::has_challenge_room(self : LanBeacon, now_ms : Int64) -> Bool {
+  if self.challenges.length() < challenge_limit { return true }
+  for nonce in self.challenges.keys() {
+    if self.challenges.get(nonce) is Some(challenge) && now_ms >= challenge.expires_ms { self.challenges.remove(nonce) }
+  }
+  self.challenges.length() < challenge_limit
+}
+
+fn LanBeacon::send_sealed(
+  self : LanBeacon, role : Int, key : BeaconKey, frame : SealedBeacon, target : BeaconTarget, now_ms : Int64,
+) -> Unit {
+  let nonce = self.fresh_nonce(sealed_nonce_bytes)
+  guard key.seal(frame, nonce) is Ok(payload) else { return }
+  if (frame.kind == BeaconKind::Probe || frame.want_reply) && !self.expect(role, nonce, now_ms) { return }
+  self.outbox.push(BeaconTransmit::{target, payload})
+}
+
+fn LanBeacon::send_probes(self : LanBeacon, now_ms : Int64) -> Unit {
+  let probe = fn(sender : Bytes, port : Int) -> SealedBeacon {
+    SealedBeacon::{kind: BeaconKind::Probe, want_reply: false, port, sender, echo: Bytes::new(sealed_nonce_bytes)}
+  }
+  for i, role in self.roles {
+    match role {
+      Group(group) => self.send_sealed(i, group.keys[0], probe(group.self_id, group.port), BeaconTarget::Broadcast, now_ms)
+      Invite(invite) => self.send_sealed(i, invite.key, probe(invite.self_id, invite.port), BeaconTarget::Broadcast, now_ms)
+      Advertise(_) => ()
+      Browse(mode, app_tag) => {
+        let nonce = self.fresh_nonce(public_nonce_bytes)
+        let frame = PublicBeacon::{
+          mode, kind: BeaconKind::Probe, needs_key: false, app_tag, port: 0, handle: Bytes::new(handle_bytes),
+          echo: Bytes::new(public_nonce_bytes), nonce, name: "",
+        }
+        guard frame.encode() is Ok(payload) && self.expect(i, nonce, now_ms) else { continue }
+        self.outbox.push(BeaconTransmit::{target: BeaconTarget::Broadcast, payload})
+      }
+    }
+  }
+}
+
+///| One answer per role and address in each throttle period, over a bounded number of addresses.
+fn LanBeacon::may_answer(self : LanBeacon, role : Int, source : netaddr::IpAddr, now_ms : Int64) -> Bool {
+  let key = role.to_string() + "@" + source.to_string()
+  if self.throttle.get(key) is Some(last) && now_ms - last < self.config.reply_throttle_ms { return false }
+  if self.throttle.length() >= throttle_limit {
+    for old in self.throttle.keys() {
+      if self.throttle.get(old) is Some(last) && now_ms - last >= self.config.reply_throttle_ms { self.throttle.remove(old) }
+    }
+    if self.throttle.length() >= throttle_limit { return false }
+  }
+  self.throttle.set(key, now_ms)
+  true
+}
+
+///| `false` when this nonce was processed before.
+fn LanBeacon::first_sight(self : LanBeacon, nonce : Bytes, now_ms : Int64) -> Bool {
+  let key = base64::hex_encode(nonce)
+  if self.seen.get(key).is_some() || self.seen_before.get(key).is_some() { return false }
+  if self.seen.length() >= seen_limit || now_ms - self.seen_since_ms >= seen_window_ms {
+    self.seen_before = self.seen
+    self.seen = Map::new()
+    self.seen_since_ms = now_ms
+  }
+  self.seen.set(key, true)
+  true
+}
+
+fn LanBeacon::find_peer(self : LanBeacon, mode : BeaconMode, id : Bytes, address : netaddr::IpAddr) -> Int {
+  for i, entry in self.peers {
+    if entry.peer.mode == mode && entry.peer.id == id && entry.peer.address.eq(address) { return i }
+  }
+  -1
+}
+
+fn LanBeacon::remember(self : LanBeacon, peer : LanPeer, now_ms : Int64) -> Unit {
+  let entry = PeerEntry::{peer, expires_ms: now_ms + self.config.peer_ttl_ms}
+  let at = self.find_peer(peer.mode, peer.id, peer.address)
+  if at >= 0 {
+    let old = self.peers[at].peer
+    self.peers[at] = entry
+    if old.port == peer.port && old.name == peer.name && old.needs_key == peer.needs_key { return }
+  } else {
+    let mut count = 0
+    for known in self.peers {
+      if known.peer.mode == peer.mode { count = count + 1 }
+    }
+    if count >= mode_peer_limit { return }
+    self.peers.push(entry)
+  }
+  self.events.push(BeaconEvent::Found(peer))
+}
+
+///| Whether to ask a probing peer for a bound answer: it is new, or its entry is half spent.
+fn LanBeacon::wants(self : LanBeacon, mode : BeaconMode, id : Bytes, address : netaddr::IpAddr, now_ms : Int64) -> Bool {
+  let at = self.find_peer(mode, id, address)
+  at < 0 || self.peers[at].expires_ms - now_ms <= self.config.peer_ttl_ms / 2L
+}
+
+fn LanBeacon::on_sealed(
+  self : LanBeacon, role : Int, key : BeaconKey, self_id : Bytes, port : Int, frame : SealedBeacon, nonce : Bytes,
+  source : netaddr::IpAddr, source_port : Int, now_ms : Int64,
+) -> Unit {
+  if frame.sender == self_id || !self.first_sight(nonce, now_ms) { return }
+  let reply = SealedBeacon::{kind: BeaconKind::Reply, want_reply: false, port, sender: self_id, echo: nonce}
+  let target = BeaconTarget::Unicast(source, source_port)
+  match frame.kind {
+    Reply => {
+      if self.answers(frame.echo, now_ms) != Some(role) { return }
+      if frame.port > 0 {
+        self.remember(LanPeer::{mode: key.mode, id: frame.sender, address: source, port: frame.port, name: "", needs_key: false}, now_ms)
+      }
+      if frame.want_reply { self.send_sealed(role, key, reply, target, now_ms) }
+    }
+    Probe => {
+      let want_reply = frame.port > 0 && self.wants(key.mode, frame.sender, source, now_ms) && self.has_challenge_room(now_ms)
+      if port == 0 && !want_reply || !self.may_answer(role, source, now_ms) { return }
+      self.send_sealed(role, key, SealedBeacon::{..reply, want_reply}, target, now_ms)
+    }
+  }
+}
+
+fn LanBeacon::on_public(self : LanBeacon, frame : PublicBeacon, source : netaddr::IpAddr, source_port : Int, now_ms : Int64) -> Unit {
+  if frame.kind == BeaconKind::Reply {
+    guard self.answers(frame.echo, now_ms) is Some(role) && self.roles[role] is BeaconRole::Browse(mode, tag) && mode == frame.mode &&
+    tag == frame.app_tag else { return }
+    self.remember(
+      LanPeer::{mode, id: frame.handle, address: source, port: frame.port, name: frame.name, needs_key: frame.needs_key}, now_ms,
+    )
+    return
+  }
+  // Our own probe, looped back by multicast.
+  if self.answers(frame.nonce, now_ms).is_some() { return }
+  for i, role in self.roles {
+    guard role is BeaconRole::Advertise(service) && service.mode == frame.mode && service.app_tag == frame.app_tag &&
+    self.may_answer(i, source, now_ms) else { continue }
+    guard service_reply(service, frame.nonce, self.fresh_nonce(public_nonce_bytes)).encode() is Ok(payload) else { continue }
+    self.outbox.push(BeaconTransmit::{target: BeaconTarget::Unicast(source, source_port), payload})
+  }
+}
+
+fn LanBeacon::accepts_source(self : LanBeacon, source : netaddr::IpAddr) -> Bool {
+  if is_lan_address(source) { return true }
+  for prefix in self.config.extra_sources {
+    if prefix.contains(source) { return true }
+  }
+  false
+}
+
+///| Feed one received datagram. Anything invalid, foreign or repeated is dropped
+///| without a trace on the network.
+pub fn LanBeacon::handle_datagram(
+  self : LanBeacon, now_ms : Int64, source : netaddr::IpAddr, source_port : Int, datagram : Bytes,
+) -> Unit {
+  if datagram.length() != beacon_frame_bytes || !valid_port(source_port) || !self.accepts_source(source) { return }
+  if PublicBeacon::decode(datagram) is Some(frame) {
+    self.on_public(frame, source, source_port, now_ms)
+    return
+  }
+  let nonce = datagram.slice(0, sealed_nonce_bytes)
+  for i, role in self.roles {
+    match role {
+      Group(group) => {
+        for key in group.keys {
+          guard key.open(datagram) is Some(frame) else { continue }
+          if group.members.is_empty() || group.members.contains(frame.sender) {
+            self.on_sealed(i, key, group.self_id, group.port, frame, nonce, source, source_port, now_ms)
+          }
+          return
+        }
+      }
+      Invite(invite) => if invite.key.open(datagram) is Some(frame) {
+        self.on_sealed(i, invite.key, invite.self_id, invite.port, frame, nonce, source, source_port, now_ms)
+        return
+      }
+      _ => ()
+    }
+  }
+}
+
+///| Send due probes and drop expired peers.
+pub fn LanBeacon::handle_timeout(self : LanBeacon, now_ms : Int64) -> Unit {
+  let later : Array[Int64] = []
+  for at in self.bursts {
+    if at > now_ms { later.push(at) }
+  }
+  if later.length() < self.bursts.length() { self.send_probes(now_ms) }
+  self.bursts = later
+  let kept : Array[PeerEntry] = []
+  for entry in self.peers {
+    if now_ms < entry.expires_ms { kept.push(entry) } else { self.events.push(BeaconEvent::Lost(entry.peer)) }
+  }
+  self.peers = kept
+}
+
+///| Forget everything tied to the old network: peers (reported lost), open
+///| challenges, pending probes and unsent frames. Call `probe` on the new one.
+pub fn LanBeacon::network_changed(self : LanBeacon) -> Unit {
+  for entry in self.peers { self.events.push(BeaconEvent::Lost(entry.peer)) }
+  self.peers = []
+  self.bursts = []
+  self.outbox = []
+  self.challenges.clear()
+  self.throttle.clear()
+}
+
+pub fn LanBeacon::poll_timeout(self : LanBeacon) -> Option[Int64] {
+  let mut next : Option[Int64] = None
+  for at in self.bursts {
+    if next is None || next is Some(best) && at < best { next = Some(at) }
+  }
+  for entry in self.peers {
+    if next is None || next is Some(best) && entry.expires_ms < best { next = Some(entry.expires_ms) }
+  }
+  next
+}
+
+pub fn LanBeacon::poll_transmit(self : LanBeacon) -> Option[BeaconTransmit] {
+  if self.outbox.is_empty() { None } else { Some(self.outbox.remove(0)) }
+}
+
+pub fn LanBeacon::poll_event(self : LanBeacon) -> Option[BeaconEvent] {
+  if self.events.is_empty() { None } else { Some(self.events.remove(0)) }
+}

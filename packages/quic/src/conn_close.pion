@@ -1,0 +1,137 @@
+fn close_frame(is_app : Bool, code : UInt64, frame_type : UInt64, reason : Bytes) -> ConnectionCloseFrame {
+  ConnectionCloseFrame::{ is_app: is_app, error_code: code, frame_type: frame_type, reason_phrase: reason }
+}
+
+///| Queue an application close using a microsecond clock and immediately erase all key material after sealing it.
+pub fn QuicConnection::close_us(self : QuicConnection, code : UInt64, reason : Bytes, now_us : Int64) -> Array[QuicEvent] {
+  let out : Array[QuicEvent] = []
+  if self.closed { return out }
+  self.set_now_us(now_us)
+  let limit = if reason.length() > 512 { 512 } else { reason.length() }
+  let reason = reason.slice(0, limit)
+  let frame = close_frame(true, min_u64(code, varint_max), 0UL, reason)
+  self.send_close(frame, out)
+  out
+}
+
+///| Queue an application close and immediately erase all key material after sealing it.
+pub fn QuicConnection::close(self : QuicConnection, code : UInt64, reason : Bytes, now_ms : Int64) -> Array[QuicEvent] {
+  self.close_us(code, reason, clock_us(now_ms))
+}
+
+///| Dispose of the connection immediately, including TLS and packet keys.
+pub fn QuicConnection::abort(self : QuicConnection) -> Unit {
+  if !self.closed { self.erase() }
+  self.close_until = None
+  self.close_packets.clear()
+}
+
+fn QuicConnection::transport_close(self : QuicConnection, code : UInt64, frame_type : UInt64, out : Array[QuicEvent]) -> Unit {
+  if !self.closed { self.send_close(close_frame(false, code, frame_type, Bytes::new(0)), out) }
+}
+
+fn QuicConnection::send_close(self : QuicConnection, message : ConnectionCloseFrame, out : Array[QuicEvent]) -> Unit {
+  // Multipath: close on the path that carries data (path 0 may be gone).
+  if self.mp_active() { self.use_slot(self.mp_primary()) }
+  let mut datagram = Bytes::new(0)
+  // An unvalidated client address limits a server's CONNECTION_CLOSE too (RFC 9000 §8.1, P1-1).
+  let mut room = if self.role is Role::Server || self.amplification_limited() { self.active.amplification_room() } else { 1L << 40 }
+  let first = if self.confirmed { 2 } else { 0 }
+  for index in first..<3 {
+    if self.keys[index].tx.current is None { continue }
+    let wire = if index < 2 && message.is_app {
+      close_frame(false, 0x0cUL, 0UL, Bytes::new(0))
+    } else { message }
+    let size = self.close_packet_size(index, wire)
+    if size.to_int64() > room { continue }
+    if encode_frame(Frame::ConnectionClose(wire)) is Ok(data) && self.seal(index, data, false) is Ok(packet) {
+      room = room - packet.length().to_int64()
+      let mtu = self.space_send_mtu(index)
+      if datagram.length() > 0 && datagram.length() + packet.length() > mtu {
+        self.close_packets.push(datagram)
+        self.emit(out, datagram)
+        datagram = Bytes::new(0)
+      }
+      datagram = if datagram.length() == 0 { packet } else { datagram.concat(packet) }
+    }
+  }
+  if datagram.length() > 0 {
+    self.close_packets.push(datagram)
+    self.emit(out, datagram)
+  }
+  self.close_resend_at = self.now + self.rtt.pto_us(self.peer_ack_delay(), 0)
+  self.finish_close(message, out)
+  // The current path stays the one the close went on: `repeat_close` repeats it there.
+}
+
+///| The protected size of a CONNECTION_CLOSE packet at `index`, before sealing it.
+fn QuicConnection::close_packet_size(self : QuicConnection, index : Int, wire : ConnectionCloseFrame) -> Int {
+  let frame_len = match frame_encoded_len(Frame::ConnectionClose(wire), false) { Ok(n) => n; Err(_) => 0 }
+  match self.packet_wire_size_for_len(index, false, frame_len) {
+    Ok(n) => n
+    Err(_) => 65535
+  }
+}
+
+fn QuicConnection::repeat_close(self : QuicConnection, data : Bytes, out : Array[QuicEvent]) -> Unit {
+  if self.close_until is Some(until) {
+    if self.now >= until {
+      self.close_until = None
+      self.close_packets.clear()
+    } else if self.now >= self.close_resend_at && self.close_packets.length() > 0 {
+      let to_us = match parse_packet_header_with_grease(data, 0, data.length(), self.ids.local_length, self.transport_options.grease_quic_bit) {
+        Ok(ParsedHeader::Long(h)) => self.ids.accepts(h.dcid)
+        Ok(ParsedHeader::Short(h)) => self.ids.accepts(h.dcid) || (self.mp.negotiated && self.mp_local_path(h.dcid, 0) is Some(_))
+        _ => false
+      }
+      if to_us {
+        let mut total = 0
+        for packet in self.close_packets { total = total + packet.length() }
+        if total <= 3 * data.length() {
+          for packet in self.close_packets { self.emit(out, packet) }
+          self.close_resend_at = self.now + self.rtt.pto_us(self.peer_ack_delay(), 0)
+        }
+      }
+    }
+  }
+}
+
+fn QuicConnection::erase(self : QuicConnection) -> Unit {
+  self.closed = true
+  self.tls.close()
+  for i in 0..<3 { self.retire_space(i) }
+  for i in 0..<self.mp.slots.length() {
+    if i != self.mp.cur { self.mp.slots[i].s_sent.clear() }
+  }
+  self.held.clear()
+  self.streams.entries.clear()
+  self.streams.saturated_remaining = 0
+  self.streams.flow_blocked_streams = 0
+  self.streams.datagrams_queued = 0
+  self.streams.spare_datagrams.clear()
+  self.streams.peer_closed[0].clear()
+  self.streams.peer_closed[1].clear()
+  self.verify_pending = false
+}
+
+fn QuicConnection::finish_close(self : QuicConnection, message : ConnectionCloseFrame, out : Array[QuicEvent]) -> Unit {
+  if self.closed { return }
+  self.close_until = Some(self.now + self.rtt.three_pto_timeout_us(self.peer_ack_delay(), 0))
+  self.erase()
+  out.push(QuicEvent::Closed(message))
+}
+
+fn QuicConnection::expire_idle(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  self.erase()
+  out.push(QuicEvent::Closed(close_frame(false, 0UL, 0UL, Bytes::new(0))))
+}
+
+fn QuicConnection::check_stateless_reset(self : QuicConnection, data : Bytes, out : Array[QuicEvent]) -> Bool {
+  let also = match self.candidate {
+    Some(c) => if c.dcid.length() > 0 { c.dcid_seq } else { self.ids.selected }
+    None => self.ids.selected
+  }
+  if !self.ids.is_reset(data, also) { return false }
+  self.finish_close(close_frame(false, 0UL, 0UL, Bytes::new(0)), out)
+  true
+}

@@ -1,0 +1,496 @@
+import "base64"
+import "crypto"
+import "crypto_accel"
+import "dstate_sync"
+
+pub let blind_list_limit : Int = 256
+
+pub struct BlindPage {
+  names : Array[String]
+  next : Option[String]
+}
+
+#derive(Eq)
+pub enum BlindCreate {
+  Created
+  ///| Object already exists and backend metadata verified it matches the sealed payload.
+  ExistsVerified
+  ///| Object already exists and backend metadata proved it differs from the sealed payload.
+  ExistsDifferent
+  ///| Object already exists and backend could not cheaply verify content equality.
+  Exists
+}
+
+///| Minimum sealed pack size (64 KiB) for pre-upload metadata probing on first attempt.
+pub let blind_precheck_min_bytes : Int = 65536
+
+///| Whether a host should issue a lightweight metadata probe before sending a `Create` payload.
+///| Always probes on write-timeout retries; on first attempts, probes large `v4/p/` packs only
+///| when `prefer_precheck` is enabled (e.g. after observing a collision in the same upload or
+///| on backends that stage large uploads through a temporary object), avoiding extra 404 RTTs
+///| on brand-new uploads.
+pub fn should_precheck_blind_create(
+  name : String, payload_len : Int, is_retry : Bool, prefer_precheck : Bool,
+) -> Bool {
+  if is_retry { return true }
+  prefer_precheck && name.starts_with("v4/p/") && payload_len >= blind_precheck_min_bytes
+}
+
+pub trait BlindStore {
+  list(self : Self, prefix : String, cursor : Option[String], limit : Int) -> Result[BlindPage, SeepError]
+  get(self : Self, name : String) -> Result[Option[Bytes], SeepError]
+  create(self : Self, name : String, data : Bytes) -> Result[BlindCreate, SeepError]
+  delete(self : Self, name : String) -> Result[Unit, SeepError]
+  ///| Whether `name` is stored, without fetching its content.
+  exists(self : Self, name : String) -> Result[Bool, SeepError]
+  ///| False where `delete` has no effect. Such a store is never collected.
+  can_delete(self : Self) -> Bool
+}
+
+///| How far a by-name catch-up got.
+pub enum BlindReach {
+  ///| Every head of every writer of this epoch was read.
+  Complete
+  ///| Something could not be read; nothing may be concluded from the state.
+  Incomplete
+  ///| A writer moved on to a newer epoch: catch up on the roster.
+  Rotated
+}
+
+pub enum BlindEffect {
+  List(String, Option[String], Int)
+  Get(String)
+  ///| Answer with `Existed`.
+  Exists(String)
+  Create(String, Bytes)
+  ///| Answer a collector's request with `Deleted`.
+  Delete(String)
+  ///| The blob has no usable copy in the store: answer with `BeginBlob`.
+  NeedBlob(Bytes)
+  NeedPack(BlindPackJob)
+  CaughtUp(BlindReach)
+  ///| A collection round ended after requesting this many deletions.
+  Collected(Int)
+  Changed
+  Fault(SeepError)
+}
+
+pub struct BlindKeys {
+  priv domain : AppDomain
+  priv epoch : Bytes
+  priv key : Bytes
+  ///| This epoch's keys as delivered to the member.
+  priv member : EpochKeys
+  ///| Keys of every held epoch, this one included, by hexadecimal epoch id.
+  priv history : Map[String, EpochKeys]
+  priv storage_generation : Int64
+  priv prefix : String
+  priv roster_prefix : String
+}
+
+///| Keys of the passive store for one epoch. They come from `K_read`, so every
+///| member reads; taking `EpochKeys` rules out passing `K_rw` by mistake.
+pub fn BlindKeys::new(domain : AppDomain, epoch_id : Bytes, keys : EpochKeys) -> Result[BlindKeys, SeepError] {
+  let read = keys.read_key()
+  if epoch_id.length() != 32 || read.length() != 32 { return Err(SeepError::Authentication) }
+  let history : Map[String, EpochKeys] = Map::new()
+  history.set(hex(epoch_id), keys)
+  BlindKeys::{domain, epoch: owned(epoch_id), key: read, member: keys, history, storage_generation: 1L, prefix: "", roster_prefix: ""}.rooted()
+}
+
+fn BlindKeys::rooted(self : BlindKeys) -> Result[BlindKeys, SeepError] {
+  let first = self.at_generation(1L)?
+  Ok(BlindKeys::{..first, roster_prefix: first.prefix + "r/"})
+}
+
+fn BlindKeys::tag(self : BlindKeys, label : String, value : Bytes) -> String {
+  base64::hex_encode(self.domain.derive(self.key, ("tag/" + label).to_bytes(), self.epoch.concat(value), 32))
+}
+
+pub fn BlindKeys::at_generation(self : BlindKeys, generation : Int64) -> Result[BlindKeys, SeepError] {
+  Ok(BlindKeys::{..self, storage_generation: generation, prefix: self.generation_root(generation)?})
+}
+
+pub fn BlindKeys::storage_generation(self : BlindKeys) -> Int64 { self.storage_generation }
+
+///| Roster discovery stays under generation one for the lifetime of an epoch.
+pub fn BlindKeys::roster_dir(self : BlindKeys) -> String { self.roster_prefix }
+
+pub fn BlindKeys::roster_path(self : BlindKeys, op_hash : Bytes) -> String {
+  self.roster_dir() + self.tag("roster-object", op_hash)
+}
+
+///| Publish a roster operation under the preceding epoch so an offline member can
+///| discover and verify the change before it has the next epoch key.
+pub fn BlindKeys::seal_roster_operation(
+  self : BlindKeys, operation : RosterOp, nonce : Bytes,
+) -> Result[BlindObject, SeepError] {
+  let name = self.roster_path(operation.id)
+  Ok(BlindObject::{name, bytes: self.seal_object(name, nonce, operation.encode())?})
+}
+
+pub fn BlindKeys::open_roster_operation(
+  self : BlindKeys, name : String, content : Bytes,
+) -> Result[RosterOp, SeepError] {
+  let op = RosterOp::decode(self.domain, self.open_object(name, content)?)?
+  if name != self.roster_path(op.id) { return Err(SeepError::Authentication) }
+  Ok(op)
+}
+
+///| Put every returned object in the old namespace before switching to the
+///| roster's new epoch. Each object has a separate path-derived encryption key.
+pub fn BlindKeys::seal_handoff(self : BlindKeys, roster : SignedRoster, nonce : Bytes) -> Result[Array[BlindObject], SeepError] {
+  guard roster.domain.id == self.domain.id && roster.epoch_node_of(self.epoch) is Some(old) else { return Err(SeepError::State) }
+  let next = roster.view().epoch_node
+  if !roster.is_ancestor(old, next) { return Err(SeepError::State) }
+  let objects : Array[BlindObject] = []
+  for op in roster.diff([self.epoch]) {
+    objects.push(self.seal_roster_operation(op, nonce)?)
+  }
+  Ok(objects)
+}
+
+///| Read the signed roster records available under an epoch's old prefix.
+///| Continuation tokens are opaque, and object names do not encode causal order.
+///| Records are immutable and named after their operation, so those the verified
+///| roster already holds are not fetched again.
+fn BlindKeys::handoff_records[S : BlindStore](
+  self : BlindKeys, store : S, roster : SignedRoster, fault : (String, SeepError) -> Unit,
+) -> Result[Array[RosterOp], SeepError] {
+  let dir = self.roster_dir()
+  let applied : Map[String, Bool] = Map::new()
+  let records : Array[RosterOp] = []
+  let names : Map[String, Bool] = Map::new()
+  let cursors : Map[String, Bool] = Map::new()
+  let mut cursor : Option[String] = None
+  let mut bytes = 0
+  while true {
+    let page = store.list(dir, cursor, blind_list_limit)?
+    if page.names.length() > blind_list_limit || page.names.length() == 0 && page.next.is_some() { return Err(SeepError::Storage) }
+    if names.length() == 0 && page.names.length() > 0 {
+      for node in roster.nodes {
+        if node.op is Some(op) { applied.set(self.roster_path(op.id), true) }
+      }
+    }
+    for name in page.names {
+      if names.get(name).is_some() { return Err(SeepError::Storage) }
+      if names.length() >= roster_transfer_ops { return Err(SeepError::Limit) }
+      names.set(name, true)
+      if !name.starts_with(dir) || name.length() != dir.length() + 64 {
+        fault(name, SeepError::InvalidFrame)
+        continue
+      }
+      if applied.get(name).is_some() { continue }
+      guard store.get(name)? is Some(data) else {
+        fault(name, SeepError::Storage)
+        continue
+      }
+      if data.length() > roster_op_limit + 28 {
+        fault(name, SeepError::Limit)
+        continue
+      }
+      let op = match self.open_roster_operation(name, data) {
+        Ok(value) => value
+        Err(err) => { fault(name, err); continue }
+      }
+      if bytes > roster_file_limit - op.encoded_length() { return Err(SeepError::Limit) }
+      bytes = bytes + op.encoded_length()
+      records.push(op)
+    }
+    guard page.next is Some(next) else { return Ok(records) }
+    if cursors.get(next).is_some() { return Err(SeepError::Storage) }
+    cursors.set(next, true)
+    cursor = Some(next)
+  }
+  panic("unreachable")
+}
+
+fn BlindKeys::apply_handoff(
+  self : BlindKeys, roster : SignedRoster, ops : Array[RosterOp], fault : (String, SeepError) -> Unit,
+) -> Unit {
+  let ready : Array[Int] = []
+  let waiting : Map[String, Array[Int]] = Map::new()
+  let remaining : Array[Int] = []
+  for i, op in ops {
+    remaining.push(0)
+    if roster.has_operation(op.id) { continue }
+    for parent in op.parents {
+      if roster.has_operation(parent) { continue }
+      let key = hex(parent)
+      match waiting.get(key) {
+        Some(children) => children.push(i)
+        None => waiting.set(key, [i])
+      }
+      remaining[i] = remaining[i] + 1
+    }
+    if remaining[i] == 0 { ready.push(i) }
+  }
+  while true {
+    guard ready.pop() is Some(i) else { break }
+    let op = ops[i]
+    if roster.apply(op) is Err(err) {
+      fault(self.roster_path(op.id), err)
+      continue
+    }
+    if waiting.get(hex(op.id)) is Some(children) {
+      for child in children {
+        remaining[child] = remaining[child] - 1
+        if remaining[child] == 0 { ready.push(child) }
+      }
+    }
+  }
+  for i, op in ops {
+    if remaining[i] > 0 && !roster.has_operation(op.id) { fault(self.roster_path(op.id), SeepError::Storage) }
+  }
+}
+
+///| Follow authenticated roster operations across blind-store epoch prefixes.
+///| Each hop opens the new member key before moving the checkpoint. The input
+///| roster stays intact. Invalid individual objects and their dependent
+///| operations are reported via `on_fault`, while independent operations can
+///| still be applied. Listing or key-confirmation failures return an error.
+///| Operations already in `roster` are not downloaded again: pass the returned
+///| roster to the next call to fetch only new records.
+pub fn BlindKeys::catch_up[S : BlindStore](
+  self : BlindKeys, store : S, roster : SignedRoster, device : DeviceIdentity,
+  on_fault : (String, SeepError) -> Unit = fn(_, _) { () },
+) -> Result[SignedRoster, SeepError] {
+  if roster.domain.id != self.domain.id || roster.epoch_id() != self.epoch { return Err(SeepError::State) }
+  let initial = roster.open_epoch(device)?
+  if !crypto::ct_eq_slices(initial.read, 0, self.key, 0, 32) { return Err(SeepError::Authentication) }
+  let next = roster.copy()
+  next.pin_epoch(self.epoch)?
+  let mut keys = self
+  while true {
+    keys.apply_handoff(next, keys.handoff_records(store, next, on_fault)?, on_fault)
+    let epoch = next.epoch_id()
+    if epoch == keys.epoch { break }
+    let opened = next.open_epoch(device)?
+    next.pin_epoch(epoch)?
+    keys = BlindKeys::new(self.domain, epoch, opened)?
+  }
+  Ok(next)
+}
+
+pub fn BlindKeys::writer_dir(self : BlindKeys, fingerprint : Bytes) -> String {
+  self.prefix + "w/" + self.tag("writer-object", fingerprint) + "/"
+}
+
+pub fn BlindKeys::segment_path(self : BlindKeys, fingerprint : Bytes, generation : Int64, sequence : Int64) -> Result[String, SeepError] {
+  if fingerprint.length() != 32 || generation <= 0L || sequence <= 0L { return Err(SeepError::InvalidFrame) }
+  Ok(self.writer_generation_dir(fingerprint, generation)? + fixed_decimal(sequence))
+}
+
+pub fn BlindKeys::writer_generation_dir(self : BlindKeys, fingerprint : Bytes, generation : Int64) -> Result[String, SeepError] {
+  if fingerprint.length() != 32 || generation <= 0L { return Err(SeepError::InvalidFrame) }
+  Ok(self.writer_dir(fingerprint) + fixed_decimal(generation) + "/")
+}
+
+pub fn BlindKeys::catalog_segment_path(self : BlindKeys, writer : Bytes, sequence : Int64) -> Result[String, SeepError] {
+  if writer.length() != 32 || sequence <= 0L { return Err(SeepError::InvalidFrame) }
+  Ok(self.prefix + "c/" + self.tag("catalog-writer", writer) + "/" + fixed_decimal(sequence))
+}
+
+fn fixed_decimal(value : Int64) -> String {
+  let text = value.to_string()
+  "0000000000000000000".slice(0, 19 - text.length()) + text
+}
+
+pub struct BlindObject {
+  name : String
+  bytes : Bytes
+}
+
+fn BlindKeys::object_key(self : BlindKeys, path : String) -> Bytes {
+  self.domain.derive(self.key, "object-seal".to_bytes(), self.epoch.concat(path.to_bytes()), 32)
+}
+
+fn BlindKeys::seal_object(self : BlindKeys, path : String, nonce : Bytes, data : Bytes) -> Result[Bytes, SeepError] {
+  if nonce.length() != 12 { return Err(SeepError::Authentication) }
+  guard crypto_accel::chacha20_poly1305_seal(self.object_key(path), nonce, self.epoch.concat(path.to_bytes()), data) is Ok(encrypted) else {
+    return Err(SeepError::Authentication)
+  }
+  Ok(nonce.concat(encrypted))
+}
+
+fn BlindKeys::open_object(self : BlindKeys, path : String, bytes : Bytes) -> Result[Bytes, SeepError] {
+  if bytes.length() < 28 || bytes.length() > wire_message_limit + 8192 { return Err(SeepError::InvalidFrame) }
+  guard crypto_accel::chacha20_poly1305_open(
+    self.object_key(path), bytes.slice(0, 12), self.epoch.concat(path.to_bytes()), bytes.slice(12, bytes.length()),
+  ) is Ok(plain) else { return Err(SeepError::Authentication) }
+  Ok(plain)
+}
+
+pub fn BlindKeys::credential_path(self : BlindKeys, slot : Bytes) -> String {
+  self.prefix + "c/credentials/" + self.tag("writable-credential", slot)
+}
+
+fn BlindKeys::credential_material(
+  self : BlindKeys, group : Bytes, keys : EpochKeys, slot : Bytes,
+) -> Result[(Bytes, Bytes), SeepError] {
+  guard group.length() == 32 && keys.read.length() == 32 && slot.length() > 0 && slot.length() <= 256 &&
+  crypto::ct_eq_slices(self.key, 0, keys.read, 0, 32) && keys.rw_secret(group) is Some(secret) else {
+    return Err(SeepError::Authentication)
+  }
+  let aad = self.domain.id.concat(group).concat(self.epoch).concat(self.credential_path(slot).to_bytes())
+  Ok((self.domain.derive(secret, "writable-credential-key".to_bytes(), aad, 32), aad))
+}
+
+///| Seal a writable credential with a path-specific key derived from the
+///| epoch's write secret. Use a fresh 12-byte nonce for updates to each slot.
+pub fn BlindKeys::seal_write_credential(
+  self : BlindKeys, group : Bytes, keys : EpochKeys, slot : Bytes, nonce : Bytes, credential : Bytes,
+) -> Result[BlindObject, SeepError] {
+  if nonce.length() != 12 || credential.length() > state_piece_budget - 28 { return Err(SeepError::Limit) }
+  let (secret, aad) = self.credential_material(group, keys, slot)?
+  guard crypto_accel::chacha20_poly1305_seal(secret, nonce, aad, credential) is Ok(sealed) else {
+    return Err(SeepError::Authentication)
+  }
+  Ok(BlindObject::{name: self.credential_path(slot), bytes: nonce.concat(sealed)})
+}
+
+pub fn BlindKeys::open_write_credential(
+  self : BlindKeys, group : Bytes, keys : EpochKeys, slot : Bytes, object : BlindObject,
+) -> Result[Bytes, SeepError] {
+  let size = object.bytes.length()
+  if size < 28 || size > state_piece_budget || object.name != self.credential_path(slot) { return Err(SeepError::InvalidFrame) }
+  let (secret, aad) = self.credential_material(group, keys, slot)?
+  guard crypto_accel::chacha20_poly1305_open(secret, object.bytes.slice(0, 12), aad, object.bytes.slice(12, size)) is Ok(plain) else {
+    return Err(SeepError::Authentication)
+  }
+  Ok(plain)
+}
+
+///| Ed25519 signature of a blind segment (only active read-write writers).
+let segment_signature_bytes : Int = 64
+///| Signature algorithms of segments and seal approvals. Only Ed25519 is defined.
+let sig_alg_ed25519 : Int = 0
+///| Fixed bytes of a segment: algorithm, writer, generation, sequence and previous
+///| id, the signature, and the seal. The pointer table and the batch come on top.
+pub let blind_segment_overhead : Int = 1 + 32 + 8 + 8 + 32 + segment_signature_bytes + 12 + 16
+
+let pointer_bytes : Int = 32 + 1 + blind_ref_bytes
+///| Settled pointers one segment repeats for the benefit of other writers.
+let pointer_notes_max : Int = 1024
+///| An encoded cell holding a blob reference is longer than a pointer, so a batch
+///| of this size, its pointers and the notes fit one segment.
+let blind_delta_budget : Int = 1900000
+
+///| Where one blob's manifest root is stored. A pointer starts out unsettled. Once
+///| its writer has looked for delete markers after publishing it, a later segment
+///| repeats it as settled, and other writers may then rely on it.
+pub struct BlindPointer {
+  digest : Bytes
+  reference : BlindRef
+  settled : Bool
+}
+
+fn encode_pointers(out : Writer, pointers : Array[BlindPointer]) -> Unit {
+  out.i32(pointers.length())
+  for pointer in pointers {
+    out.raw(pointer.digest)
+    out.byte(if pointer.settled { 1 } else { 0 })
+    encode_ref(out, pointer.reference)
+  }
+}
+
+fn decode_pointers(r : Reader) -> Result[Array[BlindPointer], SeepError] {
+  let count = read_count(r, pointer_bytes)?
+  let pointers : Array[BlindPointer] = []
+  for _ in 0..<count {
+    let digest = r.take(32)?
+    let flag = r.byte()?
+    if flag > 1 { return Err(SeepError::InvalidFrame) }
+    pointers.push(BlindPointer::{digest, reference: decode_ref(r)?, settled: flag == 1})
+  }
+  Ok(pointers)
+}
+
+fn segment_sign_input(domain : AppDomain, epoch : Bytes, name : String, body : Bytes) -> Bytes {
+  let path = name.to_bytes()
+  label("seep/3/segment").concat(domain.id).concat(epoch).concat(u32_be(path.length())).concat(path).concat(body)
+}
+
+pub struct Segment {
+  writer : Bytes
+  generation : Int64
+  sequence : Int64
+  previous : Bytes
+  id : Bytes
+  pointers : Array[BlindPointer]
+  batch : dstate_sync::DeltaBatch
+}
+
+fn BlindKeys::seal_segment(
+  self : BlindKeys, identity : DeviceIdentity, generation : Int64, sequence : Int64, previous : Bytes,
+  batch : dstate_sync::DeltaBatch, nonce : Bytes, catalog : Bool = false, checkpoint_more : Bool = false,
+  pointers : Array[BlindPointer] = [],
+) -> Result[BlindObject, SeepError] {
+  let writer = identity.card.fingerprint
+  let name = if catalog { self.catalog_segment_path(writer, sequence)? } else { self.segment_path(writer, generation, sequence)? }
+  let encoded = encode_delta_batch(batch)?
+  let out = Writer::new(state_piece_budget - segment_signature_bytes - 28)
+  out.byte(sig_alg_ed25519)
+  out.raw(writer)
+  out.i64(generation)
+  // In a forced checkpoint, a negative wire sequence marks an initial piece
+  // that requires a later piece. The object name always uses the positive number.
+  out.i64(if checkpoint_more { -sequence } else { sequence })
+  encode_fixed(out, previous, 32)?
+  encode_pointers(out, pointers)
+  out.raw(encoded)
+  let body = out.finish()?
+  let signature = identity.sign_ed25519(segment_sign_input(self.domain, self.epoch, name, body))?
+  Ok(BlindObject::{name, bytes: self.seal_object(name, nonce, body.concat(signature))?})
+}
+
+fn BlindKeys::open_segment(
+  self : BlindKeys, roster : SignedRoster, name : String, data : Bytes, catalog : Bool = false,
+) -> Result[Segment, SeepError] {
+  let (segment, _) = self.read_segment(roster, name, data, catalog=catalog)?
+  Ok(segment)
+}
+
+fn BlindKeys::read_segment(
+  self : BlindKeys, roster : SignedRoster, name : String, data : Bytes, catalog : Bool = false,
+) -> Result[(Segment, Bool), SeepError] {
+  if roster.domain.id != self.domain.id || roster.epoch_id() != self.epoch { return Err(SeepError::Authentication) }
+  if data.length() > state_piece_budget { return Err(SeepError::Limit) }
+  let plain = self.open_object(name, data)?
+  if plain.length() < 81 + segment_signature_bytes { return Err(SeepError::InvalidFrame) }
+  let end = plain.length() - segment_signature_bytes
+  let body = plain.slice(0, end)
+  let r = Reader::new(body)
+  if r.byte()? != sig_alg_ed25519 { return Err(SeepError::Authentication) }
+  let writer = r.take(32)?
+  let generation = r.i64()?
+  let wire_sequence = r.i64()?
+  if wire_sequence == -9223372036854775807L - 1L || catalog && wire_sequence < 0L { return Err(SeepError::InvalidFrame) }
+  let checkpoint_more = wire_sequence < 0L
+  let sequence = if checkpoint_more { -wire_sequence } else { wire_sequence }
+  let previous = r.take(32)?
+  let expected = if catalog { self.catalog_segment_path(writer, sequence)? } else { self.segment_path(writer, generation, sequence)? }
+  guard roster.member(writer) is Some(member) && member.can_write() &&
+  expected == name && (!catalog || generation == self.storage_generation) &&
+  member.card.verify_ed25519(segment_sign_input(self.domain, self.epoch, name, body), plain.slice(end, plain.length())) else {
+    return Err(SeepError::Authentication)
+  }
+  let pointers = decode_pointers(r)?
+  let batch = decode_delta_batch(r.take(r.remaining())?)?
+  Ok((Segment::{writer, generation, sequence, previous, id: crypto::blake3(data), pointers, batch}, checkpoint_more))
+}
+
+///| Seal one piece of a catalog checkpoint in the current storage generation.
+pub fn BlindKeys::seal_catalog_segment(
+  self : BlindKeys, roster : SignedRoster, writer : DeviceIdentity, sequence : Int64, previous : Bytes,
+  batch : dstate_sync::DeltaBatch, nonce : Bytes,
+) -> Result[BlindObject, SeepError] {
+  if roster.domain.id != self.domain.id || roster.epoch_id() != self.epoch ||
+  roster.needs_epoch() || !roster.can_write(writer.card.fingerprint) { return Err(SeepError::Authentication) }
+  self.seal_segment(writer, self.storage_generation, sequence, previous, batch, nonce, catalog=true)
+}
+
+///| Verify a catalog piece against the currently active roster writers.
+pub fn BlindKeys::open_catalog_segment(self : BlindKeys, roster : SignedRoster, object : BlindObject) -> Result[Segment, SeepError] {
+  self.open_segment(roster, object.name, object.bytes, catalog=true)
+}

@@ -1,0 +1,272 @@
+///| White-box & unit tests for Track 16 A1 (`exists_from.pion`):
+///| - `exists_body`, `from_plan`, `exists_scratch` (`busy=false`, `rb=[None]`, `keys=[None]`) after hit/miss/error
+///| - `clone_fresh_runtime` isolation, `outer_scopes_strict_match`, `busy` reentrancy fallback
+///| - `on_vm_step` exact step-count parity & interrupt at synthetic LIMIT 1 / per-row residual / projection
+
+fn ef_assert_scratch_clean(core : PreparedSelectCore, label : String) -> Unit {
+  if core.exists_scratch is Some(sc) {
+    if sc.busy { panic(label + ": exists_scratch.busy not cleared") }
+    if sc.rb[0] is Some(_) { panic(label + ": exists_scratch.rb[0] not cleared") }
+    if sc.keys[0] is Some(_) { panic(label + ": exists_scratch.keys[0] not cleared") }
+  }
+}
+
+fn ef_find_exists_core(plan : PreparedSelectPlan) -> PreparedSelectCore {
+  for c in plan.cores {
+    if c.exists_probe && c.exists_body is Some(_) { return c }
+  }
+  panic("expected PreparedSelectCore with exists_probe && exists_body")
+}
+
+fn ef_setup_cat() -> MemoryCatalog {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE outer_t(id INT PRIMARY KEY, k INT)")
+  let _ = must_exec(cat, "CREATE TABLE p_t(id INT PRIMARY KEY, ok INT, rid INT)")
+  let _ = must_exec(cat, "CREATE TABLE o_t(id INT PRIMARY KEY, rid INT, gid INT, st INT)")
+  let _ = must_exec(cat, "CREATE TABLE g_t(id INT PRIMARY KEY, gid INT, blocked INT)")
+  let _ = must_exec(cat, "CREATE INDEX idx_p_ok ON p_t(ok, rid)")
+  let _ = must_exec(cat, "CREATE INDEX idx_o_rid ON o_t(rid, gid)")
+  let _ = must_exec(cat, "CREATE INDEX idx_g_gid ON g_t(gid, blocked)")
+  let _ = must_exec(cat, "INSERT INTO outer_t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)")
+  let _ = must_exec(cat, "INSERT INTO p_t VALUES (1, 10, 101), (2, 20, 201), (3, 20, 202), (4, 30, 301), (5, 50, 501)")
+  let _ = must_exec(cat, "INSERT INTO o_t VALUES (1, 101, 1001, 1), (2, 201, 2001, 1), (3, 202, 2002, 1), (4, 301, 3001, 0), (5, 501, 5001, 1)")
+  let _ = must_exec(cat, "INSERT INTO g_t VALUES (1, 2001, 1), (2, 5001, 1)")
+  cat
+}
+
+test "exists_from whitebox: scratch lifecycle, clone_fresh_runtime, and reentrant busy fallback" {
+  let cat = ef_setup_cat()
+  let sql =
+  "SELECT a.id FROM outer_t a WHERE EXISTS (" +
+  "SELECT 1 FROM p_t p JOIN o_t o ON o.rid = p.rid " +
+  "WHERE p.ok = a.k AND o.st = 1 " +
+  "AND NOT EXISTS (SELECT 1 FROM g_t g WHERE g.gid = o.gid AND g.blocked = 1)" +
+  ") ORDER BY a.id"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse failed") }
+  let ext = cat.ext_hooks()
+  guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic("prepare failed") }
+  let ec = ef_find_exists_core(plan)
+  let r1 = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("exec1 err: " + e.to_string())
+  }
+  if r1 != "I:1\nI:2" { panic("exec1 mismatch: " + r1) }
+  if ec.from_plan_state != 2 || ec.from_plan is None {
+    panic("expected from_plan built after 5 outer rows")
+  }
+  guard ec.exists_scratch is Some(sc) else { panic("expected exists_scratch initialized by A1 fast path") }
+  ef_assert_scratch_clean(ec, "after exec1")
+
+  // Reentrant busy simulation: mark busy=true and verify fallback produces identical result without touching outer scratch
+  sc.busy = true
+  let r_busy = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("busy fallback err: " + e.to_string())
+  }
+  if r_busy != "I:1\nI:2" { panic("busy fallback mismatch: " + r_busy) }
+  if !sc.busy { panic("busy fallback must not clear outer busy flag") }
+  sc.busy = false
+
+  // clone_fresh_runtime must clear exists_scratch while preserving immutable exists_body
+  let cloned = plan.clone_fresh_runtime(cat.plan_epoch())
+  let cloned_ec = ef_find_exists_core(cloned)
+  if cloned_ec.exists_scratch is Some(_) { panic("clone_fresh_runtime must clear exists_scratch") }
+  let r2 = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, cloned) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("cloned exec err: " + e.to_string())
+  }
+  if r2 != "I:1\nI:2" { panic("cloned exec mismatch: " + r2) }
+  ef_assert_scratch_clean(cloned_ec, "after cloned exec")
+}
+
+test "exists_from whitebox: on_vm_step exact parity and interrupt cleanup at every tick" {
+  let cat = ef_setup_cat()
+  let sql =
+  "SELECT a.id FROM outer_t a WHERE EXISTS (" +
+  "SELECT 1 FROM p_t p JOIN o_t o ON o.rid = p.rid " +
+  "WHERE p.ok = a.k AND o.st = 1 " +
+  "AND NOT EXISTS (SELECT 1 FROM g_t g WHERE g.gid = o.gid AND g.blocked = 1)" +
+  ") ORDER BY a.id"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse failed") }
+
+  // 1. Compare exact total VM steps between A1 path and old path (plan_probe disables A1)
+  let steps_fast = [0]
+  let ext_fast = CatalogExtHooks::{
+    ..cat.ext_hooks(),
+    on_vm_step: Some(fn() { steps_fast[0] = steps_fast[0] + 1; Ok(()) }),
+  }
+  guard prepare_select_plan(cat, stmt, ext_fast) is Ok(plan_fast) else { panic("prepare fast failed") }
+  // Warm up so from_plan is built
+  let _ = execute_select_with_plan(cat, stmt, QueryParams::empty(), ext_fast, plan_fast)
+  steps_fast[0] = 0
+  let r_fast = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext_fast, plan_fast) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("fast step count err: " + e.to_string())
+  }
+  let fast_total = steps_fast[0]
+
+  let steps_old = [0]
+  let ext_old = CatalogExtHooks::{
+    ..cat.ext_hooks(),
+    on_vm_step: Some(fn() { steps_old[0] = steps_old[0] + 1; Ok(()) }),
+    plan_probe: Some(PlanProbe::new()),
+  }
+  let r_old = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext_old, plan_fast) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("old step count err: " + e.to_string())
+  }
+  let old_total = steps_old[0]
+  if r_fast != r_old { panic("fast vs old rows mismatch") }
+  if fast_total != old_total {
+    panic("VM step count drift: fast=" + fast_total.to_string() + " old=" + old_total.to_string())
+  }
+
+  // 2. Interrupt at every single step boundary 1..=fast_total and verify scratch cleanup + immediate rerun
+  let ec = ef_find_exists_core(plan_fast)
+  for stop_at in 1..=fast_total {
+    let cur = [0]
+    let ext_int = CatalogExtHooks::{
+      ..cat.ext_hooks(),
+      on_vm_step: Some(fn() {
+        cur[0] = cur[0] + 1
+        if cur[0] >= stop_at { Err(Runtime("interrupted")) } else { Ok(()) }
+      }),
+    }
+    guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext_int, plan_fast) is Err(_) else {
+      panic("expected interrupt at step " + stop_at.to_string())
+    }
+    ef_assert_scratch_clean(ec, "after interrupt at " + stop_at.to_string())
+  }
+  // Immediate rerun after interrupts must succeed cleanly
+  let r_after = match execute_select_with_plan(cat, stmt, QueryParams::empty(), cat.ext_hooks(), plan_fast) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("rerun after interrupt err: " + e.to_string())
+  }
+  if r_after != "I:1\nI:2" { panic("rerun after interrupt mismatch: " + r_after) }
+  ef_assert_scratch_clean(ec, "after rerun")
+}
+
+test "exists_from whitebox: outer_scopes_strict_match checks hidden/affinity/collation" {
+  let c1 = BoundCol::{
+    table_alias: "a", col_name: "k", affinity: AffInteger,
+    collation: sqlite_verify_core::Collation::Binary,
+    hidden_unqualified: false, hidden_star: false, het_compound_scalar: false,
+  }
+  let c_same = BoundCol::{ ..c1 }
+  let c_diff_aff = BoundCol::{ ..c1, affinity: AffText }
+  let c_diff_coll = BoundCol::{ ..c1, collation: sqlite_verify_core::Collation::NoCase }
+  let c_diff_hid = BoundCol::{ ..c1, hidden_unqualified: true }
+  let c_diff_star = BoundCol::{ ..c1, hidden_star: true }
+  let fp = PreparedFromPlan::{
+    base_proj_map: None, alias_counts: Map::new(), has_rowid_ref: false, needs_driver_coverage: false, has_order_by: false,
+    compiled_outer_cols: [[c1]], subquery_steps: [], join_steps: [], right_strips: [],
+  }
+  let mk_ctx = fn(col : BoundCol) -> EvalCtx {
+    EvalCtx::empty().push_outer([col], EvalRow::empty())
+  }
+  if !outer_scopes_strict_match(fp, mk_ctx(c_same)) { panic("identical col should match") }
+  if outer_scopes_strict_match(fp, mk_ctx(c_diff_aff)) { panic("different affinity must fail") }
+  if outer_scopes_strict_match(fp, mk_ctx(c_diff_coll)) { panic("different collation must fail") }
+  if outer_scopes_strict_match(fp, mk_ctx(c_diff_hid)) { panic("different hidden_unqualified must fail") }
+  if outer_scopes_strict_match(fp, mk_ctx(c_diff_star)) { panic("different hidden_star must fail") }
+}
+
+test "exists_from astra: shape, epoch, has_subquery, reentry while busy" {
+  let cat = ef_setup_cat()
+  let sql =
+  "SELECT a.id FROM outer_t a WHERE EXISTS (" +
+  "SELECT 1 FROM p_t p JOIN o_t o ON o.rid=p.rid " +
+  "WHERE p.ok=a.k AND o.st=1 AND NOT EXISTS (" +
+  "SELECT 1 FROM g_t g WHERE g.gid=o.gid AND g.blocked=1)) ORDER BY a.id"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse") }
+  let ext = cat.ext_hooks()
+  guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic("prepare") }
+  let ec = ef_find_exists_core(plan)
+  let ps = QueryParams::empty()
+  guard execute_select_with_plan(cat, stmt, ps, ext, plan) is Ok(_) else { panic("exec") }
+  guard ec.from_plan is Some(fp) && ec.exists_scratch is Some(sc) && ec.exists_body is Some(body) else {
+    panic("no fp")
+  }
+  let cols = fp.compiled_outer_cols[0]
+  let row = EvalRow::{ values: [Integer(1L), Integer(10L)], table_rowids: [("a", true, Some(1L))] }
+  let parent = eval_ctx_for_ext_plan(ext, plan, Some(Array::make(plan.once_slots, None)))
+  let mut slot = -1
+  for i, c in plan.cores { if physical_equal(ec, c) { slot = i } }
+  let sub = SelectStmt::{ ..body, plan_slot: Some(slot), limit: None, offset: None }
+  guard try_prepared_exists(cat, sub, cols, row, None, ps, parent) is Ok(Some(true)) else { panic("expected hit") }
+  let short_cols = [cols[0]]
+  guard try_prepared_exists(cat, sub, short_cols, row, None, ps, parent) is Ok(None) else { panic("width guard") }
+  let renamed = [cols[0], BoundCol::{ ..cols[1], col_name: "elsewhere" }]
+  guard try_prepared_exists(cat, sub, renamed, row, None, ps, parent) is Ok(None) else { panic("name guard") }
+  let changed = [cols[0], BoundCol::{ ..cols[1], affinity: AffText }]
+  guard try_prepared_exists(cat, sub, changed, row, None, ps, parent) is Ok(None) else { panic("affinity guard") }
+  let no_cache_ctx = eval_ctx_for_ext_plan(ext, plan, None)
+  guard try_prepared_exists(cat, sub, cols, row, None, ps, no_cache_ctx) is Ok(None) else { panic("sub guard") }
+  let epoch = ec.from_plan_epoch
+  ec.from_plan_epoch = epoch - 1L
+  guard try_prepared_exists(cat, sub, cols, row, None, ps, parent) is Ok(None) else { panic("epoch guard") }
+  ec.from_plan_epoch = epoch
+  let seen = [0]
+  let re = CatalogExtHooks::{
+    ..ext,
+    on_vm_step: Some(fn() {
+      if sc.busy && seen[0] == 0 {
+        seen[0] = 1
+        let old = sc.rb[0]
+        guard execute_select_with_plan(cat, stmt, ps, ext, plan) is Ok(r) else { panic("reentry exec") }
+        if astra_rows_str(r.rows) != "I:1\nI:2" || !sc.busy || !same_opt_expr(old, sc.rb[0]) {
+          panic("reentry changed outer")
+        }
+      }
+      Ok(())
+    }),
+  }
+  guard execute_select_with_plan(cat, stmt, ps, re, plan) is Ok(r) else { panic("outer exec") }
+  if seen[0] != 1 || astra_rows_str(r.rows) != "I:1\nI:2" { panic("reentry not hit") }
+  ef_assert_scratch_clean(ec, "reentered")
+}
+
+test "exists_from astra: residual and null extension exact VM steps" {
+  let cat = ef_setup_cat()
+  let joins = [
+    "p_t p NOT INDEXED JOIN o_t o NOT INDEXED ON o.rid=p.rid",
+    "p_t p LEFT JOIN o_t o NOT INDEXED ON o.rid=p.rid AND o.st=1",
+    "p_t p CROSS JOIN o_t o NOT INDEXED ON o.rid=p.rid",
+  ]
+  for join in joins {
+    let sql =
+    "SELECT a.id FROM outer_t a WHERE EXISTS (SELECT 1 FROM " + join +
+    " WHERE p.ok=a.k AND (o.gid=2002 OR o.id IS NULL)) ORDER BY a.id"
+    guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse") }
+    let ext = cat.ext_hooks()
+    guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic("prepare") }
+    let ec = ef_find_exists_core(plan)
+    let ps = QueryParams::empty()
+    guard execute_select_with_plan(cat, stmt, ps, ext, plan) is Ok(_) else { panic("exec") }
+    let steps = [0]
+    let hooks = CatalogExtHooks::{ ..ext, on_vm_step: Some(fn() { steps[0] = steps[0] + 1; Ok(()) }) }
+    guard execute_select_with_plan(cat, stmt, ps, hooks, plan) is Ok(fast) else { panic("fast") }
+    guard ec.exists_scratch is Some(_) else { panic("no fast hit") }
+    let total = steps[0]
+    steps[0] = 0
+    let slow = CatalogExtHooks::{ ..hooks, plan_probe: Some(PlanProbe::new()) }
+    guard execute_select_with_plan(cat, stmt, ps, slow, plan) is Ok(base) else { panic("base") }
+    if total != steps[0] || astra_rows_str(fast.rows) != astra_rows_str(base.rows) {
+      panic("residual tick drift " + total.to_string() + "/" + steps[0].to_string())
+    }
+    for n in 1..=total {
+      steps[0] = 0
+      let err = CatalogExtHooks::{
+        ..ext,
+        on_vm_step: Some(fn() {
+          steps[0] = steps[0] + 1
+          if steps[0] == n { Err(Runtime("stopped")) } else { Ok(()) }
+        }),
+      }
+      guard execute_select_with_plan(cat, stmt, ps, err, plan) is Err(_) else { panic("ignored interrupt") }
+      ef_assert_scratch_clean(ec, "residual abort")
+      guard execute_select_with_plan(cat, stmt, ps, ext, plan) is Ok(after) else { panic("retry") }
+      if astra_rows_str(after.rows) != astra_rows_str(base.rows) { panic("retry mismatch") }
+    }
+  }
+}

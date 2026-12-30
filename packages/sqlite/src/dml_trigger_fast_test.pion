@@ -1,0 +1,485 @@
+///| Regression and I/O tests for DML + trigger write fast paths:
+///| - Root-scoped static DML plan reuse inside trigger bodies
+///| - Key-only rightmost leaf `last_table_rowid` (no overflow payload reads)
+///| - Pre-listed UPDATE/DELETE triggers & pre-compiled unique index probe slots
+
+import "fs"
+import "sqlite_ext"
+import "sqlite_sql"
+
+fn exec_text_params(db : Db, sql : String, params : Array[String]) -> Result[Unit, SqliteError] {
+  let stmt = db.prepare(sql)?
+  let mut i = 0
+  while i < params.length() {
+    stmt.bind_text(i + 1, params[i])?
+    i = i + 1
+  }
+  let step_res = stmt.step()
+  let _ = stmt.finalize()
+  match step_res {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+fn make_large_json(tag : String, repeat_n : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"tag\":\"")
+  sb.write_string(tag)
+  sb.write_string("\",\"body\":\"")
+  let mut i = 0
+  while i < repeat_n {
+    sb.write_string("0123456789abcdef")
+    i = i + 1
+  }
+  sb.write_string("\"}")
+  sb.to_string()
+}
+
+test "dml_trigger_fast DELETE and WAL full correctness regression" (world : World) {
+  for mode in ["DELETE", "WAL"] {
+    let dir = io_test_dir(world)
+    let path = dir + "/dml_trig_fast_" + mode + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec("PRAGMA journal_mode=" + mode))
+    must_db(db.exec("PRAGMA foreign_keys=ON"))
+
+    // Parent table for FK checks
+    must_db(db.exec("CREATE TABLE groups(gid INTEGER PRIMARY KEY, label TEXT NOT NULL)"))
+    must_db(db.exec("INSERT INTO groups VALUES (1, 'alpha'), (2, 'beta')"))
+
+    // Rowid table with composite PK, FK, 3 secondary indexes (including explicit UNIQUE), and large JSON payload
+    must_db(db.exec(
+      "CREATE TABLE docs(" +
+      "doc_id TEXT NOT NULL, " +
+      "kind TEXT NOT NULL, " +
+      "gid INTEGER NOT NULL REFERENCES groups(gid) ON UPDATE CASCADE ON DELETE CASCADE, " +
+      "slug TEXT NOT NULL, " +
+      "seq INTEGER NOT NULL, " +
+      "payload TEXT NOT NULL, " +
+      "PRIMARY KEY(doc_id, kind))",
+    ))
+    must_db(db.exec("CREATE INDEX idx_docs_kind ON docs(kind, seq)"))
+    must_db(db.exec("CREATE INDEX idx_docs_gid ON docs(gid)"))
+    must_db(db.exec("CREATE UNIQUE INDEX idx_docs_slug ON docs(slug)"))
+
+    // Secondary index/summary table updated by triggers
+    must_db(db.exec(
+      "CREATE TABLE doc_index(" +
+      "doc_id TEXT NOT NULL, " +
+      "kind TEXT NOT NULL, " +
+      "seq INTEGER NOT NULL, " +
+      "payload_len INTEGER NOT NULL, " +
+      "hits INTEGER NOT NULL DEFAULT 0, " +
+      "PRIMARY KEY(doc_id, kind))",
+    ))
+    must_db(db.exec("CREATE TABLE audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, key TEXT NOT NULL)"))
+
+    // AFTER INSERT: single-row INSERT + UPDATE in trigger body
+    must_db(db.exec(
+      "CREATE TRIGGER tr_docs_ai AFTER INSERT ON docs BEGIN " +
+      "INSERT INTO doc_index(doc_id, kind, seq, payload_len, hits) VALUES (NEW.doc_id, NEW.kind, NEW.seq, LENGTH(NEW.payload), 1); " +
+      "INSERT INTO audit_log(op, key) VALUES ('I', NEW.doc_id || ':' || NEW.kind); " +
+      "END",
+    ))
+    // AFTER UPDATE: UPDATE in trigger body using composite PK static index plan
+    must_db(db.exec(
+      "CREATE TRIGGER tr_docs_au AFTER UPDATE ON docs BEGIN " +
+      "UPDATE doc_index SET seq = NEW.seq, payload_len = LENGTH(NEW.payload), hits = hits + 1 WHERE doc_id = NEW.doc_id AND kind = NEW.kind; " +
+      "INSERT INTO audit_log(op, key) VALUES ('U', NEW.doc_id || ':' || NEW.kind); " +
+      "END",
+    ))
+    // AFTER DELETE: DELETE in trigger body using composite PK static index plan
+    must_db(db.exec(
+      "CREATE TRIGGER tr_docs_ad AFTER DELETE ON docs BEGIN " +
+      "DELETE FROM doc_index WHERE doc_id = OLD.doc_id AND kind = OLD.kind; " +
+      "INSERT INTO audit_log(op, key) VALUES ('D', OLD.doc_id || ':' || OLD.kind); " +
+      "END",
+    ))
+    // BEFORE INSERT: RAISE(IGNORE) for seq == -1, RAISE(ABORT) for seq < -1
+    must_db(db.exec(
+      "CREATE TRIGGER tr_docs_bi BEFORE INSERT ON docs BEGIN " +
+      "SELECT CASE WHEN NEW.seq = -1 THEN RAISE(IGNORE) WHEN NEW.seq < -1 THEN RAISE(ABORT, 'neg seq') END; " +
+      "END",
+    ))
+
+    let big_json = make_large_json("v1", 600) // ~9.6 KB overflow JSON
+    let big_json2 = make_large_json("v2", 700) // ~11.2 KB overflow JSON
+    debug_assert(big_json.length() > 8192, "test JSON must exceed 8KB")
+
+    // 1. Batch INSERT via WITH RECURSIVE with large JSON + triggers
+    must_db(exec_text_params(
+      db,
+      "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 12) " +
+      "INSERT INTO docs(doc_id, kind, gid, slug, seq, payload) " +
+      "SELECT 'd' || x, 'note', CASE WHEN x % 2 = 0 THEN 2 ELSE 1 END, 'slug-' || x, x, ?1 FROM cnt",
+      [big_json],
+    ))
+    debug_assert(query_int(db, "SELECT changes()") == 12L, mode + " batch insert changes mismatch")
+    debug_assert(query_int(db, "SELECT last_insert_rowid()") == 12L, mode + " batch insert last_rowid mismatch")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM doc_index") == 12L, mode + " doc_index count mismatch")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM audit_log WHERE op = 'I'") == 12L, mode + " audit insert count mismatch")
+
+    // 2. RAISE(IGNORE) skips row cleanly without corrupting changes() / last_insert_rowid()
+    must_db(exec_text_params(
+      db,
+      "INSERT INTO docs(doc_id, kind, gid, slug, seq, payload) VALUES ('skip1', 'note', 1, 'slug-skip', -1, ?1)",
+      [big_json],
+    ))
+    debug_assert(query_int(db, "SELECT changes()") == 0L, mode + " RAISE(IGNORE) changes must be 0")
+    debug_assert(query_int(db, "SELECT last_insert_rowid()") == 12L, mode + " RAISE(IGNORE) must preserve last_rowid")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM docs") == 12L, mode + " RAISE(IGNORE) must not insert row")
+
+    // 3. RAISE(ABORT) rolls back entire multi-row statement (including trigger writes!)
+    let abort_res = exec_text_params(
+      db,
+      "INSERT INTO docs(doc_id, kind, gid, slug, seq, payload) VALUES ('ok_ab', 'note', 1, 'slug-ok-ab', 99, ?1), ('bad_ab', 'note', 1, 'slug-bad-ab', -5, ?1)",
+      [big_json],
+    )
+    debug_assert(abort_res is Err(_), mode + " RAISE(ABORT) must fail")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM docs") == 12L, mode + " RAISE(ABORT) must rollback docs")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM doc_index") == 12L, mode + " RAISE(ABORT) must rollback doc_index")
+
+    // 4. Multi-row UPDATE firing AFTER UPDATE trigger body static plan
+    must_db(exec_text_params(
+      db,
+      "UPDATE docs SET seq = seq + 100, payload = ?1 WHERE kind = 'note' AND gid = 1",
+      [big_json2],
+    ))
+    debug_assert(query_int(db, "SELECT changes()") == 6L, mode + " update changes mismatch")
+    debug_assert(query_int(db, "SELECT SUM(hits) FROM doc_index") == 18L, mode + " doc_index hits after update mismatch")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM doc_index WHERE payload_len = " + big_json2.length().to_string()) == 6L, mode + " doc_index payload_len mismatch")
+
+    // 5. Inherited OR action into trigger body (INSERT OR IGNORE & INSERT OR REPLACE)
+    // Add a table with a unique constraint that a trigger writes to without OR clause;
+    // outer INSERT OR IGNORE must suppress the trigger body's UNIQUE violation!
+    must_db(db.exec("CREATE TABLE mirror(k TEXT PRIMARY KEY, v INTEGER NOT NULL)"))
+    must_db(db.exec("CREATE TABLE src(k TEXT PRIMARY KEY, v INTEGER NOT NULL)"))
+    must_db(db.exec("CREATE TRIGGER tr_src_ai AFTER INSERT ON src BEGIN INSERT INTO mirror(k, v) VALUES (NEW.k, NEW.v); END"))
+    must_db(db.exec("INSERT INTO mirror VALUES ('dup', 10)"))
+    must_db(db.exec("INSERT OR IGNORE INTO src VALUES ('dup', 20), ('fresh', 30)"))
+    debug_assert(query_int(db, "SELECT v FROM mirror WHERE k = 'dup'") == 10L, mode + " inherited OR IGNORE must preserve mirror.dup")
+    debug_assert(query_int(db, "SELECT v FROM mirror WHERE k = 'fresh'") == 30L, mode + " inherited OR IGNORE must insert fresh")
+    must_db(db.exec("INSERT OR REPLACE INTO src VALUES ('dup', 99)"))
+    debug_assert(query_int(db, "SELECT v FROM mirror WHERE k = 'dup'") == 99L, mode + " inherited OR REPLACE must overwrite mirror.dup")
+
+    // 6. Recursive trigger (PRAGMA recursive_triggers = ON) with re-entrant static UPDATE plan
+    must_db(db.exec("PRAGMA recursive_triggers=ON"))
+    must_db(db.exec("CREATE TABLE rec(id INTEGER PRIMARY KEY, n INTEGER NOT NULL)"))
+    must_db(db.exec(
+      "CREATE TRIGGER tr_rec_au AFTER UPDATE ON rec WHEN NEW.n > 0 BEGIN " +
+      "UPDATE rec SET n = NEW.n - 1 WHERE id = NEW.id; " +
+      "END",
+    ))
+    must_db(db.exec("INSERT INTO rec VALUES (1, 5), (2, 3)"))
+    must_db(db.exec("UPDATE rec SET n = n - 1 WHERE id = 1"))
+    debug_assert(query_int(db, "SELECT n FROM rec WHERE id = 1") == 0L, mode + " recursive trigger did not converge to 0")
+    must_db(db.exec("PRAGMA recursive_triggers=OFF"))
+
+    // 7. Nested savepoint rollback restores table + trigger-updated table atomically
+    must_db(db.exec("BEGIN"))
+    must_db(db.exec("SAVEPOINT sp1"))
+    must_db(db.exec("DELETE FROM docs WHERE doc_id IN ('d1', 'd2')"))
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM docs") == 10L, mode + " docs count in sp1 mismatch")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM doc_index") == 10L, mode + " doc_index count in sp1 mismatch")
+    must_db(db.exec("ROLLBACK TO sp1"))
+    must_db(db.exec("RELEASE sp1"))
+    must_db(db.exec("COMMIT"))
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM docs") == 12L, mode + " docs count after sp1 rollback mismatch")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM doc_index") == 12L, mode + " doc_index count after sp1 rollback mismatch")
+
+    // 8. FK ON DELETE CASCADE + AFTER DELETE trigger cleanup
+    must_db(db.exec("DELETE FROM groups WHERE gid = 2"))
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM docs") == 6L, mode + " FK cascade docs count mismatch")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM doc_index") == 6L, mode + " FK cascade doc_index count mismatch")
+
+    // 9. Explicit UNIQUE index cache invalidation on CREATE/DROP UNIQUE INDEX
+    must_db(db.exec("CREATE UNIQUE INDEX idx_docs_seq_u ON docs(seq)"))
+    let dup_seq = exec_text_params(
+      db,
+      "INSERT INTO docs(doc_id, kind, gid, slug, seq, payload) VALUES ('d_dup', 'note', 1, 'slug-unique-new', 101, ?1)",
+      [big_json],
+    )
+    debug_assert(dup_seq is Err(_), mode + " newly created UNIQUE index must reject duplicate seq")
+    must_db(db.exec("DROP INDEX idx_docs_seq_u"))
+    must_db(exec_text_params(
+      db,
+      "INSERT INTO docs(doc_id, kind, gid, slug, seq, payload) VALUES ('d_dup', 'note', 1, 'slug-unique-new', 101, ?1)",
+      [big_json],
+    ))
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM docs") == 7L, mode + " after DROP UNIQUE INDEX insert must succeed")
+
+    // 10. Integrity check
+    let ic = must_db(proj_query_rows(db, "PRAGMA integrity_check"))
+    debug_assert(ic.length() == 1 && ic[0][0] is sqlite_sql::Text("ok"), mode + " integrity_check failed")
+
+    must_db(db.close())
+    io_test_cleanup(world, dir, path)
+  }
+}
+
+test "dml_trigger_fast cold cache batch INSERT skips overflow reads for last_rowid" (world : World) {
+  for mode in ["DELETE", "WAL"] {
+    let dir = io_test_dir(world)
+    let path = dir + "/dml_last_rowid_io_" + mode + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec("PRAGMA journal_mode=" + mode))
+    must_db(db.exec("CREATE TABLE docs(doc_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(doc_id, kind))"))
+    must_db(db.exec("CREATE TABLE doc_meta(doc_id TEXT PRIMARY KEY, sz INTEGER NOT NULL)"))
+    must_db(db.exec("CREATE TRIGGER tr_docs_meta AFTER INSERT ON docs BEGIN INSERT INTO doc_meta VALUES (NEW.doc_id, LENGTH(NEW.payload)); END"))
+
+    // Seed initial rows with huge 128 KB JSON payloads (each row spans ~32 overflow pages!)
+    let huge_json = make_large_json("seed", 8000) // ~128 KB
+    debug_assert(huge_json.length() > 125000, "seed JSON must exceed 125KB")
+    must_db(db.exec("BEGIN"))
+    for i in 1..<6 {
+      must_db(exec_text_params(
+        db,
+        "INSERT INTO docs(doc_id, kind, payload) VALUES (?1, 'seed', ?2)",
+        ["s" + i.to_string(), huge_json],
+      ))
+    }
+    must_db(db.exec("COMMIT"))
+    must_db(db.close())
+
+    // Reopen with cold cache and batch-insert 10 new rows (with AFTER INSERT trigger active so
+    // last_table_rowid is exercised on every row). The 128 KB overflow chain of row 5 must NOT be read!
+    let db2 = must_db(Db::open(world, path))
+    let _ = db2.io_stats(reset=true)
+    must_db(db2.exec(
+      "BEGIN; " +
+      "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10) " +
+      "INSERT INTO docs(doc_id, kind, payload) SELECT 'n' || x, 'new', '{\"small\":' || x || '}' FROM c; " +
+      "COMMIT",
+    ))
+    let io = db2.io_stats()
+    debug_assert(query_int(db2, "SELECT COUNT(*) FROM docs") == 15L, mode + " docs count mismatch")
+    debug_assert(query_int(db2, "SELECT MAX(rowid) FROM docs") == 15L, mode + " max rowid mismatch")
+    debug_assert(query_int(db2, "SELECT COUNT(*) FROM doc_meta") == 15L, mode + " doc_meta count mismatch")
+    // Each seed row has ~128 KB of overflow pages; reading even ONE last-row overflow chain
+    // would push read_bytes well above 128 KB. Key-only last_table_rowid only reads B-tree pages.
+    debug_assert(
+      io.read_bytes < 90000L,
+      mode + " batch INSERT read too many bytes (" + io.read_bytes.to_string() + "), last_rowid likely read overflow pages",
+    )
+    must_db(db2.close())
+    io_test_cleanup(world, dir, path)
+  }
+}
+
+test "dml_trigger_fast batch INSERT auto_rowid cache with AUTOINCREMENT and OR IGNORE" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec("CREATE TABLE seq_t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT NOT NULL, u TEXT UNIQUE)"))
+  // Row 2 fails NOT NULL under OR IGNORE -> AUTOINCREMENT must still advance sqlite_sequence!
+  // Row 4 fails UNIQUE under OR IGNORE -> AUTOINCREMENT must still advance sqlite_sequence!
+  must_db(db.exec("INSERT OR IGNORE INTO seq_t(v, u) VALUES ('a', 'u1'), (NULL, 'u2'), ('c', 'u3'), ('d', 'u1'), ('e', 'u5')"))
+  let rows = must_db(proj_query_rows(db, "SELECT id, v FROM seq_t ORDER BY id"))
+  debug_assert(rows.length() == 3, "expected 3 inserted rows")
+  debug_assert(rows[0][0] is sqlite_sql::Integer(1L), "first row id must be 1")
+  debug_assert(rows[1][0] is sqlite_sql::Integer(3L), "second surviving row id must be 3")
+  debug_assert(rows[2][0] is sqlite_sql::Integer(5L), "third surviving row id must be 5")
+
+  // Non-AUTOINCREMENT table: OR IGNORE failing NOT NULL must NOT waste rowid; explicit rowid bumps next auto rowid.
+  must_db(db.exec("CREATE TABLE plain_t(id INTEGER PRIMARY KEY, v TEXT NOT NULL)"))
+  must_db(db.exec("INSERT OR IGNORE INTO plain_t(id, v) VALUES (NULL, 'a'), (NULL, NULL), (NULL, 'b'), (10, 'ten'), (NULL, 'eleven'), (5, 'five'), (NULL, 'twelve')"))
+  let prows = must_db(proj_query_rows(db, "SELECT id, v FROM plain_t ORDER BY id"))
+  debug_assert(prows.length() == 6, "expected 6 plain_t rows")
+  debug_assert(prows[0][0] is sqlite_sql::Integer(1L), "plain row 0 id=1")
+  debug_assert(prows[1][0] is sqlite_sql::Integer(2L), "plain row 1 id=2 (NOT NULL ignored did not advance)")
+  debug_assert(prows[2][0] is sqlite_sql::Integer(5L), "plain row 2 id=5")
+  debug_assert(prows[3][0] is sqlite_sql::Integer(10L), "plain row 3 id=10")
+  debug_assert(prows[4][0] is sqlite_sql::Integer(11L), "plain row 4 id=11")
+  debug_assert(prows[5][0] is sqlite_sql::Integer(12L), "plain row 5 id=12")
+  must_db(db.close())
+}
+
+test "dml_trigger_fast INT64_MAX wrap-around gap allocation (DELETE and WAL)" (world : World) {
+  for mode in ["DELETE", "WAL"] {
+    let dir = io_test_dir(world)
+    let path = dir + "/dml_i64max_" + mode + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec("PRAGMA journal_mode=" + mode))
+
+    // 1. Explicit INTEGER PRIMARY KEY with OR IGNORE
+    must_db(db.exec("CREATE TABLE t_ipk_ign(id INTEGER PRIMARY KEY, v TEXT)"))
+    must_db(db.exec("INSERT INTO t_ipk_ign VALUES (2, 'old'), (9223372036854775807, 'max')"))
+    must_db(db.exec("INSERT OR IGNORE INTO t_ipk_ign(v) VALUES ('a'), ('b')"))
+    debug_assert(query_int(db, "SELECT changes()") == 2L, mode + " ipk OR IGNORE changes must be 2")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM t_ipk_ign") == 4L, mode + " ipk OR IGNORE count must be 4")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM t_ipk_ign WHERE v = 'b'") == 1L, mode + " ipk OR IGNORE must not drop 'b'")
+
+    // 2. Explicit INTEGER PRIMARY KEY without OR IGNORE
+    must_db(db.exec("CREATE TABLE t_ipk(id INTEGER PRIMARY KEY, v TEXT)"))
+    must_db(db.exec("INSERT INTO t_ipk VALUES (2, 'old'), (9223372036854775807, 'max')"))
+    must_db(db.exec("INSERT INTO t_ipk(v) VALUES ('a'), ('b')"))
+    debug_assert(query_int(db, "SELECT changes()") == 2L, mode + " ipk changes must be 2")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM t_ipk") == 4L, mode + " ipk count must be 4")
+
+    // 3. Implicit rowid table with and without OR IGNORE
+    must_db(db.exec("CREATE TABLE t_rid(v TEXT)"))
+    must_db(db.exec("INSERT INTO t_rid(rowid, v) VALUES (2, 'old'), (9223372036854775807, 'max')"))
+    must_db(db.exec("INSERT OR IGNORE INTO t_rid(v) VALUES ('a'), ('b')"))
+    debug_assert(query_int(db, "SELECT changes()") == 2L, mode + " implicit rowid OR IGNORE changes must be 2")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM t_rid") == 4L, mode + " implicit rowid OR IGNORE count must be 4")
+    must_db(db.exec("INSERT INTO t_rid(v) VALUES ('c'), ('d')"))
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM t_rid") == 6L, mode + " implicit rowid count must be 6")
+
+    must_db(db.close())
+    io_test_cleanup(world, dir, path)
+  }
+}
+
+test "dml_trigger_fast recursive AFTER DELETE re-entrant insert via UNIQUE ON CONFLICT REPLACE (DELETE and WAL)" (world : World) {
+  for mode in ["DELETE", "WAL"] {
+    let dir = io_test_dir(world)
+    let path = dir + "/dml_reentrant_replace_" + mode + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec("PRAGMA journal_mode=" + mode))
+    must_db(db.exec("PRAGMA recursive_triggers=ON"))
+    must_db(db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE ON CONFLICT REPLACE)"))
+    must_db(db.exec("INSERT INTO t VALUES (1, 'x')"))
+    must_db(db.exec("CREATE TRIGGER tr AFTER DELETE ON t WHEN old.v = 'x' BEGIN INSERT INTO t VALUES (4, 'inner'); END"))
+    must_db(db.exec("INSERT INTO t(v) VALUES ('a'), ('x'), ('b')"))
+
+    let rows = must_db(proj_query_rows(db, "SELECT id, v FROM t ORDER BY id"))
+    debug_assert(rows.length() == 4, mode + " expected 4 rows after re-entrant REPLACE")
+    debug_assert(rows[0][0] is sqlite_sql::Integer(2L) && rows[0][1] is sqlite_sql::Text("a"), mode + " row 0 must be (2, 'a')")
+    debug_assert(rows[1][0] is sqlite_sql::Integer(3L) && rows[1][1] is sqlite_sql::Text("x"), mode + " row 1 must be (3, 'x')")
+    debug_assert(rows[2][0] is sqlite_sql::Integer(4L) && rows[2][1] is sqlite_sql::Text("inner"), mode + " row 2 must be (4, 'inner')")
+    debug_assert(rows[3][0] is sqlite_sql::Integer(5L) && rows[3][1] is sqlite_sql::Text("b"), mode + " row 3 must be (5, 'b')")
+
+    must_db(db.close())
+    io_test_cleanup(world, dir, path)
+  }
+}
+
+fn patch_be16_at(raw : Bytes, offset : Int) -> Int {
+  (raw[offset].to_int() << 8) | raw[offset + 1].to_int()
+}
+
+test "dml_trigger_fast last_table_rowid rejects corrupt 512B tail cell and zero overflow link (DELETE and WAL)" (world : World) {
+  for mode in ["DELETE", "WAL"] {
+    // Case 1: 512B page where tail cell's payload_len is inflated to 127 (exceeds page end)
+    let dir1 = io_test_dir(world)
+    let path1 = dir1 + "/corrupt_tail_len_" + mode + ".db"
+    let db1 = must_db(Db::open(world, path1))
+    must_db(db1.exec("PRAGMA page_size=512"))
+    must_db(db1.exec("PRAGMA journal_mode=" + mode))
+    must_db(db1.exec("CREATE TABLE t(v TEXT)"))
+    must_db(db1.exec("INSERT INTO t VALUES ('ok')"))
+    if mode == "WAL" {
+      must_db(db1.exec("PRAGMA wal_checkpoint(TRUNCATE)"))
+    }
+    let root1 = query_int(db1, "SELECT rootpage FROM sqlite_master WHERE name = 't'").to_int()
+    must_db(db1.close())
+
+    guard fs::read_file(world, path1) is Ok(raw1) else { panic("read corrupt_tail_len db") }
+    let page_off1 = (root1 - 1) * 512
+    let cell_count1 = patch_be16_at(raw1, page_off1 + 3)
+    let last_cell_off1 = patch_be16_at(raw1, page_off1 + 8 + 2 * (cell_count1 - 1))
+    // Inflate 1-byte payload_len varint to 127 so cell extends past page end (512).
+    raw1[page_off1 + last_cell_off1] = 127.to_byte()
+    guard fs::write_file(world, path1, raw1) is Ok(_) else { panic("write corrupt_tail_len db") }
+
+    let reopen1 = must_db(Db::open(world, path1))
+    let res1 = reopen1.exec("INSERT INTO t VALUES ('new')")
+    debug_assert(res1 is Err(e) && e.code == SQLITE_CORRUPT, mode + " inflated tail payload_len must return SQLITE_CORRUPT (11)")
+    let _ = reopen1.close()
+    io_test_cleanup(world, dir1, path1)
+
+    // Case 2: 512B page where overflow tail cell's first_overflow pointer is zeroed
+    let dir2 = io_test_dir(world)
+    let path2 = dir2 + "/corrupt_tail_ovf_" + mode + ".db"
+    let db2 = must_db(Db::open(world, path2))
+    must_db(db2.exec("PRAGMA page_size=512"))
+    must_db(db2.exec("PRAGMA journal_mode=" + mode))
+    must_db(db2.exec("CREATE TABLE t(v TEXT)"))
+    let ovf_text = make_large_json("ovf", 80) // ~1.3 KB -> spills to overflow on 512B page
+    must_db(exec_text_params(db2, "INSERT INTO t VALUES (?1)", [ovf_text]))
+    if mode == "WAL" {
+      must_db(db2.exec("PRAGMA wal_checkpoint(TRUNCATE)"))
+    }
+    let root2 = query_int(db2, "SELECT rootpage FROM sqlite_master WHERE name = 't'").to_int()
+    must_db(db2.close())
+
+    guard fs::read_file(world, path2) is Ok(raw2) else { panic("read corrupt_tail_ovf db") }
+    let page_off2 = (root2 - 1) * 512
+    // Single overflow cell sits at the end of the 512B page; its last 4 bytes are the first_overflow page number.
+    raw2[page_off2 + 508] = 0.to_byte()
+    raw2[page_off2 + 509] = 0.to_byte()
+    raw2[page_off2 + 510] = 0.to_byte()
+    raw2[page_off2 + 511] = 0.to_byte()
+    guard fs::write_file(world, path2, raw2) is Ok(_) else { panic("write corrupt_tail_ovf db") }
+
+    let reopen2 = must_db(Db::open(world, path2))
+    let res2 = reopen2.exec("INSERT INTO t VALUES ('new')")
+    debug_assert(res2 is Err(e) && e.code == SQLITE_CORRUPT, mode + " zeroed first_overflow pointer must return SQLITE_CORRUPT (11)")
+    let _ = reopen2.close()
+    io_test_cleanup(world, dir2, path2)
+  }
+}
+
+struct FailingInstrOverride {
+  calls : Array[Int]
+}
+
+impl sqlite_ext::ScalarFunction for FailingInstrOverride {
+  fn name(self : FailingInstrOverride) -> String { "instr" }
+  fn arity(self : FailingInstrOverride) -> Int { 2 }
+  fn deterministic(self : FailingInstrOverride) -> Bool { false }
+  fn call(self : FailingInstrOverride, _args : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    self.calls[0] = self.calls[0] + 1
+    Err(sqlite_sql::SqlError::Runtime("instr override boom"))
+  }
+  fn call_subtype(
+    self : FailingInstrOverride,
+    args : Array[sqlite_ext::JsonArgument],
+  ) -> Result[sqlite_ext::JsonResult, sqlite_sql::SqlError] {
+    let values : Array[sqlite_sql::Value] = []
+    for arg in args { values.push(arg.value) }
+    Ok(sqlite_ext::JsonResult::{ value: self.call(values)?, json_subtype: false })
+  }
+}
+
+test "dml_trigger_fast S2_12a runtime scalar override invalidates trigger body plan (DELETE and WAL)" (world : World) {
+  for mode in ["DELETE", "WAL"] {
+    let dir = io_test_dir(world)
+    let path = dir + "/dml_trig_scalar_override_" + mode + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec("PRAGMA journal_mode=" + mode))
+    must_db(db.exec("CREATE TABLE src(x INT)"))
+    must_db(db.exec("CREATE TABLE target(k INT, v INT)"))
+    must_db(db.exec("CREATE INDEX idx_target_k ON target(k)"))
+    must_db(db.exec("INSERT INTO target VALUES (1, 10)"))
+    must_db(db.exec(
+      "CREATE TRIGGER tr_src_ai AFTER INSERT ON src BEGIN " +
+      "UPDATE target SET v = v + 1 WHERE instr('abc', 'a') = 1 AND k = NEW.x; " +
+      "END",
+    ))
+
+    // Warm up trigger body static plan cache with built-in instr/2.
+    must_db(db.exec("INSERT INTO src VALUES (1)"))
+    debug_assert(query_int(db, "SELECT v FROM target WHERE k = 1") == 11L, mode + " warmup update failed")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM src") == 1L, mode + " warmup src count failed")
+
+    // Register runtime scalar override for instr/2 that always fails.
+    let calls = [0]
+    must_db(db.register_scalar(FailingInstrOverride::{ calls }))
+
+    // Both NULL (StaticEmpty) and non-matching key (999) must invoke the overridden instr/2,
+    // return an error, and roll back the INSERT into src.
+    let r_null = db.exec("INSERT INTO src VALUES (NULL)")
+    debug_assert(r_null is Err(_), mode + " NULL insert must fail after instr/2 override")
+    debug_assert(calls[0] >= 1, mode + " NULL insert must invoke overridden instr/2")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM src") == 1L, mode + " NULL insert must rollback src")
+
+    let prev_calls = calls[0]
+    let r_miss = db.exec("INSERT INTO src VALUES (999)")
+    debug_assert(r_miss is Err(_), mode + " missing-key insert must fail after instr/2 override")
+    debug_assert(calls[0] > prev_calls, mode + " missing-key insert must invoke overridden instr/2")
+    debug_assert(query_int(db, "SELECT COUNT(*) FROM src") == 1L, mode + " missing-key insert must rollback src")
+
+    must_db(db.close())
+    io_test_cleanup(world, dir, path)
+  }
+}

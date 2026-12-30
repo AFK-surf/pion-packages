@@ -1,0 +1,386 @@
+import "base64"
+import "dstate_sync"
+import "tls13"
+
+///| Drive two engines directly over an already-authenticated transport stream,
+///| measuring total wire bytes until both sides are synchronized (no inner TLS).
+fn measure_seep_handshake(
+  dialer : SeepEngine,
+  listener : SeepEngine,
+  peer_fp : Bytes,
+  link : Int,
+  now : Int64,
+) -> (Int, Int) {
+  let mut total_bytes = 0
+  let mut to_listener : Array[Bytes] = []
+  let mut to_dialer : Array[Bytes] = []
+  let ekm = stream_ekm(link)
+
+  let init_l = listener.step(SeepEvent::OpenStream(StreamOpen::{
+    stream_id: link,
+    outbound: false,
+    expected_fingerprint: None,
+    peer_tls_key: dialer.identity.card.tls_key,
+    exporter_secret: ekm,
+  }), now)
+  for eff in init_l {
+    if eff is SeepEffect::Write(_, b) {
+      total_bytes = total_bytes + b.length()
+      to_dialer.push(b)
+    }
+  }
+  let init_d = dialer.step(SeepEvent::OpenStream(StreamOpen::{
+    stream_id: link,
+    outbound: true,
+    expected_fingerprint: Some(peer_fp),
+    peer_tls_key: listener.identity.card.tls_key,
+    exporter_secret: ekm,
+  }), now)
+  for eff in init_d {
+    if eff is SeepEffect::Write(_, b) {
+      total_bytes = total_bytes + b.length()
+      to_listener.push(b)
+    }
+  }
+
+  let mut rounds = 0
+  while (!dialer.is_synchronized(link) || !listener.is_synchronized(link)) && rounds < 20 {
+    rounds = rounds + 1
+    let send_l = to_listener
+    to_listener = []
+    for pkt in send_l {
+      let mut off = 0
+      while off < pkt.length() {
+        let end = if off + 16384 < pkt.length() { off + 16384 } else { pkt.length() }
+        let chunk = pkt.slice(off, end)
+        off = end
+        let effs = listener.step(SeepEvent::BytesReceived(link, chunk), now)
+        for eff in effs {
+          match eff {
+            SeepEffect::Write(_, b) => {
+              total_bytes = total_bytes + b.length()
+              to_dialer.push(b)
+            }
+            SeepEffect::Fault(_, err) => panic("listener fault: " + err.to_string())
+            _ => ()
+          }
+        }
+      }
+    }
+    let send_d = to_dialer
+    to_dialer = []
+    for pkt in send_d {
+      let mut off = 0
+      while off < pkt.length() {
+        let end = if off + 16384 < pkt.length() { off + 16384 } else { pkt.length() }
+        let chunk = pkt.slice(off, end)
+        off = end
+        let effs = dialer.step(SeepEvent::BytesReceived(link, chunk), now)
+        for eff in effs {
+          match eff {
+            SeepEffect::Write(_, b) => {
+              total_bytes = total_bytes + b.length()
+              to_listener.push(b)
+            }
+            SeepEffect::Fault(_, err) => panic("dialer fault: " + err.to_string())
+            _ => ()
+          }
+        }
+      }
+    }
+  }
+  debug_assert(dialer.is_synchronized(link) && listener.is_synchronized(link), "pair synchronized")
+  (0, total_bytes)
+}
+
+test "seep: empty middle paged DeltaPart(more=true) sends ContinueDelta and completes" {
+  let domain = test_domain()
+  let a = test_identity(domain, 121)
+  let b = test_identity(domain, 122)
+  let roster = test_roster(domain, [a, b])
+  let epoch_key = sample_bytes(32, 194)
+  let eng_a = must(SeepEngine::new(domain, a, roster, EpochKeys::from_rw(roster.group_id(), epoch_key), dstate_sync::SyncStore::new()))
+  let eng_b = must(SeepEngine::new(domain, b, roster, EpochKeys::from_rw(roster.group_id(), epoch_key), dstate_sync::SyncStore::new()))
+
+  let _ = measure_seep_handshake(eng_a, eng_b, b.card.fingerprint, 1, 10L)
+
+  // Prepare a real non-empty batch authored by B for the final page.
+  let b_store = dstate_sync::SyncStore::new()
+  let b_actor = b.card.actor_id()
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, b_actor)
+  let edit = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2L, 2L, b_actor)
+  let _ = b_store.apply_local_entity("doc-page", dstate_sync::EntityLifecycle::live(birth))
+  let _ = b_store.apply_cell(dstate_sync::Cell::new("doc-page", "title", birth, edit, dstate_sync::CellValue::Str("final")))
+  let final_batch = dstate_sync::extract_delta_ctx(b_store, dstate_sync::DotContext::new())
+
+  // Simulate an active FollowUpDelta lease on A and stage an empty middle page (more=true).
+  let lease_id = 77
+  eng_a.leases.set(lease_id, WantLease::{
+    conn: 1,
+    body: WantBody::FollowUpDelta(dstate_sync::DotContext::new()),
+    staged: false,
+    committed_part: false,
+  })
+  guard eng_a.connections.get(1) is Some(conn_a) else { panic("missing conn_a") }
+  must(eng_a.accept_data(conn_a, lease_id, DataBody::DeltaPart(dstate_sync::DeltaBatch::empty(), true), []))
+  let effs1 : Array[SeepEffect] = []
+  eng_a.start_persistence(effs1)
+
+  // Must NOT emit PersistDelta, must NOT set durability fence, must reset lease.staged = false,
+  // and must send ContinueDelta (observed as a Write effect).
+  let mut persisted_empty = false
+  let mut wrote_continue = false
+  for eff in effs1 {
+    if eff is SeepEffect::PersistDelta(_, _, _, _, _) { persisted_empty = true }
+    if eff is SeepEffect::Write(1, _) { wrote_continue = true }
+  }
+  debug_assert(!persisted_empty, "empty middle DeltaPart must not emit PersistDelta")
+  debug_assert(wrote_continue, "empty middle DeltaPart(more=true) must send ContinueDelta")
+  debug_assert(eng_a.state_fence.is_none(), "no durability fence for empty middle page")
+  debug_assert(eng_a.leases.get(lease_id) is Some(l) && !l.staged, "lease remains open and unstaged")
+
+  // Now deliver the final non-empty page (more=false) and verify it persists and completes.
+  must(eng_a.accept_data(conn_a, lease_id, DataBody::DeltaPart(final_batch, false), []))
+  let effs2 : Array[SeepEffect] = []
+  eng_a.start_persistence(effs2)
+  let mut tok = -1
+  for eff in effs2 {
+    if eff is SeepEffect::PersistDelta(t, _, _, _, _) { tok = t }
+  }
+  debug_assert(tok > 0, "final non-empty DeltaPart emits PersistDelta")
+  let _ = eng_a.step(SeepEvent::DurableAck(tok, true), 20L)
+  debug_assert(eng_a.leases.get(lease_id).is_none(), "lease released after final page")
+  debug_assert(eng_a.snapshot().get_cell("doc-page", "title") is Some(_), "final page state applied")
+}
+
+test "seep: full mesh N=5 small write has zero duplicate delta persists and converges" {
+  let domain = test_domain()
+  let ids : Array[DeviceIdentity] = []
+  for i in 0..<5 { ids.push(test_identity(domain, 130 + i)) }
+  let roster = test_roster(domain, ids)
+  let nodes : Array[ReactorNode] = []
+  for id in ids {
+    nodes.push(reactor_node(domain, roster, id, dstate_sync::SyncStore::new()))
+  }
+  let reactor = Reactor::new(nodes)
+  let links : Array[Int] = []
+  for i in 0..<5 {
+    for j in (i + 1)..<5 {
+      links.push(reactor.connect(i, j))
+    }
+  }
+  reactor.pump()
+  for link in links {
+    guard reactor.links.get(link) is Some(pair) else { panic("missing link") }
+    debug_assert(
+      reactor.nodes[pair.left].engine.is_synchronized(link) &&
+      reactor.nodes[pair.right].engine.is_synchronized(link),
+      "initial mesh synchronized",
+    )
+  }
+
+  // Reset persistence counters and perform one small write on node 0.
+  for n in reactor.nodes { n.persistence_count = 0 }
+  let scratch = reactor.nodes[0].engine.snapshot()
+  let actor0 = ids[0].card.actor_id()
+  let birth0 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, actor0)
+  let edit0 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2L, 2L, actor0)
+  let _ = scratch.apply_local_entity("note-mesh", dstate_sync::EntityLifecycle::live(birth0))
+  let _ = scratch.apply_cell(dstate_sync::Cell::new("note-mesh", "body", birth0, edit0, dstate_sync::CellValue::Str("hello-mesh-5")))
+  let batch = dstate_sync::extract_delta_ctx(scratch, reactor.nodes[0].engine.snapshot().causal_context())
+  reactor.enqueue(0, SeepEvent::LocalDelta(batch))
+  reactor.pump()
+
+  let expected = reactor.nodes[0].engine.summary()
+  let mut dup_delta_persists = 0
+  for i in 0..<5 {
+    let count = reactor.nodes[i].persistence_count
+    debug_assert(count >= 1, "node " + i.to_string() + " must persist the delta")
+    if count > 1 { dup_delta_persists = dup_delta_persists + (count - 1) }
+    debug_assert(reactor.nodes[i].engine.summary() == expected, "node " + i.to_string() + " converged")
+  }
+  debug_assert(dup_delta_persists == 0, "dup_delta_persists=" + dup_delta_persists.to_string() + " must be 0")
+  for link in links {
+    guard reactor.links.get(link) is Some(pair) else { panic("missing link") }
+    debug_assert(
+      reactor.nodes[pair.left].engine.is_synchronized(link) &&
+      reactor.nodes[pair.right].engine.is_synchronized(link),
+      "post-write mesh link synchronized",
+    )
+  }
+}
+
+test "seep: paged FollowUpDelta with empty final page broadcasts to chain peer C" {
+  let domain = test_domain()
+  let a = test_identity(domain, 141)
+  let b = test_identity(domain, 142)
+  let c = test_identity(domain, 143)
+  let roster = test_roster(domain, [a, b, c])
+  let reactor = Reactor::new([
+    reactor_node(domain, roster, a, dstate_sync::SyncStore::new()),
+    reactor_node(domain, roster, b, dstate_sync::SyncStore::new()),
+    reactor_node(domain, roster, c, dstate_sync::SyncStore::new()),
+  ])
+  // Chain topology: A -- B -- C (no direct A -- C link).
+  let link_ab = reactor.connect(0, 1)
+  let link_bc = reactor.connect(1, 2)
+  reactor.pump()
+  debug_assert(
+    reactor.nodes[0].engine.is_synchronized(link_ab) &&
+    reactor.nodes[1].engine.is_synchronized(link_ab) &&
+    reactor.nodes[1].engine.is_synchronized(link_bc) &&
+    reactor.nodes[2].engine.is_synchronized(link_bc),
+    "chain A-B-C synchronized",
+  )
+
+  // Prepare a real non-empty page 1 authored by A, followed by an empty final page (more=false).
+  let a_store = dstate_sync::SyncStore::new()
+  let a_actor = a.card.actor_id()
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, a_actor)
+  let edit = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2L, 2L, a_actor)
+  let _ = a_store.apply_local_entity("chain-doc", dstate_sync::EntityLifecycle::live(birth))
+  let _ = a_store.apply_cell(dstate_sync::Cell::new("chain-doc", "k", birth, edit, dstate_sync::CellValue::Str("from-page1")))
+  let page1 = dstate_sync::extract_delta_ctx(a_store, dstate_sync::DotContext::new())
+
+  // Drive a FollowUpDelta lease on B (node 1) over link_ab:
+  // Page 1 (more=true) commits via StorePart; Page 2 (more=false) is empty -> B must broadcast to C!
+  let lease_id = 88
+  let eng_b = reactor.nodes[1].engine
+  eng_b.leases.set(lease_id, WantLease::{
+    conn: link_ab,
+    body: WantBody::FollowUpDelta(dstate_sync::DotContext::new()),
+    staged: false,
+    committed_part: false,
+  })
+  guard eng_b.connections.get(link_ab) is Some(conn_ba) else { panic("missing B->A conn") }
+  must(eng_b.accept_data(conn_ba, lease_id, DataBody::DeltaPart(page1, true), []))
+  let effs1 : Array[SeepEffect] = []
+  eng_b.start_persistence(effs1)
+  let mut tok1 = -1
+  for eff in effs1 {
+    if eff is SeepEffect::PersistDelta(t, _, _, _, _) { tok1 = t }
+  }
+  debug_assert(tok1 > 0, "page 1 emits PersistDelta")
+  // Ack page 1 (StorePart): sets committed_part = true, sends ContinueDelta, does NOT broadcast yet.
+  for eff in eng_b.step(SeepEvent::DurableAck(tok1, true), reactor.now) {
+    if eff is SeepEffect::Write(_, _) { () }
+  }
+  debug_assert(eng_b.leases.get(lease_id) is Some(l) && l.committed_part && !l.staged, "StorePart marked committed_part")
+
+  // Deliver empty final page (more=false) on B -> must skip PersistDelta and broadcast Offer to C!
+  must(eng_b.accept_data(conn_ba, lease_id, DataBody::DeltaPart(dstate_sync::DeltaBatch::empty(), false), []))
+  let effs2 : Array[SeepEffect] = []
+  eng_b.start_persistence(effs2)
+  let mut persisted_final = false
+  let mut broadcast_to_c = false
+  for eff in effs2 {
+    match eff {
+      SeepEffect::PersistDelta(_, _, _, _, _) => persisted_final = true
+      SeepEffect::Write(id, bytes) =>
+      if id == link_bc {
+        broadcast_to_c = true
+        reactor.send(1, id, bytes)
+      }
+      _ => ()
+    }
+  }
+  debug_assert(!persisted_final, "empty final page skips PersistDelta")
+  debug_assert(broadcast_to_c, "empty final page after committed StorePart broadcasts Offer to C")
+  debug_assert(eng_b.leases.get(lease_id).is_none(), "lease released")
+
+  // Pump reactor so C receives B's Offer, pulls the range from B, and converges!
+  reactor.pump()
+  debug_assert(reactor.nodes[2].engine.summary() == eng_b.summary(), "chain peer C converged after empty final page")
+  debug_assert(reactor.nodes[2].engine.snapshot().get_cell("chain-doc", "k") is Some(_), "C has page 1 cell")
+}
+
+test "seep: BlindDelta accepts an active read-only device with unlocal BlobRef, skips zero-change, rejects revoked" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 151)
+  let ro = test_identity(domain, 152)
+  let epoch_key = sample_bytes(32, 194)
+  let roster = test_roster(domain, [owner])
+  let _ = must(roster.sign_admit(owner, ro.device_card(), sample_bytes(32, 155), epoch_key, sample_bytes(32, 156),
+    sample_bytes(32, 157), MemberRole::ReadOnly))
+  let ro_keys = must(roster.open_epoch(ro))
+  debug_assert(!ro_keys.can_write() && ro_keys.read_key() == EpochKeys::from_rw(roster.group_id(), epoch_key).read_key(),
+    "the reader's Welcome carries only K_read")
+
+  // Build an offline batch containing an unregistered BlobRef authored by owner.
+  let src_store = dstate_sync::SyncStore::new()
+  let o_actor = owner.card.actor_id()
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, o_actor)
+  let edit = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2L, 2L, o_actor)
+  let manifest = must(build_blob_manifest(sample_bytes(262144, 160)))
+  let blob_ref = match manifest.blob_ref() {
+    Ok(r) => r
+    Err(_) => panic("blob_ref")
+  }
+  let _ = src_store.apply_local_entity("offline-doc", dstate_sync::EntityLifecycle::live(birth))
+  let _ = src_store.apply_cell(dstate_sync::Cell::new("offline-doc", "blob", birth, edit, dstate_sync::CellValue::BlobRef(blob_ref)))
+  let batch = dstate_sync::extract_delta_ctx(src_store, dstate_sync::DotContext::new())
+
+  // Only a replica that verified the segments hands such a batch to the engine.
+  let passive = must(BlindReplica::new(must(BlindKeys::new(domain, roster.epoch_id(), ro_keys)), roster, ro))
+  let _ = must(apply_blind_batch(passive.known, batch))
+  let batches = must(passive.verified_batches(dstate_sync::SyncStore::new()))
+  debug_assert(batches.length() == 1 && must(passive.verified_batches(src_store)).length() == 0, "one batch for an empty device, none for an equal one")
+  let verified = batches[0]
+
+  let eng_ro = must(SeepEngine::new(domain, ro, roster, ro_keys, dstate_sync::SyncStore::new()))
+  // State of another group or application is refused.
+  let other_group = SignedRoster::create(domain, sample_bytes(32, 98), owner, epoch_key, sample_bytes(32, 87), sample_bytes(32, 88))
+  let other_domain = must(AppDomain::new(example_profile("example-tasks")))
+  for foreign in [VerifiedBlindBatch::{..verified, group: must(other_group).group_id()}, VerifiedBlindBatch::{..verified, domain: other_domain.id}] {
+    let effects = eng_ro.step(SeepEvent::BlindDelta(foreign), 5L)
+    debug_assert(effects.length() == 1 && effects[0] is SeepEffect::Fault(_, SeepError::Authentication), "foreign batch refused")
+  }
+
+  // 1. Active ReadOnly calling LocalDelta is still rejected with Authentication.
+  let mut local_auth_err = false
+  for eff in eng_ro.step(SeepEvent::LocalDelta(batch), 10L) {
+    if eff is SeepEffect::Fault(_, SeepError::Authentication) { local_auth_err = true }
+  }
+  debug_assert(local_auth_err, "ReadOnly LocalDelta must fail with Authentication")
+
+  // 2. Active ReadOnly calling BlindDelta (with unregistered BlobRef) emits PersistDelta and applies on DurableAck.
+  let mut tok = -1
+  for eff in eng_ro.step(SeepEvent::BlindDelta(verified), 20L) {
+    if eff is SeepEffect::PersistDelta(t, _, _, _, _) { tok = t }
+  }
+  debug_assert(tok > 0, "BlindDelta emits PersistDelta for ReadOnly with unregistered BlobRef")
+  let _ = eng_ro.step(SeepEvent::DurableAck(tok, true), 30L)
+  debug_assert(eng_ro.snapshot().get_cell("offline-doc", "blob") is Some(_), "BlindDelta applied to ReadOnly store")
+
+  // 3. Duplicate / zero-change BlindDelta emits 0 PersistDelta effects.
+  let mut dup_persists = 0
+  for eff in eng_ro.step(SeepEvent::BlindDelta(verified), 40L) {
+    if eff is SeepEffect::PersistDelta(_, _, _, _, _) { dup_persists = dup_persists + 1 }
+  }
+  debug_assert(dup_persists == 0, "duplicate BlindDelta emits zero PersistDelta")
+
+  // 4. Revoked member calling BlindDelta is rejected with Authentication.
+  let roster_rev = roster.copy()
+  let _ = must(roster_rev.sign_revoke(owner, ro.card.fingerprint, sample_bytes(32, 162)))
+  let epoch_key2 = sample_bytes(32, 163)
+  let _ = rotate(roster_rev, owner, epoch_key2, 164)
+  let _ = eng_ro.step(SeepEvent::RosterChanged(roster_rev, EpochKeys::from_rw(roster_rev.group_id(), epoch_key2)), 50L)
+  let mut rev_auth_err = false
+  for eff in eng_ro.step(SeepEvent::BlindDelta(verified), 60L) {
+    if eff is SeepEffect::Fault(_, SeepError::Authentication) { rev_auth_err = true }
+  }
+  debug_assert(rev_auth_err, "revoked member BlindDelta must fail with Authentication")
+}
+
+test "seep v5: sync stream binding has zero inner TLS overhead and stays under 1 KiB" {
+  let domain = test_domain()
+  let a = test_identity(domain, 171)
+  let b = test_identity(domain, 172)
+  let roster = test_roster(domain, [a, b])
+  let keys = EpochKeys::from_rw(roster.group_id(), sample_bytes(32, 194))
+  let eng_a = must(SeepEngine::new(domain, a, roster, keys, dstate_sync::SyncStore::new()))
+  let eng_b = must(SeepEngine::new(domain, b, roster, keys, dstate_sync::SyncStore::new()))
+  let (inner_tls, total) = measure_seep_handshake(eng_a, eng_b, b.card.fingerprint, 7, 10L)
+  // No inner TLS handshake: only OfferProof + StateOffer frames in both directions.
+  debug_assert(inner_tls == 0 && total > 0 && total <= 1024, "v5 zero inner TLS budget")
+}

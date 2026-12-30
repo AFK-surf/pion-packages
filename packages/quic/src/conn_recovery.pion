@@ -1,0 +1,664 @@
+///| Per-path mutable counterpart of the verified estimator. Keep the old smoothed
+///| value until the variance has been computed.
+struct RttState {
+  mut latest_rtt_us : Int64
+  mut min_rtt_us : Int64
+  mut smoothed_rtt_us : Int64
+  mut rttvar_us : Int64
+}
+
+fn RttState::initial() -> RttState {
+  RttState::{ latest_rtt_us: 0L, min_rtt_us: 0L, smoothed_rtt_us: initial_rtt_us, rttvar_us: initial_rtt_us / 2L }
+}
+
+fn RttState::sample(self : RttState, measured_us : Int64, ack_delay_us : Int64) -> Unit {
+  let latest = min_i64(max_i64(measured_us, 1L), recovery_time_max)
+  if self.latest_rtt_us == 0L {
+    self.latest_rtt_us = latest
+    self.min_rtt_us = latest
+    self.smoothed_rtt_us = latest
+    self.rttvar_us = latest / 2L
+    return
+  }
+  let minimum = min_i64(self.min_rtt_us, latest)
+  let delay = max_i64(0L, ack_delay_us)
+  let adjusted = if delay <= latest - minimum { latest - delay } else { latest }
+  let delta = max_i64(self.smoothed_rtt_us - adjusted, adjusted - self.smoothed_rtt_us)
+  self.latest_rtt_us = latest
+  self.min_rtt_us = minimum
+  self.rttvar_us = (3L * self.rttvar_us + delta) / 4L
+  self.smoothed_rtt_us = (7L * self.smoothed_rtt_us + adjusted) / 8L
+}
+
+///| RFC 9002 section 6.1.2: one RTT and `eighths` of it, 9/8 unless the path is known to reorder by more.
+fn RttState::loss_delay_us(self : RttState, eighths : Int64 = 1L) -> Int64 {
+  max_i64(recovery_granularity_us, (8L + eighths) * max_i64(self.latest_rtt_us, self.smoothed_rtt_us) / 8L)
+}
+
+fn RttState::pto_us(self : RttState, max_ack_delay_us : Int64, backoff : Int) -> Int64 {
+  RttEstimate::{
+    latest_rtt_us: self.latest_rtt_us,
+    min_rtt_us: self.min_rtt_us,
+    smoothed_rtt_us: self.smoothed_rtt_us,
+    rttvar_us: self.rttvar_us,
+  }.pto_us(max_ack_delay_us, backoff)
+}
+
+///| Cap the PTO allowance for idle and draining timers at 60 seconds.
+fn RttState::three_pto_timeout_us(self : RttState, max_ack_delay_us : Int64, backoff : Int) -> Int64 {
+  3L * min_i64(self.pto_us(max_ack_delay_us, backoff), 20000000L)
+}
+
+///| ACK handling, loss detection, probe timeout, and the shared session alarm.
+
+fn QuicConnection::peer_ack_delay(self : QuicConnection) -> Int64 {
+  match self.peer {
+    Some(params) => params.max_ack_delay.to_int64() * 1000L
+    None => 0L
+  }
+}
+
+fn QuicConnection::ack_delay(self : QuicConnection, encoded : UInt64) -> Int64 {
+  if !self.confirmed { return 0L }
+  match self.peer {
+    Some(params) => {
+      let exponent = params.ack_delay_exponent.to_int64().to_int()
+      let maximum = self.peer_ack_delay()
+      if encoded > (maximum.to_uint64() >> exponent) { maximum }
+      else { (encoded << exponent).to_int64() }
+    }
+    None => 0L
+  }
+}
+
+fn QuicConnection::acknowledge(self : QuicConnection, index : Int, ack : AckFrame, out : Array[QuicEvent], same_path : Bool = false) -> Result[Unit, UInt64] {
+  let code = self.apply_ack(index, ack.largest_acked, ack.ack_delay, ack.first_ack_range, Some(ack), out, same_path)
+  if code == 0UL { Ok(()) } else { Err(code) }
+}
+
+///| An ordinary ACK always refers to path zero. A PATH_ACK names its path explicitly.
+fn QuicConnection::acknowledge_single_range(
+  self : QuicConnection, path : UInt64, largest : UInt64, delay : UInt64, first : UInt64, out : Array[QuicEvent],
+) -> UInt64 {
+  let back = self.mp.cur
+  let mut target = 0
+  if path != varint_max {
+    if path > self.mp.local_max { return 0x0aUL }
+    target = self.slot_index(path)
+    if target < 0 { return 0UL }
+  }
+  let same_path = target == back && self.rx_path.equals(self.active.addr)
+  if target != back { self.use_slot(target) }
+  let code = self.apply_ack(2, largest, delay, first, None, out, same_path)
+  if target != back { self.use_slot(back) }
+  code
+}
+
+///| The frame is only needed for additional ranges or ECN counts.
+fn QuicConnection::apply_ack(
+  self : QuicConnection, index : Int, high : UInt64, delay : UInt64, first : UInt64, ack : Option[AckFrame], out : Array[QuicEvent], same_path : Bool = false,
+) -> UInt64 {
+  let low = high - first
+  let space = self.spaces[index]
+  if high >= space.next_pn { return 0x0aUL }
+  // RFC 9000 §13.4.2.1: ECN counts are validated only on an ACK that raises the largest
+  // acknowledged packet; a reordered older ACK carries stale counts (P1-2).
+  let advances = match space.largest_acked { Some(known) => high > known; None => true }
+  if advances { space.largest_acked = Some(high) }
+  // Multipath: a newly acknowledged packet proves the path works, wherever the ACK arrived.
+  if advances && index == 2 && self.mp.slots.length() > 0 { self.mp.slots[self.mp.cur].last_rx = self.now }
+  let mut eliciting = false
+  let bbr3 = self.bbr is Some(bbr) && bbr.v3 is Some(_)
+  // The RTT sample of the largest acknowledged packet, or `no_instant` (an `Int64`, not a boxed
+  // `Option`).
+  let mut sample = no_instant
+  let mut sample_on_current_address = false
+  let mut newly_marked = 0UL
+  let mut largest_sent_at = -1L
+  if index == 2 { self.mtu_probe_acked(ack, low, high) }
+  // ACK-only packets (not in flight) still give RTT samples; visited in place, without
+  // collecting them into an array first.
+  let counters = self.mp.path_counters()
+  let ack_only = space.ack_only
+  for i in 0..<ack_only.length() {
+    let packet = ack_only[i]
+    if packet.number <= high && (packet.number >= low || (ack is Some(f) && ack_covers(f, packet.number))) {
+      ack_only[i] = no_ack_only_packet()
+      counters.acked += 1UL
+      if packet.number == high && (!bbr3 || packet.path_generation == self.path_generation) {
+        sample = self.now - packet.sent_at
+        sample_on_current_address = packet.path_generation == self.path_generation
+        largest_sent_at = packet.sent_at
+      }
+      if index == 2 { self.keys[2].tx.acknowledge_generation(packet.generation, self.now) }
+    }
+  }
+  // Packets above the largest acknowledged cannot be covered by this ACK; `sent` is in
+  // packet-number order, so the scan stops there.
+  let sent = space.sent
+  let mut direct_end = 0
+  // An advancing ACK covering the live head leaves no earlier packet to lose.
+  // Packet numbers increase strictly. Try the dense prefix first, then handle gaps.
+  if index == 2 && advances && sent.len > 0 && sent.get(0).number >= low && sent.get(0).number <= high &&
+  self.keys[2].tx.acked && (self.ecn.phase is EcnPhase::Disabled || self.ecn.phase is EcnPhase::Failed) {
+    let span = high - sent.get(0).number
+    let mut last = sent.len - 1
+    if span < last.to_int64().to_uint64() { last = span.to_int64().to_int() }
+    while last > 0 && sent.get(last).number > high { last -= 1 }
+    let packet = sent.get(last)
+    if packet.number == high && packet.eliciting {
+      direct_end = last + 1
+      if !bbr3 || packet.path_generation == self.path_generation {
+        eliciting = true
+        sample = self.now - packet.sent_at
+        sample_on_current_address = packet.path_generation == self.path_generation
+        largest_sent_at = packet.sent_at
+      }
+    }
+  }
+  if direct_end == 0 {
+    for i in 0..<sent.len {
+      let packet = sent.get(i)
+      if packet.number > high { break }
+      if packet.number >= low || (ack is Some(f) && ack_covers(f, packet.number)) {
+        if !bbr3 || packet.path_generation == self.path_generation {
+          if high == packet.number {
+            sample = self.now - packet.sent_at
+            sample_on_current_address = packet.path_generation == self.path_generation
+            largest_sent_at = packet.sent_at
+          }
+          if packet.eliciting { eliciting = true }
+        }
+        if packet.ecn_marked { newly_marked = newly_marked + 1UL }
+        if index == 1 { self.peer_validated = true }
+        if index == 2 { self.keys[2].tx.acknowledge_generation(packet.generation, self.now) }
+      }
+    }
+  }
+  if index == 2 && advances && self.ecn.on_ack(match ack { Some(f) => f.ecn; None => None }, newly_marked) && largest_sent_at >= 0L {
+    // RFC 9002 §7.1 / §B.7: a CE count increase is a congestion event without loss, dated by the
+    // send time of the largest acknowledged packet so one RTT reduces once (P1-3).
+    self.spurious_recovery = None
+    self.cc.on_packet_lost(0L, largest_sent_at, self.now)
+  }
+  // Undo before loss detection and delivery: a loss this ACK reveals then reduces the restored
+  // window once, and growth from packets it newly acknowledges is kept.
+  self.confirm_spurious_cubic_loss(index, ack, low, high)
+  self.confirm_late_packets(index, ack, low, high)
+  let mut rtt_sample_us = -1L
+  if eliciting {
+    if sample != no_instant {
+      if self.first_rtt_at is None { self.first_rtt_at = Some(self.now) }
+      self.rtt.sample(sample, if index == 2 { self.ack_delay(delay) } else { 0L })
+      rtt_sample_us = self.rtt.latest_rtt_us
+      if index == 2 && same_path && sample_on_current_address {
+        counters.same_path_rtt_us = rtt_sample_us
+        counters.same_path_rtt_gen += 1UL
+      }
+    }
+    if self.peer_validated { self.pto_count = 0 }
+  }
+  if direct_end > 0 {
+    space.loss_time = None
+    self.finish_delivery(index, sent.slots, sent.head, direct_end, sent.slots.length() - 1, out, rtt_sample_us, false)
+    sent.advance(direct_end)
+  } else {
+    self.detect_loss(index, ack, out, rtt_sample_us, low, high)
+  }
+  0UL
+}
+
+fn QuicConnection::deliver(self : QuicConnection, index : Int, item : Transmission) -> Unit {
+  self.spaces[index].forget_queued_delivery(item)
+  item.delivered = true
+  if item.stream_bytes > 0 {
+    self.streams.release_buffered(item.stream_bytes)
+  }
+  if item.lazy {
+    self.stream_data_acked(item.stream_id, item.stream_offset, item.stream_fin, item.stream_bytes)
+    return
+  }
+  match item.frame {
+    Frame::Stream(frame) => self.stream_data_acked(frame.stream_id, frame.offset, frame.fin, frame.data.length())
+    Frame::ResetStream(id, _, _) => self.stream_reset_acked(id)
+    Frame::RetireConnectionId(_) => if self.ids.retiring > 0 { self.ids.retiring = self.ids.retiring - 1 }
+    _ => ()
+  }
+}
+
+fn QuicConnection::should_retry(self : QuicConnection, item : Transmission) -> Bool {
+  if !item.reliable || item.delivered || item.queued { return false }
+  let table = self.streams
+  match item.frame {
+    Frame::MaxData(limit) => limit == table.recv_limit
+    Frame::MaxStreamData(id, limit) => table.entries.get(id) is Some(s) && limit == s.recv_limit && !s.recv_done
+    Frame::MaxStreams(bidi, limit) => limit == table.local_limit[if bidi { 0 } else { 1 }]
+    Frame::DataBlocked(limit) => limit == table.send_limit
+    Frame::StreamDataBlocked(id, limit) => table.entries.get(id) is Some(s) && limit == s.send_limit && !s.send_done
+    Frame::StreamsBlocked(bidi, limit) => limit == table.peer_limit[if bidi { 0 } else { 1 }]
+    _ => true
+  }
+}
+
+///| Queue a shared transmission once, keeping BBRv3 STREAM repairs ahead of later offsets.
+fn QuicConnection::requeue_reliable(self : QuicConnection, index : Int, item : Transmission) -> Bool {
+  if !self.should_retry(item) { return false }
+  item.queued = true
+  let space = self.spaces[index]
+  let bbr3_order = index == 2 && self.bbr is Some(bbr) && bbr.v3 is Some(_)
+  space.requeue_transmission(item, bbr3_order)
+  true
+}
+
+fn packet_in_flight(space : PacketSpace) -> Bool {
+  for i in 0..<space.sent.len {
+    if space.sent.get(i).eliciting { return true }
+  }
+  false
+}
+
+fn QuicConnection::detect_loss(
+  self : QuicConnection,
+  index : Int,
+  ack : Option[AckFrame],
+  out : Array[QuicEvent],
+  rtt_sample_us : Int64 = -1L,
+  ack_low : UInt64 = 1UL,
+  ack_high : UInt64 = 0UL,
+) -> Unit {
+  let space = self.spaces[index]
+  space.loss_time = None
+  let largest = match space.largest_acked {
+    Some(v) => v
+    None => return
+  }
+  let threshold = self.rtt.loss_delay_us(if index == 2 { self.loss_log.reorder_eighths } else { 1L })
+  let persistent = 3L * self.rtt.pto_us(self.peer_ack_delay(), 0)
+  // `recovery_packet_lost` holds the initial packet threshold: what the path learned beyond it moves the packet up.
+  let tolerated = if index == 2 { self.loss_log.packet_threshold - initial_packet_threshold } else { 0UL }
+  // Per-space scratch arrays, emptied before returning (no two arrays per ACK, no packets kept alive).
+  let acked = space.acked_scratch
+  // Packets still outstanding at or below `largest` (neither acknowledged nor lost yet).
+  let kept = space.kept_scratch
+  // RFC 9002 §7.6.2: only the packets declared lost by this ACK, with nothing between them acknowledged or still
+  // outstanding, can span a persistent congestion period. `no_instant` when no period is open.
+  let mut persistent_start = no_instant
+  let mut had_loss = false
+  let mut had_persistent = false
+  // The earliest time an outstanding packet becomes lost by time, or `no_instant`.
+  let mut loss_at = no_instant
+  // Only packets at or below `largest` can be acknowledged or declared lost
+  // (`recovery_packet_lost` is false above it, and an ACK never covers more than its largest):
+  // visit the in-order prefix up to it and leave the rest of `sent` untouched.
+  let sent = space.sent
+  let total = sent.len
+  let mut end = 0
+  while end < total && sent.get(end).number <= largest { end = end + 1 }
+  for i in 0..<end {
+    let packet = sent.get(i)
+    let acknowledged = (packet.number >= ack_low && packet.number <= ack_high) || (ack is Some(f) && ack_covers(f, packet.number))
+    if acknowledged {
+      acked.push(packet)
+      persistent_start = no_instant
+    } else if recovery_packet_lost(min_u64(packet.number + tolerated, largest), largest, self.now - packet.sent_at, threshold) {
+      had_loss = true
+      self.stat_packets_lost = self.stat_packets_lost + 1UL
+      self.mp.path_counters().lost += 1UL
+      let current_path = packet.path_generation == self.path_generation
+      if current_path { self.track_cubic_loss(index, packet) }
+      if current_path {
+        self.cc.on_packet_lost(packet.size, packet.sent_at, self.now)
+        if index == 2 && self.bbr is Some(bbr) && bbr.v3 is Some(_) {
+          let losses = match space.bbr3_loss_scratch {
+            Some(pending) => pending
+            None => {
+              let pending : Array[SentPacket] = []
+              space.bbr3_loss_scratch = Some(pending)
+              pending
+            }
+          }
+          losses.push(packet)
+        } else if index == 2 {
+          self.loss_log.note(packet, self.now, 0L)
+        }
+      }
+      if packet.ecn_marked { self.ecn.on_marked_lost() }
+      if current_path && packet.eliciting && self.first_rtt_at is Some(first) && packet.sent_at >= first {
+        if persistent_start == no_instant { persistent_start = packet.sent_at }
+        if packet.sent_at - persistent_start > persistent {
+          had_persistent = true
+          self.spurious_recovery = None
+          self.mtu_black_hole()
+          self.cc.on_persistent_congestion()
+          persistent_start = no_instant
+        }
+      }
+      if packet.item is Some(item) { let _ = self.requeue_reliable(index, item) }
+      packet.item = None
+      if packet.extra is Some(extra) {
+        for item in extra { let _ = self.requeue_reliable(index, item) }
+      }
+      packet.extra = None
+    } else {
+      kept.push(i)
+      persistent_start = no_instant
+      let due = packet.sent_at + threshold
+      if loss_at == no_instant || due < loss_at { loss_at = due }
+    }
+  }
+  if loss_at != no_instant { space.loss_time = Some(loss_at) }
+  // Move kept records right to the end of the scanned prefix. Swap backwards
+  // so each slot remains unique and no unread record is overwritten. ACK scratch
+  // holds the records themselves, so these swaps never change delivery identity.
+  let new_head = end - kept.length()
+  let mask = sent.slots.length() - 1
+  let mut j = kept.length()
+  while j > 0 {
+    j -= 1
+    let src = (sent.head + kept[j]) & mask
+    let dst = (sent.head + new_head + j) & mask
+    if src != dst {
+      let tmp = sent.slots[dst]
+      sent.slots[dst] = sent.slots[src]
+      sent.slots[src] = tmp
+    }
+  }
+  kept.clear()
+  // A later packet of the same batch may have opened a new episode.
+  if had_persistent { self.spurious_recovery = None }
+  self.finish_delivery(index, acked, 0, acked.length(), -1, out, rtt_sample_us, had_loss)
+  // The ACK closes the preceding delivered sample. New loss from its gaps
+  // enters the BBRv3 model after delivery, as in the reference implementation.
+  if space.bbr3_loss_scratch is Some(losses) && self.bbr is Some(bbr) && bbr.v3 is Some(v3) {
+    for packet in losses {
+      v3.note_loss(packet, self.now, self.delivered, space.next_pn, bbr.mtu, bbr.window)
+      self.loss_log.note(packet, self.now, v3.lost)
+    }
+    losses.clear()
+    // Persistent congestion is not taken back.
+    if had_persistent { v3.keep_loss_response() }
+  }
+  acked.clear()
+  sent.advance(new_head)
+}
+
+fn QuicConnection::finish_delivery(
+  self : QuicConnection, index : Int, acked : Array[SentPacket], start : Int, count : Int, mask : Int,
+  out : Array[QuicEvent], rtt_sample_us : Int64, had_loss : Bool,
+) -> Unit {
+  let mut acked_bytes = 0L
+  let mut has_sample = false
+  let mut prior_delivered = 0L
+  let mut prior_time = 0L
+  let mut prior_first_sent = 0L
+  let mut sample_sent_at = 0L
+  let mut sample_pn = 0UL
+  let mut sample_app_limited = false
+  self.mp.path_counters().acked += count.to_int64().to_uint64()
+  let mut sample_bbr3_inflight = 0L
+  let mut sample_bbr3_lost_at_send = 0L
+  let mut writable = false
+  let bbr3 = self.bbr is Some(bbr) && bbr.v3 is Some(_)
+  for i in 0..<count {
+    let packet = acked[(start + i) & mask]
+    let current_path = packet.path_generation == self.path_generation
+    if current_path { self.cc.on_packet_acked(packet.size, packet.sent_at) }
+    // Stream delivery spans a migration, but BBRv3's delivery clock and model are path-specific.
+    if index == 2 && (!bbr3 || current_path) {
+      self.delivered = self.delivered + packet.size
+      self.delivered_time_us = self.now
+      acked_bytes = acked_bytes + packet.size
+      if !has_sample || packet.delivered_at_send > prior_delivered ||
+      (packet.delivered_at_send == prior_delivered && packet.number >= sample_pn) {
+        has_sample = true
+        prior_delivered = packet.delivered_at_send
+        prior_time = packet.delivered_time_at_send
+        prior_first_sent = packet.first_sent_at
+        sample_sent_at = packet.sent_at
+        sample_pn = packet.number
+        sample_app_limited = packet.is_app_limited
+        sample_bbr3_inflight = packet.bbr3_inflight_at_send
+        sample_bbr3_lost_at_send = packet.bbr3_lost_at_send
+      }
+    }
+    if packet.item is Some(item) && !item.delivered {
+      self.deliver(index, item)
+      if item.stream_bytes > 0 { writable = true }
+    }
+    packet.item = None
+    if packet.extra is Some(extra) {
+      for item in extra {
+        if !item.delivered {
+          self.deliver(index, item)
+          if item.stream_bytes > 0 { writable = true }
+        }
+      }
+    }
+    packet.extra = None
+  }
+  if writable { out.push(QuicEvent::Writable) }
+  if self.bbr is Some(bbr) {
+    if index == 2 && has_sample {
+      if sample_sent_at > self.first_sent_time_us {
+        self.first_sent_time_us = sample_sent_at
+      }
+      let delivered_delta = self.delivered - prior_delivered
+      let send_elapsed = max_i64(0L, sample_sent_at - prior_first_sent)
+      let ack_elapsed = max_i64(0L, self.now - prior_time)
+      let interval_us = max_i64(send_elapsed, ack_elapsed)
+      let is_app_limited = sample_app_limited || (self.app_limited_until > 0L && self.delivered <= self.app_limited_until)
+      if self.app_limited_until > 0L && self.delivered >= self.app_limited_until {
+        self.app_limited_until = 0L
+      }
+      if bbr.v3 is Some(v3) {
+        let sample = Bbr3Sample::{
+          delivered: self.delivered, prior_delivered, acked: acked_bytes, interval_us,
+          rtt_us: rtt_sample_us, now_us: self.now, app_limited: sample_app_limited,
+          inflight_at_send: sample_bbr3_inflight, packet_number: sample_pn, lost_since_send: max_i64(0L, v3.lost - sample_bbr3_lost_at_send),
+        }
+        bbr.window = v3.on_ack(sample, bbr.window, bbr.in_flight, bbr.mtu, bbr.first_window, self.rtt.smoothed_rtt_us, self.spaces[index].next_pn)
+      } else {
+        bbr.on_delivery_sample(
+          self.delivered,
+          prior_delivered,
+          delivered_delta,
+          acked_bytes,
+          interval_us,
+          rtt_sample_us,
+          self.now,
+          is_app_limited,
+          had_loss,
+        )
+      }
+    } else if rtt_sample_us > 0L {
+      bbr.on_rtt_sample(rtt_sample_us, self.now)
+    }
+  }
+}
+
+fn QuicConnection::loss_alarm(self : QuicConnection) -> Option[Int64] {
+  let mut due : Option[Int64] = None
+  for space in self.spaces {
+    if space.loss_time is Some(time) { due = earlier(due, time) }
+  }
+  due
+}
+
+fn QuicConnection::probe_alarm(self : QuicConnection) -> Option[(Int64, Int)] {
+  if !self.started || self.closed || self.probes > 0 { return None }
+  let mut pick : Option[(Int64, Int)] = None
+  for i in 0..<3 {
+    let space = self.spaces[i]
+    if !space.retired && (i < 2 || self.confirmed) && packet_in_flight(space) {
+      let last = space.last_eliciting
+      if last != no_instant {
+        let delay = if i == 2 { self.peer_ack_delay() } else { 0L }
+        let due = last + self.rtt.pto_us(delay, self.pto_count)
+        match pick {
+          Some((old, _)) => if due < old { pick = Some((due, i)) }
+          None => pick = Some((due, i))
+        }
+      }
+    }
+  }
+  if (self.role is Role::Server || self.amplification_limited()) && self.amplification_blocked { return None }
+  if pick is None && !self.peer_validated {
+    let index = if self.keys[1].tx.current is Some(_) { 1 } else { 0 }
+    if !self.spaces[index].retired && self.keys[index].tx.current is Some(_) {
+      let sent = self.spaces[index].last_eliciting
+      let last = if sent != no_instant { max_i64(sent, self.last_activity) } else { self.last_activity }
+      pick = Some((last + self.rtt.pto_us(0L, self.pto_count), index))
+    }
+  }
+  pick
+}
+
+fn QuicConnection::restart_idle(self : QuicConnection) -> Unit {
+  self.last_activity = self.now
+  let local_ms = self.local.max_idle_timeout
+  let peer_ms = match self.peer { Some(p) => p.max_idle_timeout; None => 0UL }
+  let raw_ms = if local_ms == 0UL { peer_ms }
+  else if peer_ms == 0UL { local_ms }
+  else { min_u64(local_ms, peer_ms) }
+  // Bound unconfirmed server handshakes even when idle timeout is disabled (0).
+  let timeout_ms = if raw_ms == 0UL && self.role is Role::Server && !self.confirmed {
+    10000UL
+  } else {
+    raw_ms
+  }
+  self.idle_at = if timeout_ms == 0UL {
+    -1L
+  } else {
+    let requested = min_u64(timeout_ms, clock_ms_max.to_uint64()).to_int64() * 1000L
+    self.now + max_i64(requested, self.rtt.three_pto_timeout_us(self.peer_ack_delay(), self.pto_count))
+  }
+}
+
+fn QuicConnection::deadline(self : QuicConnection) -> Option[Int64] {
+  if self.closed { return self.close_until }
+  let none = 9223372036854775807L
+  let mut due = if self.idle_at >= 0L { self.idle_at } else { none }
+  if self.handshake_done_pending { due = min_i64(due, self.now) }
+  if self.keys[2].rx.previous_until is Some(until) { due = min_i64(due, until) }
+  if self.mp_active() {
+    due = min_i64(due, self.mp_deadline())
+  } else {
+    match self.path_part_deadline() {
+      Some(t) => due = min_i64(due, t)
+      None => ()
+    }
+  }
+  if due == none { None } else { Some(due) }
+}
+
+///| Timers of the current path: loss and probe timeouts, path validation, PMTUD, ACKs and
+///| sendable data (paced on the 1-RTT level).
+fn QuicConnection::path_part_deadline(self : QuicConnection) -> Option[Int64] {
+  let none = 9223372036854775807L
+  let mut due = none
+  let first = if self.mp.cur != 0 { 2 } else { 0 }
+  if self.loss_alarm() is Some(loss) {
+    due = min_i64(due, loss)
+  } else if self.probe_alarm() is Some((probe, _)) {
+    due = min_i64(due, probe)
+  }
+  if self.path_deadline() is Some(t) { due = min_i64(due, t) }
+  if self.mtu_deadline() is Some(t) { due = min_i64(due, t) }
+  if self.path_responses.length() > 0 && !self.amplification_blocked { due = min_i64(due, self.now) }
+  // Armed PTO probes go out now (they ignore the window and pacing).
+  if self.probes > 0 && !self.amplification_blocked && !self.spaces[self.probe_space].retired && self.keys[self.probe_space].tx.current is Some(_) { due = min_i64(due, self.now) }
+  let multipath = self.mp.slots.length() > 0
+  for i in first..<3 {
+    let space = self.spaces[i]
+    if !self.amplification_blocked && !space.retired && self.keys[i].tx.current is Some(_) {
+      if space.history.deadline != no_instant { due = min_i64(due, space.history.deadline) }
+      let own_cost = if i == 2 && multipath { self.own_wire_cost(self.mp.cur) } else { 0L }
+      if own_cost > 0L && self.cc.can_send(own_cost) { due = min_i64(due, max_i64(self.now, self.release_at(None))) }
+      let shared = i < 2 || !multipath || self.mp.data_allowed
+      if shared && own_cost == 0L && self.send_head(i) is Some(item) {
+        let cost = match self.item_wire_size(i, item) {
+          Ok(sz) => sz.to_int64()
+          Err(_) => self.space_send_mtu(i).to_int64()
+        }
+        if self.cc.can_send(cost) {
+          due = min_i64(due, if i == 2 { self.release_at(Some(item)) } else { self.now })
+        }
+      }
+    }
+  }
+  if due == none { None } else { Some(due) }
+}
+
+fn QuicConnection::tick(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  if !self.started { return }
+  if self.closed {
+    if self.close_until is Some(until) && self.now >= until {
+      self.close_until = None
+      self.close_packets.clear()
+    }
+    return
+  }
+  if self.idle_at >= 0L && self.now >= self.idle_at {
+    self.expire_idle(out)
+    return
+  }
+  if self.keys[2].rx.previous_until is Some(until) && self.now >= until {
+    self.keys[2].rx.forget_previous()
+  }
+  if self.mp_active() {
+    self.mp_tick(out)
+  } else {
+    self.tick_path(out)
+  }
+}
+
+///| Timers of the current path.
+fn QuicConnection::tick_path(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  self.tick_paths(out)
+  self.tick_mtu()
+  if self.loss_alarm() is Some(loss) {
+    if self.now >= loss {
+      let first = if self.mp.cur != 0 { 2 } else { 0 }
+      for i in first..<3 { self.detect_loss(i, None, out) }
+    }
+  } else if self.probe_alarm() is Some((probe, index)) && self.now >= probe {
+    if self.pto_count < 2147483647 { self.pto_count = self.pto_count + 1 }
+    if self.pto_count >= 3 && index == 2 { self.mtu_black_hole() }
+    self.queue_probe(index)
+  }
+}
+
+///| Arm one PTO flight for an unanswered handshake when its transport becomes writable again.
+///| The caller flushes through its usual connection or endpoint poll.
+pub fn QuicConnection::retry_handshake(self : QuicConnection) -> Bool {
+  if self.confirmed { return false }
+  guard self.probe_alarm() is Some((_, index)) else { return false }
+  if !packet_in_flight(self.spaces[index]) { return false }
+  self.pto_count = 0
+  self.queue_probe(index)
+  true
+}
+
+fn QuicConnection::queue_probe(self : QuicConnection, index : Int) -> Unit {
+  self.mp.invalidate_primary()
+  self.probe_space = index
+  self.probes = 2
+  let space = self.spaces[index]
+  // Probe with up to two outstanding, reliable frames. Never retransmit DATAGRAM.
+  let mut queued = 0
+  for i in 0..<space.sent.len {
+    let packet = space.sent.get(i)
+    if queued >= 2 { break }
+    if packet.item is Some(item) && self.requeue_reliable(index, item) {
+      queued = queued + 1
+    }
+    if packet.extra is Some(extra) {
+      for item in extra {
+        if queued >= 2 { break }
+        if self.requeue_reliable(index, item) {
+          queued = queued + 1
+        }
+      }
+    }
+  }
+}

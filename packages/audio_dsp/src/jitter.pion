@@ -1,0 +1,379 @@
+///| Codec-agnostic adaptive RTP audio jitter buffer with DTX and wrap-around handling.
+
+///| Decision returned by `JitterBuffer::pull_action`.
+#derive(Eq)
+pub enum PullAction {
+  /// Wait until the next playout deadline or enough initial buffered packets arrive.
+  Wait
+  /// Decode the expected packet payload in order.
+  Decode(Bytes)
+  /// Expected packet is missing, but its immediate successor (`seq + 1`) is queued;
+  /// pass this payload to an in-band FEC decoder while keeping it queued for its own slot.
+  Fec(Bytes)
+  /// Expected packet and immediate successor are absent; run packet-loss concealment.
+  Plc
+}
+
+struct JitterPacket {
+  seq : Int
+  payload : Bytes
+}
+
+///| Adaptive RTP jitter buffer decoupling packet ordering/timing from audio decoding.
+pub struct JitterBuffer {
+  packets : Array[JitterPacket]
+  mut next : Option[Int]
+  mut due_us : Option[Int64]
+  mut started : Bool
+  mut buffering : Bool
+  mut extra : Int
+  mut stable : Int
+  mut has_last : Bool
+  mut last_seq : Int
+  mut last_ts : UInt
+  mut last_arrival_us : Int64
+  mut jitter : Double
+  mut frame_samples : Option[Int]
+  mut pending_anchor_us : Option[Int64]
+  mut last_pull_exact : Bool
+}
+
+fn jb_wrap16(x : Int) -> Int { x & 0xFFFF }
+
+fn jb_sub16(a : Int, b : Int) -> Int { (a - b) & 0xFFFF }
+
+fn jb_sub32_u64(a : UInt, b : UInt) -> Int64 {
+  (a.to_int64() - b.to_int64()) & 0xFFFFFFFFL
+}
+
+fn jb_sat_sub_i64(now_us : Int64, prev_us : Int64) -> Int64 {
+  if now_us > prev_us { now_us - prev_us } else { 0L }
+}
+
+fn jb_abs_d(x : Double) -> Double { if x < 0.0 { -x } else { x } }
+
+fn jb_round_half_away(x : Double) -> Double {
+  if x >= 0.0 { (x + 0.5).floor() } else { (x - 0.5).ceil() }
+}
+
+///| Creates an empty `JitterBuffer`.
+pub fn JitterBuffer::new() -> JitterBuffer {
+  JitterBuffer::{
+    packets: [],
+    next: None,
+    due_us: None,
+    started: false,
+    buffering: false,
+    extra: 0,
+    stable: 0,
+    has_last: false,
+    last_seq: 0,
+    last_ts: 0U,
+    last_arrival_us: 0L,
+    jitter: 0.0,
+    frame_samples: None,
+    pending_anchor_us: None,
+    last_pull_exact: false,
+  }
+}
+
+///| Clears all queued packets and resets timing/jitter state.
+pub fn JitterBuffer::clear(self : JitterBuffer) -> Unit {
+  self.packets.clear()
+  self.next = None
+  self.due_us = None
+  self.started = false
+  self.buffering = false
+  self.extra = 0
+  self.stable = 0
+  self.has_last = false
+  self.last_seq = 0
+  self.last_ts = 0U
+  self.last_arrival_us = 0L
+  self.jitter = 0.0
+  self.frame_samples = None
+  self.pending_anchor_us = None
+  self.last_pull_exact = false
+}
+
+///| Number of currently queued packets.
+pub fn JitterBuffer::len(self : JitterBuffer) -> Int { self.packets.length() }
+
+///| Returns `true` when no packets are queued.
+pub fn JitterBuffer::is_empty(self : JitterBuffer) -> Bool { self.packets.length() == 0 }
+
+///| Adaptive extra headroom in packets (`0..=4`).
+pub fn JitterBuffer::extra(self : JitterBuffer) -> Int { self.extra }
+
+///| RFC 3550 interarrival jitter estimate in 48 kHz timestamp ticks.
+pub fn JitterBuffer::jitter(self : JitterBuffer) -> Double { self.jitter }
+
+///| Next expected 16-bit RTP sequence number, if initialized.
+pub fn JitterBuffer::next_seq(self : JitterBuffer) -> Option[Int] { self.next }
+
+///| Last decoded frame duration in 48 kHz samples, if observed.
+pub fn JitterBuffer::frame_samples(self : JitterBuffer) -> Option[Int] { self.frame_samples }
+
+///| Scheduled playout timestamp in microseconds, if armed.
+pub fn JitterBuffer::due_us(self : JitterBuffer) -> Option[Int64] { self.due_us }
+
+///| Returns queued sequence numbers in playout order.
+pub fn JitterBuffer::packet_seqs(self : JitterBuffer) -> Array[Int] {
+  let out : Array[Int] = []
+  for p in self.packets {
+    out.push(p.seq)
+  }
+  out
+}
+
+///| Returns the recommended decode buffer length (in 48 kHz samples) for an action.
+pub fn JitterBuffer::recommended_decode_cap(self : JitterBuffer, action : PullAction) -> Int {
+  match action {
+    Wait => 0
+    Decode(_) => 2880
+    Fec(_) | Plc =>
+    match self.frame_samples {
+      Some(n) => n
+      None => 960
+    }
+  }
+}
+
+///| Receives an RTP packet with 16-bit `seq`, 32-bit `stamp` (48 kHz), and arrival `now_us`.
+pub fn JitterBuffer::receive(
+  self : JitterBuffer,
+  seq : Int,
+  stamp : UInt,
+  payload : Bytes,
+  now_us : Int64,
+) -> Unit {
+  if payload.length() == 0 || payload.length() > 4096 {
+    return
+  }
+  let seq16 = jb_wrap16(seq)
+  if self.has_last {
+    let delta = jb_sub16(seq16, self.last_seq)
+    if delta != 1 {
+      self.stable = 0
+    }
+    if delta == 0 || delta >= 32768 {
+      self.insert(seq16, payload, now_us)
+      return
+    }
+    let ticks = jb_sub32_u64(stamp, self.last_ts)
+    if ticks >= 0x80000000L {
+      return
+    }
+    if ticks > 24000L {
+      // DTX can advance the timestamp clock without consuming sequence numbers.
+      // Retire only the reorder timeline while keeping jitter and frame history.
+      self.stable = 0
+      self.packets.clear()
+      self.next = None
+      self.due_us = None
+      self.buffering = false
+      self.started = true
+    } else {
+      let transit = jb_sat_sub_i64(now_us, self.last_arrival_us).to_double() * 1.0e-6 * 48000.0 -
+      ticks.to_double()
+      self.jitter = self.jitter + (jb_abs_d(transit) - self.jitter) / 16.0
+      let raw_needed = jb_round_half_away(self.jitter * 2.0 / 960.0).to_int()
+      let needed = if raw_needed < 0 {
+        0
+      } else if raw_needed > 4 {
+        4
+      } else {
+        raw_needed
+      }
+      if delta == 1 && needed < self.extra && jb_abs_d(transit) < 480.0 {
+        self.stable = self.stable + 1
+        if self.stable == 50 {
+          self.extra = self.extra - 1
+          self.stable = 0
+        }
+      } else {
+        self.stable = 0
+        if needed > self.extra {
+          self.extra = needed
+        }
+      }
+    }
+  }
+  self.has_last = true
+  self.last_seq = seq16
+  self.last_ts = stamp
+  self.last_arrival_us = now_us
+  self.insert(seq16, payload, now_us)
+}
+
+///| Inserts a packet into the reorder queue without updating RFC 3550 jitter/DTX state.
+pub fn JitterBuffer::insert(
+  self : JitterBuffer,
+  seq : Int,
+  payload : Bytes,
+  now_us : Int64,
+) -> Unit {
+  if payload.length() == 0 || payload.length() > 4096 {
+    return
+  }
+  let seq16 = jb_wrap16(seq)
+  let limit = 12 + self.extra
+  let mut base = match self.next {
+    Some(n) => n
+    None => seq16
+  }
+  let gap = jb_sub16(seq16, base)
+  if gap >= 32768 {
+    if self.started || jb_sub16(base, seq16) >= limit {
+      return
+    }
+    base = seq16
+  } else if gap >= limit {
+    base = jb_wrap16(seq16 - (limit - 1))
+    if gap >= 24 {
+      base = seq16
+      self.started = false
+      self.due_us = None
+    }
+  }
+  self.next = Some(base)
+
+  // Drop packets that fell outside `[base, base + limit)`.
+  let pkts = self.packets
+  let mut keep = 0
+  let n = pkts.length()
+  for i in 0..<n {
+    if jb_sub16(pkts[i].seq, base) < limit {
+      if keep != i {
+        pkts[keep] = pkts[i]
+      }
+      keep = keep + 1
+    }
+  }
+  while pkts.length() > keep {
+    let _ = pkts.pop()
+  }
+
+  // Binary search by wrapped offset from `base`.
+  let target = jb_sub16(seq16, base)
+  let mut lo = 0
+  let mut hi = pkts.length()
+  let mut found = false
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    let key = jb_sub16(pkts[mid].seq, base)
+    if key == target {
+      found = true
+      break
+    } else if key < target {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  if !found {
+    let entry = JitterPacket::{ seq: seq16, payload: payload }
+    let len = pkts.length()
+    pkts.push(entry)
+    let mut i = len
+    while i > lo {
+      pkts[i] = pkts[i - 1]
+      i = i - 1
+    }
+    pkts[lo] = entry
+  }
+
+  if self.due_us is None {
+    self.buffering = true
+    self.due_us = Some(now_us + (40L + 20L * self.extra.to_int64()) * 1000L)
+  }
+}
+
+///| Returns the playout action due at `now_us`.
+pub fn JitterBuffer::pull_action(self : JitterBuffer, now_us : Int64) -> PullAction {
+  let deadline = match self.due_us {
+    Some(d) => d
+    None => return PullAction::Wait
+  }
+  if self.packets.length() == 0 {
+    if now_us >= deadline {
+      // On underrun allow up to four extra packets of headroom.
+      self.stable = 0
+      if self.extra < 4 {
+        self.extra = self.extra + 1
+      }
+      self.due_us = None
+    }
+    return PullAction::Wait
+  }
+  if now_us < deadline && (!self.buffering || self.packets.length() < 2 + self.extra) {
+    return PullAction::Wait
+  }
+  let anchor = if self.buffering {
+    now_us
+  } else {
+    let floor = now_us - 40000L
+    if deadline > floor { deadline } else { floor }
+  }
+  self.started = true
+  self.buffering = false
+  if self.packets.length() > 4 && self.extra > 0 {
+    self.extra = self.extra - 1
+  }
+  let seq = match self.next {
+    Some(s) => s
+    None => return PullAction::Wait
+  }
+  let first = self.packets[0]
+  let distance = jb_sub16(first.seq, seq)
+  self.next = Some(jb_wrap16(seq + 1))
+  self.pending_anchor_us = Some(anchor)
+  let default_n = match self.frame_samples {
+    Some(n) => n
+    None => 960
+  }
+  let step_us = if default_n <= 0 {
+    20000L
+  } else {
+    default_n.to_int64() * 1000000L / 48000L
+  }
+  self.due_us = Some(anchor + step_us)
+  if distance == 0 {
+    let payload = first.payload
+    let len = self.packets.length()
+    for i in 0..<(len - 1) {
+      self.packets[i] = self.packets[i + 1]
+    }
+    let _ = self.packets.pop()
+    self.last_pull_exact = true
+    PullAction::Decode(payload)
+  } else if distance == 1 {
+    // Keep the successor queued for its own slot after FEC recovery.
+    self.last_pull_exact = false
+    PullAction::Fec(first.payload)
+  } else {
+    self.last_pull_exact = false
+    PullAction::Plc
+  }
+}
+
+///| Advances the next playout deadline after decoding `samples` 48 kHz PCM samples.
+pub fn JitterBuffer::commit_decoded(
+  self : JitterBuffer,
+  samples : Int,
+  _now_us : Int64,
+) -> Unit {
+  if self.last_pull_exact && samples > 0 {
+    self.frame_samples = Some(samples)
+  }
+  let anchor = match self.pending_anchor_us {
+    Some(a) => a
+    None => return
+  }
+  let step_us = if samples <= 0 {
+    20000L
+  } else {
+    samples.to_int64() * 1000000L / 48000L
+  }
+  self.due_us = Some(anchor + step_us)
+}

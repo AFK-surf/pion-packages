@@ -1,0 +1,1160 @@
+import "sqlite_verify_core"
+
+// Cells exclude the four-byte left child pointer and leaf padding. Keeping
+// children separate lets an index key move between a leaf and an interior page
+// without copying or recreating its overflow chain.
+struct WriteNode {
+  kind : PageKind
+  cells : Array[Bytes]
+  children : Array[UInt]
+  origin : UInt
+  new_cell_start : Int
+  new_cell_count : Int
+  new_child_start : Int
+  new_child_count : Int
+}
+
+fn empty_write_node(kind : PageKind) -> WriteNode {
+  WriteNode::{ kind, cells: [], children: [], origin: 0U, new_cell_start: 0, new_cell_count: 0, new_child_start: 0, new_child_count: 0 }
+}
+
+fn PageKind::table(self : PageKind) -> Bool {
+  self is TableLeaf || self is TableInterior
+}
+
+fn node_header(kind : PageKind, number : UInt) -> Int {
+  (if number == 1U { 100 } else { 0 }) + (if kind.interior() { 12 } else { 8 })
+}
+
+fn cell_size(kind : PageKind, cell : Bytes) -> Int {
+  let size = cell.length() + (if kind.interior() { 4 } else { 0 })
+  if size < 4 { 4 } else { size }
+}
+
+fn node_size(node : WriteNode) -> Int {
+  let mut size = 0
+  for cell in node.cells { size = size + 2 + cell_size(node.kind, cell) }
+  size
+}
+
+fn fits_node(tx : WriteTxn, number : UInt, node : WriteNode) -> Bool {
+  node_size(node) <= tx.base.header.usable - node_header(node.kind, number)
+}
+
+fn WriteTxn::node_cache_slot(self : WriteTxn, number : UInt) -> Int {
+  (number & (self.write_nodes.length() - 1).to_uint()).to_int()
+}
+
+fn largest_valid_child(tx : WriteTxn, number : UInt, children : Array[UInt]) -> Result[UInt, StorageError] {
+  let mut largest = 0U
+  for child in children {
+    if child <= 1U || child == number || child > tx.page_count || !valid_page_number(tx.base.header.page_size, child) {
+      return Err(Corrupt)
+    }
+    if child > largest { largest = child }
+  }
+  Ok(largest)
+}
+
+fn mark_cell_span(bits : FixedArray[UInt64], lo : Int, hi : Int) -> Bool {
+  let w0 = lo >> 6
+  let b0 = lo & 63
+  let w1 = (hi - 1) >> 6
+  let b1 = (hi - 1) & 63
+  let all = 0xFFFFFFFFFFFFFFFFUL
+  if w0 == w1 {
+    let m = (all << b0) & (all >> (63 - b1))
+    if (bits[w0] & m) != 0UL { return false }
+    bits[w0] = bits[w0] | m
+    return true
+  }
+  let m0 = all << b0
+  if (bits[w0] & m0) != 0UL { return false }
+  bits[w0] = bits[w0] | m0
+  for w in (w0 + 1)..<w1 {
+    if bits[w] != 0UL { return false }
+    bits[w] = all
+  }
+  let m1 = all >> (63 - b1)
+  if (bits[w1] & m1) != 0UL { return false }
+  bits[w1] = bits[w1] | m1
+  true
+}
+
+fn read_write_node(tx : WriteTxn, number : UInt, table : Bool, root : Bool) -> Result[(BtreePage, WriteNode), StorageError] {
+  let page = read_node(tx.view(), number, table, root)?
+  let usable = tx.base.header.usable
+  let interior = page.kind.interior()
+  let cached_slot = tx.node_cache_slot(number)
+  if tx.write_nodes[cached_slot] is Some((prior, bytes, largest_child, node)) &&
+  prior == number && node.origin == number && largest_child <= tx.page_count && physical_equal(bytes, page.bytes) {
+    return Ok((page, node))
+  }
+  let cells : Array[Bytes] = Array::with_capacity(page.count)
+  let children : Array[UInt] = Array::with_capacity(if interior { page.count + 1 } else { 0 })
+  let child_bytes = if interior { 4 } else { 0 }
+  // Every database page has at least 480 usable bytes.
+  let max_local = (if table { usable - 35 } else { (usable - 12) * 64 / 255 - 23 }).to_int64().to_uint64()
+  let bytes = page.bytes
+  let ptr_base = page.pointer_start
+  let content_start = page.content_start
+  let max_at = usable - (if interior { 5 } else { 4 })
+  let mut previous_start = usable
+  let mut ordered_cells = true
+  for slot in 0..<page.count {
+    let p_off = ptr_base + 2 * slot
+    let at = (bytes[p_off].to_int() << 8) | bytes[p_off + 1].to_int()
+    if at < content_start || at > max_at { return Err(Corrupt) }
+    let start = at + child_bytes
+    let b0 = bytes[start].to_int()
+    let mut length = b0.to_int64().to_uint64()
+    let mut next = start + 1
+    if b0 >= 128 {
+      let (value, end) = read_varint_fast(bytes, start, usable)?
+      length = value
+      next = end
+    }
+    let mut end = next
+    if !(page.kind is TableInterior) {
+      if page.kind is TableLeaf {
+        if next >= usable { return Err(Corrupt) }
+        let r0 = bytes[next].to_int()
+        end = if r0 < 128 {
+          next + 1
+        } else {
+          let (_, row_end) = read_varint_fast(bytes, next, usable)?
+          row_end
+        }
+      }
+      if length <= max_local {
+        end = end + length.to_int64().to_int()
+      } else {
+        end = end + checked(sqlite_verify_core::local_payload(usable, length, page.kind is TableLeaf))? + 4
+      }
+    }
+    let occupied_end = if end - at < 4 { at + 4 } else { end }
+    if occupied_end > usable { return Err(Corrupt) }
+    ordered_cells = ordered_cells && occupied_end <= previous_start
+    previous_start = at
+    cells.push(bytes.slice(start, end))
+    if interior { children.push(be32(bytes, at)) }
+  }
+  // Our own pages are packed in descending physical order. Pages from
+  // SQLite may arrange their cells arbitrarily and still require validation.
+  if !ordered_cells {
+    let bits : FixedArray[UInt64] = FixedArray::make((usable - content_start + 63) >> 6, 0UL)
+    for slot, cell in cells {
+      let lo = be16(bytes, ptr_base + 2 * slot) - content_start
+      if !mark_cell_span(bits, lo, lo + cell_size(page.kind, cell)) { return Err(Corrupt) }
+    }
+  }
+  if interior { children.push(page.right_child) }
+  let largest_child = largest_valid_child(tx, number, children)?
+  let node = WriteNode::{ kind: page.kind, cells, children, origin: number, new_cell_start: 0, new_cell_count: 0, new_child_start: 0, new_child_count: 0 }
+  // Staging and restoring pages replace their byte buffers. A slot is valid
+  // only for the exact buffer whose encoding and child links were checked.
+  tx.grow_write_nodes()
+  tx.write_nodes[tx.node_cache_slot(number)] = Some((number, page.bytes, largest_child, node))
+  Ok((page, node))
+}
+
+fn store_node(tx : WriteTxn, number : UInt, node : WriteNode) -> Result[Unit, StorageError] {
+  let count = node.cells.length()
+  let pointers = node_header(node.kind, number)
+  let ptr_end = pointers + 2 * count
+  let usable = tx.base.header.usable
+  if ptr_end > usable { return Err(Corrupt) }
+  let page = Bytes::new(tx.base.header.page_size)
+  let offset = if number == 1U { 100 } else { 0 }
+  if offset != 0 { tx.read_page(1U)?.blit_to(page, 0, 0, offset) }
+  let kind = match node.kind {
+    TableLeaf => 13
+    TableInterior => 5
+    IndexLeaf => 10
+    IndexInterior => 2
+  }
+  page[offset] = kind.to_byte()
+  put16(page, offset + 3, count)
+  let interior = node.kind.interior()
+  if interior { put32(page, offset + 8, node.children[count]) }
+  let mut top = usable
+  for i in 0..<count {
+    let cell = node.cells[i]
+    top = top - cell_size(node.kind, cell)
+    if top < ptr_end { return Err(Corrupt) }
+    put16(page, pointers + 2 * i, top)
+    let mut start = top
+    if interior {
+      put32(page, top, node.children[i])
+      start = start + 4
+    }
+    cell.blit_to(page, 0, start, cell.length())
+  }
+  put16(page, offset + 5, if top == 65536 { 0 } else { top })
+  tx.stage(number, page)
+  set_node_child_ptrmaps(tx, number, node)?
+  let largest_res : Result[UInt, StorageError] = if interior { largest_valid_child(tx, number, node.children) } else { Ok(0U) }
+  if largest_res is Ok(largest) {
+    tx.grow_write_nodes()
+    let cached = WriteNode::{ kind: node.kind, cells: node.cells, children: node.children, origin: number, new_cell_start: 0, new_cell_count: 0, new_child_start: 0, new_child_count: 0 }
+    tx.write_nodes[tx.node_cache_slot(number)] = Some((number, page, largest, cached))
+  }
+  Ok(())
+}
+
+// The only callers pass a changed parent from the recursive write path.
+fn store_parent_node(tx : WriteTxn, number : UInt, node : WriteNode) -> Result[Unit, StorageError] {
+  if !try_patch_parent(tx, number, node)? { return store_node(tx, number, node) }
+  Ok(())
+}
+
+fn try_patch_parent(tx : WriteTxn, number : UInt, node : WriteNode) -> Result[Bool, StorageError] {
+  let added = node.new_cell_count
+  if number == 1U || !node.kind.interior() || node.origin != number || added == 0 { return Ok(false) }
+  let usable = tx.base.header.usable
+  if tx.has_ptrmap && ptrmap_is_page(usable, tx.base.header.page_size, number) { return Ok(false) }
+  let slot = tx.node_cache_slot(number)
+  guard tx.write_nodes[slot] is Some((prior, buf, old_largest, old)) &&
+  prior == number && old_largest <= tx.page_count &&
+  old.origin == number && old.kind.interior() && old.kind.table() == node.kind.table() &&
+  tx.dirty.get(number) is Some(dirty) && physical_equal(buf, dirty) else { return Ok(false) }
+
+  let count = node.cells.length()
+  let old_count = old.cells.length()
+  let start = node.new_cell_start
+  let stop = start + added
+  let child_stop = node.new_child_start + node.new_child_count
+  if old_count + added != count || start > old_count || be16(buf, 1) != 0 || buf[7].to_int() != 0 {
+    return Ok(false)
+  }
+  let mut top = usable
+  for i, cell in old.cells {
+    top = top - cell_size(old.kind, cell)
+    if be16(buf, 12 + 2 * i) != top { return Ok(false) }
+  }
+  if top != be16(buf, 5) { return Ok(false) }
+  let mut new_top = top
+  for i in start..<stop { new_top = new_top - cell_size(node.kind, node.cells[i]) }
+  if 12 + 2 * count > new_top { return Ok(false) }
+
+  let mut largest = old_largest
+  for i in node.new_child_start..<child_stop {
+    let child = node.children[i]
+    if child <= 1U || child == number || child > tx.page_count || !valid_page_number(tx.base.header.page_size, child) {
+      return Ok(false)
+    }
+    if child > largest { largest = child }
+  }
+  // Copy on the first write under an undo scope, or when a restored page
+  // still shares its buffer with an outer savepoint.
+  let inplace = can_mutate_dirty_page_inplace(tx, number, buf)
+  let page = if inplace { buf } else { buf.slice(0, buf.length()) }
+  page.blit_to(page, 12 + 2 * start, 12 + 2 * stop, 2 * (old_count - start))
+  for i in start..<stop {
+    let cell = node.cells[i]
+    top = top - cell_size(node.kind, cell)
+    put16(page, 12 + 2 * i, top)
+    put32(page, top, node.children[i])
+    cell.blit_to(page, 0, top + 4, cell.length())
+  }
+  for i in node.new_child_start..<child_stop {
+    let at = if i == count { 8 } else { be16(page, 12 + 2 * i) }
+    put32(page, at, node.children[i])
+  }
+  put16(page, 3, count)
+  put16(page, 5, new_top)
+  if !inplace { tx.stage(number, page) }
+  tx.write_nodes[slot] = None
+  set_node_child_ptrmaps(tx, number, node)?
+  let cached = WriteNode::{ ..node, new_cell_start: 0, new_cell_count: 0, new_child_start: 0, new_child_count: 0 }
+  tx.write_nodes[tx.node_cache_slot(number)] = Some((number, page, largest, cached))
+  Ok(true)
+}
+
+// Validate the common descending layout directly when no parent node is
+// needed. For any other layout, let the full decoder check cell overlap.
+fn validate_parent_without_node(tx : WriteTxn, page : BtreePage) -> Result[Bool, StorageError] {
+  let bytes = page.bytes
+  if tx.dirty.get(page.number) is Some(current) && !physical_equal(current, bytes) { return Ok(false) }
+  if tx.write_nodes[tx.node_cache_slot(page.number)] is Some((number, saved, largest, _)) &&
+  number == page.number && largest <= tx.page_count && physical_equal(saved, bytes) {
+    return Ok(true)
+  }
+  let usable = tx.base.header.usable
+  let table = page.kind is TableInterior
+  let max_local = page.max_local.to_int64().to_uint64()
+  let mut previous = usable
+  let mut child = page.right_child
+  let mut largest = 0U
+  for i in 0..=page.count {
+    if child <= 1U || child == page.number || child > tx.page_count ||
+    (child >= 16385U && !valid_page_number(tx.base.header.page_size, child)) { return Err(Corrupt) }
+    if child > largest { largest = child }
+    if i == page.count { break }
+    let at = be16(bytes, page.pointer_start + 2 * i)
+    if at < page.content_start || at > usable - 5 { return Err(Corrupt) }
+    let first = bytes[at + 4].to_int()
+    let (length, payload) = if first < 128 {
+      (first.to_int64().to_uint64(), at + 5)
+    } else {
+      read_varint_fast(bytes, at + 4, usable)?
+    }
+    let end = if table {
+      payload
+    } else if length <= max_local {
+      payload + length.to_int64().to_int()
+    } else {
+      payload + checked(sqlite_verify_core::local_payload(usable, length, false))? + 4
+    }
+    if end > previous { return Ok(false) }
+    previous = at
+    child = be32(bytes, at)
+  }
+  // A cache entry with origin zero records validation of these exact bytes.
+  // Readers that need a decoded node still materialize it on demand.
+  tx.grow_write_nodes()
+  tx.write_nodes[tx.node_cache_slot(page.number)] = Some((page.number, bytes, largest, empty_write_node(page.kind)))
+  Ok(true)
+}
+
+fn store_fitting_child(tx : WriteTxn, page : BtreePage, number : UInt, node : WriteNode, deleting : Bool) -> Result[Bool, StorageError] {
+  if page.count == 0 { return Ok(false) }
+  let capacity = tx.base.header.usable - node_header(node.kind, number)
+  let size = node_size(node)
+  if size > capacity || (deleting && size < capacity / 3) { return Ok(false) }
+  if !validate_parent_without_node(tx, page)? { return Ok(false) }
+  store_parent_node(tx, number, node)?
+  Ok(true)
+}
+
+fn splice[T](items : Array[T], start : Int, removed : Int, replacement : Array[T]) -> Array[T] {
+  let result : Array[T] = Array::with_capacity(items.length() - removed + replacement.length())
+  for i in 0..<start { result.push(items[i]) }
+  for item in replacement { result.push(item) }
+  for i in (start + removed)..<items.length() { result.push(items[i]) }
+  result
+}
+
+fn array_range[T](items : Array[T], start : Int, end : Int) -> Array[T] {
+  let result : Array[T] = Array::with_capacity(end - start)
+  for i in start..<end { result.push(items[i]) }
+  result
+}
+
+fn intersect_range(r_start : Int, r_count : Int, start : Int, end : Int) -> (Int, Int) {
+  if r_count <= 0 { return (0, 0) }
+  let lo = if r_start > start { r_start } else { start }
+  let r_end = r_start + r_count
+  let hi = if r_end < end { r_end } else { end }
+  if hi <= lo { (0, 0) } else { (lo - start, hi - lo) }
+}
+
+fn node_range(node : WriteNode, start : Int, end : Int) -> WriteNode {
+  let children = if node.kind.interior() { array_range(node.children, start, end + 1) } else { [] }
+  let (cs, cc) = intersect_range(node.new_cell_start, node.new_cell_count, start, end)
+  let (ks, kc) = if node.kind.interior() {
+    intersect_range(node.new_child_start, node.new_child_count, start, end + 1)
+  } else {
+    (0, 0)
+  }
+  WriteNode::{ kind: node.kind, cells: array_range(node.cells, start, end), children, origin: node.origin, new_cell_start: cs, new_cell_count: cc, new_child_start: ks, new_child_count: kc }
+}
+
+fn rowid_varint(cell : Bytes) -> Result[Bytes, StorageError] {
+  let (_, start) = checked(sqlite_verify_core::read_varint(cell, 0, cell.length()))?
+  let (_, end) = checked(sqlite_verify_core::read_varint(cell, start, cell.length()))?
+  Ok(cell.slice(start, end))
+}
+
+struct NodeSplit {
+  dividers : Array[Bytes]
+  children : Array[UInt]
+}
+
+// Split the cells from `start` on in two. The result is the last cell on the
+// left (table leaf) or the cell that moves up to the parent, or -1.
+fn candidate_split(node : WriteNode, capacity : Int, rightmost_append : Bool, start : Int = 0) -> Int {
+  let mut total = 0
+  for i in start..<node.cells.length() { total = total + 2 + cell_size(node.kind, node.cells[i]) }
+  let mut left = 0
+  let mut best = -1
+  let mut difference = total + 1
+  for i in start..<node.cells.length() {
+    let cell = 2 + cell_size(node.kind, node.cells[i])
+    let right = total - left - cell
+    let left_size = left + (if node.kind is TableLeaf { cell } else { 0 })
+    if left_size > capacity { break }
+    if i + 1 < node.cells.length() && left_size > 0 && right <= capacity {
+      if rightmost_append {
+        // The completed left leaf no longer receives sequential inserts.
+        best = i
+      } else {
+        let delta = if left_size > right { left_size - right } else { right - left_size }
+        if delta < difference {
+          best = i
+          difference = delta
+        }
+      }
+    }
+    left = left + cell
+  }
+  best
+}
+
+fn store_two(tx : WriteTxn, node : WriteNode, first : UInt, last : UInt, pivot : Int) -> Result[NodeSplit, StorageError] {
+  let table_leaf = node.kind is TableLeaf
+  let left_end = if table_leaf { pivot + 1 } else { pivot }
+  let divider = if table_leaf { rowid_varint(node.cells[pivot])? } else { node.cells[pivot] }
+  store_node(tx, first, node_range(node, 0, left_end))?
+  store_node(tx, last, node_range(node, pivot + 1, node.cells.length()))?
+  Ok(NodeSplit::{ dividers: [divider], children: [first, last] })
+}
+
+fn distribute_node(tx : WriteTxn, node : WriteNode, first : UInt, reusable : Option[UInt], rightmost_append : Bool) -> Result[NodeSplit, StorageError] {
+  if fits_node(tx, first, node) {
+    store_node(tx, first, node)?
+    if reusable is Some(number) { free_page(tx, number)? }
+    return Ok(NodeSplit::{ dividers: [], children: [first] })
+  }
+  let capacity = tx.base.header.usable - node_header(node.kind, first)
+  let pivot = candidate_split(node, capacity, rightmost_append)
+  let last = match reusable { Some(number) => number; None => allocate_page(tx)? }
+  if pivot >= 0 { return store_two(tx, node, first, last, pivot) }
+  // A large table cell between two ranges can require three leaves: no
+  // contiguous two-way partition fits when either neighboring range is added.
+  if !(node.kind is TableLeaf) { return Err(Corrupt) }
+  let mut end = 0
+  let mut used = 0
+  while end < node.cells.length() {
+    let width = 2 + cell_size(node.kind, node.cells[end])
+    if used + width > capacity { break }
+    used = used + width
+    end = end + 1
+  }
+  if end == 0 || end + 1 >= node.cells.length() { return Err(Corrupt) }
+  let middle = allocate_page(tx)?
+  store_node(tx, first, node_range(node, 0, end))?
+  store_node(tx, middle, node_range(node, end, end + 1))?
+  store_node(tx, last, node_range(node, end + 1, node.cells.length()))?
+  Ok(NodeSplit::{ dividers: [rowid_varint(node.cells[end - 1])?, rowid_varint(node.cells[end])?], children: [first, middle, last] })
+}
+
+fn build_cell_prefix(node : WriteNode) -> FixedArray[Int] {
+  let n = node.cells.length()
+  let cum : FixedArray[Int] = FixedArray::make(n + 1, 0)
+  for i in 0..<n {
+    cum[i + 1] = cum[i] + 2 + cell_size(node.kind, node.cells[i])
+  }
+  cum
+}
+
+fn candidate_split_cum(cum : FixedArray[Int], table_leaf : Bool, capacity : Int, rightmost_append : Bool, start : Int = 0) -> Int {
+  let n = cum.length() - 1
+  let total = cum[n] - cum[start]
+  let base = cum[start]
+  let mut best = -1
+  let mut difference = total + 1
+  for i in start..<n {
+    let cell = cum[i + 1] - cum[i]
+    let left = cum[i] - base
+    let right = total - left - cell
+    let left_size = left + (if table_leaf { cell } else { 0 })
+    if left_size > capacity { break }
+    if i + 1 < n && left_size > 0 && right <= capacity {
+      if rightmost_append {
+        best = i
+      } else {
+        let delta = if left_size > right { left_size - right } else { right - left_size }
+        if delta < difference {
+          best = i
+          difference = delta
+        }
+      }
+    }
+  }
+  best
+}
+
+fn three_way_split_cum(cum : FixedArray[Int], table_leaf : Bool, capacity : Int, start : Int = 0) -> Option[(Int, Int)] {
+  let n = cum.length() - 1
+  let rem_size = cum[n] - cum[start]
+  let base = cum[start]
+  let third = rem_size / 3
+  let mut even = -1
+  let mut fullest = -1
+  for i in start..<n {
+    let cell = cum[i + 1] - cum[i]
+    let left_size = (cum[i] - base) + (if table_leaf { cell } else { 0 })
+    if left_size > capacity { break }
+    if left_size > 0 {
+      if even < 0 || left_size <= third { even = i }
+      fullest = i
+    }
+  }
+  if even >= 0 {
+    let second = candidate_split_cum(cum, table_leaf, capacity, false, start = even + 1)
+    if second >= 0 { return Some((even, second)) }
+  }
+  if fullest >= 0 && fullest != even {
+    let second = candidate_split_cum(cum, table_leaf, capacity, false, start = fullest + 1)
+    if second >= 0 { return Some((fullest, second)) }
+  }
+  None
+}
+
+fn four_way_split_cum(cum : FixedArray[Int], table_leaf : Bool, capacity : Int) -> Option[(Int, Int, Int)] {
+  let n = cum.length() - 1
+  let quarter = cum[n] / 4
+  let mut even = -1
+  let mut fullest = -1
+  for i in 0..<n {
+    let cell = cum[i + 1] - cum[i]
+    let left_size = cum[i] + (if table_leaf { cell } else { 0 })
+    if left_size > capacity { break }
+    if left_size > 0 {
+      if even < 0 || left_size <= quarter { even = i }
+      fullest = i
+    }
+  }
+  if even >= 0 {
+    if three_way_split_cum(cum, table_leaf, capacity, start = even + 1) is Some((b, c)) {
+      return Some((even, b, c))
+    }
+  }
+  if fullest >= 0 && fullest != even {
+    if three_way_split_cum(cum, table_leaf, capacity, start = fullest + 1) is Some((b, c)) {
+      return Some((fullest, b, c))
+    }
+  }
+  None
+}
+
+fn index_triple_cuts_cum(cum : FixedArray[Int], capacity : Int) -> Option[(Int, Int, Int)] {
+  let n_tot = cum.length() - 1
+  if cum[n_tot] * 20 <= capacity * 57 && three_way_split_cum(cum, false, capacity) is Some((a, b)) {
+    Some((a, b, -1))
+  } else {
+    four_way_split_cum(cum, false, capacity)
+  }
+}
+
+fn scan_leaf_spans(
+  page : BtreePage,
+  usable : Int,
+  max_local : UInt64,
+  src_tag : Int64,
+  spans : FixedArray[Int64],
+  out_at : Int,
+  cum : FixedArray[Int],
+) -> Result[Int, StorageError] {
+  if !(page.kind is IndexLeaf) { return Err(Corrupt) }
+  let bytes = page.bytes
+  let ptr_base = page.pointer_start
+  let content_start = page.content_start
+  let max_at = usable - 4
+  let tag_bits = src_tag << 48
+  let mut previous_start = usable
+  let mut ordered_cells = true
+  for slot in 0..<page.count {
+    let p_off = ptr_base + 2 * slot
+    let at = (bytes[p_off].to_int() << 8) | bytes[p_off + 1].to_int()
+    if at < content_start || at > max_at { return Err(Corrupt) }
+    let b0 = bytes[at].to_int()
+    let mut length = b0.to_int64().to_uint64()
+    let mut next = at + 1
+    if b0 >= 128 {
+      let (value, end) = read_varint_fast(bytes, at, usable)?
+      length = value
+      next = end
+    }
+    let mut end = next
+    if length <= max_local {
+      end = end + length.to_int64().to_int()
+    } else {
+      end = end + checked(sqlite_verify_core::local_payload(usable, length, false))? + 4
+    }
+    let len = end - at
+    let occ_len = if len < 4 { 4 } else { len }
+    if at + occ_len > usable { return Err(Corrupt) }
+    ordered_cells = ordered_cells && at + occ_len <= previous_start
+    previous_start = at
+    let idx = out_at + slot
+    spans[idx] = tag_bits | (at.to_int64() << 20) | len.to_int64()
+    cum[idx + 1] = cum[idx] + 2 + occ_len
+  }
+  if !ordered_cells {
+    let bits : FixedArray[UInt64] = FixedArray::make((usable - content_start + 63) >> 6, 0UL)
+    for slot in 0..<page.count {
+      let packed = spans[out_at + slot]
+      let at = ((packed >> 20) & 0xFFFFFL).to_int()
+      let len = (packed & 0xFFFFFL).to_int()
+      let occ_len = if len < 4 { 4 } else { len }
+      let lo = at - content_start
+      if !mark_cell_span(bits, lo, lo + occ_len) { return Err(Corrupt) }
+    }
+  }
+  Ok(out_at + page.count)
+}
+
+fn push_child_spans(cells : Array[Bytes], spans : FixedArray[Int64], out_at : Int, cum : FixedArray[Int]) -> Int {
+  for i in 0..<cells.length() {
+    let idx = out_at + i
+    spans[idx] = (1L << 48) | i.to_int64()
+    cum[idx + 1] = cum[idx] + 2 + cell_size(IndexLeaf, cells[i])
+  }
+  out_at + cells.length()
+}
+
+fn leaf_span_bytes(packed : Int64, b0 : Bytes, child_cells : Array[Bytes], b2 : Bytes, d0 : Bytes, d1 : Bytes) -> Bytes {
+  let tag = (packed >> 48).to_int()
+  if tag == 1 { return child_cells[(packed & 0xFFFFFL).to_int()] }
+  if tag == 3 { return d0 }
+  if tag == 4 { return d1 }
+  let at = ((packed >> 20) & 0xFFFFFL).to_int()
+  let len = (packed & 0xFFFFFL).to_int()
+  if tag == 0 { b0.slice(at, at + len) } else { b2.slice(at, at + len) }
+}
+
+fn store_leaf_spans(
+  tx : WriteTxn,
+  number : UInt,
+  spans : FixedArray[Int64],
+  start : Int,
+  end : Int,
+  b0 : Bytes,
+  child_cells : Array[Bytes],
+  b2 : Bytes,
+  d0 : Bytes,
+  d1 : Bytes,
+) -> Result[Unit, StorageError] {
+  let count = end - start
+  let offset = if number == 1U { 100 } else { 0 }
+  let pointers = offset + 8
+  let ptr_end = pointers + 2 * count
+  let usable = tx.base.header.usable
+  if ptr_end > usable { return Err(Corrupt) }
+  let page = Bytes::new(tx.base.header.page_size)
+  if offset != 0 { tx.read_page(1U)?.blit_to(page, 0, 0, offset) }
+  page[offset] = 10.to_byte()
+  put16(page, offset + 3, count)
+  let mut top = usable
+  for idx in 0..<count {
+    let packed = spans[start + idx]
+    let tag = (packed >> 48).to_int()
+    if tag == 0 || tag == 2 {
+      let at = ((packed >> 20) & 0xFFFFFL).to_int()
+      let len = (packed & 0xFFFFFL).to_int()
+      let occ = if len < 4 { 4 } else { len }
+      top = top - occ
+      if top < ptr_end { return Err(Corrupt) }
+      put16(page, pointers + 2 * idx, top)
+      let src = if tag == 0 { b0 } else { b2 }
+      src.blit_to(page, at, top, len)
+    } else {
+      let cell = if tag == 1 {
+        child_cells[(packed & 0xFFFFFL).to_int()]
+      } else if tag == 3 {
+        d0
+      } else {
+        d1
+      }
+      let len = cell.length()
+      let occ = if len < 4 { 4 } else { len }
+      top = top - occ
+      if top < ptr_end { return Err(Corrupt) }
+      put16(page, pointers + 2 * idx, top)
+      cell.blit_to(page, 0, top, len)
+    }
+  }
+  put16(page, offset + 5, if top == 65536 { 0 } else { top })
+  tx.stage(number, page)
+  tx.write_nodes[tx.node_cache_slot(number)] = None
+  Ok(())
+}
+
+fn rebalance_three_leaf_direct(
+  tx : WriteTxn,
+  p0 : UInt,
+  p1 : UInt,
+  p2 : UInt,
+  ov : Int,
+  child : WriteNode,
+  d0 : Bytes,
+  d1 : Bytes,
+) -> Result[Option[NodeSplit], StorageError] {
+  let usable = tx.base.header.usable
+  let capacity = usable - node_header(IndexLeaf, p0)
+  let (pa, pb) = if ov == 0 { (p1, p2) } else if ov == 1 { (p0, p2) } else { (p0, p1) }
+  let pga = read_node(tx.view(), pa, false, false)?
+  let pgb = read_node(tx.view(), pb, false, false)?
+  if pga.kind.interior() || pgb.kind.interior() { return Err(Corrupt) }
+  let max_local = ((usable - 12) * 64 / 255 - 23).to_int64().to_uint64()
+  let n_tot = child.cells.length() + pga.count + pgb.count + 2
+  let spans : FixedArray[Int64] = FixedArray::make(n_tot, 0L)
+  let cum : FixedArray[Int] = FixedArray::make(n_tot + 1, 0)
+  let mut pos = 0
+  pos = if ov == 0 {
+    push_child_spans(child.cells, spans, pos, cum)
+  } else {
+    scan_leaf_spans(pga, usable, max_local, 0L, spans, pos, cum)?
+  }
+  spans[pos] = 3L << 48
+  cum[pos + 1] = cum[pos] + 2 + cell_size(IndexLeaf, d0)
+  pos = pos + 1
+  pos = if ov == 1 {
+    push_child_spans(child.cells, spans, pos, cum)
+  } else if ov == 0 {
+    scan_leaf_spans(pga, usable, max_local, 0L, spans, pos, cum)?
+  } else {
+    scan_leaf_spans(pgb, usable, max_local, 2L, spans, pos, cum)?
+  }
+  spans[pos] = 4L << 48
+  cum[pos + 1] = cum[pos] + 2 + cell_size(IndexLeaf, d1)
+  pos = pos + 1
+  pos = if ov == 2 {
+    push_child_spans(child.cells, spans, pos, cum)
+  } else {
+    scan_leaf_spans(pgb, usable, max_local, 2L, spans, pos, cum)?
+  }
+  let _ = pos
+  guard index_triple_cuts_cum(cum, capacity) is Some((a, b, c)) else { return Ok(None) }
+  let c_a = leaf_span_bytes(spans[a], pga.bytes, child.cells, pgb.bytes, d0, d1)
+  let c_b = leaf_span_bytes(spans[b], pga.bytes, child.cells, pgb.bytes, d0, d1)
+  let dividers = [c_a, c_b]
+  if c >= 0 {
+    let c_c = leaf_span_bytes(spans[c], pga.bytes, child.cells, pgb.bytes, d0, d1)
+    dividers.push(c_c)
+  }
+  store_leaf_spans(tx, p0, spans, 0, a, pga.bytes, child.cells, pgb.bytes, d0, d1)?
+  store_leaf_spans(tx, p1, spans, a + 1, b, pga.bytes, child.cells, pgb.bytes, d0, d1)?
+  let (right_start, children) = if c >= 0 {
+    let p_new = allocate_page(tx)?
+    store_leaf_spans(tx, p_new, spans, b + 1, c, pga.bytes, child.cells, pgb.bytes, d0, d1)?
+    (c + 1, [p0, p1, p_new, p2])
+  } else {
+    (b + 1, [p0, p1, p2])
+  }
+  store_leaf_spans(tx, p2, spans, right_start, n_tot, pga.bytes, child.cells, pgb.bytes, d0, d1)?
+  Ok(Some(NodeSplit::{ dividers, children }))
+}
+
+fn packed_sibling_used(page : BtreePage, usable : Int) -> Int {
+  if be16(page.bytes, 1) != 0 || page.bytes[7].to_int() != 0 { return -1 }
+  usable - page.content_start + 2 * page.count
+}
+
+fn dirty_sib_used(tx : WriteTxn, number : UInt, kind : PageKind) -> Result[Int, StorageError] {
+  let page = read_node(tx.view(), number, kind.table(), false)?
+  if page.kind.interior() != kind.interior() { return Err(Corrupt) }
+  Ok(packed_sibling_used(page, tx.base.header.usable))
+}
+
+fn legacy_triple_fits(kind : PageKind, total : Int, a : Int, b : Int, capacity : Int) -> Bool {
+  if kind.interior() { total * 10 <= capacity * 27 } else { total * 20 <= capacity * 57 && (a * 8 <= capacity * 7 || b * 8 <= capacity * 7) }
+}
+
+fn legacy_triple_cuts(cum : FixedArray[Int], kind : PageKind, capacity : Int, end0 : Int, start1 : Int, end1 : Int, start2 : Int, ov : Int) -> Option[(Int, Int, Int)] {
+  let total = cum[cum.length() - 1]
+  let a = if ov == 0 { cum[end1] - cum[start1] } else { cum[end0] }
+  let b = if ov == 2 { cum[end1] - cum[start1] } else { total - cum[start2] }
+  if !legacy_triple_fits(kind, total, a, b, capacity) { return None }
+  guard three_way_split_cum(cum, kind is TableLeaf, capacity) is Some((left, right)) else { return None }
+  Some((left, right, -1))
+}
+
+fn packed_triple_candidate(tx : WriteTxn, parent : WriteNode, first : Int, slot : Int, kind : PageKind, size : Int, capacity : Int) -> Result[Bool, StorageError] {
+  let p = parent.children
+  let a = dirty_sib_used(tx, p[if slot == first { first + 1 } else { first }], kind)?
+  let b = dirty_sib_used(tx, p[if slot == first + 2 { first + 1 } else { first + 2 }], kind)?
+  if a < 0 || b < 0 { return Ok(true) }
+  let d = if kind is TableLeaf { 0 } else { 4 + cell_size(kind, parent.cells[first]) + cell_size(kind, parent.cells[first + 1]) }
+  Ok(legacy_triple_fits(kind, size + a + b + d, a, b, capacity))
+}
+
+fn dirty_triple_start(tx : WriteTxn, children : Array[UInt], slot : Int) -> Int {
+  let n = children.length()
+  let ps = tx.base.header.page_size
+  let min_dirty = if ps < 4096 { 98304 / ps } else { 24 }
+  if n < 3 || tx.dirty.length() < min_dirty { return -1 }
+  if slot > 0 && slot + 1 < n && tx.dirty.contains(children[slot - 1]) && tx.dirty.contains(children[slot + 1]) {
+    return slot - 1
+  }
+  if slot >= 2 && tx.dirty.contains(children[slot - 2]) && tx.dirty.contains(children[slot - 1]) {
+    return slot - 2
+  }
+  if slot + 2 < n && tx.dirty.contains(children[slot + 1]) && tx.dirty.contains(children[slot + 2]) {
+    return slot
+  }
+  -1
+}
+
+fn join_three_nodes(a : WriteNode, d0 : Bytes, b : WriteNode, d1 : Bytes, c : WriteNode) -> Result[WriteNode, StorageError] {
+  if a.kind.table() != b.kind.table() || a.kind.interior() != b.kind.interior() ||
+  a.kind.table() != c.kind.table() || a.kind.interior() != c.kind.interior() {
+    return Err(Corrupt)
+  }
+  let has_div = !(a.kind is TableLeaf)
+  let cells : Array[Bytes] = Array::with_capacity(a.cells.length() + b.cells.length() + c.cells.length() + (if has_div { 2 } else { 0 }))
+  for cell in a.cells { cells.push(cell) }
+  if has_div { cells.push(d0) }
+  for cell in b.cells { cells.push(cell) }
+  if has_div { cells.push(d1) }
+  for cell in c.cells { cells.push(cell) }
+  let children : Array[UInt] = if a.kind.interior() {
+    let out : Array[UInt] = Array::with_capacity(a.children.length() + b.children.length() + c.children.length())
+    for ch in a.children { out.push(ch) }
+    for ch in b.children { out.push(ch) }
+    for ch in c.children { out.push(ch) }
+    out
+  } else {
+    []
+  }
+  Ok(WriteNode::{ kind: a.kind, cells, children, origin: 0U, new_cell_start: 0, new_cell_count: 0, new_child_start: 0, new_child_count: 0 })
+}
+
+fn rebalanced_range(
+  has_ptrmap : Bool,
+  joined : WriteNode,
+  start : Int,
+  end : Int,
+  target_pg : UInt,
+  src : WriteNode,
+  src_cell_off : Int,
+  src_child_off : Int,
+) -> WriteNode {
+  let sub = node_range(joined, start, end)
+  if !has_ptrmap || target_pg == 0U || src.origin != target_pg { return sub }
+  let c_len = end - start
+  let mut c_lo = c_len
+  let mut c_hi = 0
+  let src_c_end = src_cell_off + src.cells.length()
+  let src_nc_lo = src_cell_off + src.new_cell_start
+  let src_nc_hi = src_nc_lo + src.new_cell_count
+  for i in 0..<c_len {
+    let g = start + i
+    let in_src = g >= src_cell_off && g < src_c_end
+    let was_new = src.new_cell_count > 0 && g >= src_nc_lo && g < src_nc_hi
+    if !in_src || was_new {
+      if i < c_lo { c_lo = i }
+      c_hi = i + 1
+    }
+  }
+  let (ncs, ncc) = if c_hi <= c_lo { (0, 0) } else { (c_lo, c_hi - c_lo) }
+  let (nks, nkc) = if joined.kind.interior() {
+    let k_len = c_len + 1
+    let mut k_lo = k_len
+    let mut k_hi = 0
+    let src_k_end = src_child_off + src.children.length()
+    let src_nk_lo = src_child_off + src.new_child_start
+    let src_nk_hi = src_nk_lo + src.new_child_count
+    for j in 0..<k_len {
+      let gk = start + j
+      let in_src_k = gk >= src_child_off && gk < src_k_end
+      let was_new_k = src.new_child_count > 0 && gk >= src_nk_lo && gk < src_nk_hi
+      if !in_src_k || was_new_k {
+        if j < k_lo { k_lo = j }
+        k_hi = j + 1
+      }
+    }
+    if k_hi <= k_lo { (0, 0) } else { (k_lo, k_hi - k_lo) }
+  } else {
+    (0, 0)
+  }
+  WriteNode::{ kind: sub.kind, cells: sub.cells, children: sub.children, origin: target_pg, new_cell_start: ncs, new_cell_count: ncc, new_child_start: nks, new_child_count: nkc }
+}
+
+fn splice_parent_node(
+  parent : WriteNode,
+  at : Int,
+  removed_cells : Int,
+  dividers : Array[Bytes],
+  removed_children : Int,
+  new_children : Array[UInt],
+  dirty_child_at : Int,
+  dirty_child_cnt : Int,
+) -> WriteNode {
+  let cells = splice(parent.cells, at, removed_cells, dividers)
+  let children = splice(parent.children, at, removed_children, new_children)
+  if parent.origin == 0U || parent.new_cell_count != 0 || parent.new_child_count != 0 {
+    return WriteNode::{ kind: parent.kind, cells, children, origin: 0U, new_cell_start: 0, new_cell_count: 0, new_child_start: 0, new_child_count: 0 }
+  }
+  let (ncs, ncc) = if dividers.length() > 0 { (at, dividers.length()) } else { (0, 0) }
+  let (nks, nkc) = if dirty_child_cnt > 0 { (dirty_child_at, dirty_child_cnt) } else { (0, 0) }
+  WriteNode::{
+    kind: parent.kind,
+    cells,
+    children,
+    origin: parent.origin,
+    new_cell_start: ncs,
+    new_cell_count: ncc,
+    new_child_start: nks,
+    new_child_count: nkc,
+  }
+}
+
+fn rebalance_three(
+  tx : WriteTxn,
+  joined : WriteNode,
+  p0 : UInt,
+  p1 : UInt,
+  p2 : UInt,
+  n0 : WriteNode,
+  n1 : WriteNode,
+  n2 : WriteNode,
+  ov : Int,
+) -> Result[Option[NodeSplit], StorageError] {
+  let capacity = tx.base.header.usable - node_header(joined.kind, p0)
+  let table_leaf = joined.kind is TableLeaf
+  let keep = if table_leaf { 1 } else { 0 }
+  let has_div = !table_leaf
+  let has_pm = tx.has_ptrmap
+  let off_c1 = n0.cells.length() + (if has_div { 1 } else { 0 })
+  let off_c2 = off_c1 + n1.cells.length() + (if has_div { 1 } else { 0 })
+  let off_k1 = if joined.kind.interior() { n0.children.length() } else { 0 }
+  let off_k2 = if joined.kind.interior() { off_k1 + n1.children.length() } else { 0 }
+  let cum = build_cell_prefix(joined)
+  let n_tot = joined.cells.length()
+  let cuts = if joined.kind is IndexLeaf {
+    index_triple_cuts_cum(cum, capacity)
+  } else {
+    legacy_triple_cuts(cum, joined.kind, capacity, n0.cells.length(), off_c1, off_c1 + n1.cells.length(), off_c2, ov)
+  }
+  guard cuts is Some((a, b, c)) else { return Ok(None) }
+  let dividers = if table_leaf { [rowid_varint(joined.cells[a])?, rowid_varint(joined.cells[b])?] } else { [joined.cells[a], joined.cells[b]] }
+  if c >= 0 { dividers.push(if table_leaf { rowid_varint(joined.cells[c])? } else { joined.cells[c] }) }
+  store_node(tx, p0, rebalanced_range(has_pm, joined, 0, a + keep, p0, n0, 0, 0))?
+  store_node(tx, p1, rebalanced_range(has_pm, joined, a + 1, b + keep, p1, n1, off_c1, off_k1))?
+  let (right_start, children) = if c >= 0 {
+    let p_new = allocate_page(tx)?
+    store_node(tx, p_new, node_range(joined, b + 1, c + keep))?
+    (c + 1, [p0, p1, p_new, p2])
+  } else {
+    (b + 1, [p0, p1, p2])
+  }
+  store_node(tx, p2, rebalanced_range(has_pm, joined, right_start, n_tot, p2, n2, off_c2, off_k2))?
+  Ok(Some(NodeSplit::{ dividers, children }))
+}
+
+fn rebalance_siblings(
+  tx : WriteTxn,
+  node : WriteNode,
+  first : UInt,
+  last : UInt,
+  left_node : WriteNode,
+  right_node : WriteNode,
+) -> Result[Option[NodeSplit], StorageError] {
+  let capacity = tx.base.header.usable - node_header(node.kind, first)
+  let table_leaf = node.kind is TableLeaf
+  let has_div = !table_leaf
+  let has_pm = tx.has_ptrmap
+  let off_c1 = left_node.cells.length() + (if has_div { 1 } else { 0 })
+  let off_k1 = if node.kind.interior() { left_node.children.length() } else { 0 }
+  let cum = build_cell_prefix(node)
+  let pivot = candidate_split_cum(cum, table_leaf, capacity, false)
+  if pivot >= 0 {
+    let left_end = if table_leaf { pivot + 1 } else { pivot }
+    let divider = if table_leaf { rowid_varint(node.cells[pivot])? } else { node.cells[pivot] }
+    store_node(tx, first, rebalanced_range(has_pm, node, 0, left_end, first, left_node, 0, 0))?
+    store_node(tx, last, rebalanced_range(has_pm, node, pivot + 1, node.cells.length(), last, right_node, off_c1, off_k1))?
+    return Ok(Some(NodeSplit::{ dividers: [divider], children: [first, last] }))
+  }
+  guard three_way_split_cum(cum, table_leaf, capacity) is Some((a, b)) else { return Ok(None) }
+  let keep = if table_leaf { 1 } else { 0 }
+  let dividers = if table_leaf { [rowid_varint(node.cells[a])?, rowid_varint(node.cells[b])?] } else { [node.cells[a], node.cells[b]] }
+  let middle = allocate_page(tx)?
+  store_node(tx, first, rebalanced_range(has_pm, node, 0, a + keep, first, left_node, 0, 0))?
+  store_node(tx, middle, node_range(node, a + 1, b + keep))?
+  store_node(tx, last, rebalanced_range(has_pm, node, b + 1, node.cells.length(), last, right_node, off_c1, off_k1))?
+  Ok(Some(NodeSplit::{ dividers, children: [first, middle, last] }))
+}
+
+fn distribute_joined_two(
+  tx : WriteTxn,
+  node : WriteNode,
+  first : UInt,
+  last : UInt,
+  left_node : WriteNode,
+  right_node : WriteNode,
+) -> Result[NodeSplit, StorageError] {
+  let table_leaf = node.kind is TableLeaf
+  let has_div = !table_leaf
+  let has_pm = tx.has_ptrmap
+  let off_c1 = left_node.cells.length() + (if has_div { 1 } else { 0 })
+  let off_k1 = if node.kind.interior() { left_node.children.length() } else { 0 }
+  if fits_node(tx, first, node) {
+    store_node(tx, first, rebalanced_range(has_pm, node, 0, node.cells.length(), first, left_node, 0, 0))?
+    free_page(tx, last)?
+    return Ok(NodeSplit::{ dividers: [], children: [first] })
+  }
+  let capacity = tx.base.header.usable - node_header(node.kind, first)
+  let cum = build_cell_prefix(node)
+  let pivot = candidate_split_cum(cum, table_leaf, capacity, false)
+  if pivot >= 0 {
+    let left_end = if table_leaf { pivot + 1 } else { pivot }
+    let divider = if table_leaf { rowid_varint(node.cells[pivot])? } else { node.cells[pivot] }
+    store_node(tx, first, rebalanced_range(has_pm, node, 0, left_end, first, left_node, 0, 0))?
+    store_node(tx, last, rebalanced_range(has_pm, node, pivot + 1, node.cells.length(), last, right_node, off_c1, off_k1))?
+    return Ok(NodeSplit::{ dividers: [divider], children: [first, last] })
+  }
+  if !table_leaf { return Err(Corrupt) }
+  let mut end = 0
+  let mut used = 0
+  while end < node.cells.length() {
+    let width = 2 + cell_size(node.kind, node.cells[end])
+    if used + width > capacity { break }
+    used = used + width
+    end = end + 1
+  }
+  if end == 0 || end + 1 >= node.cells.length() { return Err(Corrupt) }
+  let middle = allocate_page(tx)?
+  store_node(tx, first, rebalanced_range(has_pm, node, 0, end, first, left_node, 0, 0))?
+  store_node(tx, middle, node_range(node, end, end + 1))?
+  store_node(tx, last, rebalanced_range(has_pm, node, end + 1, node.cells.length(), last, right_node, off_c1, off_k1))?
+  Ok(NodeSplit::{ dividers: [rowid_varint(node.cells[end - 1])?, rowid_varint(node.cells[end])?], children: [first, middle, last] })
+}
+
+fn resident_page(tx : WriteTxn, number : UInt) -> Bool {
+  tx.dirty.contains(number) || tx.base.has_cached_page(number)
+}
+
+// The left slot of the pair an overflowing child of `size` bytes shares cells
+// with, or -1. Only a sibling already in memory qualifies, so an insert never
+// reads a page for this.
+//
+// Two pages that are nearly full after sharing overflow again a few inserts
+// later. So two pages stay two only when the sibling has half a page free. Two
+// pages become three when they cannot hold the cells at all. In between, the
+// child splits alone.
+fn sharing_pair(tx : WriteTxn, parent : WriteNode, slot : Int, child : WriteNode, size : Int, capacity : Int) -> Result[Int, StorageError] {
+  let left_slot = if slot > 0 && resident_page(tx, parent.children[slot - 1]) {
+    slot - 1
+  } else if slot + 1 < parent.children.length() && resident_page(tx, parent.children[slot + 1]) {
+    slot
+  } else {
+    return Ok(-1)
+  }
+  let other = parent.children[if left_slot == slot { slot + 1 } else { left_slot }]
+  let page = read_node(tx.view(), other, child.kind.table(), false)?
+  let room = page.content_start - page.pointer_start - 2 * page.count
+  let divider = if child.kind is TableLeaf { 0 } else { 2 + cell_size(child.kind, parent.cells[left_slot]) }
+  Ok(if room * 2 >= capacity || size + divider > capacity + room { left_slot } else { -1 })
+}
+
+fn store_root(tx : WriteTxn, root : UInt, node : WriteNode, rightmost_append : Bool) -> Result[Unit, StorageError] {
+  if node.kind.interior() && node.cells.length() == 0 {
+    let child = node.children[0]
+    let (_, descendant) = read_write_node(tx, child, node.kind.table(), false)?
+    if fits_node(tx, root, descendant) {
+      free_page(tx, child)?
+      return store_node(tx, root, descendant)
+    }
+    if root != 1U { return Err(Corrupt) }
+  }
+  if fits_node(tx, root, node) { return store_parent_node(tx, root, node) }
+  let left = allocate_page(tx)?
+  let split = distribute_node(tx, node, left, None, rightmost_append)?
+  let kind : PageKind = if node.kind.table() { TableInterior } else { IndexInterior }
+  store_node(tx, root, WriteNode::{ kind, cells: split.dividers, children: split.children, origin: 0U, new_cell_start: 0, new_cell_count: 0, new_child_start: 0, new_child_count: 0 })
+}
+
+fn join_nodes(left : WriteNode, divider : Bytes, right : WriteNode) -> Result[WriteNode, StorageError] {
+  if left.kind.table() != right.kind.table() || left.kind.interior() != right.kind.interior() { return Err(Corrupt) }
+  let cells : Array[Bytes] = Array::with_capacity(left.cells.length() + right.cells.length() + 1)
+  for cell in left.cells { cells.push(cell) }
+  if !(left.kind is TableLeaf) { cells.push(divider) }
+  for cell in right.cells { cells.push(cell) }
+  let children = splice(left.children, left.children.length(), 0, right.children)
+  Ok(WriteNode::{ kind: left.kind, cells, children, origin: 0U, new_cell_start: 0, new_cell_count: 0, new_child_start: 0, new_child_count: 0 })
+}
+
+// A child that still fits its page needs no change to the parent.
+fn replace_child(tx : WriteTxn, number : UInt, parent : WriteNode, slot : Int, child : WriteNode, deleting : Bool, rightmost_append : Bool) -> Result[Option[WriteNode], StorageError] {
+  let child_number = parent.children[slot]
+  let capacity = tx.base.header.usable - node_header(child.kind, child_number)
+  let size = node_size(child)
+  if parent.cells.length() == 0 && size <= tx.base.header.usable - node_header(child.kind, number) {
+    free_page(tx, child_number)?
+    return Ok(Some(child))
+  }
+  if !deleting && !rightmost_append && size > capacity {
+    let triple_slot = dirty_triple_start(tx, parent.children, slot)
+    if triple_slot >= 0 {
+      let p0 = parent.children[triple_slot]
+      let p1 = parent.children[triple_slot + 1]
+      let p2 = parent.children[triple_slot + 2]
+      if p0 == p1 || p0 == p2 || p1 == p2 { return Err(Corrupt) }
+      let split_opt = if child.kind is IndexLeaf && !tx.has_ptrmap {
+        rebalance_three_leaf_direct(tx, p0, p1, p2, slot - triple_slot, child, parent.cells[triple_slot], parent.cells[triple_slot + 1])?
+      } else if child.kind is IndexLeaf || packed_triple_candidate(tx, parent, triple_slot, slot, child.kind, size, capacity)? {
+        let n0 = if slot == triple_slot { child } else { let (_, n) = read_write_node(tx, p0, child.kind.table(), false)?; n }
+        let n1 = if slot == triple_slot + 1 { child } else { let (_, n) = read_write_node(tx, p1, child.kind.table(), false)?; n }
+        let n2 = if slot == triple_slot + 2 { child } else { let (_, n) = read_write_node(tx, p2, child.kind.table(), false)?; n }
+        let joined = join_three_nodes(n0, parent.cells[triple_slot], n1, parent.cells[triple_slot + 1], n2)?
+        rebalance_three(tx, joined, p0, p1, p2, n0, n1, n2, slot - triple_slot)?
+      } else {
+        None
+      }
+      if split_opt is Some(split) {
+        return Ok(Some(splice_parent_node(
+          parent,
+          triple_slot,
+          2,
+          split.dividers,
+          3,
+          split.children,
+          triple_slot + 2,
+          split.children.length() - 3,
+        )))
+      }
+    }
+  }
+  let left_slot = if deleting && size < capacity / 3 && parent.children.length() > 1 {
+    if slot == 0 { 0 } else { slot - 1 }
+  } else if !deleting && !rightmost_append && size > capacity {
+    sharing_pair(tx, parent, slot, child, size, capacity)?
+  } else {
+    -1
+  }
+  if left_slot >= 0 {
+    let left_number = parent.children[left_slot]
+    let right_number = parent.children[left_slot + 1]
+    if left_number == right_number { return Err(Corrupt) }
+    let other_number = if slot == left_slot { right_number } else { left_number }
+    let (_, sibling) = read_write_node(tx, other_number, child.kind.table(), false)?
+    let (left_node, right_node) = if slot == left_slot { (child, sibling) } else { (sibling, child) }
+    let joined = join_nodes(left_node, parent.cells[left_slot], right_node)?
+    let shared = if deleting {
+      Some(distribute_joined_two(tx, joined, left_number, right_number, left_node, right_node)?)
+    } else {
+      rebalance_siblings(tx, joined, left_number, right_number, left_node, right_node)?
+    }
+    if shared is Some(split) {
+      let dirty_k = if split.children.length() > 2 { split.children.length() - 2 } else { 0 }
+      return Ok(Some(splice_parent_node(
+        parent,
+        left_slot,
+        1,
+        split.dividers,
+        2,
+        split.children,
+        left_slot + 1,
+        dirty_k,
+      )))
+    }
+  }
+  if size <= capacity {
+    store_parent_node(tx, child_number, child)?
+    return Ok(None)
+  }
+  let split = distribute_node(tx, child, child_number, None, rightmost_append)?
+  Ok(Some(splice_parent_node(
+    parent,
+    slot,
+    0,
+    split.dividers,
+    1,
+    split.children,
+    slot + 1,
+    split.children.length() - 1,
+  )))
+}

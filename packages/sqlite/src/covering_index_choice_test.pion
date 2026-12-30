@@ -1,0 +1,406 @@
+///| Regression tests for secondary index covering tie-break preferences:
+///| 1. Tied ordered non-covering scans prefer covering more referenced columns
+///|    so DeferredSeek avoids reading large overflow payloads when CASE
+///|    short-circuits to NULL.
+///| 2. Multi-table CROSS JOIN + multi-key IN(...) probes prefer a covering
+///|    index over a non-covering UNIQUE PK autoindex (while preserving
+///|    single-table UNIQUE whereShortCut() semantics).
+
+import "fs"
+import "sqlite_sql"
+import "sqlite_storage"
+
+fn cov_make_large_payload(idx : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("row-")
+  sb.write_string(idx.to_string())
+  sb.write_string(":")
+  let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let mut i = 0
+  while i < 3200 {
+    sb.write_string(chunk)
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn cov_cleanup(world : World, dir : String, path : String) -> Unit {
+  for suffix in ["", "-journal", "-wal", "-shm"] {
+    let _ = fs::remove_file(world, path + suffix)
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+fn cov_eqp_details(db : Db, sql : String, params : Array[sqlite_sql::Value] = []) -> Array[String] {
+  let stmt = must_db(db.prepare("EXPLAIN QUERY PLAN " + sql))
+  for i, v in params {
+    match v {
+      sqlite_sql::Value::Text(s) => must_db(stmt.bind_text(i + 1, s))
+      sqlite_sql::Value::Integer(n) => must_db(stmt.bind_int64(i + 1, n))
+      _ => panic("unsupported param")
+    }
+  }
+  let out : Array[String] = []
+  while true {
+    match must_db(stmt.step()) {
+      Row => out.push(must_db(stmt.column_text(3)))
+      Done => break
+    }
+  }
+  must_db(stmt.finalize())
+  out
+}
+
+fn cov_query_rows(db : Db, sql : String, params : Array[sqlite_sql::Value] = []) -> Array[Array[sqlite_sql::Value]] {
+  let stmt = must_db(db.prepare(sql))
+  for i, v in params {
+    match v {
+      sqlite_sql::Value::Text(s) => must_db(stmt.bind_text(i + 1, s))
+      sqlite_sql::Value::Integer(n) => must_db(stmt.bind_int64(i + 1, n))
+      _ => panic("unsupported param")
+    }
+  }
+  let cols = must_db(stmt.column_count())
+  let rows : Array[Array[sqlite_sql::Value]] = []
+  while true {
+    match must_db(stmt.step()) {
+      Row => {
+        let row : Array[sqlite_sql::Value] = []
+        let mut c = 0
+        while c < cols {
+          let cell : sqlite_sql::Value = match must_db(stmt.column_type(c)) {
+            Null => sqlite_sql::Value::Null
+            Integer => sqlite_sql::Value::Integer(must_db(stmt.column_int64(c)))
+            Float => sqlite_sql::Value::Real(must_db(stmt.column_double(c)))
+            Text => sqlite_sql::Value::Text(must_db(stmt.column_text(c)))
+            Blob => sqlite_sql::Value::Blob(must_db(stmt.column_blob(c)).to_imm())
+          }
+          row.push(cell)
+          c = c + 1
+        }
+        rows.push(row)
+      }
+      Done => break
+    }
+  }
+  must_db(stmt.finalize())
+  rows
+}
+
+fn cov_pad2(n : Int) -> String {
+  if n < 10 { "0" + n.to_string() } else { n.to_string() }
+}
+
+fn cov_run_journal_mode_suite(world : World, wal_mode : Bool) -> Unit {
+  let tag = if wal_mode { "wal" } else { "delete" }
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-cov-" + tag) is Ok(dir) else {
+    panic(tag + ": create temp dir")
+  }
+  let db_path = dir + "/cov.db"
+  let w = must_db(Db::open(world, db_path))
+  must_db(w.exec_all(
+    "PRAGMA page_size = 4096;" +
+    (if wal_mode { "PRAGMA journal_mode = WAL;" } else { "PRAGMA journal_mode = DELETE;" }) +
+    "CREATE TABLE nodes (" +
+    "  addr TEXT NOT NULL," +
+    "  kind TEXT NOT NULL," +
+    "  payload TEXT NOT NULL," +
+    "  flag INTEGER," +
+    "  made INTEGER," +
+    "  PRIMARY KEY (addr, kind)" +
+    ");" +
+    "CREATE TABLE node_meta (" +
+    "  addr TEXT NOT NULL," +
+    "  key TEXT NOT NULL," +
+    "  meta TEXT," +
+    "  rows TEXT," +
+    "  PRIMARY KEY (addr, key)" +
+    ");" +
+    "CREATE TABLE node_brief (" +
+    "  addr TEXT PRIMARY KEY," +
+    "  brief_rev INTEGER," +
+    "  brief TEXT" +
+    ");" +
+    "CREATE INDEX idx_nodes_kind_addr ON nodes(kind, addr);" +
+    "CREATE INDEX idx_nodes_kind_addr_flag ON nodes(kind, addr, flag);" +
+    "CREATE TABLE items (" +
+    "  scope TEXT NOT NULL," +
+    "  id TEXT NOT NULL," +
+    "  archived INTEGER NOT NULL," +
+    "  ord REAL NOT NULL," +
+    "  thread INTEGER," +
+    "  session TEXT," +
+    "  title TEXT," +
+    "  archived_mark INTEGER," +
+    "  mine INTEGER NOT NULL DEFAULT 0," +
+    "  payload TEXT NOT NULL," +
+    "  PRIMARY KEY (scope, archived, id)" +
+    ");" +
+    "CREATE INDEX idx_items_session ON items (scope, session, archived, ord, id, title, thread, mine, archived_mark);" +
+    "CREATE INDEX idx_items_named_id ON items (scope, archived, id, ord, title, thread, mine, archived_mark);",
+  ))
+
+  must_db(w.exec("BEGIN"))
+  let ins_node = must_db(w.prepare("INSERT INTO nodes VALUES (?, ?, ?, ?, ?)"))
+  let ins_meta = must_db(w.prepare("INSERT INTO node_meta VALUES (?, ?, ?, ?)"))
+  let ins_brief = must_db(w.prepare("INSERT INTO node_brief VALUES (?, ?, ?)"))
+  let ins_item = must_db(w.prepare("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"))
+  let mut i = 0
+  while i < 40 {
+    let addr = "a" + cov_pad2(i)
+    let payload = cov_make_large_payload(i)
+    must_db(ins_node.bind_text(1, addr))
+    must_db(ins_node.bind_text(2, "overview"))
+    must_db(ins_node.bind_text(3, payload))
+    must_db(ins_node.bind_int64(4, (i % 2).to_int64()))
+    must_db(ins_node.bind_int64(5, i.to_int64()))
+    guard must_db(ins_node.step()) is Done else { panic(tag + ": insert node") }
+    must_db(ins_node.reset())
+
+    must_db(ins_meta.bind_text(1, addr))
+    must_db(ins_meta.bind_text(2, "k-hit"))
+    must_db(ins_meta.bind_text(3, "meta-" + cov_pad2(i)))
+    must_db(ins_meta.bind_text(4, "rows-" + cov_pad2(i)))
+    guard must_db(ins_meta.step()) is Done else { panic(tag + ": insert meta") }
+    must_db(ins_meta.reset())
+
+    must_db(ins_brief.bind_text(1, addr))
+    must_db(ins_brief.bind_int64(2, 1L))
+    must_db(ins_brief.bind_text(3, "brief-" + cov_pad2(i)))
+    guard must_db(ins_brief.step()) is Done else { panic(tag + ": insert brief") }
+    must_db(ins_brief.reset())
+
+    let archived = (i % 2).to_int64()
+    must_db(ins_item.bind_text(1, "s1"))
+    must_db(ins_item.bind_text(2, "id-" + cov_pad2(i)))
+    must_db(ins_item.bind_int64(3, archived))
+    must_db(ins_item.bind_double(4, i.to_double()))
+    must_db(ins_item.bind_int64(5, (100 + i).to_int64()))
+    must_db(ins_item.bind_text(6, "sess-" + cov_pad2(i)))
+    must_db(ins_item.bind_text(7, "Title " + cov_pad2(i)))
+    must_db(ins_item.bind_int64(8, archived))
+    must_db(ins_item.bind_int64(9, 1L))
+    must_db(ins_item.bind_text(10, payload))
+    guard must_db(ins_item.step()) is Done else { panic(tag + ": insert item") }
+    must_db(ins_item.reset())
+    i = i + 1
+  }
+  must_db(ins_node.finalize())
+  must_db(ins_meta.finalize())
+  must_db(ins_brief.finalize())
+  must_db(ins_item.finalize())
+  must_db(w.exec("COMMIT"))
+  if wal_mode {
+    let _ = must_db(w.wal_checkpoint(mode=CKPT_TRUNCATE))
+  }
+  must_db(w.close())
+
+  // Scenario 1A: LEFT JOIN + CASE short-circuiting payload + ORDER BY s.addr.
+  // Both indexes are non-covering due to ELSE s.payload, but idx_nodes_kind_addr_flag
+  // covers s.flag (3/4 needed columns vs 2/4), matching C SQLite and enabling DeferredSeek.
+  let s1_sql =
+  "SELECT s.addr, s.flag, " +
+  "CASE WHEN b.brief_rev IS NOT NULL AND r.meta IS NOT NULL THEN NULL ELSE s.payload END, " +
+  "r.rows, b.brief " +
+  "FROM nodes AS s " +
+  "LEFT JOIN node_meta AS r ON r.addr = s.addr AND r.key = ?1 " +
+  "LEFT JOIN node_brief AS b ON b.addr = s.addr " +
+  "WHERE s.addr >= ?2 AND s.addr < ?3 AND s.kind = 'overview' " +
+  "ORDER BY s.addr"
+  let s1_hit_params : Array[sqlite_sql::Value] = [
+    sqlite_sql::Value::Text("k-hit"),
+    sqlite_sql::Value::Text("a05"),
+    sqlite_sql::Value::Text("a35"),
+  ]
+  {
+    let r = must_db(Db::open(world, db_path))
+    let eqp = cov_eqp_details(r, s1_sql, s1_hit_params)
+    guard eqp.length() >= 3 &&
+    eqp[0] == "SEARCH s USING INDEX idx_nodes_kind_addr_flag (kind=? AND addr>? AND addr<?)" else {
+      panic(tag + " s1 EQP mismatch: " + eqp.join(" | "))
+    }
+    must_db(r.close())
+  }
+  // Cold cache when CASE short-circuits to NULL: DeferredSeek must skip all 30 x 200 KB overflow payloads.
+  {
+    let r = must_db(Db::open(world, db_path))
+    let _ = r.io_stats(reset=true)
+    let rows = cov_query_rows(r, s1_sql, s1_hit_params)
+    let io = r.io_stats()
+    must_db(r.close())
+    guard rows.length() == 30 else {
+      panic(tag + " s1 hit expected 30 rows, got " + rows.length().to_string())
+    }
+    guard rows[0][0] is sqlite_sql::Value::Text("a05") &&
+    rows[0][1] is sqlite_sql::Value::Integer(1L) &&
+    rows[0][2] is sqlite_sql::Value::Null &&
+    rows[0][3] is sqlite_sql::Value::Text("rows-05") &&
+    rows[0][4] is sqlite_sql::Value::Text("brief-05") else {
+      panic(tag + " s1 hit row 0 mismatch")
+    }
+    guard io.read_bytes < 262144L else {
+      panic(tag + " s1 hit read_bytes too high (overflow touched?): " + io.read_bytes.to_string())
+    }
+  }
+  // Cold cache when CASE falls into ELSE s.payload (r.key misses): reads full 200 KB payloads accurately.
+  let s1_miss_params : Array[sqlite_sql::Value] = [
+    sqlite_sql::Value::Text("k-miss"),
+    sqlite_sql::Value::Text("a05"),
+    sqlite_sql::Value::Text("a35"),
+  ]
+  {
+    let r = must_db(Db::open(world, db_path))
+    let _ = r.io_stats(reset=true)
+    let rows = cov_query_rows(r, s1_sql, s1_miss_params)
+    let io = r.io_stats()
+    must_db(r.close())
+    guard rows.length() == 30 else {
+      panic(tag + " s1 miss expected 30 rows")
+    }
+    guard rows[0][2] is sqlite_sql::Value::Text(p) && p.length() > 200000 &&
+    rows[0][3] is sqlite_sql::Value::Null else {
+      panic(tag + " s1 miss row 0 payload mismatch")
+    }
+    guard io.read_bytes > 4000000L else {
+      panic(tag + " s1 miss baseline read_bytes unexpectedly small: " + io.read_bytes.to_string())
+    }
+  }
+
+  // Scenario 2A: 3-table CROSS JOIN + c.archived IN (0, 1) UNION ALL.
+  // Must choose COVERING INDEX idx_items_named_id on branch 1 and idx_items_session on branch 2,
+  // with zero overflow page reads.
+  let s2_union_sql =
+  "SELECT c.scope, c.archived, c.id, c.id AS req_id, c.ord, c.title, c.thread, c.archived_mark, c.mine " +
+  "FROM json_each(?1) AS s " +
+  "CROSS JOIN json_each(s.value) AS k " +
+  "CROSS JOIN items AS c " +
+  "WHERE c.scope = s.key AND c.archived IN (0, 1) AND c.id = k.value " +
+  "UNION ALL " +
+  "SELECT c.scope, c.archived, c.id, c.session AS req_id, c.ord, c.title, c.thread, c.archived_mark, c.mine " +
+  "FROM json_each(?1) AS s " +
+  "CROSS JOIN json_each(s.value) AS k " +
+  "CROSS JOIN items AS c " +
+  "WHERE c.scope = s.key AND c.session = k.value AND c.id <> c.session"
+  let s2_params : Array[sqlite_sql::Value] = [
+    sqlite_sql::Value::Text("{\"s1\":[\"id-05\",\"id-10\",\"id-20\",\"sess-15\",\"sess-25\"]}"),
+  ]
+  {
+    let r = must_db(Db::open(world, db_path))
+    let eqp = cov_eqp_details(r, s2_union_sql, s2_params)
+    let mut has_named_cov = false
+    let mut has_sess_cov = false
+    for line in eqp {
+      if line == "SEARCH c USING COVERING INDEX idx_items_named_id (scope=? AND archived=? AND id=?)" {
+        has_named_cov = true
+      }
+      if line == "SEARCH c USING COVERING INDEX idx_items_session (scope=? AND session=?)" {
+        has_sess_cov = true
+      }
+    }
+    guard has_named_cov && has_sess_cov else {
+      panic(tag + " s2 union EQP mismatch: " + eqp.join(" | "))
+    }
+    must_db(r.close())
+  }
+  {
+    let r = must_db(Db::open(world, db_path))
+    let _ = r.io_stats(reset=true)
+    let rows = cov_query_rows(r, s2_union_sql, s2_params)
+    let io = r.io_stats()
+    must_db(r.close())
+    guard rows.length() == 5 else {
+      panic(tag + " s2 union expected 5 rows, got " + rows.length().to_string())
+    }
+    guard rows[0][2] is sqlite_sql::Value::Text("id-05") &&
+    rows[0][3] is sqlite_sql::Value::Text("id-05") &&
+    rows[0][5] is sqlite_sql::Value::Text("Title 05") &&
+    rows[3][2] is sqlite_sql::Value::Text("id-15") &&
+    rows[3][3] is sqlite_sql::Value::Text("sess-15") &&
+    rows[3][5] is sqlite_sql::Value::Text("Title 15") else {
+      panic(tag + " s2 union row content mismatch")
+    }
+    // 5 rows x 200 KB overflow would read > 1 MB if table rows were loaded; covering index stays tiny.
+    guard io.read_bytes < 131072L else {
+      panic(tag + " s2 union read_bytes too high: " + io.read_bytes.to_string())
+    }
+  }
+
+  // Scenario 2B: Non-covering CROSS JOIN reading c.payload picks PK autoindex and returns full payloads.
+  let s2_noncov_sql =
+  "SELECT c.id, c.title, c.payload " +
+  "FROM json_each(?1) AS s " +
+  "CROSS JOIN json_each(s.value) AS k " +
+  "CROSS JOIN items AS c " +
+  "WHERE c.scope = s.key AND c.archived IN (0, 1) AND c.id = k.value"
+  {
+    let r = must_db(Db::open(world, db_path))
+    let eqp = cov_eqp_details(r, s2_noncov_sql, s2_params)
+    let mut has_pk = false
+    for line in eqp {
+      if line == "SEARCH c USING INDEX sqlite_autoindex_items_1 (scope=? AND archived=? AND id=?)" {
+        has_pk = true
+      }
+    }
+    guard has_pk else {
+      panic(tag + " s2 non-covering EQP mismatch: " + eqp.join(" | "))
+    }
+    let rows = cov_query_rows(r, s2_noncov_sql, s2_params)
+    must_db(r.close())
+    guard rows.length() == 3 else {
+      panic(tag + " s2 non-covering expected 3 rows")
+    }
+    guard rows[0][2] is sqlite_sql::Value::Text(p) && p.length() > 200000 else {
+      panic(tag + " s2 non-covering payload mismatch")
+    }
+  }
+
+  // Scenario 2C: Single-table UNIQUE PK lookup still honors C SQLite whereShortCut().
+  let s2_single_sql = "SELECT c.id, c.title FROM items AS c WHERE c.scope = ?1 AND c.archived = ?2 AND c.id = ?3"
+  let s2_single_params : Array[sqlite_sql::Value] = [
+    sqlite_sql::Value::Text("s1"),
+    sqlite_sql::Value::Integer(0L),
+    sqlite_sql::Value::Text("id-20"),
+  ]
+  {
+    let r = must_db(Db::open(world, db_path))
+    let eqp = cov_eqp_details(r, s2_single_sql, s2_single_params)
+    guard eqp == ["SEARCH c USING INDEX sqlite_autoindex_items_1 (scope=? AND archived=? AND id=?)"] else {
+      panic(tag + " s2 single whereShortCut mismatch: " + eqp.join(" | "))
+    }
+    must_db(r.close())
+  }
+
+  cov_cleanup(world, dir, db_path)
+}
+
+test "covering index tie-break preference in DELETE journal mode" (world : World) {
+  cov_run_journal_mode_suite(world, false)
+}
+
+test "covering index tie-break preference in WAL journal mode" (world : World) {
+  cov_run_journal_mode_suite(world, true)
+}
+
+test "covering index tie-break preserves ORDER BY, longer prefix, and INDEXED BY" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE t(a INT, b INT, c INT, d INT, payload TEXT);" +
+    "CREATE INDEX idx_ab ON t(a, b);" +
+    "CREATE INDEX idx_ac ON t(a, c);" +
+    "CREATE INDEX idx_abc ON t(a, b, c);" +
+    "INSERT INTO t VALUES (1, 10, 100, 1, 'p1'), (1, 20, 50, 2, 'p2'), (2, 10, 200, 3, 'p3');",
+  ))
+  let eqp_prefix = cov_eqp_details(db, "SELECT a, c FROM t WHERE a = 1 AND b = 10")
+  guard eqp_prefix.length() == 1 && eqp_prefix[0].contains("idx_abc") else {
+    panic("longer prefix EQP mismatch: " + eqp_prefix.join(" | "))
+  }
+  let eqp_order = cov_eqp_details(db, "SELECT a, c FROM t WHERE a = 1 ORDER BY c")
+  guard eqp_order.length() == 1 && eqp_order[0].contains("idx_ac") else {
+    panic("ORDER BY EQP mismatch: " + eqp_order.join(" | "))
+  }
+  let eqp_hint = cov_eqp_details(db, "SELECT a, b, c FROM t INDEXED BY idx_ab WHERE a = 1 AND b = 10")
+  guard eqp_hint.length() == 1 && eqp_hint[0].contains("idx_ab") && !eqp_hint[0].contains("COVERING INDEX") else {
+    panic("INDEXED BY EQP mismatch: " + eqp_hint.join(" | "))
+  }
+  must_db(db.close())
+}

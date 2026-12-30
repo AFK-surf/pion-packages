@@ -1,0 +1,1704 @@
+///| High-performance RFC 1951 raw DEFLATE decompressor.
+///| Uses a 64-bit bit buffer, 10-bit primary + secondary packed Huffman LUTs,
+///| split fast/slow Huffman decode loops (immutable `out` in fast loop with zero
+///| per-symbol EOF/bounds/Result overhead), bulk copies for Stored blocks,
+///| fast RLE (`dist == 1`) and 8-byte unrolled
+///| back-reference copies, preset dictionary support (for zlib FDICT), and strict
+///| `max_output_bytes` Zip Bomb guard.
+
+///| RFC 1951 §3.2.3: valid DEFLATE block types are `0` (stored), `1` (fixed), `2` (dynamic); `3` is reserved.
+pub fn is_valid_btype(btype : Int) -> Bool {
+  btype >= 0 && btype <= 2
+}
+
+///| RFC 1951 §3.2.4: stored block `NLEN` must be the exact 16-bit one's complement of `LEN`.
+pub fn is_valid_stored_nlen(slen : Int, nlen : Int) -> Bool {
+  (slen ^ nlen) == 0xFFFF
+}
+
+///| Mutable inflate stream state shared across block handlers and reused by `InflateContext`.
+struct InflateState {
+  mut in_pos : Int
+  mut bitbuf : UInt64
+  mut bitcnt : Int
+  mut out : Bytes
+  mut out_len : Int
+  mut out_cap : Int
+  mut safe_end : Int
+  priv mut lit_mask : UInt64
+  mut dist_mask : UInt64
+  mut err_sym : Int
+  mut dict : Bytes
+  mut dict_len : Int
+  mut max_output_bytes : Int
+  mut init_hint : Int
+  mut gzip_mode : Bool
+  mut gzip_crc : UInt
+  mut gzip_checked : Int
+  mut stream_mode : Bool
+  mut stream_pos : Int
+  mut stream_slid : Int
+  mut stream_adler : UInt
+  mut stream_gen : Int
+  mut stream_ok : Bool
+  mut stream_cb : (Bytes, Int, Int) -> Bool
+}
+
+///|
+fn InflateState::new() -> InflateState {
+  InflateState::{
+    in_pos: 0,
+    bitbuf: 0UL,
+    bitcnt: 0,
+    out: Bytes::new(0),
+    out_len: 0,
+    out_cap: 0,
+    safe_end: 0,
+    lit_mask: 1023UL,
+    dist_mask: 31UL,
+    err_sym: 0,
+    dict: Bytes::new(0),
+    dict_len: 0,
+    max_output_bytes: 0,
+    init_hint: 0,
+    gzip_mode: false,
+    gzip_crc: 0U,
+    gzip_checked: 0,
+    stream_mode: false,
+    stream_pos: 0,
+    stream_slid: 0,
+    stream_adler: 1U,
+    stream_gen: 0,
+    stream_ok: true,
+    stream_cb: fn(_, _, _) { true },
+  }
+}
+
+///| Reusable decompression scratch context for repeated raw DEFLATE, zlib, and gzip calls.
+///| Eliminates per-call and per-block Huffman LUT and scratch buffer allocations while keeping
+///| zero retained references to input or output buffers after each call returns.
+pub struct InflateContext {
+  mut initialized : Bool
+  mut dyn_litlen_lut : FixedArray[Int]
+  mut dyn_dist_lut : FixedArray[Int]
+  mut cl_lut : FixedArray[Int]
+  mut cl_lens : FixedArray[Int]
+  mut code_lens : FixedArray[Int]
+  mut litlen_lens : FixedArray[Int]
+  mut dist_lens : FixedArray[Int]
+  mut huff_count : FixedArray[Int]
+  mut huff_next_code : FixedArray[Int]
+  mut huff_sub_max_bits : FixedArray[Int]
+  mut huff_sym_codes : FixedArray[Int]
+  state : InflateState
+  stored_chunks : Array[Bytes]
+  gzip_chunks : Array[Bytes]
+}
+
+///| Create a new reusable decompression context (internal Huffman tables are allocated lazily).
+pub fn InflateContext::new() -> InflateContext {
+  let empty : FixedArray[Int] = FixedArray::make(0, 0)
+  InflateContext::{
+    initialized: false,
+    dyn_litlen_lut: empty,
+    dyn_dist_lut: empty,
+    cl_lut: empty,
+    cl_lens: empty,
+    code_lens: empty,
+    litlen_lens: empty,
+    dist_lens: empty,
+    huff_count: empty,
+    huff_next_code: empty,
+    huff_sub_max_bits: empty,
+    huff_sym_codes: empty,
+    state: InflateState::new(),
+    stored_chunks: [],
+    gzip_chunks: [],
+  }
+}
+
+///|
+fn ensure_inflate_scratch(s : InflateContext) -> Unit {
+  if !s.initialized {
+    s.cl_lut = FixedArray::make(128, 0)
+    s.cl_lens = FixedArray::make(19, 0)
+    s.code_lens = FixedArray::make(320, 0)
+    s.litlen_lens = FixedArray::make(288, 0)
+    s.dist_lens = FixedArray::make(32, 0)
+    s.huff_count = FixedArray::make(16, 0)
+    s.huff_next_code = FixedArray::make(16, 0)
+    s.initialized = true
+  }
+}
+
+///| Grow `buf` to at least `needed` bytes (clamped to `max_cap`), copying `used` bytes.
+fn grow_bytes(buf : Bytes, used : Int, needed : Int, max_cap : Int, init_hint : Int) -> Bytes {
+  let mut new_cap = buf.length()
+  if new_cap == 0 {
+    new_cap = init_hint
+    if new_cap < 256 {
+      new_cap = 256
+    }
+    if new_cap > max_cap {
+      new_cap = max_cap
+    }
+  }
+  while new_cap < needed {
+    if new_cap > max_cap / 2 {
+      new_cap = max_cap
+      break
+    }
+    new_cap = new_cap * 2
+  }
+  if new_cap < needed {
+    new_cap = needed
+  }
+  let next = Bytes::new(new_cap)
+  if used > 0 {
+    buf.blit_to(next, 0, 0, used)
+  }
+  next
+}
+
+fn inflate_flush_stream(state : InflateState, cur_out : Bytes, out_len : Int) -> Bool {
+  let chunk_len = out_len - state.stream_pos
+  if chunk_len > 0 {
+    state.stream_adler = adler32_update_slice(state.stream_adler, cur_out, state.stream_pos, out_len)
+    if !(state.stream_cb)(cur_out, state.stream_pos, chunk_len) {
+      state.stream_ok = false
+      return false
+    }
+    state.stream_pos = out_len
+  }
+  true
+}
+
+///| Ensure `state.out` has room for `extra` bytes beyond `cur_len`, enforcing `max_output_bytes`.
+///| Returns `true` on success, `false` if `max_output_bytes` would be exceeded.
+fn inflate_ensure_out(
+  state : InflateState,
+  cur_out : Bytes,
+  cur_len : Int,
+  extra : Int,
+) -> Bool {
+  if state.stream_mode {
+    if !inflate_flush_stream(state, cur_out, cur_len) {
+      return false
+    }
+    if extra > state.max_output_bytes - (state.stream_slid + cur_len) {
+      return false
+    }
+    let mut out = cur_out
+    let mut len = cur_len
+    if state.out_cap == 0 {
+      out = Bytes::new(65536)
+      state.out = out
+      state.out_cap = 65536
+      state.stream_pos = 0
+    }
+    if len + extra > state.out_cap {
+      let keep = if len > 32768 { 32768 } else { len }
+      let shift = len - keep
+      if keep + extra > state.out_cap {
+        return false
+      }
+      if shift > 0 {
+        out.blit_to(out, shift, 0, keep)
+        state.stream_slid = state.stream_slid + shift
+        len = keep
+        state.stream_pos = keep
+        state.stream_gen = state.stream_gen + 1
+      }
+    }
+    state.out_len = len
+    let rem = state.max_output_bytes - (state.stream_slid + len)
+    let avail = state.out_cap - len
+    state.safe_end = len + (if avail < rem { avail } else { rem })
+    return true
+  }
+  if extra > state.max_output_bytes - cur_len {
+    return false
+  }
+  let next = grow_bytes(
+    cur_out,
+    cur_len,
+    cur_len + extra,
+    state.max_output_bytes,
+    state.init_hint,
+  )
+  let cap = next.length()
+  state.out = next
+  state.out_cap = cap
+  state.out_len = cur_len
+  state.safe_end = if cap < state.max_output_bytes { cap } else { state.max_output_bytes }
+  true
+}
+
+///| Cold helper: copy LZ77 match crossing from preset `dict` tail into `out`.
+fn inflate_copy_dict(
+  out : Bytes,
+  start_len : Int,
+  dict : Bytes,
+  dict_len : Int,
+  dist : Int,
+  match_len : Int,
+) -> Int {
+  let mut out_len = start_len
+  let mut rem = match_len
+  while rem > 0 {
+    if dist > out_len {
+      let d_off = dict_len - (dist - out_len)
+      out[out_len] = dict[d_off]
+    } else {
+      out[out_len] = out[out_len - dist]
+    }
+    out_len = out_len + 1
+    rem = rem - 1
+  }
+  out_len
+}
+
+///| Leaf helper: non-overlapping 8-byte unrolled LZ77 copy (`dist >= 8`).
+fn inflate_copy_dist8(
+  out : Bytes,
+  out_len : Int,
+  dist : Int,
+  match_len : Int,
+) -> Int {
+  let dst = unsafe { bytes_data_ptr(out) }
+  let mut d = out_len
+  let end = out_len + match_len
+  // Advance in order even for overlapping matches. Each 8-byte
+  // source word is fully initialized before its corresponding store.
+  while d <= end - 32 {
+    let from = (d - dist).to_int64()
+    let to = d.to_int64()
+    unsafe { ptr_write_i64(dst, to, ptr_read_i64(dst, from)) }
+    unsafe { ptr_write_i64(dst, to + 8L, ptr_read_i64(dst, from + 8L)) }
+    unsafe { ptr_write_i64(dst, to + 16L, ptr_read_i64(dst, from + 16L)) }
+    unsafe { ptr_write_i64(dst, to + 24L, ptr_read_i64(dst, from + 24L)) }
+    d = d + 32
+  }
+  while d <= end - 8 {
+    unsafe { ptr_write_i64(dst, d.to_int64(), ptr_read_i64(dst, (d - dist).to_int64())) }
+    d = d + 8
+  }
+  // This helper is called only for matches longer than eight bytes.
+  if d < end {
+    unsafe { ptr_write_i64(dst, (end - 8).to_int64(), ptr_read_i64(dst, (end - 8 - dist).to_int64())) }
+  }
+  end
+}
+
+///| Leaf helper: 8-byte unrolled RLE fill (`dist == 1`).
+fn inflate_fill_rle1(
+  out : Bytes,
+  out_len : Int,
+  match_len : Int,
+) -> Int {
+  let fill = out[out_len - 1]
+  let word = fill.to_int().to_int64() * 0x0101010101010101L
+  let dst = unsafe { bytes_data_ptr(out) }
+  let mut d = out_len
+  let end = out_len + match_len
+  let end8 = end - 8
+  while d <= end8 {
+    unsafe { ptr_write_i64(dst, d.to_int64(), word) }
+    d = d + 8
+  }
+  while d < end {
+    out[d] = fill
+    d = d + 1
+  }
+  end
+}
+
+///| Exact copy for the slow tail and for short overlapping distances.
+fn inflate_copy_overlap(
+  out : Bytes,
+  out_len : Int,
+  dist : Int,
+  match_len : Int,
+) -> Int {
+  if match_len >= 16 {
+    let mut n = if dist < match_len { dist } else { match_len }
+    out.blit_to(out, out_len - dist, out_len, n)
+    while n < match_len {
+      let take = if n < match_len - n { n } else { match_len - n }
+      out.blit_to(out, out_len, out_len + n, take)
+      n = n + take
+    }
+    return out_len + match_len
+  }
+  let src_start = out_len - dist
+  let mut k = 0
+  while k < match_len {
+    out[out_len + k] = out[src_start + k]
+    k = k + 1
+  }
+  out_len + match_len
+}
+
+///| Cold helper: decode RFC 1951 §3.2.7 Dynamic Huffman tables into `scratch`.
+fn inflate_read_dynamic_trees(
+  data : Bytes,
+  in_len : Int,
+  state : InflateState,
+  scratch : InflateContext,
+) -> Result[Unit, FlateError] {
+  ensure_inflate_scratch(scratch)
+  let cl_lut = scratch.cl_lut
+  let cl_lens = scratch.cl_lens
+  let code_lens = scratch.code_lens
+  let dist_lens = scratch.dist_lens
+  let h_count = scratch.huff_count
+  let h_next = scratch.huff_next_code
+  let h_sub = scratch.huff_sub_max_bits
+  let h_sym = scratch.huff_sym_codes
+  let clo = cl_order
+
+  let mut in_pos = state.in_pos
+  let mut bitbuf = state.bitbuf
+  let mut bitcnt = state.bitcnt
+
+  // Dynamic Huffman block header: HLIT (5b), HDIST (5b), HCLEN (4b) = 14 bits
+  while bitcnt < 14 && in_pos < in_len {
+    bitbuf = bitbuf | (data[in_pos].to_int().to_int64().to_uint64() << bitcnt)
+    in_pos = in_pos + 1
+    bitcnt = bitcnt + 8
+  }
+  if bitcnt < 14 {
+    return Err(FlateError::UnexpectedEof("truncated dynamic block header"))
+  }
+  let hlit = (bitbuf & 31UL).to_int() + 257
+  let hdist = ((bitbuf >> 5) & 31UL).to_int() + 1
+  let hclen = ((bitbuf >> 10) & 15UL).to_int() + 4
+  bitbuf = bitbuf >> 14
+  bitcnt = bitcnt - 14
+  if hlit > 286 || hdist > 30 {
+    return Err(FlateError::InvalidHuffmanTree("HLIT > 286 or HDIST > 30"))
+  }
+  let mut ci = 0
+  while ci < 19 {
+    cl_lens[ci] = 0
+    ci = ci + 1
+  }
+  ci = 0
+  while ci < hclen {
+    while bitcnt < 3 && in_pos < in_len {
+      bitbuf = bitbuf | (data[in_pos].to_int().to_int64().to_uint64() << bitcnt)
+      in_pos = in_pos + 1
+      bitcnt = bitcnt + 8
+    }
+    if bitcnt < 3 {
+      return Err(FlateError::UnexpectedEof("truncated code-length table"))
+    }
+    cl_lens[clo[ci]] = (bitbuf & 7UL).to_int()
+    bitbuf = bitbuf >> 3
+    bitcnt = bitcnt - 3
+    ci = ci + 1
+  }
+  match build_inflate_table_scratch(cl_lens, 19, cl_lut, 7, false, h_count, h_next, h_sub, h_sym) {
+    Ok(1) => return Err(FlateError::InvalidHuffmanTree("incomplete code-length alphabet"))
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+
+  // Decode hlit + hdist code lengths
+  // Record nonzero literal/length symbols in order. Zero runs need no
+  // stores except in the distance alphabet, which is decoded densely.
+  let active = scratch.litlen_lens
+  let mut used = 0
+  let mut ll = 1
+  code_lens[256] = 0
+  let total_codes = hlit + hdist
+  let mut idx = 0
+  let mut previous = 0
+  while idx < total_codes {
+    if bitcnt < 15 && in_pos <= in_len - 4 {
+      bitbuf = bitbuf | (data.read_u32_le(in_pos).to_uint64() << bitcnt)
+      bitcnt = bitcnt + 32
+      in_pos = in_pos + 4
+    }
+    while bitcnt < 15 && in_pos < in_len {
+      bitbuf = bitbuf | (data[in_pos].to_int().to_int64().to_uint64() << bitcnt)
+      in_pos = in_pos + 1
+      bitcnt = bitcnt + 8
+    }
+    let ent = cl_lut[(bitbuf & 127UL).to_int()]
+    let nb = ent & 15
+    if nb == 0 {
+      return Err(FlateError::InvalidHuffmanTree("invalid code-length symbol"))
+    }
+    if bitcnt < nb {
+      return Err(FlateError::UnexpectedEof("truncated code-length symbol"))
+    }
+    let csym = ent >> 5
+    bitbuf = bitbuf >> nb
+    bitcnt = bitcnt - nb
+    if csym < 16 {
+      if csym != 0 && idx < hlit {
+        active[used] = idx
+        used = used + 1
+        if csym > ll { ll = csym }
+      }
+      previous = csym
+      code_lens[idx] = csym
+      idx = idx + 1
+    } else {
+      let mut rep_val = 0
+      let mut rep_cnt = 0
+      if csym == 16 {
+        if idx == 0 {
+          return Err(FlateError::InvalidHuffmanTree("repeat code 16 with no previous length"))
+        }
+        while bitcnt < 2 && in_pos < in_len {
+          bitbuf = bitbuf | (data[in_pos].to_int().to_int64().to_uint64() << bitcnt)
+          in_pos = in_pos + 1
+          bitcnt = bitcnt + 8
+        }
+        if bitcnt < 2 {
+          return Err(FlateError::UnexpectedEof("truncated repeat-16 extra bits"))
+        }
+        rep_val = previous
+        rep_cnt = 3 + (bitbuf & 3UL).to_int()
+        bitbuf = bitbuf >> 2
+        bitcnt = bitcnt - 2
+      } else if csym == 17 {
+        while bitcnt < 3 && in_pos < in_len {
+          bitbuf = bitbuf | (data[in_pos].to_int().to_int64().to_uint64() << bitcnt)
+          in_pos = in_pos + 1
+          bitcnt = bitcnt + 8
+        }
+        if bitcnt < 3 {
+          return Err(FlateError::UnexpectedEof("truncated repeat-17 extra bits"))
+        }
+        rep_val = 0
+        rep_cnt = 3 + (bitbuf & 7UL).to_int()
+        bitbuf = bitbuf >> 3
+        bitcnt = bitcnt - 3
+      } else {
+        while bitcnt < 7 && in_pos < in_len {
+          bitbuf = bitbuf | (data[in_pos].to_int().to_int64().to_uint64() << bitcnt)
+          in_pos = in_pos + 1
+          bitcnt = bitcnt + 8
+        }
+        if bitcnt < 7 {
+          return Err(FlateError::UnexpectedEof("truncated repeat-18 extra bits"))
+        }
+        rep_val = 0
+        rep_cnt = 11 + (bitbuf & 127UL).to_int()
+        bitbuf = bitbuf >> 7
+        bitcnt = bitcnt - 7
+      }
+      if idx + rep_cnt > total_codes {
+        return Err(FlateError::InvalidHuffmanTree("code-length repeat exceeds HLIT+HDIST"))
+      }
+      previous = rep_val
+      let stop = idx + rep_cnt
+      if rep_val == 0 && idx < hlit {
+        idx = if stop < hlit { stop } else { hlit }
+      }
+      while idx < stop {
+        if idx < hlit {
+          active[used] = idx
+          used = used + 1
+        }
+        code_lens[idx] = rep_val
+        idx = idx + 1
+      }
+    }
+  }
+
+  if code_lens[256] == 0 {
+    return Err(FlateError::InvalidHuffmanTree("missing EOB symbol 256"))
+  }
+  // Short alphabets need only a direct table. Keep the original 10/9-bit
+  // split whenever a subtable is needed, so decoding long codes is unchanged.
+  let mut dl = 1
+  for j in 0..<hdist {
+    let n = code_lens[hlit + j]
+    dist_lens[j] = n
+    if n > dl { dl = n }
+  }
+  let lb = if ll > 10 { 10 } else { ll }
+  let db = if dl > 9 { 9 } else { dl }
+  let ls = if ll > 10 { 2048 } else { 1 << lb }
+  let ds = if dl > 9 { 1024 } else { 1 << db }
+  if scratch.dyn_litlen_lut.length() < ls { scratch.dyn_litlen_lut = FixedArray::make(ls, 0) }
+  if scratch.dyn_dist_lut.length() < ds { scratch.dyn_dist_lut = FixedArray::make(ds, 0) }
+  if (ll > 10 || dl > 9) && h_sub.length() < 1024 {
+    scratch.huff_sub_max_bits = FixedArray::make(1024, 0)
+    scratch.huff_sym_codes = FixedArray::make(288, 0)
+  }
+  let sub = scratch.huff_sub_max_bits
+  let codes = scratch.huff_sym_codes
+  let _ = build_litlen_inflate_table_scratch(code_lens, active, used, scratch.dyn_litlen_lut, lb, h_count, h_next, sub, codes)?
+  let _ = build_dist_inflate_table_scratch(dist_lens, hdist, scratch.dyn_dist_lut, db, true, h_count, h_next, sub, codes)?
+  state.lit_mask = (1UL << lb) - 1UL
+  state.dist_mask = (1UL << db) - 1UL
+
+  state.in_pos = in_pos
+  state.bitbuf = bitbuf
+  state.bitcnt = bitcnt
+  Ok(())
+}
+
+///| Map `inflate_huffman_block` integer error code to `FlateError`.
+fn inflate_rc_to_error(rc : Int, state : InflateState) -> FlateError {
+  if rc == 1 {
+    FlateError::UnexpectedEof("truncated litlen code")
+  } else if rc == 2 {
+    FlateError::OutputLimitExceeded(state.max_output_bytes)
+  } else if rc == 3 {
+    FlateError::UnexpectedEof("truncated litlen subtable prefix")
+  } else if rc == 4 {
+    FlateError::InvalidHuffmanTree("invalid litlen subtable code")
+  } else if rc == 5 {
+    FlateError::UnexpectedEof("truncated litlen subtable code")
+  } else if rc == 6 {
+    FlateError::InvalidHuffmanTree("invalid litlen code")
+  } else if rc == 7 {
+    FlateError::InvalidSymbol(state.err_sym)
+  } else if rc == 8 {
+    FlateError::UnexpectedEof("truncated length extra bits")
+  } else if rc == 9 {
+    FlateError::UnexpectedEof("truncated distance code")
+  } else if rc == 10 {
+    FlateError::UnexpectedEof("truncated distance subtable prefix")
+  } else if rc == 11 {
+    FlateError::InvalidHuffmanTree("invalid distance subtable code")
+  } else if rc == 12 {
+    FlateError::UnexpectedEof("truncated distance subtable code")
+  } else if rc == 13 {
+    FlateError::InvalidHuffmanTree("invalid distance code")
+  } else if rc == 14 {
+    FlateError::UnexpectedEof("truncated distance extra bits")
+  } else {
+    FlateError::InvalidDistance("distance exceeds available history")
+  }
+}
+
+///| Ultra-lean hot loop: runs while >= 8 input bytes and >= 258 output bytes remain.
+///| `out` is immutable here (never grown or reassigned), single exit point, zero EOF/cap checks.
+///| Returns: `0` on EOB, `-1` when buffer/input margin reached (resume in slow/grow loop), `> 0` on error.
+fn inflate_huffman_fast(
+  data : Bytes,
+  in_len : Int,
+  cur_litlen : FixedArray[Int],
+  cur_dist : FixedArray[Int],
+  out : Bytes,
+  state : InflateState,
+) -> Int {
+  let mut in_pos = state.in_pos
+  let mut bitbuf = state.bitbuf
+  let mut bitcnt = state.bitcnt
+  let mut out_len = state.out_len
+  let in_lim8 = in_len - 8
+  let out_safe = state.safe_end - 258
+  let lit_mask = state.lit_mask
+  let dist_mask = state.dist_mask
+  let mut rc = -1
+  let dst = unsafe { bytes_data_ptr(out) }
+  let src = unsafe { bytes_data_ptr(data) }
+  // Both masks were set from the validated root sizes when building
+  // the tables. Subtable lookups retain their explicit bounds checks.
+  let lit_ptr = unsafe { fixed_array_data_ptr(cur_litlen) }
+  let dist_ptr = unsafe { fixed_array_data_ptr(cur_dist) }
+
+  while in_pos <= in_lim8 && out_len <= out_safe {
+    // A match consumes at most 15 + 5 + 15 + 13 = 48 bits.
+    // Count only complete bytes. Uncounted high bits duplicate the
+    // next input byte and are discarded on exit.
+    if bitcnt < 48 {
+      bitbuf = bitbuf | (unsafe { ptr_read_i64(src, in_pos.to_int64()) }.to_uint64() << bitcnt)
+      in_pos = in_pos + (7 - (bitcnt >> 3))
+      bitcnt = bitcnt | 56
+    }
+
+    // Decode literal/length symbol via 10-bit primary LUT
+    let mut ent = unsafe { ptr_read_i32(lit_ptr, ((bitbuf & lit_mask) << 2).to_int64()) }
+    if (ent & 48) == 32 {
+      let nb = ent & 15
+      bitbuf = bitbuf >> nb
+      bitcnt = bitcnt - nb
+      unsafe { ptr_write_u8(dst, out_len.to_int64(), ent >> 8) }
+      out_len = out_len + 1
+      // At least 38 bits and 257 output bytes remain. Consume a
+      // second direct literal without another refill or loop branch.
+      ent = unsafe { ptr_read_i32(lit_ptr, ((bitbuf & lit_mask) << 2).to_int64()) }
+      if (ent & 48) == 32 {
+        let bits = ent & 15
+        bitbuf = bitbuf >> bits
+        bitcnt = bitcnt - bits
+        unsafe { ptr_write_u8(dst, out_len.to_int64(), ent >> 8) }
+        out_len = out_len + 1
+        continue
+      }
+      // A nonliteral can use the same lookup when a full match fits.
+      if bitcnt < 48 || out_len > out_safe { continue }
+    }
+
+    if (ent & 16) != 0 {
+      let sub_bits = ent & 15
+      let sub_off = ent >> 5
+      let sub_ent = cur_litlen[sub_off + ((bitbuf >> 10) & ((1UL << sub_bits) - 1UL)).to_int()]
+      let sub_nb = sub_ent & 15
+      if sub_nb == 0 {
+        rc = 4
+        break
+      }
+      let total_nb = 10 + sub_nb
+      bitbuf = bitbuf >> total_nb
+      bitcnt = bitcnt - total_nb
+      ent = sub_ent
+      if (ent & 32) != 0 {
+        out[out_len] = (ent >> 8).to_byte()
+        out_len = out_len + 1
+        continue
+      }
+    } else {
+      let nb = ent & 15
+      if nb == 0 {
+        rc = 6
+        break
+      }
+      bitbuf = bitbuf >> nb
+      bitcnt = bitcnt - nb
+    }
+
+    // EOB (sym 256)
+    if (ent & 64) != 0 {
+      rc = 0
+      break
+    }
+
+    // Invalid symbol (286..287)
+    if (ent & 128) == 0 {
+      state.err_sym = ent >> 9
+      rc = 7
+      break
+    }
+
+    // Packed length: lbase + lextra extra bits
+    let lextra = (ent >> 8) & 15
+    let mut match_len = ent >> 12
+    match_len = match_len + (bitbuf & ((1UL << lextra) - 1UL)).to_int()
+    bitbuf = bitbuf >> lextra
+    bitcnt = bitcnt - lextra
+
+    // Decode packed distance symbol
+    let mut dent = unsafe { ptr_read_i32(dist_ptr, ((bitbuf & dist_mask) << 2).to_int64()) }
+    if (dent & 48) == 32 {
+      let dnb = dent & 15
+      bitbuf = bitbuf >> dnb
+      bitcnt = bitcnt - dnb
+    } else if (dent & 16) != 0 {
+      let sub_bits = dent & 15
+      let sub_off = dent >> 5
+      let sub_ent = cur_dist[sub_off + ((bitbuf >> 9) & ((1UL << sub_bits) - 1UL)).to_int()]
+      let sub_nb = sub_ent & 15
+      if sub_nb == 0 {
+        rc = 11
+        break
+      }
+      let total_nb = 9 + sub_nb
+      bitbuf = bitbuf >> total_nb
+      bitcnt = bitcnt - total_nb
+      dent = sub_ent
+      if (dent & 32) == 0 {
+        state.err_sym = dent >> 7
+        rc = 7
+        break
+      }
+    } else {
+      let dnb = dent & 15
+      if dnb == 0 {
+        rc = 13
+        break
+      }
+      state.err_sym = dent >> 7
+      rc = 7
+      break
+    }
+
+    let dextra = (dent >> 6) & 15
+    let mut dist = dent >> 10
+    dist = dist + (bitbuf & ((1UL << dextra) - 1UL)).to_int()
+    bitbuf = bitbuf >> dextra
+    bitcnt = bitcnt - dextra
+
+    if dist <= 0 || dist > out_len {
+      if dist <= 0 || dist > out_len + state.dict_len {
+        rc = 15
+        break
+      }
+      out_len = inflate_copy_dict(out, out_len, state.dict, state.dict_len, dist, match_len)
+    } else if dist >= 8 && match_len <= 16 {
+      // The fast loop reserves 258 writable bytes. As in the bulk path,
+      // no speculative byte is read before it is overwritten.
+      unsafe { ptr_write_i64(dst, out_len.to_int64(), ptr_read_i64(dst, (out_len - dist).to_int64())) }
+      if match_len > 8 {
+        unsafe { ptr_write_i64(dst, (out_len + 8).to_int64(), ptr_read_i64(dst, (out_len + 8 - dist).to_int64())) }
+      }
+      out_len = out_len + match_len
+    } else if dist >= 8 {
+      out_len = inflate_copy_dist8(out, out_len, dist, match_len)
+    } else if dist == 1 {
+      out_len = inflate_fill_rle1(out, out_len, match_len)
+    } else {
+      out_len = inflate_copy_overlap(out, out_len, dist, match_len)
+    }
+  }
+
+  state.in_pos = in_pos
+  state.bitbuf = bitbuf & ((1UL << bitcnt) - 1UL)
+  state.bitcnt = bitcnt
+  state.out_len = out_len
+  rc
+}
+
+///| Exact boundary-checked slow loop for the final <= 8 input bytes or <= 258 bytes before the end of the buffer.
+///| Returns -1 when the buffer grew and the fast loop can go on.
+fn inflate_huffman_slow(
+  data : Bytes,
+  in_len : Int,
+  cur_litlen : FixedArray[Int],
+  cur_dist : FixedArray[Int],
+  state : InflateState,
+) -> Int {
+  let mut in_pos = state.in_pos
+  let mut bitbuf = state.bitbuf
+  let mut bitcnt = state.bitcnt
+  let mut out = state.out
+  let mut out_len = state.out_len
+  let mut safe_end = state.safe_end
+  let lit_mask = state.lit_mask
+  let dist_mask = state.dist_mask
+  let masks = bit_masks
+  let in_lim8 = in_len - 8
+  let start_end = safe_end
+  let start_gen = state.stream_gen
+
+  while true {
+    // The buffer grew or slid: leave the rest of the block to the fast loop.
+    if (safe_end != start_end || state.stream_gen != start_gen) && in_pos <= in_lim8 && out_len <= safe_end - 258 {
+      state.in_pos = in_pos
+      state.bitbuf = bitbuf
+      state.bitcnt = bitcnt
+      state.out_len = out_len
+      return -1
+    }
+    while bitcnt <= 56 && in_pos < in_len {
+      bitbuf = bitbuf | (data[in_pos].to_int().to_int64().to_uint64() << bitcnt)
+      in_pos = in_pos + 1
+      bitcnt = bitcnt + 8
+    }
+
+    let mut ent = cur_litlen[(bitbuf & lit_mask).to_int()]
+    if (ent & 48) == 32 {
+      let nb = ent & 15
+      if bitcnt < nb {
+        return 1
+      }
+      bitbuf = bitbuf >> nb
+      bitcnt = bitcnt - nb
+      if out_len >= safe_end {
+        if !inflate_ensure_out(state, out, out_len, 1) {
+          return 2
+        }
+        out = state.out
+        out_len = state.out_len
+        safe_end = state.safe_end
+      }
+      out[out_len] = (ent >> 8).to_byte()
+      out_len = out_len + 1
+      continue
+    }
+
+    if (ent & 16) != 0 {
+      if bitcnt < 10 {
+        return 3
+      }
+      let sub_bits = ent & 15
+      let sub_off = ent >> 5
+      let sub_ent = cur_litlen[sub_off + ((bitbuf >> 10) & masks[sub_bits]).to_int()]
+      let sub_nb = sub_ent & 15
+      if sub_nb == 0 {
+        return 4
+      }
+      let total_nb = 10 + sub_nb
+      if bitcnt < total_nb {
+        return 5
+      }
+      bitbuf = bitbuf >> total_nb
+      bitcnt = bitcnt - total_nb
+      ent = sub_ent
+      if (ent & 32) != 0 {
+        if out_len >= safe_end {
+          if !inflate_ensure_out(state, out, out_len, 1) {
+            return 2
+          }
+          out = state.out
+          out_len = state.out_len
+          safe_end = state.safe_end
+        }
+        out[out_len] = (ent >> 8).to_byte()
+        out_len = out_len + 1
+        continue
+      }
+    } else {
+      let nb = ent & 15
+      if nb == 0 {
+        return 6
+      }
+      if bitcnt < nb {
+        return 1
+      }
+      bitbuf = bitbuf >> nb
+      bitcnt = bitcnt - nb
+    }
+
+    if (ent & 64) != 0 {
+      break
+    }
+    if (ent & 128) == 0 {
+      state.err_sym = ent >> 9
+      return 7
+    }
+
+    let lextra = (ent >> 8) & 15
+    let mut match_len = ent >> 12
+    if lextra > 0 {
+      if bitcnt < lextra {
+        return 8
+      }
+      match_len = match_len + (bitbuf & masks[lextra]).to_int()
+      bitbuf = bitbuf >> lextra
+      bitcnt = bitcnt - lextra
+    }
+
+    while bitcnt <= 56 && in_pos < in_len {
+      bitbuf = bitbuf | (data[in_pos].to_int().to_int64().to_uint64() << bitcnt)
+      in_pos = in_pos + 1
+      bitcnt = bitcnt + 8
+    }
+
+    let mut dent = cur_dist[(bitbuf & dist_mask).to_int()]
+    if (dent & 48) == 32 {
+      let dnb = dent & 15
+      if bitcnt < dnb {
+        return 9
+      }
+      bitbuf = bitbuf >> dnb
+      bitcnt = bitcnt - dnb
+    } else if (dent & 16) != 0 {
+      if bitcnt < 9 {
+        return 10
+      }
+      let sub_bits = dent & 15
+      let sub_off = dent >> 5
+      let sub_ent = cur_dist[sub_off + ((bitbuf >> 9) & masks[sub_bits]).to_int()]
+      let sub_nb = sub_ent & 15
+      if sub_nb == 0 {
+        return 11
+      }
+      let total_nb = 9 + sub_nb
+      if bitcnt < total_nb {
+        return 12
+      }
+      bitbuf = bitbuf >> total_nb
+      bitcnt = bitcnt - total_nb
+      dent = sub_ent
+      if (dent & 32) == 0 {
+        state.err_sym = dent >> 7
+        return 7
+      }
+    } else {
+      let dnb = dent & 15
+      if dnb == 0 {
+        return 13
+      }
+      if bitcnt < dnb {
+        return 9
+      }
+      state.err_sym = dent >> 7
+      return 7
+    }
+
+    let dextra = (dent >> 6) & 15
+    let mut dist = dent >> 10
+    if dextra > 0 {
+      if bitcnt < dextra {
+        return 14
+      }
+      dist = dist + (bitbuf & masks[dextra]).to_int()
+      bitbuf = bitbuf >> dextra
+      bitcnt = bitcnt - dextra
+    }
+
+    if dist <= 0 || dist > out_len + (if state.stream_slid > 0 { 0 } else { state.dict_len }) {
+      return 15
+    }
+    if match_len > safe_end - out_len {
+      if !inflate_ensure_out(state, out, out_len, match_len) {
+        return 2
+      }
+      out = state.out
+      out_len = state.out_len
+      safe_end = state.safe_end
+    }
+
+    if dist > out_len {
+      out_len = inflate_copy_dict(out, out_len, state.dict, state.dict_len, dist, match_len)
+    } else {
+      out_len = inflate_copy_overlap(out, out_len, dist, match_len)
+    }
+  }
+
+  state.in_pos = in_pos
+  state.bitbuf = bitbuf
+  state.bitcnt = bitcnt
+  state.out = out
+  state.out_len = out_len
+  state.safe_end = safe_end
+  0
+}
+
+///| Dispatch Fixed/Dynamic Huffman block: stay in `inflate_huffman_fast`, grow as needed, finish in `inflate_huffman_slow`.
+fn inflate_huffman_block(
+  data : Bytes,
+  in_len : Int,
+  cur_litlen : FixedArray[Int],
+  cur_dist : FixedArray[Int],
+  state : InflateState,
+) -> Int {
+  let in_lim8 = in_len - 8
+  while true {
+    if state.in_pos <= in_lim8 {
+      if state.out_cap == 0 && state.init_hint > 0 {
+        if !inflate_ensure_out(state, state.out, 0, 1) {
+          return 2
+        }
+      }
+      if state.out_len <= state.safe_end - 258 {
+        let rc = inflate_huffman_fast(data, in_len, cur_litlen, cur_dist, state.out, state)
+        if rc >= 0 {
+          return rc
+        }
+        // Only pre-grow when we are not already at an exact ISIZE hint tail;
+        // otherwise finish the final <= 258 bytes in slow loop without doubling the buffer.
+        if state.in_pos <= in_lim8 &&
+        state.out_len > state.safe_end - 258 &&
+        (state.stream_mode || state.out_cap != state.init_hint) &&
+        state.stream_slid + state.safe_end < state.max_output_bytes &&
+        state.max_output_bytes - (state.stream_slid + state.out_len) >= 258 {
+          if !inflate_ensure_out(state, state.out, state.out_len, 258) {
+            return 2
+          }
+          continue
+        }
+      }
+    }
+    let rc = inflate_huffman_slow(data, in_len, cur_litlen, cur_dist, state)
+    if rc >= 0 {
+      return rc
+    }
+  }
+  0
+}
+
+///| Zero-allocation fixed-Huffman fast loop reading immutable `fixed_litlen_lut`/`fixed_dist_lut`.
+fn inflate_huffman_fast_fixed(
+  data : Bytes,
+  in_len : Int,
+  cur_litlen : ImmArray[Int],
+  cur_dist : ImmArray[Int],
+  out : Bytes,
+  state : InflateState,
+) -> Int {
+  let mut in_pos = state.in_pos
+  let mut bitbuf = state.bitbuf
+  let mut bitcnt = state.bitcnt
+  let mut out_len = state.out_len
+  let in_lim8 = in_len - 8
+  let out_safe = state.safe_end - 258
+  let mut rc = -1
+  let dst = unsafe { bytes_data_ptr(out) }
+
+  while in_pos <= in_lim8 && out_len <= out_safe {
+    if bitcnt <= 32 {
+      let w = data.read_u32_le(in_pos)
+      bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+      in_pos = in_pos + 4
+      bitcnt = bitcnt + 32
+    }
+
+    let mut ent = cur_litlen[(bitbuf & 1023UL).to_int()]
+    if (ent & 48) == 32 {
+      let nb = ent & 15
+      bitbuf = bitbuf >> nb
+      bitcnt = bitcnt - nb
+      out[out_len] = (ent >> 8).to_byte()
+      out_len = out_len + 1
+      let mut fell_through = false
+      while bitcnt >= 20 && out_len <= out_safe {
+        ent = cur_litlen[(bitbuf & 1023UL).to_int()]
+        if (ent & 48) != 32 {
+          fell_through = true
+          break
+        }
+        let nb2 = ent & 15
+        bitbuf = bitbuf >> nb2
+        bitcnt = bitcnt - nb2
+        out[out_len] = (ent >> 8).to_byte()
+        out_len = out_len + 1
+      }
+      if !fell_through {
+        continue
+      }
+    }
+
+    let nb = ent & 15
+    if nb == 0 {
+      rc = 6
+      break
+    }
+    bitbuf = bitbuf >> nb
+    bitcnt = bitcnt - nb
+
+    if (ent & 64) != 0 {
+      rc = 0
+      break
+    }
+
+    if (ent & 128) == 0 {
+      state.err_sym = ent >> 9
+      rc = 7
+      break
+    }
+
+    let lextra = (ent >> 8) & 15
+    let mut match_len = ent >> 12
+    match_len = match_len + (bitbuf & ((1UL << lextra) - 1UL)).to_int()
+    bitbuf = bitbuf >> lextra
+    bitcnt = bitcnt - lextra
+
+    if bitcnt < 28 {
+      let w = data.read_u32_le(in_pos)
+      bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+      in_pos = in_pos + 4
+      bitcnt = bitcnt + 32
+    }
+
+    let dent = cur_dist[(bitbuf & 31UL).to_int()]
+    if (dent & 48) == 32 {
+      let dnb = dent & 15
+      bitbuf = bitbuf >> dnb
+      bitcnt = bitcnt - dnb
+    } else {
+      let dnb = dent & 15
+      if dnb == 0 {
+        rc = 13
+        break
+      }
+      state.err_sym = dent >> 7
+      rc = 7
+      break
+    }
+
+    let dextra = (dent >> 6) & 15
+    let mut dist = dent >> 10
+    dist = dist + (bitbuf & ((1UL << dextra) - 1UL)).to_int()
+    bitbuf = bitbuf >> dextra
+    bitcnt = bitcnt - dextra
+
+    if dist <= 0 || dist > out_len {
+      if dist <= 0 || dist > out_len + state.dict_len {
+        rc = 15
+        break
+      }
+      out_len = inflate_copy_dict(out, out_len, state.dict, state.dict_len, dist, match_len)
+    } else if dist >= 8 && match_len <= 16 {
+      // The fast loop reserves 258 writable bytes. As in the bulk path,
+      // no speculative byte is read before it is overwritten.
+      unsafe { ptr_write_i64(dst, out_len.to_int64(), ptr_read_i64(dst, (out_len - dist).to_int64())) }
+      if match_len > 8 {
+        unsafe { ptr_write_i64(dst, (out_len + 8).to_int64(), ptr_read_i64(dst, (out_len + 8 - dist).to_int64())) }
+      }
+      out_len = out_len + match_len
+    } else if dist >= 8 {
+      out_len = inflate_copy_dist8(out, out_len, dist, match_len)
+    } else if dist == 1 {
+      out_len = inflate_fill_rle1(out, out_len, match_len)
+    } else {
+      out_len = inflate_copy_overlap(out, out_len, dist, match_len)
+    }
+  }
+
+  state.in_pos = in_pos
+  state.bitbuf = bitbuf
+  state.bitcnt = bitcnt
+  state.out_len = out_len
+  rc
+}
+
+///| Exact boundary-checked slow loop for fixed-Huffman blocks using immutable tables directly.
+fn inflate_huffman_slow_fixed(
+  data : Bytes,
+  in_len : Int,
+  cur_litlen : ImmArray[Int],
+  cur_dist : ImmArray[Int],
+  state : InflateState,
+) -> Int {
+  let mut in_pos = state.in_pos
+  let mut bitbuf = state.bitbuf
+  let mut bitcnt = state.bitcnt
+  let mut out = state.out
+  let mut out_len = state.out_len
+  let mut safe_end = state.safe_end
+  let masks = bit_masks
+  let in_lim8 = in_len - 8
+  let start_end = safe_end
+  let start_gen = state.stream_gen
+
+  while true {
+    if (safe_end != start_end || state.stream_gen != start_gen) && in_pos <= in_lim8 && out_len <= safe_end - 258 {
+      state.in_pos = in_pos
+      state.bitbuf = bitbuf
+      state.bitcnt = bitcnt
+      state.out_len = out_len
+      return -1
+    }
+    while bitcnt <= 56 && in_pos < in_len {
+      bitbuf = bitbuf | (data[in_pos].to_int().to_int64().to_uint64() << bitcnt)
+      in_pos = in_pos + 1
+      bitcnt = bitcnt + 8
+    }
+
+    let ent = cur_litlen[(bitbuf & 1023UL).to_int()]
+    if (ent & 48) == 32 {
+      let nb = ent & 15
+      if bitcnt < nb {
+        return 1
+      }
+      bitbuf = bitbuf >> nb
+      bitcnt = bitcnt - nb
+      if out_len >= safe_end {
+        if !inflate_ensure_out(state, out, out_len, 1) {
+          return 2
+        }
+        out = state.out
+        out_len = state.out_len
+        safe_end = state.safe_end
+      }
+      out[out_len] = (ent >> 8).to_byte()
+      out_len = out_len + 1
+      continue
+    }
+
+    let nb = ent & 15
+    if nb == 0 {
+      return 6
+    }
+    if bitcnt < nb {
+      return 1
+    }
+    bitbuf = bitbuf >> nb
+    bitcnt = bitcnt - nb
+
+    if (ent & 64) != 0 {
+      break
+    }
+    if (ent & 128) == 0 {
+      state.err_sym = ent >> 9
+      return 7
+    }
+
+    let lextra = (ent >> 8) & 15
+    let mut match_len = ent >> 12
+    if lextra > 0 {
+      if bitcnt < lextra {
+        return 8
+      }
+      match_len = match_len + (bitbuf & masks[lextra]).to_int()
+      bitbuf = bitbuf >> lextra
+      bitcnt = bitcnt - lextra
+    }
+
+    while bitcnt <= 56 && in_pos < in_len {
+      bitbuf = bitbuf | (data[in_pos].to_int().to_int64().to_uint64() << bitcnt)
+      in_pos = in_pos + 1
+      bitcnt = bitcnt + 8
+    }
+
+    let dent = cur_dist[(bitbuf & 31UL).to_int()]
+    if (dent & 48) == 32 {
+      let dnb = dent & 15
+      if bitcnt < dnb {
+        return 9
+      }
+      bitbuf = bitbuf >> dnb
+      bitcnt = bitcnt - dnb
+    } else {
+      let dnb = dent & 15
+      if dnb == 0 {
+        return 13
+      }
+      if bitcnt < dnb {
+        return 9
+      }
+      state.err_sym = dent >> 7
+      return 7
+    }
+
+    let dextra = (dent >> 6) & 15
+    let mut dist = dent >> 10
+    if dextra > 0 {
+      if bitcnt < dextra {
+        return 14
+      }
+      dist = dist + (bitbuf & masks[dextra]).to_int()
+      bitbuf = bitbuf >> dextra
+      bitcnt = bitcnt - dextra
+    }
+
+    if dist <= 0 || dist > out_len + (if state.stream_slid > 0 { 0 } else { state.dict_len }) {
+      return 15
+    }
+    if match_len > safe_end - out_len {
+      if !inflate_ensure_out(state, out, out_len, match_len) {
+        return 2
+      }
+      out = state.out
+      out_len = state.out_len
+      safe_end = state.safe_end
+    }
+
+    if dist > out_len {
+      out_len = inflate_copy_dict(out, out_len, state.dict, state.dict_len, dist, match_len)
+    } else {
+      out_len = inflate_copy_overlap(out, out_len, dist, match_len)
+    }
+  }
+
+  state.in_pos = in_pos
+  state.bitbuf = bitbuf
+  state.bitcnt = bitcnt
+  state.out = out
+  state.out_len = out_len
+  state.safe_end = safe_end
+  0
+}
+
+///| Dispatch a fixed-Huffman block directly over immutable tables without touching dynamic scratch.
+fn inflate_huffman_block_fixed(
+  data : Bytes,
+  in_len : Int,
+  state : InflateState,
+) -> Int {
+  let cur_litlen = fixed_litlen_lut
+  let cur_dist = fixed_dist_lut
+  let in_lim8 = in_len - 8
+  while true {
+    if state.in_pos <= in_lim8 {
+      if state.out_cap == 0 && state.init_hint > 0 {
+        if !inflate_ensure_out(state, state.out, 0, 1) {
+          return 2
+        }
+      }
+      if state.out_len <= state.safe_end - 258 {
+        let rc = inflate_huffman_fast_fixed(data, in_len, cur_litlen, cur_dist, state.out, state)
+        if rc >= 0 {
+          return rc
+        }
+        if state.in_pos <= in_lim8 &&
+        state.out_len > state.safe_end - 258 &&
+        (state.stream_mode || state.out_cap != state.init_hint) &&
+        state.stream_slid + state.safe_end < state.max_output_bytes &&
+        state.max_output_bytes - (state.stream_slid + state.out_len) >= 258 {
+          if !inflate_ensure_out(state, state.out, state.out_len, 258) {
+            return 2
+          }
+          continue
+        }
+      }
+    }
+    let rc = inflate_huffman_slow_fixed(data, in_len, cur_litlen, cur_dist, state)
+    if rc >= 0 {
+      return rc
+    }
+  }
+  0
+}
+
+///| Core RFC 1951 Inflate engine starting at `data[start..]`.
+///| `max_output_bytes` is an exact non-negative limit (0 means at most 0 output bytes).
+///| Returns `(decompressed_bytes, next_byte_offset_in_data)`.
+fn inflate_raw_into(
+  data : Bytes,
+  start : Int,
+  max_output_bytes : Int,
+  dict : Bytes,
+  scratch : InflateContext,
+  hint_cap : Int,
+) -> Result[(Bytes, Int), FlateError] {
+  match inflate_raw_range_into(data, start, data.length(), max_output_bytes, dict, scratch, hint_cap, true) {
+    Ok((out, _, end_pos)) => Ok((out, end_pos))
+    Err(e) => Err(e)
+  }
+}
+
+///| Range-bounded RFC 1951 Inflate engine over `data[start..<in_len]`.
+///| When `trim` is false and output lives in `state.out`, returns `(buf, valid_len, end_pos)`
+///| without allocating a trimmed copy while `state.out` is still live.
+fn inflate_raw_range_into(
+  data : Bytes,
+  start : Int,
+  in_len : Int,
+  max_output_bytes : Int,
+  dict : Bytes,
+  scratch : InflateContext,
+  hint_cap : Int,
+  trim : Bool,
+) -> Result[(Bytes, Int, Int), FlateError] {
+  if max_output_bytes < 0 {
+    return Err(FlateError::OutputLimitExceeded(max_output_bytes))
+  }
+  let rem_in = in_len - start
+  let mut init_hint = if hint_cap >= 0 {
+    hint_cap
+  } else {
+    let h = rem_in * 4
+    if h < 256 { 256 } else if h > 65536 { 65536 } else { h }
+  }
+  if init_hint > max_output_bytes {
+    init_hint = max_output_bytes
+  }
+
+  let state = scratch.state
+  state.in_pos = start
+  state.bitbuf = 0UL
+  state.bitcnt = 0
+  state.out = Bytes::new(0)
+  state.out_len = 0
+  state.out_cap = 0
+  state.safe_end = 0
+  state.dist_mask = 31UL
+  state.err_sym = 0
+  state.dict = dict
+  state.dict_len = dict.length()
+  state.max_output_bytes = max_output_bytes
+  state.init_hint = init_hint
+  state.stream_pos = 0
+  state.stream_slid = 0
+  state.stream_adler = 1U
+  state.gzip_checked = 0
+  state.gzip_crc = 0U
+  state.stream_gen = 0
+  state.stream_ok = true
+  if state.stream_mode {
+    let buf = Bytes::new(65536)
+    state.out = buf
+    state.out_cap = 65536
+    state.safe_end = if 65536 < max_output_bytes { 65536 } else { max_output_bytes }
+  }
+
+  let stored_chunks = scratch.stored_chunks
+  stored_chunks.clear()
+  let mut stored_total = 0
+
+  let mut bfinal = 0
+  while bfinal == 0 {
+    // Refill for 3-bit block header
+    while state.bitcnt < 3 && state.in_pos < in_len {
+      state.bitbuf = state.bitbuf |
+      (data[state.in_pos].to_int().to_int64().to_uint64() << state.bitcnt)
+      state.in_pos = state.in_pos + 1
+      state.bitcnt = state.bitcnt + 8
+    }
+    if state.bitcnt < 3 {
+      state.out = Bytes::new(0)
+      state.dict = Bytes::new(0)
+      stored_chunks.clear()
+      return Err(FlateError::UnexpectedEof("missing DEFLATE block header"))
+    }
+    bfinal = (state.bitbuf & 1UL).to_int()
+    let btype = ((state.bitbuf >> 1) & 3UL).to_int()
+    state.bitbuf = state.bitbuf >> 3
+    state.bitcnt = state.bitcnt - 3
+
+    if !is_valid_btype(btype) {
+      state.out = Bytes::new(0)
+      state.dict = Bytes::new(0)
+      stored_chunks.clear()
+      return Err(FlateError::InvalidBlockType(btype))
+    }
+
+    if btype == 0 {
+      // Stored block: discard remaining bits in current byte, rewind whole bytes
+      let drop = state.bitcnt & 7
+      state.bitbuf = state.bitbuf >> drop
+      state.bitcnt = state.bitcnt - drop
+      state.in_pos = state.in_pos - (state.bitcnt >> 3)
+      state.bitbuf = 0UL
+      state.bitcnt = 0
+      if 4 > in_len - state.in_pos {
+        state.out = Bytes::new(0)
+        state.dict = Bytes::new(0)
+        stored_chunks.clear()
+        return Err(FlateError::UnexpectedEof("truncated stored block header"))
+      }
+      let p = state.in_pos
+      let slen = data[p].to_int() | (data[p + 1].to_int() << 8)
+      let nlen = data[p + 2].to_int() | (data[p + 3].to_int() << 8)
+      state.in_pos = p + 4
+      if !is_valid_stored_nlen(slen, nlen) {
+        state.out = Bytes::new(0)
+        state.dict = Bytes::new(0)
+        stored_chunks.clear()
+        return Err(FlateError::InvalidStoredLength("NLEN != ~LEN"))
+      }
+      if slen > in_len - state.in_pos {
+        state.out = Bytes::new(0)
+        state.dict = Bytes::new(0)
+        stored_chunks.clear()
+        return Err(FlateError::UnexpectedEof("truncated stored block payload"))
+      }
+      if slen == 0 {
+        continue
+      }
+      if state.stream_mode {
+        let mut pos = state.in_pos
+        let mut rem = slen
+        while rem > 0 {
+          let piece = if rem > 32768 { 32768 } else { rem }
+          if piece > state.safe_end - state.out_len {
+            if !inflate_ensure_out(state, state.out, state.out_len, piece) {
+              state.out = Bytes::new(0)
+              state.dict = Bytes::new(0)
+              stored_chunks.clear()
+              return Err(
+                if !state.stream_ok {
+                  FlateError::UnexpectedEof("stream consumer aborted")
+                } else {
+                  FlateError::OutputLimitExceeded(max_output_bytes)
+                },
+              )
+            }
+          }
+          data.blit_to(state.out, pos, state.out_len, piece)
+          pos = pos + piece
+          state.out_len = state.out_len + piece
+          rem = rem - piece
+        }
+        state.in_pos = pos
+        continue
+      }
+      // On multi-block stored streams, use a bounded size hint to
+      // avoid keeping a second copy of every chunk. A trailer cannot
+      // force an allocation larger than the input or the output limit.
+      if state.out_len == 0 && stored_total == 0 && bfinal == 0 &&
+      init_hint >= slen && init_hint <= rem_in && init_hint <= 33554432 {
+        state.out = Bytes::new(init_hint)
+        state.out_cap = init_hint
+        state.safe_end = init_hint
+      }
+      if state.out_cap == 0 {
+        if slen > max_output_bytes - stored_total {
+          state.out = Bytes::new(0)
+          state.dict = Bytes::new(0)
+          stored_chunks.clear()
+          return Err(FlateError::OutputLimitExceeded(max_output_bytes))
+        }
+        if stored_total == 0 && bfinal == 1 {
+          state.out = Bytes::new(0)
+          state.dict = Bytes::new(0)
+          stored_chunks.clear()
+          return Ok((data.slice(state.in_pos, state.in_pos + slen), slen, state.in_pos + slen))
+        }
+        stored_chunks.push(data.slice(state.in_pos, state.in_pos + slen))
+        stored_total = stored_total + slen
+        state.in_pos = state.in_pos + slen
+        continue
+      }
+      if slen > state.safe_end - state.out_len {
+        if !inflate_ensure_out(state, state.out, state.out_len, slen) {
+          state.out = Bytes::new(0)
+          state.dict = Bytes::new(0)
+          stored_chunks.clear()
+          return Err(FlateError::OutputLimitExceeded(max_output_bytes))
+        }
+      }
+      let out = state.out
+      let dst = state.out_len
+      let src = state.in_pos
+      state.in_pos = src + slen
+      state.out_len = dst + slen
+      // Fold CRC into the copy only for a contiguous stored prefix.
+      // After any other output, gzip verifies the unchecked suffix at once.
+      if state.gzip_mode && state.gzip_checked == dst {
+        state.gzip_crc = crc_copy(state.gzip_crc, data, src, src + slen, out, dst)
+        state.gzip_checked = state.out_len
+      } else {
+        data.blit_to(out, src, dst, slen)
+      }
+      continue
+    }
+
+    // Materialize any preceding stored blocks before Huffman decoding
+    if stored_total > 0 {
+      let mat = concat_bytes_chunks(stored_chunks)
+      stored_chunks.clear()
+      state.out = mat
+      state.out_len = stored_total
+      state.out_cap = mat.length()
+      state.safe_end = if state.out_cap < max_output_bytes {
+        state.out_cap
+      } else {
+        max_output_bytes
+      }
+      stored_total = 0
+    }
+
+    let rc = if btype == 2 {
+      match inflate_read_dynamic_trees(data, in_len, state, scratch) {
+        Ok(_) => ()
+        Err(e) => {
+          state.out = Bytes::new(0)
+          state.dict = Bytes::new(0)
+          stored_chunks.clear()
+          return Err(e)
+        }
+      }
+      inflate_huffman_block(
+        data,
+        in_len,
+        scratch.dyn_litlen_lut,
+        scratch.dyn_dist_lut,
+        state,
+      )
+    } else {
+      state.dist_mask = 31UL
+      inflate_huffman_block_fixed(data, in_len, state)
+    }
+    if rc != 0 {
+      let err = if rc == 2 && !state.stream_ok {
+        FlateError::UnexpectedEof("stream consumer aborted")
+      } else {
+        inflate_rc_to_error(rc, state)
+      }
+      state.out = Bytes::new(0)
+      state.dict = Bytes::new(0)
+      stored_chunks.clear()
+      return Err(err)
+    }
+  }
+
+  // Rewind whole unused bytes left in bitbuf
+  let end_pos = state.in_pos - (state.bitcnt >> 3)
+  if state.stream_mode {
+    if !inflate_flush_stream(state, state.out, state.out_len) {
+      state.out = Bytes::new(0)
+      state.dict = Bytes::new(0)
+      stored_chunks.clear()
+      return Err(FlateError::UnexpectedEof("stream consumer aborted"))
+    }
+    let valid_len = state.stream_slid + state.out_len
+    state.out = Bytes::new(0)
+    state.dict = Bytes::new(0)
+    stored_chunks.clear()
+    return Ok((Bytes::new(0), valid_len, end_pos))
+  }
+  let valid_len = if state.out_len == 0 && stored_total > 0 { stored_total } else { state.out_len }
+  let res_out = if state.out_len == 0 && stored_total > 0 {
+    concat_bytes_chunks(stored_chunks)
+  } else if state.out_len == 0 {
+    Bytes::new(0)
+  } else if state.out_len == state.out_cap || !trim {
+    state.out
+  } else {
+    state.out.slice(0, state.out_len)
+  }
+  state.out = Bytes::new(0)
+  state.dict = Bytes::new(0)
+  stored_chunks.clear()
+  Ok((res_out, valid_len, end_pos))
+}
+
+///| Decompress a raw RFC 1951 DEFLATE stream using this reusable context and default limit (256 MiB).
+pub fn InflateContext::deflate_decompress(
+  self : InflateContext,
+  data : Bytes,
+) -> Result[Bytes, FlateError] {
+  self.deflate_decompress_with_limit(data, default_max_output_bytes)
+}
+
+///| Decompress a raw RFC 1951 DEFLATE stream using this reusable context, enforcing `max_output_bytes` (`0` = unlimited).
+pub fn InflateContext::deflate_decompress_with_limit(
+  self : InflateContext,
+  data : Bytes,
+  max_output_bytes : Int,
+) -> Result[Bytes, FlateError] {
+  if max_output_bytes < 0 {
+    return Err(FlateError::OutputLimitExceeded(max_output_bytes))
+  }
+  let eff_limit = if max_output_bytes == 0 { 2147483647 } else { max_output_bytes }
+  match inflate_raw_into(data, 0, eff_limit, Bytes::new(0), self, -1) {
+    Ok((out, _)) => Ok(out)
+    Err(e) => Err(e)
+  }
+}
+
+///| Decompress a raw RFC 1951 DEFLATE stream enforcing `max_output_bytes` (`0` means unlimited), also
+///| returning how many bytes of `data` the stream took (through its final block's last byte). A caller
+///| that frames each stream exactly refuses `data` with bytes past that (`consumed < data.length()`).
+pub fn deflate_decompress_with_limit_consumed(
+  data : Bytes,
+  max_output_bytes : Int,
+) -> Result[(Bytes, Int), FlateError] {
+  if max_output_bytes < 0 {
+    return Err(FlateError::OutputLimitExceeded(max_output_bytes))
+  }
+  let eff_limit = if max_output_bytes == 0 { 2147483647 } else { max_output_bytes }
+  inflate_raw_into(data, 0, eff_limit, Bytes::new(0), InflateContext::new(), -1)
+}
+
+///| Decompress a raw RFC 1951 DEFLATE stream using default output limit (256 MiB).
+pub fn deflate_decompress(data : Bytes) -> Result[Bytes, FlateError] {
+  deflate_decompress_with_limit(data, default_max_output_bytes)
+}
+
+///| Decompress a raw RFC 1951 DEFLATE stream enforcing `max_output_bytes` (`0` means unlimited).
+pub fn deflate_decompress_with_limit(
+  data : Bytes,
+  max_output_bytes : Int,
+) -> Result[Bytes, FlateError] {
+  let ctx = InflateContext::new()
+  ctx.deflate_decompress_with_limit(data, max_output_bytes)
+}
+
+///| Decode one raw stream within data[start..<start + len]. The consumed
+///| byte count is relative to start. A zero output limit means unlimited.
+///| expected_bytes is only an allocation hint, bounded by the output
+///| limit, the maximum expansion of the input and a 1 MiB initial cap.
+pub fn InflateContext::deflate_decompress_slice_with_limit_consumed(
+  self : InflateContext,
+  data : Bytes,
+  start : Int,
+  len : Int,
+  max_output_bytes : Int,
+  expected_bytes~ : Int = -1,
+) -> Result[(Bytes, Int), FlateError] {
+  if start < 0 || len < 0 || start > data.length() || len > data.length() - start {
+    return Err(FlateError::UnexpectedEof("invalid raw DEFLATE slice bounds"))
+  }
+  let limit = if max_output_bytes == 0 { 2147483647 } else { max_output_bytes }
+  let most = len.to_int64() * 1032L
+  let capped = if expected_bytes > 1048576 { 1048576 } else { expected_bytes }
+  let hint = if capped.to_int64() > most { most.to_int() } else { capped }
+  match inflate_raw_range_into(data, start, start + len, limit, Bytes::new(0), self, hint, true) {
+    Ok((out, _, end_pos)) => Ok((out, end_pos - start))
+    Err(e) => Err(e)
+  }
+}

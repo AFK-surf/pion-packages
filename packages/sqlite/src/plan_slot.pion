@@ -1,0 +1,413 @@
+import "sqlite_sql"
+
+///| Everything outside a statement that its plan can depend on, as counters.
+val struct PlanKey {
+  objects : Int64
+  temp : Int64
+  registry : Int64
+  stat : Int64
+  settings : Int64
+}
+
+fn PlanKey::same(self : PlanKey, other : PlanKey) -> Bool {
+  self.objects == other.objects && self.temp == other.temp && self.registry == other.registry &&
+  self.stat == other.stat && self.settings == other.settings
+}
+
+///| A table, view or index as it was found. Two that are the same mean the same object with the same definition.
+struct Stamp {
+  // Where it was found: "temp", "virtual", "main", or "hidden" for an index whose name a TEMP index has.
+  space : String
+  id : Int64
+  root : Int64
+  name : String
+  sql : Option[String]
+}
+
+fn Stamp::same(self : Stamp, other : Stamp) -> Bool {
+  self.id == other.id && self.root == other.root && self.space == other.space && self.name == other.name && self.sql == other.sql
+}
+
+///| What was looked up in the catalog while a plan was built, with the answer it got.
+struct PlanDeps {
+  objects : Array[(String, Option[Stamp])]
+  indexes : Array[(String, Array[Stamp])]
+  mut stats : Bool
+  // Any change to the schema counts, so names are not recorded: the whole schema was listed, or the caller
+  // compares nothing but keys.
+  mut schema : Bool
+}
+
+///| The key under which a plan with these dependencies is kept.
+///| Statistics count only if the plan looked at them. Another plan has no use for a new version of them.
+fn PlanDeps::key(self : PlanDeps, catalog : StorageCatalog) -> PlanKey {
+  if self.stats { PlanKey::{ ..catalog.schema_key(), stat: catalog.stat_version } } else { catalog.schema_key() }
+}
+
+///| The key to compare with the one a plan is kept under, before the plan is used again.
+///| This is the only place that brings the statistics up to date for a kept plan. Any rollback and any commit of
+///| another connection makes them stale, and reading them costs time for each of their rows, so a plan that did not
+///| look at them must not cause it.
+fn PlanDeps::current_key(self : PlanDeps, catalog : StorageCatalog) -> PlanKey {
+  if self.stats { catalog.refresh_stats() }
+  self.key(catalog)
+}
+
+fn PlanDeps::hold(self : PlanDeps, catalog : StorageCatalog, old : PlanKey, now : PlanKey) -> Bool {
+  // Functions and modules are not looked up by name in the catalog.
+  if old.registry != now.registry || old.stat != now.stat { return false }
+  if self.schema && (old.objects != now.objects || old.temp != now.temp) { return false }
+  for entry in self.objects {
+    let (name, kept) = entry
+    let same = match (kept, catalog.object_stamp(name)) {
+      (Some(then), Some(found)) => then.same(found)
+      (None, None) => true
+      _ => false
+    }
+    if !same { return false }
+  }
+  for entry in self.indexes {
+    let (name, then) = entry
+    let found = catalog.index_stamps(name)
+    if then.length() != found.length() { return false }
+    for i in 0..<found.length() {
+      if !then[i].same(found[i]) { return false }
+    }
+  }
+  true
+}
+
+///| The table or view that `name` stands for now.
+fn StorageCatalog::object_stamp(self : StorageCatalog, name : String) -> Option[Stamp] {
+  let (ns, bare) = split_qualified_name(name)
+  if ns != 2 && self.temp_schema_version != 0L {
+    for obj in self.temp_db.list_schema_objects() {
+      if (obj.obj_type == "table" || obj.obj_type == "view") && sqlite_sql::ascii_eq_ignore_case(obj.name, bare) {
+        return Some(Stamp::{ space: "temp", id: 0L, root: obj.rootpage, name: obj.name, sql: obj.sql })
+      }
+    }
+  }
+  if ns == 1 { return None }
+  if self.virtual_extension(bare) is Some(instance) {
+    return Some(Stamp::{ space: "virtual", id: instance.schema_rowid, root: 0L, name: instance.schema_obj.name, sql: instance.schema_obj.sql })
+  }
+  for def in self.disk_virtual_tables {
+    if sqlite_sql::ascii_eq_ignore_case(def.name, bare) {
+      return Some(Stamp::{ space: "virtual", id: 0L, root: 0L, name: def.name, sql: def.sql })
+    }
+  }
+  if self.find_object(bare) is Some(entry) {
+    return Some(Stamp::{ space: "main", id: entry.id, root: entry.schema.rootpage, name: entry.schema.name, sql: entry.schema.sql })
+  }
+  None
+}
+
+///| The indexes of the table that `name` stands for now, under the names `list_indexes` gives them.
+fn StorageCatalog::index_stamps(self : StorageCatalog, name : String) -> Array[Stamp] {
+  let (ns, bare) = split_qualified_name(name)
+  let out : Array[Stamp] = []
+  if ns == 1 || (ns == 0 && self.temp_db.get_table(bare) is Some(_)) {
+    for obj in self.temp_db.list_schema_objects() {
+      if obj.obj_type == "index" && sqlite_sql::ascii_eq_ignore_case(obj.tbl_name, bare) {
+        out.push(Stamp::{ space: "temp", id: 0L, root: obj.rootpage, name: obj.name, sql: obj.sql })
+      }
+    }
+  } else if self.objects.indexes.get(sqlite_sql::ascii_lower_string(bare)) is Some(entries) {
+    for entry in entries {
+      let space = if self.temp_db.get_index(entry.schema.name) is Some(_) { "hidden" } else { "main" }
+      out.push(Stamp::{ space, id: entry.id, root: entry.schema.rootpage, name: entry.schema.name, sql: entry.schema.sql })
+    }
+  }
+  out
+}
+
+fn has_name[T](entries : Array[(String, T)], name : String) -> Bool {
+  for entry in entries { if entry.0 == name { return true } }
+  false
+}
+
+///| Records the table or view that `name` stands for, if a plan is being built.
+fn StorageCatalog::note_plan_read(self : StorageCatalog, name : String) -> Unit {
+  if self.plan_deps is Some(deps) && !deps.schema && !has_name(deps.objects, name) { deps.objects.push((name, self.object_stamp(name))) }
+}
+
+///| Records the indexes of the table that `name` stands for, if a plan is being built.
+fn StorageCatalog::note_index_read(self : StorageCatalog, name : String) -> Unit {
+  if self.plan_deps is Some(deps) && !deps.schema && !has_name(deps.indexes, name) {
+    self.note_plan_read(name)
+    deps.indexes.push((name, self.index_stamps(name)))
+  }
+}
+
+///| `virtual_extension`, for code that builds a plan and does not go through `ReadCatalog`.
+fn StorageCatalog::noted_extension(self : StorageCatalog, name : String) -> Option[VirtualInstance] {
+  self.note_plan_read(name)
+  self.virtual_extension(name)
+}
+
+///| Runs `build` and returns what it looked up beside its result. With `schema`, any change to the schema counts.
+fn StorageCatalog::record_plan_reads[T](self : StorageCatalog, schema : Bool, build : () -> T) -> (T, PlanDeps) {
+  let outer = self.plan_deps
+  let deps = PlanDeps::{ objects: [], indexes: [], stats: false, schema }
+  self.plan_deps = Some(deps)
+  let result = build()
+  self.plan_deps = outer
+  (result, deps)
+}
+
+///| The key without the statistics. Reads nothing from the file.
+fn StorageCatalog::schema_key(self : StorageCatalog) -> PlanKey {
+  PlanKey::{
+    objects: self.objects.version, temp: self.temp_schema_version, registry: self.vtab_registry_version,
+    stat: 0L, settings: self.settings_version,
+  }
+}
+
+///| Called with the table of each row written, and does nothing for any but `sqlite_stat1`.
+fn StorageCatalog::note_stat_write(self : StorageCatalog, bare : String) -> Unit {
+  if sqlite_sql::ascii_eq_ignore_case(bare, "sqlite_stat1") {
+    self.stats_stale = true
+    self.invalidate_constraint_cache()
+  }
+}
+
+///| Reads `sqlite_stat1` again if it may have changed. Only other contents give a new version.
+fn StorageCatalog::refresh_stats(self : StorageCatalog) -> Unit {
+  if !self.stats_stale { return }
+  // A plan being built depends on what the statistics say, not on where they are kept.
+  let deps = self.plan_deps
+  self.plan_deps = None
+  let (stats, failed) = match sqlite_sql::Stat1::read(self) {
+    Ok(stats) => (stats, false)
+    Err(_) => (None, true)
+  }
+  self.plan_deps = deps
+  if stats is Some(_) || failed { self.stat_scans = self.stat_scans + 1L }
+  let same = match (self.stats, stats) {
+    (Some(a), Some(b)) => a.same(b)
+    (None, None) => true
+    _ => false
+  }
+  if !same {
+    self.stats = stats
+    self.stat_version = self.stat_version + 1L
+    self.invalidate_constraint_cache()
+  }
+  self.stats_stale = failed
+}
+
+///| The plan of a prepared SELECT and the column names that go with it.
+struct SelectPlanSlot {
+  // As written, for the labels of unnamed columns.
+  original : sqlite_sql::Stmt
+  cache_key : String
+  syntax : PreparedSyntax
+  mut key : PlanKey
+  mut built : Option[SelectPlan]
+}
+
+struct SelectPlan {
+  bound : sqlite_sql::SelectStmt
+  plan : sqlite_sql::PreparedSelectPlan
+  names : Array[String]
+  deps : PlanDeps
+}
+
+let max_shared_select_plans : Int = 256
+
+val struct SelectPlanPragmaKey {
+  encoding : sqlite_verify_core::TextEnc; foreign_keys : Bool; recursive_triggers : Bool
+  legacy_alter_table : Bool; builtin_json_each : Bool
+}
+
+fn SelectPlanPragmaKey::of(c : StorageCatalog) -> SelectPlanPragmaKey {
+  SelectPlanPragmaKey::{ encoding: page_encoding(c.pager()), foreign_keys: c.foreign_keys, recursive_triggers: c.recursive_triggers, legacy_alter_table: c.legacy_alter_table, builtin_json_each: c.builtin_json_each }
+}
+
+fn SelectPlanPragmaKey::same(self : SelectPlanPragmaKey, o : SelectPlanPragmaKey) -> Bool {
+  self.encoding == o.encoding && self.foreign_keys == o.foreign_keys && self.recursive_triggers == o.recursive_triggers && self.legacy_alter_table == o.legacy_alter_table && self.builtin_json_each == o.builtin_json_each
+}
+
+struct SharedSelectPlanEntry {
+  bound : sqlite_sql::SelectStmt; template : sqlite_sql::PreparedSelectPlan; names : Array[String]
+  deps : PlanDeps; pragma_key : SelectPlanPragmaKey; stats_snapshot : Option[sqlite_sql::Stat1]
+}
+
+///| The last two plans kept for one text, so that two databases that differ do not drop each other's.
+struct SharedSelectPlanBucket {
+  mut first : SharedSelectPlanEntry
+  mut second : Option[SharedSelectPlanEntry]
+}
+
+#thread_local
+let thread_select_plan_cache : Map[String, SharedSelectPlanBucket] = Map::new()
+#thread_local
+let thread_select_plan_ring : Array[String] = []
+#thread_local
+let thread_select_plan_cursor : Array[Int] = [0]
+#thread_local
+let thread_select_plan_seen : Array[Int64] = Array::make(1024, 0L)
+
+fn from_has_with(from : sqlite_sql::TableRef) -> Bool {
+  match from {
+    RefSubquery(sub, _) => select_has_with(sub)
+    RefJoin(l, _, r, _) => from_has_with(l) || from_has_with(r)
+    RefTable(_, _, _, _) | RefTableValued(_, _, _) => false
+  }
+}
+
+fn select_has_with(s : sqlite_sql::SelectStmt) -> Bool {
+  s.with_clause is Some(_) || (s.from is Some(f) && from_has_with(f))
+}
+
+fn StorageCatalog::can_use_shared_select_plan(self : StorageCatalog, ext : sqlite_sql::CatalogExtHooks) -> Bool {
+  ext.plan_probe is None && self.temp_schema_version == 0L && self.vtab_registry_version == 0L
+}
+
+fn StorageCatalog::has_virtual_tables(self : StorageCatalog) -> Bool {
+  self.virtual_tables.length() != 0 || self.disk_virtual_tables.length() != 0
+}
+
+///| Whether `select` names a virtual table. One reached through a view is left to `PlanDeps::all_main_only`.
+fn StorageCatalog::select_uses_virtual_table(self : StorageCatalog, select : sqlite_sql::SelectStmt) -> Bool {
+  if !self.has_virtual_tables() { return false }
+  sqlite_sql::select_names_table(select, fn(name) {
+    let (_, bare) = split_qualified_name(name)
+    self.virtual_extension(bare) is Some(_) || has_virtual_definition(self.disk_virtual_tables, bare)
+  })
+}
+
+fn stats_opt_same(a : Option[sqlite_sql::Stat1], b : Option[sqlite_sql::Stat1]) -> Bool {
+  match (a, b) { (Some(x), Some(y)) => x.same(y); (None, None) => true; (Some(_), None) | (None, Some(_)) => false }
+}
+
+///| Whether every object and index the plan found is an ordinary one of the main database.
+fn PlanDeps::all_main_only(self : PlanDeps) -> Bool {
+  for entry in self.objects {
+    if entry.1 is Some(stamp) && stamp.space != "main" { return false }
+  }
+  for entry in self.indexes {
+    for stamp in entry.1 { if stamp.space != "main" { return false } }
+  }
+  true
+}
+
+fn PlanDeps::hold_shared(self : PlanDeps, catalog : StorageCatalog, stats_snapshot : Option[sqlite_sql::Stat1]) -> Bool {
+  if self.schema { return false }
+  if self.stats { catalog.refresh_stats(); if !stats_opt_same(stats_snapshot, catalog.stats) { return false } }
+  for entry in self.objects {
+    let (name, kept) = entry
+    let same = match (kept, catalog.object_stamp(name)) {
+      (Some(then), Some(found)) => then.space == "main" && then.same(found)
+      (None, None) => true
+      (Some(_), None) | (None, Some(_)) => false
+    }
+    if !same { return false }
+  }
+  for entry in self.indexes {
+    let (name, then) = entry
+    let found = catalog.index_stamps(name)
+    if then.length() != found.length() { return false }
+    for i in 0..<found.length() { if then[i].space != "main" || !then[i].same(found[i]) { return false } }
+  }
+  true
+}
+
+fn SharedSelectPlanEntry::holds(self : SharedSelectPlanEntry, catalog : StorageCatalog, pragma_key : SelectPlanPragmaKey) -> Bool {
+  self.pragma_key.same(pragma_key) && self.deps.hold_shared(catalog, self.stats_snapshot)
+}
+
+///| The kept plan that holds in `catalog`, which is then the first to be tried.
+fn SharedSelectPlanBucket::find(self : SharedSelectPlanBucket, catalog : StorageCatalog) -> Option[SharedSelectPlanEntry] {
+  let pragma_key = SelectPlanPragmaKey::of(catalog)
+  if self.first.holds(catalog, pragma_key) { return Some(self.first) }
+  guard self.second is Some(entry) && entry.holds(catalog, pragma_key) else { return None }
+  self.second = Some(self.first)
+  self.first = entry
+  Some(entry)
+}
+
+fn Db::remember_select_names(self : Db, cache_key : String, names : Array[String]) -> Unit {
+  if cache_key != "" { self.catalog.objects.set_prepared_meta(cache_key, PreparedMeta::{ names, registry: self.catalog.vtab_registry_version, temp: self.catalog.temp_schema_version }) }
+}
+
+///| The plan to run now: the one kept if nothing it was built from has changed, otherwise a new one.
+fn Db::select_plan(self : Db, slot : SelectPlanSlot, select : sqlite_sql::SelectStmt, ext : sqlite_sql::CatalogExtHooks) -> Result[SelectPlan, sqlite_sql::SqlError] {
+  let catalog = self.catalog
+  if slot.built is Some(built) {
+    let key = built.deps.current_key(catalog)
+    if slot.key.same(key) { return Ok(built) }
+    catalog.plan_checks = catalog.plan_checks + 1L
+    if built.deps.hold(catalog, slot.key, key) {
+      slot.key = key
+      return Ok(built)
+    }
+  }
+  slot.built = None
+  // Beside virtual tables a text is looked up, built at prepare and kept only once a plan of it read ordinary tables alone,
+  // so that one prepared once, or one that reads a virtual table, does not pay for sharing.
+  let shared_ok = catalog.can_use_shared_select_plan(ext) && (slot.syntax.ordinary_plan || !catalog.has_virtual_tables())
+  if shared_ok && slot.cache_key != "" {
+    if thread_select_plan_cache.get(slot.cache_key) is Some(bucket) && bucket.find(catalog) is Some(entry) {
+      let plan = entry.template.clone_fresh_runtime(catalog.plan_epoch)
+      self.remember_select_names(slot.cache_key, entry.names)
+      catalog.plan_cache_hits = catalog.plan_cache_hits + 1L
+      catalog.plan_builds = catalog.plan_builds + 1L
+      let built = SelectPlan::{ bound: entry.bound, plan, names: entry.names, deps: entry.deps }
+      slot.key = entry.deps.key(catalog)
+      slot.built = Some(built)
+      return Ok(built)
+    }
+  }
+  // A kept plan reads no virtual table (`all_main_only`), so only a statement not found above is searched for one.
+  let allow_prebuild = shared_ok && !catalog.select_uses_virtual_table(select)
+  let can_share = slot.cache_key != "" && allow_prebuild
+  let (result, deps) = catalog.record_plan_reads(false, fn() -> Result[(sqlite_sql::SelectStmt, sqlite_sql::PreparedSelectPlan, Array[String]), sqlite_sql::SqlError] {
+    let bound = catalog.bind_extension_select(select)?
+    let plan = sqlite_sql::prepare_select_plan(catalog, bound, ext, prebuild=allow_prebuild)?
+    let names = if slot.original is Select(orig) && physical_equal(orig, select) && !select_has_with(orig) && plan.out_names() is Some(plan_names) {
+      self.remember_select_names(slot.cache_key, plan_names)
+      plan_names
+    } else {
+      self.cached_columns(slot.original, slot.cache_key)
+    }
+    Ok((bound, plan, names))
+  })
+  let (bound, plan, names) = result?
+  let ordinary = !deps.schema && deps.all_main_only() && !plan.has_compound_merge()
+  if slot.syntax.ordinary_plan != ordinary { slot.syntax.ordinary_plan = ordinary }
+  if can_share && ordinary {
+    let bucket = thread_select_plan_cache.get(slot.cache_key)
+    let admit = bucket is Some(_) || catalog.has_virtual_tables() || thread_select_plan_ring.length() < max_shared_select_plans || {
+      let raw = sqlite_sql::ascii_lower_fnv1a(slot.cache_key)
+      let h = if raw == 0L { 1L } else { raw }
+      let idx = h.to_int() & 1023
+      if thread_select_plan_seen[idx] == h { thread_select_plan_seen[idx] = 0L; true } else { thread_select_plan_seen[idx] = h; false }
+    }
+    if admit {
+      let entry = SharedSelectPlanEntry::{
+        bound, template: plan.clone_fresh_runtime(-1L), names, deps,
+        pragma_key: SelectPlanPragmaKey::of(catalog), stats_snapshot: if deps.stats { catalog.stats } else { None },
+      }
+      if bucket is Some(kept) {
+        kept.second = Some(kept.first)
+        kept.first = entry
+      } else {
+        if thread_select_plan_ring.length() < max_shared_select_plans {
+          thread_select_plan_ring.push(slot.cache_key)
+        } else {
+          let pos = thread_select_plan_cursor[0]
+          let _ = thread_select_plan_cache.remove(thread_select_plan_ring[pos])
+          thread_select_plan_ring[pos] = slot.cache_key
+          thread_select_plan_cursor[0] = (pos + 1) % max_shared_select_plans
+        }
+        thread_select_plan_cache.set(slot.cache_key, SharedSelectPlanBucket::{ first: entry, second: None })
+      }
+    }
+  }
+  catalog.plan_builds = catalog.plan_builds + 1L
+  let built = SelectPlan::{ bound, plan, names, deps }
+  slot.key = deps.key(catalog)
+  slot.built = Some(built)
+  Ok(built)
+}

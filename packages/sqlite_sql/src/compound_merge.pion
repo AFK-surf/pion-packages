@@ -1,0 +1,521 @@
+///| Streaming `MERGE (UNION ALL)` planning, EQP formatting, and k-way merge execution
+///| for `UNION ALL ... ORDER BY ... [LIMIT ... OFFSET ...]` queries where every branch
+///| independently produces rows in the required `ORDER BY` order via an index or rowid scan.
+
+struct CompoundMergePlan {
+  branches : Array[SelectStmt]
+  branch_order_bys : Array[Array[OrderByItem]]
+  branch_limits : Array[Option[Expr]]
+  ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])]
+  first_cols : Array[String]
+  first_meta : Array[(Affinity, sqlite_verify_core::Collation)]
+}
+
+fn collation_sql_name(coll : sqlite_verify_core::Collation) -> String {
+  match coll {
+    sqlite_verify_core::Collation::Binary => "BINARY"
+    sqlite_verify_core::Collation::NoCase => "NOCASE"
+    sqlite_verify_core::Collation::RTrim => "RTRIM"
+  }
+}
+
+fn saturating_add_limit_offset(offset_n : Int, lim : Int) -> Int {
+  let sum = offset_n.to_int64() + lim.to_int64()
+  if sum > 2147483647L { 2147483647 } else { sum.to_int() }
+}
+
+fn branch_select_is_simple_merge_candidate(
+  stmt : SelectStmt,
+  bexprs : Array[Expr],
+  ext : CatalogExtHooks,
+) -> Bool {
+  if stmt.with_clause is Some(_) || stmt.distinct || stmt.values_rows is Some(_) {
+    return false
+  }
+  if stmt.group_by.length() > 0 || stmt.having is Some(_) || stmt.windows.length() > 0 {
+    return false
+  }
+  if stmt.compound_terms.length() > 0 || stmt.order_by.length() > 0 || stmt.limit is Some(_) || stmt.offset is Some(_) {
+    return false
+  }
+  if stmt.where_clause is Some(w) && !predicate_is_merge_safe(w, ext) {
+    return false
+  }
+  for e in bexprs {
+    if expr_contains_aggregate_ctx(e, ext) || expr_contains_window(e) || !predicate_is_merge_safe(e, ext) {
+      return false
+    }
+  }
+  true
+}
+
+fn qualify_branch_order_expr(schema : TableSchema, alias : String, expr : Expr) -> Expr {
+  match expr {
+    Column(None, col_name) =>
+    if schema.find_column(col_name) is Some(_) || (is_rowid_name(col_name) && schema.find_column(col_name) is None) {
+      Column(Some(alias), col_name)
+    } else {
+      expr
+    }
+    _ => expr
+  }
+}
+
+fn build_branch_order_by(
+  schema : TableSchema,
+  alias : String,
+  b_schema_cols : Array[BoundCol],
+  bexprs : Array[Expr],
+  ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])],
+  outer_order_by : Array[OrderByItem],
+  first_meta : Array[(Affinity, sqlite_verify_core::Collation)],
+) -> Option[Array[OrderByItem]] {
+  let out : Array[OrderByItem] = []
+  let mut k = 0
+  while k < outer_order_by.length() {
+    let (ci, coll_ovr) = ob_indices[k]
+    if ci < 0 || ci >= bexprs.length() {
+      return None
+    }
+    let ob = outer_order_by[k]
+    let eff_coll = match coll_ovr {
+      Some(c) => c
+      None => if ci < first_meta.length() { first_meta[ci].1 } else { sqlite_verify_core::Collation::Binary }
+    }
+    let qual = qualify_branch_order_expr(schema, alias, bexprs[ci])
+    let base_coll = match expr_collation(qual, b_schema_cols) {
+      Ok(Some(c)) => c
+      Ok(None) => sqlite_verify_core::Collation::Binary
+      Err(_) => return None
+    }
+    let term_expr = if collations_equal(base_coll, eff_coll) {
+      qual
+    } else {
+      Collate(qual, collation_sql_name(eff_coll))
+    }
+    out.push(OrderByItem::{ expr: term_expr, desc: ob.desc, nulls: ob.nulls })
+    k = k + 1
+  }
+  Some(out)
+}
+
+fn branch_plan_satisfies_order[C : ReadCatalog](
+  catalog : C,
+  branch : SelectStmt,
+  schema : TableSchema,
+  alias : String,
+  hint : IndexHint,
+  b_schema_cols : Array[BoundCol],
+  branch_order_by : Array[OrderByItem],
+  has_limit : Bool,
+  outer_aliases : Array[String],
+  params : QueryParams,
+  ctx : EvalCtx,
+  eqp_mode : Bool,
+) -> Result[Bool, SqlError] {
+  if hint is NotIndexed {
+    return Ok(false)
+  }
+  if !select_order_by_safe_for_index(branch_order_by, branch.columns) {
+    return Ok(false)
+  }
+  let b_with_ob = SelectStmt::{ ..branch, order_by: branch_order_by }
+  let forced = match validate_index_hint(catalog, schema, alias, hint, collapse_parse_false_opt(branch.where_clause), b_schema_cols) {
+    Ok(f) => f
+    Err(_) => return Ok(false)
+  }
+  let forced_name = match forced { Some(ix) => Some(ix.name); None => None }
+  if forced is None &&
+  (try_extract_rowid_lookup(schema, alias, branch.where_clause, params) is Some(_) ||
+    (eqp_mode && has_eqp_rowid_lookup(schema, alias, branch.where_clause, b_schema_cols, outer_aliases))) &&
+  order_by_all_in_table(schema, alias, b_schema_cols, branch_order_by) {
+    return Ok(true)
+  }
+  let rowid_range_plan = if forced is None {
+    plan_rowid_range_access(
+      catalog,
+      schema,
+      alias,
+      branch.where_clause,
+      b_schema_cols,
+      params,
+      ctx,
+      order_by=branch_order_by,
+      outer_aliases=outer_aliases,
+      eqp_mode=eqp_mode,
+    )
+  } else {
+    None
+  }
+  if rowid_range_plan is Some(rp) && rp.order_by_satisfied {
+    return Ok(true)
+  }
+  let sec_plan = plan_secondary_index_access(
+    catalog,
+    schema,
+    alias,
+    branch.where_clause,
+    b_schema_cols,
+    params,
+    ctx,
+    forced_index=forced_name,
+    order_by=branch_order_by,
+    has_limit=has_limit,
+    select_for_covering=Some(b_with_ob),
+    outer_aliases=outer_aliases,
+    eqp_mode=eqp_mode,
+  )
+  match sec_plan {
+    Some(sp) if sp.order_by_satisfied => {
+      let in_beats = match plan_index_in_access(
+        catalog,
+        schema,
+        alias,
+        branch.where_clause,
+        b_schema_cols,
+        params,
+        ctx,
+        forced_index=forced_name,
+        select_for_covering=Some(b_with_ob),
+        outer_aliases=outer_aliases,
+        eqp_mode=eqp_mode,
+      ) {
+        Ok(Some(ip)) => in_plan_beats_index_plan(ip, sp, has_limit)
+        _ => false
+      }
+      Ok(!in_beats)
+    }
+    _ => Ok(false)
+  }
+}
+
+fn plan_compound_merge_union_all[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  has_limit : Bool,
+  params : QueryParams,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+  eqp_mode : Bool = false,
+) -> Result[Option[CompoundMergePlan], SqlError] {
+  if stmt.compound_terms.length() == 0 || stmt.order_by.length() == 0 {
+    return Ok(None)
+  }
+  for term in stmt.compound_terms {
+    if !(term.0 is UnionAll) {
+      return Ok(None)
+    }
+  }
+  let left_core = SelectStmt::{
+    ..stmt,
+    update_cache_slot: None,
+    with_clause: None,
+    compound_terms: [],
+    order_by: [],
+    limit: None,
+    offset: None,
+  }
+  let branches : Array[SelectStmt] = [left_core]
+  for term in stmt.compound_terms {
+    branches.push(term.1)
+  }
+  let outer_meta = execution_outer_meta(ctx)
+  let outer_aliases : Array[String] = []
+  for enclosing in ctx.outer_scopes {
+    for flag in enclosing.row.table_rowids {
+      outer_aliases.push(flag.0)
+    }
+    for col in enclosing.cols {
+      if col.table_alias != "" && !str_array_contains_icase(outer_aliases, col.table_alias) {
+        outer_aliases.push(col.table_alias)
+      }
+    }
+  }
+  let orig_branch_names : Array[Array[String]] = []
+  let orig_branch_exprs : Array[Array[Expr]] = []
+  let branch_exprs : Array[Array[Expr]] = []
+  let branch_schemas : Array[(TableSchema, String, IndexHint, Array[BoundCol])] = []
+  let branch_limits : Array[Option[Expr]] = []
+  let branch_inner_obs : Array[Option[(Array[OrderByItem], Array[String], Array[Expr], Array[(String, Expr)])]] = []
+  let mut ncols = -1
+  let mut first_cols : Array[String] = []
+  let first_meta : Array[(Affinity, sqlite_verify_core::Collation)] = []
+  let mut bi = 0
+  while bi < branches.length() {
+    guard unwrap_simple_merge_branch(catalog, branches[bi], outer_meta, ctx.ctes, visited_views, ctx.ext)
+    is Some((b, orig_sel, inner_ob_check, b_lim)) else { return Ok(None) }
+    branches[bi] = b
+    branch_limits.push(b_lim)
+    branch_inner_obs.push(inner_ob_check)
+    let (table_name, alias_opt, hint) = match b.from {
+      Some(RefTable(_, tn, al, h)) => (tn, al, h)
+      _ => return Ok(None)
+    }
+    if find_cte_in_list(ctx.ctes, table_name) is Some(_) || is_sqlite_schema_name(table_name) {
+      return Ok(None)
+    }
+    let schema = match catalog.get_table(table_name) {
+      Some(s) => s
+      None => return Ok(None)
+    }
+    let alias = match alias_opt { Some(a) => a; None => schema.name }
+    let b_schema_cols = match bind_from_schema_ctx(catalog, b.from, outer_meta, ctx.ctes, visited_views, ctx.ext) {
+      Ok((sc, _)) => sc
+      Err(_) => return Ok(None)
+    }
+    let (bnames, bexprs, _) = match expand_select_list(b.columns, b_schema_cols) {
+      Ok(expanded) => expanded
+      Err(_) => return Ok(None)
+    }
+    if !branch_select_is_simple_merge_candidate(b, bexprs, ctx.ext) {
+      return Ok(None)
+    }
+    if ncols < 0 {
+      ncols = bnames.length()
+      first_cols = bnames
+      for le in bexprs {
+        let aff = expr_affinity_ctx(catalog, le, b_schema_cols, ctx)
+        let coll = match expr_collation_ctx(le, b_schema_cols, ctx) {
+          Ok(Some(c)) => c
+          Ok(None) => sqlite_verify_core::Collation::Binary
+          Err(_) => return Ok(None)
+        }
+        first_meta.push((aff, coll))
+      }
+    } else if bnames.length() != ncols {
+      return Ok(None)
+    }
+    match orig_sel {
+      Some((obn, obe)) => {
+        orig_branch_names.push(obn)
+        orig_branch_exprs.push(obe)
+      }
+      None => {
+        orig_branch_names.push(bnames)
+        orig_branch_exprs.push(bexprs)
+      }
+    }
+    branch_exprs.push(bexprs)
+    branch_schemas.push((schema, alias, hint, b_schema_cols))
+    bi = bi + 1
+  }
+  let ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])] = []
+  let mut obi = 0
+  while obi < stmt.order_by.length() {
+    match resolve_compound_order_term(stmt.order_by[obi].expr, orig_branch_names, orig_branch_exprs, obi + 1) {
+      Ok(pair) => ob_indices.push(pair)
+      Err(_) => return Ok(None)
+    }
+    obi = obi + 1
+  }
+  let branch_order_bys : Array[Array[OrderByItem]] = []
+  bi = 0
+  while bi < branches.length() {
+    let (schema, alias, hint, b_schema_cols) = branch_schemas[bi]
+    let b_ob = match build_branch_order_by(schema, alias, b_schema_cols, branch_exprs[bi], ob_indices, stmt.order_by, first_meta) {
+      Some(items) => items
+      None => return Ok(None)
+    }
+    if branch_inner_obs[bi] is Some((inner_ob, sub_names, sub_exprs, sub_aliases)) {
+      if !inner_order_by_matches_branch(catalog, inner_ob, b_ob, b_schema_cols, sub_names, sub_exprs, sub_aliases, ctx) {
+        return Ok(None)
+      }
+    }
+    if !branch_plan_satisfies_order(
+      catalog,
+      branches[bi],
+      schema,
+      alias,
+      hint,
+      b_schema_cols,
+      b_ob,
+      has_limit || branch_limits[bi] is Some(_),
+      outer_aliases,
+      params,
+      ctx,
+      eqp_mode,
+    )? {
+      return Ok(None)
+    }
+    branch_order_bys.push(b_ob)
+    bi = bi + 1
+  }
+  Ok(Some(CompoundMergePlan::{ branches, branch_order_bys, branch_limits, ob_indices, first_cols, first_meta }))
+}
+
+// Keep every inner column available to the merge, including sort keys absent
+// from the wrapper projection. Resolve ORDER BY in the original wrapper scope.
+fn plan_wrapped_compound_merge[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, has_limit : Bool, params : QueryParams,
+  ctx : EvalCtx, visited_views : Array[String], eqp_mode : Bool = false,
+) -> Result[Option[(SelectStmt, CompoundMergePlan, Array[Int])], SqlError] {
+  guard stmt.from is Some(RefSubquery(inner, _)) && stmt.order_by.length() > 0 &&
+  stmt.compound_terms.length() == 0 && stmt.values_rows is None && !stmt.distinct &&
+  stmt.where_clause is None && stmt.group_by.length() == 0 && stmt.having is None &&
+  stmt.windows.length() == 0 && inner.compound_terms.length() > 0 &&
+  inner.order_by.length() == 0 && inner.limit is None && inner.offset is None &&
+  inner.with_clause is None else { return Ok(None) }
+  for term in inner.compound_terms {
+    if !(term.0 is UnionAll) { return Ok(None) }
+  }
+  guard bind_from_schema_ctx(catalog, stmt.from, execution_outer_meta(ctx), ctx.ctes, visited_views, ctx.ext)
+  is Ok((cols, _)) && expand_select_list(stmt.columns, cols, from_ref=stmt.from)
+  is Ok((names, exprs, aliases)) else { return Ok(None) }
+  let projection : Array[Int] = []
+  let meta : Array[(Affinity, sqlite_verify_core::Collation)] = []
+  for expr in exprs {
+    guard expr is Column(table, name) && resolve_column_index(cols, table, name) is Ok(Some(i)) else {
+      return Ok(None)
+    }
+    projection.push(i)
+    meta.push((cols[i].affinity, cols[i].collation))
+  }
+  guard bind_order_by_keys(stmt.order_by, names, meta, aliases, cols) is Ok(keys) else { return Ok(None) }
+  let order_by : Array[OrderByItem] = []
+  for i, key in keys {
+    let (slot, collation) = match key {
+      OrderOrdinal(j, coll) | OrderOutputCol(j, coll) => (projection[j], coll)
+      OrderInputSlot(j, coll) | OrderExpr(BoundColumn(j), coll) => (j, coll)
+      _ => return Ok(None)
+    }
+    let expr = Collate(IntLit(slot.to_int64() + 1L), collation_sql_name(collation))
+    order_by.push(OrderByItem::{ ..stmt.order_by[i], expr })
+  }
+  // The caller has already installed the wrapper's CTE scope in ctx.
+  let merged = SelectStmt::{ ..inner, order_by, limit: stmt.limit, offset: stmt.offset }
+  match plan_compound_merge_union_all(catalog, merged, has_limit, params, ctx, visited_views, eqp_mode=eqp_mode)? {
+    Some(plan) => Ok(Some((merged, plan, projection)))
+    None => Ok(None)
+  }
+}
+
+fn execute_wrapped_compound_merge[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, has_limit : Bool, limit_opt : Option[Int], offset_n : Int,
+  params : QueryParams, ctx : EvalCtx, visited_views : Array[String],
+) -> Result[Option[Array[Array[Value]]], SqlError] {
+  guard plan_wrapped_compound_merge(catalog, stmt, has_limit, params, ctx, visited_views)?
+  is Some((merged, plan, projection)) else { return Ok(None) }
+  Ok(Some(run_compound_merge(catalog, merged, plan, has_limit, limit_opt, offset_n, params, ctx, visited_views, projection=Some(projection))?))
+}
+
+fn execute_compound_merge_union_all[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  has_limit : Bool,
+  limit_opt : Option[Int],
+  offset_n : Int,
+  params : QueryParams,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+) -> Result[Option[(QueryResult, Array[(Affinity, sqlite_verify_core::Collation)], Array[Array[Int]])], SqlError] {
+  let plan = match plan_compound_merge_union_all(catalog, stmt, has_limit, params, ctx, visited_views, eqp_mode=false)? {
+    Some(p) => p
+    None => return Ok(None)
+  }
+  let rows = run_compound_merge(catalog, stmt, plan, has_limit, limit_opt, offset_n, params, ctx, visited_views)?
+  Ok(Some((QueryResult::{ columns: plan.first_cols, rows }, plan.first_meta, [])))
+}
+
+fn merge_sorted_compound_branches(
+  branch_rows : Array[Array[Array[Value]]],
+  ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])],
+  order_by : Array[OrderByItem],
+  first_meta : Array[(Affinity, sqlite_verify_core::Collation)],
+  limit_opt : Option[Int],
+  offset_n : Int,
+  projection : Option[Array[Int]],
+  ext : CatalogExtHooks,
+) -> Result[Array[Array[Value]], SqlError] {
+  let k = branch_rows.length()
+  let cursors : Array[Int] = Array::with_capacity(k)
+  for _ in 0..<k { cursors.push(0) }
+  let final_rows : Array[Array[Value]] = []
+  let mut skipped = 0
+  while true {
+    match limit_opt {
+      Some(lim) if final_rows.length() >= lim => break
+      _ => ()
+    }
+    let mut best_bi = -1
+    let mut i = 0
+    while i < k {
+      if cursors[i] < branch_rows[i].length() {
+        if best_bi < 0 || compare_compound_rows(
+          branch_rows[i][cursors[i]],
+          branch_rows[best_bi][cursors[best_bi]],
+          ob_indices,
+          order_by,
+          first_meta,
+          ext.text_encoding,
+        ) < 0 {
+          best_bi = i
+        }
+      }
+      i = i + 1
+    }
+    if best_bi < 0 { break }
+    let row = branch_rows[best_bi][cursors[best_bi]]
+    cursors[best_bi] = cursors[best_bi] + 1
+    tick_vm_step(ext)?
+    if skipped < offset_n {
+      skipped = skipped + 1
+    } else if projection is Some(slots) {
+      let projected : Array[Value] = Array::with_capacity(slots.length())
+      for slot in slots { projected.push(row[slot]) }
+      final_rows.push(projected)
+    } else {
+      final_rows.push(row)
+    }
+  }
+  Ok(final_rows)
+}
+
+fn run_compound_merge[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, plan : CompoundMergePlan, has_limit : Bool, limit_opt : Option[Int], offset_n : Int,
+  params : QueryParams, ctx : EvalCtx, visited_views : Array[String], projection : Option[Array[Int]] = None,
+) -> Result[Array[Array[Value]], SqlError] {
+  let branch_cap : Option[Int] = match limit_opt {
+    Some(lim) => Some(saturating_add_limit_offset(offset_n, lim))
+    None => None
+  }
+  let branch_rows : Array[Array[Array[Value]]] = []
+  let mut bi = 0
+  while bi < plan.branches.length() {
+    let b_lim = eval_prepared_limit_opt(catalog, plan.branch_limits[bi], params, ctx)?
+    let eff_cap = clamp_prepared_cap(branch_cap, b_lim)
+    if eff_cap is Some(0) {
+      branch_rows.push([])
+    } else {
+      let b_stmt = SelectStmt::{ ..plan.branches[bi], order_by: plan.branch_order_bys[bi] }
+      let (bres, _, _) = execute_select_core_full(catalog, b_stmt, params, ctx, visited_views, max_rows=eff_cap, cap_from_limit=has_limit || plan.branch_limits[bi] is Some(_))?
+      branch_rows.push(bres.rows)
+    }
+    bi = bi + 1
+  }
+  merge_sorted_compound_branches(
+    branch_rows, plan.ob_indices, stmt.order_by, plan.first_meta, limit_opt, offset_n, projection, ctx.ext,
+  )
+}
+
+fn explain_compound_merge_subtree[C : ReadCatalog](
+  catalog : C,
+  sel : SelectStmt,
+  plan : CompoundMergePlan,
+  last_idx : Int,
+  parent : Int64,
+  eqp : ExplainPlanState,
+  params : QueryParams,
+  ctx : EvalCtx,
+  rows : Array[Array[Value]],
+) -> Result[Unit, SqlError] {
+  if last_idx == 0 {
+    let b_stmt = SelectStmt::{ ..plan.branches[0], order_by: plan.branch_order_bys[0], limit: sel.limit }
+    return explain_select_plan(catalog, b_stmt, parent, eqp, params, ctx, rows)
+  }
+  let mid = push_eqp_row(rows, eqp, parent, "MERGE (UNION ALL)")
+  let lid = push_eqp_row(rows, eqp, mid, "LEFT")
+  explain_compound_merge_subtree(catalog, sel, plan, last_idx - 1, lid, eqp, params, ctx, rows)?
+  let rid = push_eqp_row(rows, eqp, mid, "RIGHT")
+  let r_stmt = SelectStmt::{ ..plan.branches[last_idx], order_by: plan.branch_order_bys[last_idx], limit: sel.limit }
+  explain_select_plan(catalog, r_stmt, rid, eqp, params, ctx, rows)
+}

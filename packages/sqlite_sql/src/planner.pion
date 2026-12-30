@@ -1,0 +1,4663 @@
+///| Pure `#no_io` Cost-Based Secondary Index Planner (CBO) wired directly to
+///| formally verified `sqlite_verify_core::index_usable` + `sqlite_stat1` statistics,
+///| plus `EXPLAIN QUERY PLAN` formatter.
+
+import "sqlite_verify_core"
+
+pub struct IndexPlan {
+  index_name : String
+  is_primary_key : Bool
+  is_range : Bool
+  is_covering : Bool
+  all_where_consumed : Bool
+  row_value_where_consumed : Bool
+  order_by_satisfied : Bool
+  order_by_prefix : Int
+  group_by_satisfied : Bool
+  distinct_ordered : Bool
+  reverse : Bool
+  eq_prefix : Array[Value]
+  lower : Option[(Value, Bool)]
+  upper : Option[(Value, Bool)]
+  lower_tuple : Option[(Array[Value], Bool)]
+  upper_tuple : Option[(Array[Value], Bool)]
+  pred_desc : String
+  est_cost : Double
+  is_unique_point : Bool
+  is_unique_shortcut : Bool
+}
+
+pub struct IndexInPlan {
+  index_name : String
+  is_primary_key : Bool
+  is_covering : Bool
+  eq_prefix : Array[Value]
+  in_values : Array[Value]
+  eq_suffix : Array[Value]
+  in_conj_indices : Array[Int]
+  multi_probe_keys : Option[Array[Array[Value]]]
+  extra_subqueries : Array[SelectStmt]
+  pred_desc : String
+  total_cols : Int
+  subquery : Option[SelectStmt]
+  group_by_satisfied : Bool
+  order_by_satisfied : Bool
+  reverse : Bool
+  has_stat : Bool
+  est_cost : Double
+}
+
+fn is_without_rowid_pk(schema : TableSchema, ix : IndexMeta) -> Bool {
+  schema.without_rowid && ix.origin == "pk"
+}
+
+fn format_eqp_index_access(
+  is_primary_key : Bool,
+  index_name : String,
+  label : String,
+  is_search : Bool,
+  is_covering : Bool,
+  pred_desc : String,
+  lj_suffix : String,
+) -> String {
+  if is_primary_key {
+    if is_search {
+      "SEARCH " + label + " USING PRIMARY KEY (" + pred_desc + ")" + lj_suffix
+    } else {
+      "SCAN " + label + lj_suffix
+    }
+  } else {
+    let using_kw = if is_covering { "USING COVERING INDEX " } else { "USING INDEX " }
+    if is_search {
+      "SEARCH " + label + " " + using_kw + index_name + " (" + pred_desc + ")" + lj_suffix
+    } else {
+      "SCAN " + label + " " + using_kw + index_name + lj_suffix
+    }
+  }
+}
+
+fn expr_is_simple_const_or_param(e : Expr) -> Bool {
+  match e {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
+    Unary(Plus, inner) | Unary(Minus, inner) => expr_is_simple_const_or_param(inner)
+    _ => false
+  }
+}
+
+fn affinity_to_verify_index_aff(aff : Affinity) -> sqlite_verify_core::IndexAffinity {
+  match aff {
+    AffNone => sqlite_verify_core::IndexAffinity::NoAffinity
+    AffBlob => sqlite_verify_core::IndexAffinity::BlobAffinity
+    AffText => sqlite_verify_core::IndexAffinity::TextAffinity
+    AffNumeric => sqlite_verify_core::IndexAffinity::NumericAffinity
+    AffInteger => sqlite_verify_core::IndexAffinity::IntegerAffinity
+    AffReal => sqlite_verify_core::IndexAffinity::RealAffinity
+  }
+}
+
+fn collect_and_conjuncts(expr : Expr, out : Array[Expr]) -> Unit {
+  match expr {
+    Binary(And, a, b) => {
+      collect_and_conjuncts(a, out)
+      collect_and_conjuncts(b, out)
+    }
+    _ => out.push(expr)
+  }
+}
+
+fn expr_refs_current_table(expr : Expr, cols : Array[BoundCol]) -> Bool {
+  match expr {
+    ColumnSlot(_, _, _) | BoundColumn(_) => true
+    Column(tbl, name) =>
+    match resolve_column_index(cols, tbl, name) {
+      Ok(Some(_)) => true
+      _ => is_rowid_name(name)
+    }
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) =>
+    expr_refs_current_table(e, cols)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) =>
+    expr_refs_current_table(a, cols) || expr_refs_current_table(b, cols)
+    Between(a, b, c, _) =>
+    expr_refs_current_table(a, cols) || expr_refs_current_table(b, cols) || expr_refs_current_table(c, cols)
+    Like(a, b, esc, _) =>
+    expr_refs_current_table(a, cols) || expr_refs_current_table(b, cols) ||
+    match esc { Some(ee) => expr_refs_current_table(ee, cols); None => false }
+    InList(e, items, _) => {
+      if expr_refs_current_table(e, cols) { return true }
+      for it in items { if expr_refs_current_table(it, cols) { return true } }
+      false
+    }
+    RowValue(elems) => {
+      for el in elems { if expr_refs_current_table(el, cols) { return true } }
+      false
+    }
+    Call(_, _, args, _) => {
+      for a in args { if expr_refs_current_table(a, cols) { return true } }
+      false
+    }
+    WindowCall(_, _, args, _, order_by, filter_opt, _) => {
+      for a in args { if expr_refs_current_table(a, cols) { return true } }
+      for ob in order_by { if expr_refs_current_table(ob.expr, cols) { return true } }
+      match filter_opt { Some(fe) => expr_refs_current_table(fe, cols); None => false }
+    }
+    Case(base_opt, branches, else_opt) => {
+      match base_opt { Some(b) => if expr_refs_current_table(b, cols) { return true }; None => () }
+      for br in branches {
+        if expr_refs_current_table(br.0, cols) || expr_refs_current_table(br.1, cols) { return true }
+      }
+      match else_opt { Some(e) => expr_refs_current_table(e, cols); None => false }
+    }
+    Subquery(_) | Exists(_, _) | InSubquery(_, _, _) => true
+    _ => false
+  }
+}
+
+fn expr_matches_index_col(expr : Expr, ic_expr : Expr, alias : String) -> Bool {
+  match (expr, ic_expr) {
+    (Column(t1, c1), Column(_, c2)) => {
+      let tbl_ok = match t1 { Some(t) => ascii_eq_ignore_case(t, alias); None => true }
+      tbl_ok && ascii_eq_ignore_case(c1, c2)
+    }
+    (Collate(e1, _), _) => expr_matches_index_col(e1, ic_expr, alias)
+    _ => false
+  }
+}
+
+fn binary_op_eq(op1 : BinaryOp, op2 : BinaryOp) -> Bool {
+  match (op1, op2) {
+    (Add, Add) | (Sub, Sub) | (Mul, Mul) | (Div, Div) | (Mod, Mod)
+    | (Concat, Concat) | (BitAnd, BitAnd) | (BitOr, BitOr) | (Shl, Shl) | (Shr, Shr)
+    | (Eq, Eq) | (Neq, Neq) | (Lt, Lt) | (Le, Le) | (Gt, Gt) | (Ge, Ge)
+    | (Is, Is) | (IsNot, IsNot) | (And, And) | (Or, Or) => true
+    _ => false
+  }
+}
+
+fn binary_op_commutative(op : BinaryOp) -> Bool {
+  match op {
+    Add | Mul | BitAnd | BitOr | Eq | Neq | Is | IsNot | And | Or => true
+    _ => false
+  }
+}
+
+fn binary_op_flipped(op1 : BinaryOp, op2 : BinaryOp) -> Bool {
+  match (op1, op2) {
+    (Lt, Gt) | (Gt, Lt) | (Le, Ge) | (Ge, Le) => true
+    _ => false
+  }
+}
+
+fn param_ref_eq(p1 : ParamRef, p2 : ParamRef) -> Bool {
+  match (p1, p2) {
+    (Anonymous(a), Anonymous(b)) => a == b
+    (Indexed(a), Indexed(b)) => a == b
+    (Named(a), Named(b)) => a == b
+    _ => false
+  }
+}
+
+fn opt_expr_equal_for_table(
+  req : Option[Expr],
+  cand : Option[Expr],
+  alias : String,
+  cols : Array[BoundCol],
+) -> Bool {
+  match (req, cand) {
+    (None, None) => true
+    (Some(e1), Some(e2)) => expr_structurally_equal_for_table(e1, e2, alias, cols)
+    _ => false
+  }
+}
+
+fn expr_comparison_collation_swap_safe(
+  l : Expr,
+  r : Expr,
+  cols : Array[BoundCol],
+) -> Bool {
+  if l is RowValue(_) || r is RowValue(_) {
+    return false
+  }
+  let lc = match expr_collation(l, cols) {
+    Ok(c) => c
+    Err(_) => return false
+  }
+  let rc = match expr_collation(r, cols) {
+    Ok(c) => c
+    Err(_) => return false
+  }
+  match (lc, rc) {
+    (None, _) | (_, None) => true
+    (Some(c1), Some(c2)) => collations_equal(c1, c2)
+  }
+}
+
+fn binary_op_is_comparison(op : BinaryOp) -> Bool {
+  match op {
+    Eq | Neq | Is | IsNot | Lt | Le | Gt | Ge => true
+    _ => false
+  }
+}
+
+fn expr_structurally_equal_for_table(
+  req : Expr,
+  cand : Expr,
+  alias : String,
+  cols : Array[BoundCol],
+) -> Bool {
+  match (req, cand) {
+    (NullLit, NullLit) => true
+    (IntLit(x), IntLit(y)) => x == y
+    (RealLit(x), RealLit(y)) => x.to_bits() == y.to_bits()
+    (StringLit(x), StringLit(y)) => x == y
+    (BlobLit(x), BlobLit(y)) => x == y
+    (BoolLit(x), BoolLit(y)) => x == y
+    (Param(p1), Param(p2)) => param_ref_eq(p1, p2)
+    (Column(_, c1), Column(t2_opt, c2)) => {
+      if !ascii_eq_ignore_case(c1, c2) {
+        return false
+      }
+      match t2_opt {
+        Some(t2) => ascii_eq_ignore_case(t2, alias)
+        None =>
+        match resolve_column_index(cols, None, c2) {
+          Ok(Some(_)) => true
+          _ => is_rowid_name(c2)
+        }
+      }
+    }
+    (IsNull(e1, n1), IsNull(e2, n2)) => n1 == n2 && expr_structurally_equal_for_table(e1, e2, alias, cols)
+    (IsNull(e1, true), Binary(IsNot, e2, NullLit))
+    | (IsNull(e1, true), Binary(IsNot, NullLit, e2))
+    | (Binary(IsNot, e1, NullLit), IsNull(e2, true))
+    | (Binary(IsNot, NullLit, e1), IsNull(e2, true))
+    | (IsNull(e1, false), Binary(Is, e2, NullLit))
+    | (IsNull(e1, false), Binary(Is, NullLit, e2))
+    | (Binary(Is, e1, NullLit), IsNull(e2, false))
+    | (Binary(Is, NullLit, e1), IsNull(e2, false)) =>
+    expr_structurally_equal_for_table(e1, e2, alias, cols)
+    (IsBool(e1, b1, n1), IsBool(e2, b2, n2)) =>
+    b1 == b2 && n1 == n2 && expr_structurally_equal_for_table(e1, e2, alias, cols)
+    (Unary(op1, e1), Unary(op2, e2)) =>
+    (match (op1, op2) { (Plus, Plus) | (Minus, Minus) | (BitNot, BitNot) | (Not, Not) => true; _ => false }) &&
+    expr_structurally_equal_for_table(e1, e2, alias, cols)
+    (Binary(op1, l1, r1), Binary(op2, l2, r2)) => {
+      if binary_op_eq(op1, op2) {
+        if expr_structurally_equal_for_table(l1, l2, alias, cols) &&
+        expr_structurally_equal_for_table(r1, r2, alias, cols) {
+          return true
+        }
+        if binary_op_commutative(op1) &&
+        (!binary_op_is_comparison(op1) || expr_comparison_collation_swap_safe(l1, r1, cols)) &&
+        expr_structurally_equal_for_table(l1, r2, alias, cols) &&
+        expr_structurally_equal_for_table(r1, l2, alias, cols) {
+          return true
+        }
+      }
+      if binary_op_flipped(op1, op2) &&
+      expr_comparison_collation_swap_safe(l1, r1, cols) &&
+      expr_structurally_equal_for_table(l1, r2, alias, cols) &&
+      expr_structurally_equal_for_table(r1, l2, alias, cols) {
+        return true
+      }
+      false
+    }
+    (Call(fn1, d1, args1, s1), Call(fn2, d2, args2, s2)) => {
+      if !ascii_eq_ignore_case(fn1, fn2) || d1 != d2 || s1 != s2 || args1.length() != args2.length() {
+        return false
+      }
+      let mut i = 0
+      while i < args1.length() {
+        if !expr_structurally_equal_for_table(args1[i], args2[i], alias, cols) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    (Cast(e1, t1), Cast(e2, t2)) =>
+    ascii_eq_ignore_case(t1, t2) && expr_structurally_equal_for_table(e1, e2, alias, cols)
+    (Collate(e1, c1), Collate(e2, c2)) =>
+    ascii_eq_ignore_case(c1, c2) && expr_structurally_equal_for_table(e1, e2, alias, cols)
+    (Between(v1, lo1, hi1, n1), Between(v2, lo2, hi2, n2)) =>
+    n1 == n2 &&
+    expr_structurally_equal_for_table(v1, v2, alias, cols) &&
+    expr_structurally_equal_for_table(lo1, lo2, alias, cols) &&
+    expr_structurally_equal_for_table(hi1, hi2, alias, cols)
+    (InList(e1, l1, n1), InList(e2, l2, n2)) => {
+      if n1 != n2 || l1.length() != l2.length() || !expr_structurally_equal_for_table(e1, e2, alias, cols) {
+        return false
+      }
+      let mut i = 0
+      while i < l1.length() {
+        if !expr_structurally_equal_for_table(l1[i], l2[i], alias, cols) { return false }
+        i = i + 1
+      }
+      true
+    }
+    (Like(a1, b1, esc1, n1), Like(a2, b2, esc2, n2)) =>
+    n1 == n2 &&
+    expr_structurally_equal_for_table(a1, a2, alias, cols) &&
+    expr_structurally_equal_for_table(b1, b2, alias, cols) &&
+    opt_expr_equal_for_table(esc1, esc2, alias, cols)
+    (Glob(a1, b1, n1), Glob(a2, b2, n2)) =>
+    n1 == n2 &&
+    expr_structurally_equal_for_table(a1, a2, alias, cols) &&
+    expr_structurally_equal_for_table(b1, b2, alias, cols)
+    (Match(a1, b1, n1), Match(a2, b2, n2)) =>
+    n1 == n2 &&
+    expr_structurally_equal_for_table(a1, a2, alias, cols) &&
+    expr_structurally_equal_for_table(b1, b2, alias, cols)
+    (Case(b1, br1, el1), Case(b2, br2, el2)) => {
+      if br1.length() != br2.length() ||
+      !opt_expr_equal_for_table(b1, b2, alias, cols) ||
+      !opt_expr_equal_for_table(el1, el2, alias, cols) {
+        return false
+      }
+      let mut i = 0
+      while i < br1.length() {
+        if !expr_structurally_equal_for_table(br1[i].0, br2[i].0, alias, cols) ||
+        !expr_structurally_equal_for_table(br1[i].1, br2[i].1, alias, cols) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    (RowValue(v1), RowValue(v2)) => {
+      if v1.length() != v2.length() { return false }
+      let mut i = 0
+      while i < v1.length() {
+        if !expr_structurally_equal_for_table(v1[i], v2[i], alias, cols) { return false }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn collect_or_disjuncts(expr : Expr, out : Array[Expr]) -> Unit {
+  match expr {
+    Binary(Or, a, b) => {
+      collect_or_disjuncts(a, out)
+      collect_or_disjuncts(b, out)
+    }
+    _ => out.push(expr)
+  }
+}
+
+fn not_null_operand(predicate : Expr) -> Option[Expr] {
+  match predicate {
+    IsNull(term, true) | Binary(IsNot, term, NullLit) | Binary(IsNot, NullLit, term) => Some(term)
+    _ => None
+  }
+}
+
+fn expr_implies_not_null(c : Expr, term : Expr, alias : String, cols : Array[BoundCol]) -> Bool {
+  match c {
+    Binary(op, lhs, rhs) =>
+    (match op { Eq | Neq | Lt | Le | Gt | Ge => true; _ => false }) &&
+    (expr_structurally_equal_for_table(term, lhs, alias, cols) ||
+      expr_structurally_equal_for_table(term, rhs, alias, cols))
+    Between(val_e, _, _, false) => expr_structurally_equal_for_table(term, val_e, alias, cols)
+    InList(val_e, items, _) => items.length() > 0 && expr_structurally_equal_for_table(term, val_e, alias, cols)
+    InSubquery(val_e, _, false) => expr_structurally_equal_for_table(term, val_e, alias, cols)
+    _ => false
+  }
+}
+
+fn single_conjunct_implies_req(
+  c : Expr,
+  req : Expr,
+  alias : String,
+  cols : Array[BoundCol],
+) -> Bool {
+  if expr_structurally_equal_for_table(req, c, alias, cols) {
+    return true
+  }
+  if not_null_operand(req) is Some(term) && expr_implies_not_null(c, term, alias, cols) {
+    return true
+  }
+  match req {
+    Binary(And, r1, r2) =>
+    single_conjunct_implies_req(c, r1, alias, cols) && single_conjunct_implies_req(c, r2, alias, cols)
+    Binary(Or, _, _) => {
+      let req_ors : Array[Expr] = []
+      collect_or_disjuncts(req, req_ors)
+      let cand_ors : Array[Expr] = []
+      collect_or_disjuncts(c, cand_ors)
+      for co in cand_ors {
+        let mut branch_ok = false
+        for ro in req_ors {
+          if single_conjunct_implies_req(co, ro, alias, cols) {
+            branch_ok = true
+            break
+          }
+        }
+        if !branch_ok {
+          return false
+        }
+      }
+      cand_ors.length() > 0
+    }
+    _ => false
+  }
+}
+
+fn partial_where_implied(
+  partial_w : Expr,
+  conjuncts : Array[Expr],
+  alias : String,
+  cols : Array[BoundCol],
+) -> Bool {
+  let reqs : Array[Expr] = []
+  collect_and_conjuncts(partial_w, reqs)
+  for req in reqs {
+    let mut hit = false
+    for c in conjuncts {
+      if single_conjunct_implies_req(c, req, alias, cols) {
+        hit = true
+        break
+      }
+    }
+    if !hit && req is Binary(Or, _, _) {
+      let req_ors : Array[Expr] = []
+      collect_or_disjuncts(req, req_ors)
+      for ro in req_ors {
+        if partial_where_implied(ro, conjuncts, alias, cols) {
+          hit = true
+          break
+        }
+      }
+    }
+    if !hit {
+      return false
+    }
+  }
+  true
+}
+
+///| Seek key for `column <op> bound`, or `None` when the key would compare
+///| differently from the comparison itself. An outer column without a declared
+///| type has BLOB affinity, so a TEXT column compares with it unconverted.
+fn exact_index_seek_value(v : Value, col_aff : Affinity, bound_aff : Affinity, coll : sqlite_verify_core::Collation) -> Option[Value] {
+  let key = match safe_index_seek_value(v, col_aff) { Some(k) => k; None => return None }
+  let compared = apply_comparison_affinities(Null, col_aff, v, bound_aff).1
+  if values_equal(key, compared, coll) { Some(key) } else { None }
+}
+
+fn safe_index_seek_value(v : Value, col_aff : Affinity) -> Option[Value] {
+  let nv = if col_aff.is_numeric() { apply_affinity(v, AffNumeric) } else { apply_affinity(v, col_aff) }
+  match (col_aff, nv) {
+    (AffReal, Integer(i)) => {
+      let d = i.to_double()
+      match double_to_exact_i64(d) {
+        Some(exact) if exact == i => Some(Real(d))
+        _ => None
+      }
+    }
+    _ => Some(nv)
+  }
+}
+
+fn read_stat1_for_index[C : ReadCatalog](
+  catalog : C,
+  table_name : String,
+  index_name : String,
+) -> Option[Array[Int64]] {
+  catalog.stat1(table_name, index_name)
+}
+
+fn parse_stat1_ints(s : String) -> Array[Int64] {
+  let out : Array[Int64] = []
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    while i < n && s.code_unit_at(i) == 32 { i = i + 1 }
+    if i >= n { break }
+    let mut num = 0L
+    let mut has_dig = false
+    while i < n && s.code_unit_at(i) >= 48 && s.code_unit_at(i) <= 57 {
+      num = num * 10L + (s.code_unit_at(i) - 48).to_int64()
+      has_dig = true
+      i = i + 1
+    }
+    if has_dig { out.push(num) }
+    while i < n && s.code_unit_at(i) != 32 { i = i + 1 }
+  }
+  out
+}
+
+fn flip_cmp_op(op : BinaryOp) -> Option[BinaryOp] {
+  match op {
+    Eq => Some(Eq)
+    Lt => Some(Gt)
+    Le => Some(Ge)
+    Gt => Some(Lt)
+    Ge => Some(Le)
+    _ => None
+  }
+}
+
+fn binop_to_index_pred(op : BinaryOp) -> sqlite_verify_core::IndexPredicate {
+  match op {
+    Eq => sqlite_verify_core::IndexPredicate::IndexEq
+    Lt => sqlite_verify_core::IndexPredicate::IndexLt
+    Le => sqlite_verify_core::IndexPredicate::IndexLe
+    Gt => sqlite_verify_core::IndexPredicate::IndexGt
+    Ge => sqlite_verify_core::IndexPredicate::IndexGe
+    _ => sqlite_verify_core::IndexPredicate::IndexUnsupported
+  }
+}
+
+/// Read a column of a materialized CTE without executing a second SELECT.
+fn in_cte_column(sub : SelectStmt, ctx : EvalCtx) -> Option[(CteTable, Int)] {
+  guard sub.from is Some(RefTable(None, name, alias, _)) &&
+  find_cte_in_list(ctx.ctes, name) is Some(cte) else { return None }
+  if sub.with_clause is Some(_) || sub.where_clause is Some(_) || sub.group_by.length() != 0 ||
+  sub.having is Some(_) || sub.windows.length() != 0 || sub.compound_terms.length() != 0 ||
+  sub.limit is Some(_) || sub.offset is Some(_) || sub.values_rows is Some(_) ||
+  sub.order_by.length() != 0 || sub.columns.length() != 1 { return None }
+  match sub.columns[0] {
+    Star => if cte.columns.length() == 1 { Some((cte, 0)) } else { None }
+    Expr(Column(qualifier, column), _, _) => {
+      if qualifier is Some(q) && !ascii_eq_ignore_case(q, alias.unwrap_or(name)) { return None }
+      if resolve_column_index(cte.columns, None, column) is Ok(Some(slot)) { Some((cte, slot)) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn distinct_index_keys(values : Array[Value], collation : sqlite_verify_core::Collation, enc : sqlite_verify_core::TextEnc) -> Array[Value] {
+  if values.length() < 2 { return values }
+  if values.length() == 2 {
+    let order = compare_values(values[0], values[1], collation, enc)
+    return if order < 0 { values } else if order == 0 { [values[0]] } else { [values[1], values[0]] }
+  }
+  let rows : Array[Int] = []
+  let keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+  for i, value in values {
+    rows.push(i)
+    keys.push([(value, collation)])
+  }
+  let distinct : Array[Value] = []
+  let order = [OrderByItem::{ expr: NullLit, desc: false, nulls: None }]
+  for i in merge_sort_indices(rows, keys, order, enc) {
+    let value = values[i]
+    if distinct.length() == 0 || !values_equal(distinct[distinct.length() - 1], value, collation) {
+      distinct.push(value)
+    }
+  }
+  distinct
+}
+
+/// An IN predicate (optionally preceded and/or followed by equality predicates
+/// on a composite index) supplies independent equality probes when the
+/// comparison preserves the stored key's affinity and collation.
+/// Statically verifies index eligibility BEFORE evaluating any RHS expressions or subqueries!
+struct IndexInTerm {
+  conjunct : Int
+  expr : Expr
+  col : BoundCol
+  coll : sqlite_verify_core::Collation
+  sub : Option[SelectStmt]
+  suffix_offset : Int
+}
+
+let max_multi_in_probes : Int = 4096
+
+fn plan_index_in_access[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+  forced_index : Option[String] = None,
+  select_for_covering : Option[SelectStmt] = None,
+  needed_for_covering : Option[Array[Bool]] = None,
+  outer_aliases : Array[String] = [],
+  eqp_mode : Bool = false,
+  eqp_join_input : Bool = false,
+  join_order_satisfied : Bool = false,
+  min_cols : Int = 0,
+  group_by : Array[Expr] = [],
+  require_group_by : Bool = false,
+  order_by : Array[OrderByItem] = [],
+  require_order_by : Bool = false,
+  preserve_index_order : Bool = false,
+  multi_in : Bool = false,
+) -> Result[Option[IndexInPlan], SqlError] {
+  guard where_clause is Some(predicate) else { return Ok(None) }
+  let indexes = catalog.list_indexes(schema.name)
+  if indexes.length() == 0 { return Ok(None) }
+  let raw_conjuncts : Array[Expr] = []
+  collect_and_conjuncts(predicate, raw_conjuncts)
+  let mut has_in_list = false
+  let mut has_in_query = false
+  for c in raw_conjuncts {
+    if c is InList(_, _, false) { has_in_list = true }
+    if c is InSubquery(_, _, false) { has_in_query = true }
+  }
+  if !has_in_list && !has_in_query { return Ok(None) }
+  let correlated_in_list = has_in_list && !has_in_query && ctx.outer_scopes.length() > 0
+  // Do not extract predicates past a non-deterministic / potentially erroring conjunct.
+  let conjuncts : Array[Expr] = []
+  let correlated_keys : Array[(Expr, Value)] = []
+  for c in raw_conjuncts {
+    if !predicate_is_pure_infallible(c, ctx.ext) && !(c is InSubquery(Column(_, _), _, false)) {
+      // JOIN probes check driver-only equalities before visiting the indexed input.
+      if eqp_mode && eqp_join_input && c is Binary(Eq, _, _) && eqp_join_driver_expr(c, cols, ctx) {
+        conjuncts.push(c)
+        continue
+      }
+      guard correlated_in_list && outer_index_equality_key(c, cols, ctx) is Some(key) else { break }
+      if !eqp_mode {
+        guard eval_index_probe(catalog, key, params, ctx) is Ok(value) else { return Ok(None) }
+        correlated_keys.push((key, value))
+      }
+    }
+    conjuncts.push(c)
+  }
+  if conjuncts.length() == 0 { return Ok(None) }
+  let correlated_value = fn(expr : Expr) {
+    for pair in correlated_keys {
+      if exprs_structurally_eq(pair.0, expr) { return Some(pair.1) }
+    }
+    if !eqp_mode && correlated_in_list && strip_outer_collate(expr) is Column(_, _) {
+      return bound_outer_column_value(strip_outer_collate(expr), cols, ctx)
+    }
+    None
+  }
+  let is_equality_key = fn(expr : Expr, term_idx : Int) {
+    // JOIN probes can bind a driving table's column for each input row.
+    // Only the same constants and parameters used by SELECT execution can
+    // prove that an index column is fixed for GROUP BY.
+    expr_is_simple_const_or_param(expr) || correlated_value(expr) is Some(_) ||
+    (eqp_mode && group_by.length() == 0 &&
+      ((expr is Column(Some(_), _) && expr_only_refs_outer_or_const(expr, cols, outer_aliases)) ||
+        (correlated_in_list && outer_index_probe_expr(expr, cols, ctx, allow_fallible=true) &&
+          predicate_can_seek_after_prefix(catalog, conjuncts, term_idx, cols, params, ctx, eqp_mode)) ||
+        (eqp_join_input && eqp_join_driver_expr(expr, cols, ctx))))
+  }
+  let multi_safe : Array[Option[Bool]] = [None]
+  let can_combine = fn() {
+    if multi_safe[0] is Some(safe) { return safe }
+    let safe = multi_in_conjuncts_safe(catalog, raw_conjuncts, cols, params, ctx, eqp_mode)
+    multi_safe[0] = Some(safe)
+    safe
+  }
+  let mut best_ix : Option[IndexMeta] = None
+  let mut best_prefix_exprs : Array[(Expr, Affinity)] = []
+  let mut best_suffix_exprs : Array[(Expr, Affinity)] = []
+  let mut best_in_terms : Array[IndexInTerm] = []
+  let mut best_desc = ""
+  let mut best_total_cols = 0
+  let mut best_is_cov = false
+  let mut best_full_unique = false
+  let mut best_groups = false
+  let mut best_orders = false
+  let mut best_reverse = false
+  let mut best_cov_cnt = 0
+  let mut best_prefix_len = 0
+  for ix in indexes {
+    if forced_index is Some(req) && !ascii_eq_ignore_case(ix.name, req) { continue }
+    if ix.columns.length() == 0 { continue }
+    let is_partial = ix.where_clause is Some(_)
+    let partial_matched = match ix.where_clause {
+      Some(pw) => partial_where_implied(pw, conjuncts, alias, cols)
+      None => true
+    }
+    if is_partial && !partial_matched { continue }
+    let prefix_exprs : Array[(Expr, Affinity)] = []
+    let suffix_exprs : Array[(Expr, Affinity)] = []
+    let eq_colls : Array[sqlite_verify_core::Collation] = []
+    let in_terms : Array[IndexInTerm] = []
+    let mut estimated_probes = 1
+    let desc_parts : Array[String] = []
+    let mut ci = 0
+    while ci < ix.columns.length() {
+      let ic = ix.columns[ci]
+      let col_aff = expr_affinity(ic.expr, cols)
+      let verify_col_aff = affinity_to_verify_index_aff(col_aff)
+      let ix_coll = match ic.collation {
+        Some(c) => c
+        None => match expr_collation(ic.expr, cols) {
+          Ok(Some(c)) => c
+          _ => sqlite_verify_core::Collation::Binary
+        }
+      }
+      let col_label = match ic.expr { Column(_, cn) => cn; _ => "expr" }
+      // 1. Try equality predicate on `ic.expr`.
+      let mut found_eq : Option[Expr] = None
+      for term_idx, conj in conjuncts {
+        if conj is Binary(Eq, lhs, rhs) {
+          let rhs_opt =
+          if expr_matches_index_col(lhs, ic.expr, alias) &&
+          is_equality_key(rhs, term_idx) {
+            Some(rhs)
+          } else if expr_matches_index_col(rhs, ic.expr, alias) &&
+          is_equality_key(lhs, term_idx) {
+            Some(lhs)
+          } else {
+            None
+          }
+          if rhs_opt is Some(rhs_e) {
+            let qcoll = match pick_comparison_collation_ctx(lhs, rhs, cols, ctx) {
+              Ok(c) => c
+              Err(_) => sqlite_verify_core::Collation::Binary
+            }
+            let rhs_aff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, rhs_e, cols, ctx))
+            let usable = sqlite_verify_core::index_usable(
+              verify_col_aff,
+              ix_coll,
+              qcoll,
+              sqlite_verify_core::IndexPredicate::IndexEq,
+              rhs_aff,
+              is_partial,
+              partial_matched,
+            )
+            if usable && (match correlated_value(rhs_e) {
+              Some(value) =>
+              value.is_null() || (safe_index_seek_value(value, col_aff) is Some(seek) &&
+                values_equal(seek, apply_comparison_affinities(Null, col_aff, value,
+                  expr_affinity_ctx(catalog, rhs_e, cols, ctx)).1, qcoll))
+              None => true
+            }) {
+              found_eq = Some(rhs_e)
+              break
+            }
+          }
+        }
+      }
+      if found_eq is Some(rhs_e) {
+        if in_terms.length() == 0 { prefix_exprs.push((rhs_e, col_aff)) } else { suffix_exprs.push((rhs_e, col_aff)) }
+        eq_colls.push(ix_coll)
+        desc_parts.push(col_label + "=?")
+        ci = ci + 1
+        continue
+      }
+      // Extend the contiguous probe key with another eligible IN dimension.
+      if in_terms.length() == 0 || multi_in {
+        let matched_before = in_terms.length()
+        let mut term_idx = 0
+        while term_idx < conjuncts.length() {
+          let term = conjuncts[term_idx]
+          let parsed : Option[(Option[String], String, Affinity, Option[SelectStmt])] =
+          match term {
+            InList(lhs, items, false) if strip_outer_collate(lhs) is Column(q, n) => {
+              let mut eligible = true
+              for item in items {
+                if !predicate_is_simple_in_list_item(item) { eligible = false; break }
+              }
+              if eligible { Some((q, n, AffNone, None)) } else { None }
+            }
+            InSubquery(Column(q, n), sub, false) => {
+              match in_cte_column(sub, ctx) {
+                Some((cte, slot)) => Some((q, n, cte.columns[slot].affinity, Some(sub)))
+                None => {
+                  if ctx.outer_scopes.length() == 0 && validate_select_ncols_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) is Ok(1) {
+                    Some((q, n, select_first_col_affinity_in_ctx(catalog, sub, ctx), Some(sub)))
+                  } else {
+                    None
+                  }
+                }
+              }
+            }
+            _ => None
+          }
+          if parsed is Some((qualifier, name, static_rhs_aff, sub_opt)) {
+            if expr_matches_index_col(Column(qualifier, name), ic.expr, alias) &&
+            resolve_column_index(cols, qualifier, name) is Ok(Some(slot)) {
+              let col = cols[slot]
+              let aff_ok = !((static_rhs_aff.is_numeric() && !col.affinity.is_numeric()) ||
+                (static_rhs_aff is AffText && col.affinity is AffNone))
+              let coll = match term {
+                InList(lhs, _, _) => pick_comparison_collation_ctx(lhs, NullLit, cols, ctx)
+                InSubquery(lhs, sub, _) =>
+                pick_index_in_subquery_collation(catalog, lhs, sub, cols, ctx)
+                _ => Ok(col.collation)
+              }
+              let bounded = match term {
+                InList(_, items, _) if eqp_join_input =>
+                join_probe_in_keys(catalog, items, col.affinity, ix_coll, params, ctx) is Some(_)
+                _ => true
+              }
+              let width = match term { InList(_, items, _) if items.length() > 0 => items.length(); _ => 1 }
+              let can_extend = matched_before == 0 ||
+              (width <= max_multi_in_probes / estimated_probes &&
+                can_combine())
+              if aff_ok && bounded && can_extend && coll is Ok(qcoll) && collations_equal(ix_coll, qcoll) {
+                in_terms.push(IndexInTerm::{ conjunct: term_idx, expr: term, col, coll: ix_coll, sub: sub_opt, suffix_offset: suffix_exprs.length() })
+                estimated_probes = if width <= max_multi_in_probes / estimated_probes {
+                  estimated_probes * width
+                } else { max_multi_in_probes + 1 }
+                desc_parts.push(col_label + "=?")
+                break
+              }
+            }
+          }
+          term_idx = term_idx + 1
+        }
+        if in_terms.length() > matched_before {
+          ci = ci + 1
+          continue
+        }
+      }
+      break
+    }
+    if in_terms.length() == 0 { continue }
+    let total_cols = prefix_exprs.length() + in_terms.length() + suffix_exprs.length()
+    if total_cols <= min_cols { continue }
+    // Multiple IN dimensions are enumerated in index order. With more
+    // than one dimension, certify only the leading fixed keys here. The
+    // single-IN order helper can also skip one contiguous equality suffix.
+    let order_eq_colls = if in_terms.length() == 1 { eq_colls } else {
+      let prefix : Array[sqlite_verify_core::Collation] = []
+      for i in 0..<prefix_exprs.length() { prefix.push(eq_colls[i]) }
+      prefix
+    }
+    let order_suffix_len = if in_terms.length() == 1 { suffix_exprs.length() } else { 0 }
+    let (order_prefix, reverse) = index_order_by_prefix(
+      schema, ix, alias, cols, prefix_exprs.length(), order_eq_colls, order_by, eq_suffix_len=order_suffix_len,
+    )
+    let orders = order_by.length() > 0 && order_prefix == order_by.length()
+    if require_order_by && !orders { continue }
+    let is_cov = match select_for_covering {
+      Some(sel) => {
+        let needed : Array[Bool] = []
+        for _ in cols { needed.push(false) }
+        let required = if orders { SelectStmt::{ ..sel, order_by: [] } } else { sel }
+        mark_select_table_cols(catalog, required, alias, cols, needed, ix.where_clause, in_scope_ctes=ctx_cte_names(ctx))
+        index_covers_needed_cols(schema, ix, cols, needed)
+      }
+      None => match needed_for_covering {
+        Some(needed) => index_covers_needed_cols(schema, ix, cols, needed)
+        None => false
+      }
+    }
+    let groups = index_satisfies_group_by(
+      schema, ix, alias, cols, prefix_exprs.length(), order_eq_colls, group_by, eq_suffix_len=order_suffix_len,
+    )
+    if require_group_by && !groups { continue }
+    let full_unique = ix.unique && total_cols == ix.columns.length()
+    let cov_cnt = match needed_for_covering {
+      Some(needed) if needed.length() == cols.length() => index_covered_needed_count(schema, ix, cols, needed)
+      _ => 0
+    }
+    let better = match best_ix {
+      None => true
+      Some(prev) =>
+      if total_cols != best_total_cols { total_cols > best_total_cols }
+      else if full_unique != best_full_unique {
+        let cover_tie = is_cov != best_is_cov && groups == best_groups && orders == best_orders &&
+        eqp_join_input && !schema.without_rowid &&
+        (join_order_satisfied || !(select_for_covering is Some(sel) && sel.order_by.length() > 0)) &&
+        in_terms.length() == 1 && in_terms[0].expr is InList(_, items, false) &&
+        join_probe_in_keys(catalog, items, in_terms[0].col.affinity, in_terms[0].coll, params, ctx) is Some(keys) && keys.length() >= 1 &&
+        read_stat1_for_index(catalog, schema.name, ix.name) is None &&
+        read_stat1_for_index(catalog, schema.name, prev.name) is None
+        if cover_tie {
+          is_cov
+        } else if !eqp_join_input && !schema.without_rowid && groups == best_groups && orders == best_orders &&
+        index_in_matches_unique(indexes, ix, total_cols) && index_in_matches_unique(indexes, prev, best_total_cols) &&
+        (cov_cnt != best_cov_cnt || prefix_exprs.length() != best_prefix_len) {
+          if cov_cnt != best_cov_cnt { cov_cnt > best_cov_cnt } else { prefix_exprs.length() > best_prefix_len }
+        } else {
+          full_unique
+        }
+      }
+      else if groups != best_groups { groups }
+      else if orders != best_orders { orders }
+      else if is_cov != best_is_cov { is_cov }
+      else if !eqp_join_input && cov_cnt != best_cov_cnt { cov_cnt > best_cov_cnt }
+      else if !eqp_join_input && prefix_exprs.length() != best_prefix_len { prefix_exprs.length() > best_prefix_len }
+      else { ix.unique && !prev.unique }
+    }
+    if better {
+      let sb = StringBuilder::new()
+      let mut di = 0
+      while di < desc_parts.length() {
+        if di > 0 { sb.write_string(" AND ") }
+        sb.write_string(desc_parts[di])
+        di = di + 1
+      }
+      best_ix = Some(ix)
+      best_prefix_exprs = prefix_exprs
+      best_suffix_exprs = suffix_exprs
+      best_in_terms = in_terms
+      best_desc = sb.to_string()
+      best_total_cols = total_cols
+      best_is_cov = is_cov
+      best_full_unique = full_unique
+      best_groups = groups
+      best_orders = orders
+      best_reverse = orders && reverse
+      best_cov_cnt = cov_cnt
+      best_prefix_len = prefix_exprs.length()
+    }
+  }
+  let single_in = fn() {
+    plan_index_in_access(
+      catalog, schema, alias, where_clause, cols, params, ctx, forced_index=forced_index,
+      select_for_covering=select_for_covering, needed_for_covering=needed_for_covering, outer_aliases=outer_aliases,
+      eqp_mode=eqp_mode, eqp_join_input=eqp_join_input, join_order_satisfied=join_order_satisfied, min_cols=min_cols,
+      group_by=group_by, require_group_by=require_group_by, order_by=order_by, require_order_by=require_order_by,
+      preserve_index_order=preserve_index_order,
+    )
+  }
+  guard best_ix is Some(chosen_ix) else {
+    if multi_in && (require_order_by || require_group_by) { return single_in() }
+    return Ok(None)
+  }
+  let first = best_in_terms[0]
+  let in_conj_indices : Array[Int] = []
+  let mut subquery : Option[SelectStmt] = None
+  let extra_subqueries : Array[SelectStmt] = []
+  let mut multiplier = 1.0
+  for term in best_in_terms {
+    in_conj_indices.push(term.conjunct)
+    if term.sub is Some(sub) {
+      if subquery is None { subquery = Some(sub) } else { extra_subqueries.push(sub) }
+    }
+    multiplier = multiplier * (match term.expr { InList(_, items, _) => items.length().to_double(); _ => 25.0 })
+  }
+  let is_pk = is_without_rowid_pk(schema, chosen_ix)
+  let in_stat = read_stat1_for_index(catalog, schema.name, chosen_ix.name)
+  let (has_stat, est_cost) = match in_stat {
+    Some(st) if st.length() > 0 && st[0] > 0L => {
+      let st_idx = if best_total_cols < st.length() { best_total_cols } else { st.length() - 1 }
+      (true, st[st_idx].to_double() * multiplier)
+    }
+    _ => (false, 0.0)
+  }
+  let plan = IndexInPlan::{
+    index_name: chosen_ix.name,
+    is_primary_key: is_pk,
+    is_covering: best_is_cov,
+    eq_prefix: [],
+    in_values: [],
+    eq_suffix: [],
+    in_conj_indices,
+    multi_probe_keys: None,
+    extra_subqueries,
+    pred_desc: best_desc,
+    total_cols: best_total_cols,
+    subquery,
+    group_by_satisfied: best_groups,
+    order_by_satisfied: best_orders,
+    reverse: best_reverse,
+    has_stat,
+    est_cost,
+  }
+  if eqp_mode { return Ok(Some(plan)) }
+  // 1. Evaluate pure constant/param equality prefix FIRST so any leading NULL
+  // short-circuits to an empty set without executing the IN subquery RHS.
+  let eq_prefix : Array[Value] = []
+  for pair in best_prefix_exprs {
+    let v = match correlated_value(pair.0) {
+      Some(value) => value
+      None => eval_expr_ctx(catalog, pair.0, [], EvalRow::empty(), None, params, ctx)?
+    }
+    if v.is_null() { return Ok(Some(plan)) }
+    guard safe_index_seek_value(v, pair.1) is Some(sv) else { return Ok(None) }
+    eq_prefix.push(sv)
+  }
+  if best_in_terms.length() > 1 {
+    if build_multi_in_probe_keys(catalog, chosen_ix, best_in_terms, eq_prefix, best_suffix_exprs, cols, params, ctx, best_reverse)? is Some(keys) {
+      return Ok(Some(IndexInPlan::{ ..plan, eq_prefix, multi_probe_keys: Some(keys) }))
+    }
+    return single_in()
+  }
+  // 2. Materialize the IN RHS before checking trailing eq_suffix so SQLite's
+  // eq_prefix -> IN RHS -> eq_suffix evaluation order (errors & side effects) is preserved.
+  guard index_in_term_keys(catalog, first, cols, params, ctx)? is Some(distinct) else { return Ok(None) }
+  // 3. Evaluate trailing eq_suffix AFTER IN RHS; any NULL yields an empty probe set.
+  let eq_suffix : Array[Value] = []
+  for pair in best_suffix_exprs {
+    let v = match correlated_value(pair.0) {
+      Some(value) => value
+      None => eval_expr_ctx(catalog, pair.0, [], EvalRow::empty(), None, params, ctx)?
+    }
+    if v.is_null() { return Ok(Some(plan)) }
+    guard safe_index_seek_value(v, pair.1) is Some(sv) else { return Ok(None) }
+    eq_suffix.push(sv)
+  }
+  let key_desc = chosen_ix.columns[eq_prefix.length()].desc != best_reverse
+  let in_values = if (best_orders || best_groups || preserve_index_order) && key_desc {
+    let reversed : Array[Value] = []
+    let mut i = distinct.length() - 1
+    while i >= 0 {
+      reversed.push(distinct[i])
+      i = i - 1
+    }
+    reversed
+  } else { distinct }
+  Ok(Some(IndexInPlan::{ ..plan, eq_prefix, in_values, eq_suffix }))
+}
+
+fn index_in_term_keys[C : ReadCatalog](
+  catalog : C, term : IndexInTerm, cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx,
+) -> Result[Option[Array[Value]], SqlError] {
+  let in_col = term.col
+  let chosen_collation = term.coll
+  let (rhs, rhs_affinity) =
+  match term.expr {
+    InList(_, items, false) => {
+      let values : Array[Value] = []
+      for item in items {
+        let value = eval_expr_ctx(catalog, item, [], EvalRow::empty(), None, params, ctx)?
+        values.push(value)
+      }
+      (values, AffNone)
+    }
+    InSubquery(lhs, sub, false) => {
+      match in_cte_column(sub, ctx) {
+        Some((cte, cslot)) => {
+          let values : Array[Value] = []
+          for row in cte.rows { values.push(row.values[cslot]) }
+          (values, cte.columns[cslot].affinity)
+        }
+        None => {
+          let (res, meta, _) = execute_select_full(catalog, sub, params, ctx, [])?
+          if res.columns.length() != 1 {
+            return Err(Runtime("sub-select returns " + res.columns.length().to_string() + " columns - expected 1"))
+          }
+          if meta.length() > 0 &&
+          !(pick_in_subquery_collation(lhs, sub, meta[0].1, cols, ctx) is Ok(coll) &&
+            collations_equal(chosen_collation, coll)) { return Ok(None) }
+          let values : Array[Value] = []
+          for row in res.rows { values.push(row[0]) }
+          let raff = if meta.length() > 0 { meta[0].0 } else { AffNone }
+          (values, raff)
+        }
+      }
+    }
+    _ => return Ok(None)
+  }
+  if (rhs_affinity.is_numeric() && !in_col.affinity.is_numeric()) ||
+  (rhs_affinity is AffText && in_col.affinity is AffNone) {
+    return Ok(None)
+  }
+  let keys : Array[Value] = []
+  for value in rhs {
+    if value.is_null() { continue }
+    let compared = apply_comparison_affinities(Null, in_col.affinity, value, rhs_affinity).1
+    if !index_seek_preserves_value(compared, in_col.affinity, chosen_collation) {
+      return Ok(None)
+    }
+    keys.push(compared)
+  }
+  Ok(Some(distinct_index_keys(keys, chosen_collation, ctx.ext.text_encoding)))
+}
+
+fn in_plan_beats_index_plan(in_p : IndexInPlan, sec_p : IndexPlan, has_limit : Bool) -> Bool {
+  if sec_p.is_unique_shortcut {
+    return false
+  }
+  if sec_p.is_unique_point && sec_p.is_primary_key && !in_p.is_covering {
+    return false
+  }
+  if (sec_p.order_by_satisfied && has_limit && !in_p.order_by_satisfied) || (sec_p.group_by_satisfied && !in_p.group_by_satisfied) {
+    return false
+  }
+  let sec_cols = sec_p.eq_prefix.length() + (if sec_p.is_range { 1 } else { 0 })
+  if in_p.total_cols <= sec_cols {
+    return false
+  }
+  if sec_p.eq_prefix.length() > 0 {
+    if sec_p.order_by_satisfied && !in_p.order_by_satisfied {
+      if in_p.subquery is Some(_) || !in_p.has_stat {
+        return false
+      }
+      return in_p.est_cost * 2.0 < sec_p.est_cost
+    }
+    if sec_p.is_primary_key && !in_p.is_primary_key && !in_p.is_covering {
+      if in_p.subquery is Some(_) || !in_p.has_stat {
+        return false
+      }
+      return in_p.est_cost * 2.0 < sec_p.est_cost
+    }
+  }
+  true
+}
+
+fn unique_point_beats(uniq : IndexPlan, other : IndexPlan, other_analyzed : Bool) -> Bool {
+  if (uniq.order_by_satisfied && !other.order_by_satisfied) ||
+  (uniq.group_by_satisfied && !other.group_by_satisfied) {
+    return true
+  }
+  let u_eq = uniq.eq_prefix.length()
+  let o_eq = other.eq_prefix.length()
+  if o_eq > u_eq {
+    uniq.is_primary_key && !other.is_covering
+  } else if o_eq == u_eq {
+    if other.is_range && !uniq.is_primary_key {
+      false
+    } else if other_analyzed && other.is_covering && !uniq.is_covering {
+      false
+    } else {
+      true
+    }
+  } else {
+    true
+  }
+}
+
+fn index_cost_against(plan : IndexPlan, other : IndexPlan) -> Double {
+  if !plan.is_covering { return plan.est_cost }
+  let equality = plan.eq_prefix.length()
+  let other_equality = other.eq_prefix.length()
+  let bound_width = fn(value : Option[(Value, Bool)], tuple : Option[(Array[Value], Bool)]) {
+    match tuple {
+      Some((values, _)) => values.length()
+      None => if value is Some(_) { 1 } else { 0 }
+    }
+  }
+  let same_or_better_range =
+  bound_width(plan.lower, plan.lower_tuple) >= bound_width(other.lower, other.lower_tuple) &&
+  bound_width(plan.upper, plan.upper_tuple) >= bound_width(other.upper, other.upper_tuple)
+  // A saved table lookup helps only when the candidate can seek at least as
+  // much of the key as the competing index.
+  if equality > other_equality || (equality == other_equality && same_or_better_range) {
+    plan.est_cost * 0.9
+  } else {
+    plan.est_cost
+  }
+}
+
+// SQLite stores width and seek costs as integer approximations of 10*log2.
+fn index_log_estimate(value : Int64) -> Int {
+  if value < 2L { return 0 }
+  let mut scaled = value
+  let mut exponent = 30
+  while scaled < 8L { scaled = scaled << 1; exponent = exponent - 10 }
+  while scaled > 15L { scaled = scaled >> 1; exponent = exponent + 10 }
+  exponent + [0, 2, 3, 5, 6, 7, 8, 9][scaled.to_int() & 7]
+}
+
+fn index_log_sum(a : Int, b : Int) -> Int {
+  let (large, small) = if a > b { (a, b) } else { (b, a) }
+  let delta = large - small
+  if delta > 49 { return large }
+  if delta > 31 { return large + 1 }
+  large + [10, 10, 9, 9, 8, 8, 7, 7, 7, 6, 6, 6, 5, 5, 5, 4,
+    4, 4, 4, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2][delta]
+}
+
+// Declared widths use units of four bytes, including SQLite's one-unit
+// estimate for expression keys and the trailing rowid.
+fn index_column_width(col : ColumnSchema) -> Int {
+  let declared = ascii_lower_string(col.type_name)
+  if declared == "" || (col.affinity != AffText && col.affinity != AffBlob) { return 1 }
+  if !declared.contains("char") && !declared.contains("blob(") { return 5 }
+  for i in 0..<declared.length() {
+    if is_digit(declared.code_unit_at(i)) {
+      let length = parse_prefix_int(slice_string(declared, i, declared.length()))
+      return if length >= 1016L { 255 } else { length.to_int() / 4 + 1 }
+    }
+  }
+  1
+}
+
+fn index_record_width(schema : TableSchema, ix : IndexMeta, cols : Array[BoundCol]) -> Int {
+  if is_without_rowid_pk(schema, ix) {
+    let mut units = 0
+    for col in schema.columns { units = units + index_column_width(col) }
+    return units
+  }
+  let mut units = if schema.without_rowid { 0 } else { 1 }
+  let stored : Array[(Int, sqlite_verify_core::Collation)] = []
+  for key in ix.columns {
+    if strip_outer_collate(key.expr) is Column(_, name) && schema.find_column(name) is Some(slot) {
+      units = units + index_column_width(schema.columns[slot])
+      if schema.without_rowid && index_order_collation(key, cols) is Some(collation) {
+        stored.push((slot, collation))
+      }
+    } else {
+      units = units + 1
+    }
+  }
+  if !schema.without_rowid { return units }
+  // A primary-key term is stored only once per column and collation.
+  for i, name in schema.primary_key_columns {
+    guard schema.find_column(name) is Some(slot) else { continue }
+    let col = schema.columns[slot]
+    let collation = if i < schema.pk_collations.length() { schema.pk_collations[i] } else { col.collation }
+    let mut present = false
+    for term in stored {
+      if term.0 == slot && collations_equal(term.1, collation) { present = true; break }
+    }
+    if !present {
+      units = units + index_column_width(col)
+      stored.push((slot, collation))
+    }
+  }
+  units
+}
+
+fn index_search_rank(
+  schema : TableSchema, ix : IndexMeta, cols : Array[BoundCol], plan : IndexPlan, stat : Option[Array[Int64]], table_rows : Option[Int64],
+) -> (Int, Int, Int) {
+  let mut table_units = if schema.without_rowid || schema.rowid_alias_col is Some(_) { 0 } else { 1 }
+  for col in schema.columns { table_units = table_units + index_column_width(col) }
+  let width = index_log_estimate(index_record_width(schema, ix, cols).to_int64() * 4L)
+  let table_width = index_log_estimate(table_units.to_int64() * 4L)
+  let count = plan.eq_prefix.length()
+  let (total, matching) = match stat {
+    Some(st) if st.length() > 0 && st[0] > 0L => {
+      let i = if count < st.length() { count } else { st.length() - 1 }
+      (index_log_estimate(st[0]), index_log_estimate(st[i]))
+    }
+    _ => {
+      let total = if table_rows is Some(n) { index_log_estimate(n) } else { 200 }
+      let rows = if ix.where_clause is Some(_) { total - 10 } else { total }
+      let matches = if count == 0 { rows } else if count <= 5 { [33, 32, 30, 28, 26][count - 1] } else { 23 }
+      (rows, matches)
+    }
+  }
+  let output = if plan.is_range {
+    let bounds = (if plan.lower is Some(_) { 1 } else { 0 }) + (if plan.upper is Some(_) { 1 } else { 0 })
+    let reduced = matching - (if bounds == 2 { 60 } else { 20 })
+    let estimate = if reduced > 10 { reduced } else { 10 }
+    if matching - bounds < estimate { matching - bounds } else { estimate }
+  } else if ix.unique && count == ix.columns.length() { 0 } else { matching }
+  let seek = if total > 10 { index_log_estimate(total.to_int64()) - 33 } else { 0 }
+  let idx_run = index_log_sum(seek, output + 1 + 15 * width / table_width)
+  let run = if plan.is_covering || plan.is_primary_key { idx_run } else { index_log_sum(idx_run, output + 16) }
+  (run, width, output)
+}
+
+fn index_order_sort_cost(
+  output : Int,
+  order_by_len : Int,
+  order_by_prefix : Int,
+  select_cols : Int,
+  has_limit : Bool,
+) -> Int {
+  let col_cost = index_log_estimate(((select_cols + 59) / 30).to_int64())
+  let mut sort_cost = output + col_cost
+  if order_by_prefix > 0 && order_by_len > 0 {
+    sort_cost = sort_cost + index_log_estimate(((order_by_len - order_by_prefix) * 100 / order_by_len).to_int64()) - 66
+  }
+  if has_limit {
+    sort_cost = sort_cost + 10
+    if order_by_prefix > 0 { sort_cost = sort_cost + 6 }
+  }
+  let log_n = if output > 33 { index_log_estimate(output.to_int64()) - 33 } else { 10 }
+  sort_cost + log_n
+}
+
+pub fn validate_index_hint[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  hint : IndexHint,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+) -> Result[Option[IndexMeta], SqlError] {
+  match hint {
+    NoIndexHint | NotIndexed => Ok(None)
+    IndexedBy(req_name) => {
+      let mut found : Option[IndexMeta] = None
+      for ix in catalog.list_indexes(schema.name) {
+        if ascii_eq_ignore_case(ix.name, req_name) {
+          found = Some(ix)
+          break
+        }
+      }
+      guard found is Some(ix) else {
+        return Err(Bind("no such index: " + req_name))
+      }
+      if ix.where_clause is Some(pw) {
+        let conjuncts : Array[Expr] = []
+        if where_clause is Some(w) { collect_and_conjuncts(w, conjuncts) }
+        if !partial_where_implied(pw, conjuncts, alias, cols) {
+          return Err(Bind("no query solution"))
+        }
+      }
+      Ok(Some(ix))
+    }
+  }
+}
+
+fn expr_is_nonnull_literal(expr : Expr) -> Bool {
+  match expr {
+    IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) => true
+    Unary(Plus, inner) | Unary(Minus, inner) => inner is IntLit(_) || inner is RealLit(_)
+    _ => false
+  }
+}
+
+fn expr_is_parse_false_literal(expr : Expr) -> Bool {
+  match expr {
+    IntLit(0L) => true
+    IsNull(inner, false) | Binary(Is, inner, NullLit) => expr_is_nonnull_literal(inner)
+    InList(_, items, false) => items.length() == 0
+    _ => false
+  }
+}
+
+fn expr_has_parse_false_conjunct(expr : Expr) -> Bool {
+  match expr {
+    Binary(And, left, right) => expr_has_parse_false_conjunct(left) || expr_has_parse_false_conjunct(right)
+    _ => expr_is_parse_false_literal(expr)
+  }
+}
+
+fn collapse_parse_false_clause(expr : Expr) -> Expr {
+  if expr_has_parse_false_conjunct(expr) { IntLit(0L) } else { expr }
+}
+
+fn collapse_parse_false_opt(expr : Option[Expr]) -> Option[Expr] {
+  match expr {
+    Some(e) if expr_has_parse_false_conjunct(e) => Some(IntLit(0L))
+    _ => expr
+  }
+}
+
+fn select_hint_where(raw_where : Option[Expr], resolved_where_base : Option[Expr]) -> Option[Expr] {
+  match raw_where {
+    Some(w) if expr_has_parse_false_conjunct(w) => Some(IntLit(0L))
+    _ => resolved_where_base
+  }
+}
+
+fn select_eval_hint_predicates(
+  raw_where : Option[Expr],
+  resolved_where_base : Option[Expr],
+  resolved_where : Option[Expr],
+) -> Option[Expr] {
+  let hw = select_hint_where(raw_where, resolved_where_base)
+  if same_opt_expr(resolved_where, hw) { None } else { hw }
+}
+
+pub fn scan_table_via_index[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  ix : IndexMeta,
+  alias : String,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Result[Array[Row], SqlError] {
+  let raw_rows = catalog.scan_table(schema.name)?
+  let has_rid = !schema.without_rowid
+  let empty_params = QueryParams::empty()
+  let keyed : Array[(Array[Value], Row)] = []
+  let colls : Array[sqlite_verify_core::Collation] = []
+  let descs : Array[Bool] = []
+  for ic in ix.columns {
+    let coll = match ic.collation {
+      Some(c) => c
+      None => match expr_collation(ic.expr, cols) {
+        Ok(Some(c)) => c
+        _ => sqlite_verify_core::Collation::Binary
+      }
+    }
+    colls.push(coll)
+    descs.push(ic.desc)
+  }
+  for r in raw_rows {
+    let erow = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+    if ix.where_clause is Some(pw) {
+      if !eval_predicate(catalog, pw, cols, erow, None, empty_params, ctx)? { continue }
+    }
+    let key : Array[Value] = []
+    for ic in ix.columns {
+      key.push(eval_expr_ctx(catalog, ic.expr, cols, erow, None, empty_params, ctx)?)
+    }
+    keyed.push((key, r))
+  }
+  let n = keyed.length()
+  let mut i = 1
+  while i < n {
+    let cur = keyed[i]
+    let mut j = i
+    while j > 0 {
+      let prev = keyed[j - 1]
+      let mut ord = 0
+      let mut k = 0
+      while k < colls.length() {
+        let c = compare_values(prev.0[k], cur.0[k], colls[k], ctx.ext.text_encoding)
+        if c != 0 {
+          ord = if descs[k] { -c } else { c }
+          break
+        }
+        k = k + 1
+      }
+      if ord == 0 {
+        let pr = prev.1.rowid.unwrap_or(0L)
+        let cr = cur.1.rowid.unwrap_or(0L)
+        if pr > cr { ord = 1 } else if pr < cr { ord = -1 }
+      }
+      if ord <= 0 { break }
+      keyed[j] = prev
+      j = j - 1
+    }
+    keyed[j] = cur
+    i = i + 1
+  }
+  let out : Array[Row] = []
+  for item in keyed { out.push(item.1) }
+  Ok(out)
+}
+
+fn expr_only_refs_outer_or_const(
+  expr : Expr,
+  cols : Array[BoundCol],
+  outer_aliases : Array[String],
+) -> Bool {
+  match expr {
+    ColumnSlot(_, _, _) | BoundColumn(_) => false
+    Column(tbl_opt, name) => {
+      if resolve_column_index(cols, tbl_opt, name) is Ok(Some(_)) {
+        return false
+      }
+      match tbl_opt {
+        Some(t) => {
+          for oa in outer_aliases {
+            if ascii_eq_ignore_case(t, oa) {
+              return true
+            }
+          }
+          false
+        }
+        None => false
+      }
+    }
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) =>
+    expr_only_refs_outer_or_const(e, cols, outer_aliases)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) =>
+    expr_only_refs_outer_or_const(a, cols, outer_aliases) && expr_only_refs_outer_or_const(b, cols, outer_aliases)
+    Between(a, b, c, _) =>
+    expr_only_refs_outer_or_const(a, cols, outer_aliases) &&
+    expr_only_refs_outer_or_const(b, cols, outer_aliases) &&
+    expr_only_refs_outer_or_const(c, cols, outer_aliases)
+    Like(a, b, esc, _) =>
+    expr_only_refs_outer_or_const(a, cols, outer_aliases) &&
+    expr_only_refs_outer_or_const(b, cols, outer_aliases) &&
+    match esc { Some(ee) => expr_only_refs_outer_or_const(ee, cols, outer_aliases); None => true }
+    InList(e, items, _) => {
+      if !expr_only_refs_outer_or_const(e, cols, outer_aliases) { return false }
+      for it in items { if !expr_only_refs_outer_or_const(it, cols, outer_aliases) { return false } }
+      true
+    }
+    RowValue(elems) => {
+      for el in elems { if !expr_only_refs_outer_or_const(el, cols, outer_aliases) { return false } }
+      true
+    }
+    Call(_, _, args, _) => {
+      for a in args { if !expr_only_refs_outer_or_const(a, cols, outer_aliases) { return false } }
+      true
+    }
+    Case(base_opt, branches, else_opt) => {
+      match base_opt { Some(b) => if !expr_only_refs_outer_or_const(b, cols, outer_aliases) { return false }; None => () }
+      for br in branches {
+        if !expr_only_refs_outer_or_const(br.0, cols, outer_aliases) ||
+        !expr_only_refs_outer_or_const(br.1, cols, outer_aliases) { return false }
+      }
+      match else_opt { Some(e) => expr_only_refs_outer_or_const(e, cols, outer_aliases); None => true }
+    }
+    Subquery(_) | Exists(_, _) | InSubquery(_, _, _) | WindowCall(_, _, _, _, _, _, _) => false
+    _ => true
+  }
+}
+
+fn expr_contains_param_or_column(expr : Expr) -> Bool {
+  match expr {
+    Param(_) | Column(_, _) => true
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) => expr_contains_param_or_column(e)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) =>
+    expr_contains_param_or_column(a) || expr_contains_param_or_column(b)
+    Between(a, b, c, _) =>
+    expr_contains_param_or_column(a) || expr_contains_param_or_column(b) || expr_contains_param_or_column(c)
+    Like(a, b, esc, _) =>
+    expr_contains_param_or_column(a) || expr_contains_param_or_column(b) ||
+    match esc { Some(ee) => expr_contains_param_or_column(ee); None => false }
+    InList(e, items, _) => {
+      if expr_contains_param_or_column(e) { return true }
+      for it in items { if expr_contains_param_or_column(it) { return true } }
+      false
+    }
+    RowValue(elems) => {
+      for el in elems { if expr_contains_param_or_column(el) { return true } }
+      false
+    }
+    Call(_, _, args, _) => {
+      for a in args { if expr_contains_param_or_column(a) { return true } }
+      false
+    }
+    Case(base_opt, branches, else_opt) => {
+      match base_opt { Some(b) => if expr_contains_param_or_column(b) { return true }; None => () }
+      for br in branches {
+        if expr_contains_param_or_column(br.0) || expr_contains_param_or_column(br.1) { return true }
+      }
+      match else_opt { Some(e) => expr_contains_param_or_column(e); None => false }
+    }
+    _ => false
+  }
+}
+
+fn collect_tref_col_names[C : ReadCatalog](
+  catalog : C,
+  tref : TableRef,
+  out : Array[String],
+  in_scope_ctes : Array[String] = [],
+) -> Unit {
+  match tref {
+    RefTable(schema_opt, name, _, _) =>
+    if schema_opt is None && str_array_contains_icase(in_scope_ctes, name) {
+      ()
+    } else if catalog.get_table(name) is Some(schema) {
+      for c in schema.columns { out.push(c.name) }
+    }
+    RefJoin(l, _, r, _) => {
+      collect_tref_col_names(catalog, l, out, in_scope_ctes=in_scope_ctes)
+      collect_tref_col_names(catalog, r, out, in_scope_ctes=in_scope_ctes)
+    }
+    _ => ()
+  }
+}
+
+fn str_array_contains_icase(arr : Array[String], name : String) -> Bool {
+  for s in arr {
+    if ascii_eq_ignore_case(s, name) { return true }
+  }
+  false
+}
+
+fn mark_window_spec_table_cols[C : ReadCatalog](
+  catalog : C,
+  spec : WindowSpec,
+  alias : String,
+  cols : Array[BoundCol],
+  needed : Array[Bool],
+  shadowed_unqualified : Array[String] = [],
+  covered : (Expr) -> Bool = fn(_) { false },
+  alias_shadowed : Bool = false,
+  in_scope_ctes : Array[String] = [],
+) -> Unit {
+  for p in spec.partition_by {
+    mark_expr_table_cols(catalog, p, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+  }
+  for ob in spec.order_by {
+    mark_expr_table_cols(catalog, ob.expr, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+  }
+  if spec.frame is Some(fr) {
+    match fr.start_bound {
+      Preceding(e) | Following(e) =>
+      mark_expr_table_cols(catalog, e, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+      _ => ()
+    }
+    match fr.end_bound {
+      Preceding(e) | Following(e) =>
+      mark_expr_table_cols(catalog, e, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+      _ => ()
+    }
+  }
+}
+
+fn mark_expr_table_cols[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  alias : String,
+  cols : Array[BoundCol],
+  needed : Array[Bool],
+  shadowed_unqualified : Array[String] = [],
+  covered : (Expr) -> Bool = fn(_) { false },
+  alias_shadowed : Bool = false,
+  in_scope_ctes : Array[String] = [],
+) -> Unit {
+  // A row-independent scalar call needs no table columns or stored expression
+  // keys. Evaluate it normally, preserving the subtypes of its own arguments.
+  if expr is Call(_, _, _, _) && expr_only_refs_outer_or_const(expr, [], []) { return }
+  if covered(expr) { return }
+  match expr {
+    Column(tbl_opt, name) => {
+      let matches_tbl = match tbl_opt {
+        Some(t) => !alias_shadowed && ascii_eq_ignore_case(t, alias)
+        None => !str_array_contains_icase(shadowed_unqualified, name)
+      }
+      if matches_tbl {
+        if resolve_column_index(cols, tbl_opt, name) is Ok(Some(slot)) {
+          if slot >= 0 && slot < needed.length() {
+            needed[slot] = true
+          }
+        }
+      }
+    }
+    ColumnSlot(idx, _, _) | BoundColumn(idx) => {
+      if idx >= 0 && idx < needed.length() {
+        needed[idx] = true
+      }
+    }
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) =>
+    mark_expr_table_cols(catalog, e, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) => {
+      mark_expr_table_cols(catalog, a, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+      mark_expr_table_cols(catalog, b, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+    }
+    Between(a, b, c, _) => {
+      mark_expr_table_cols(catalog, a, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+      mark_expr_table_cols(catalog, b, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+      mark_expr_table_cols(catalog, c, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+    }
+    Like(a, b, esc, _) => {
+      mark_expr_table_cols(catalog, a, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+      mark_expr_table_cols(catalog, b, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+      if esc is Some(ee) { mark_expr_table_cols(catalog, ee, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes) }
+    }
+    InList(e, items, _) => {
+      mark_expr_table_cols(catalog, e, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+      for it in items { mark_expr_table_cols(catalog, it, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes) }
+    }
+    RowValue(elems) => {
+      for el in elems { mark_expr_table_cols(catalog, el, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes) }
+    }
+    Call(_, _, args, _) => {
+      for a in args { mark_expr_table_cols(catalog, a, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes) }
+    }
+    WindowCall(_, _, args, _, order_by, filter_opt, spec_opt) => {
+      for a in args { mark_expr_table_cols(catalog, a, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes) }
+      for ob in order_by { mark_expr_table_cols(catalog, ob.expr, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes) }
+      if filter_opt is Some(fe) { mark_expr_table_cols(catalog, fe, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes) }
+      if spec_opt is Some(spec) {
+        mark_window_spec_table_cols(catalog, spec, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+      }
+    }
+    Case(base_opt, branches, else_opt) => {
+      if base_opt is Some(b) { mark_expr_table_cols(catalog, b, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes) }
+      for br in branches {
+        mark_expr_table_cols(catalog, br.0, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+        mark_expr_table_cols(catalog, br.1, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+      }
+      if else_opt is Some(e) { mark_expr_table_cols(catalog, e, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes) }
+    }
+    Subquery(sub) | Exists(sub, _) => mark_subquery_table_cols(catalog, sub, alias, cols, needed, shadowed_unqualified, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+    InSubquery(e, sub, _) => {
+      mark_expr_table_cols(catalog, e, alias, cols, needed, shadowed_unqualified=shadowed_unqualified, covered=covered, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+      mark_subquery_table_cols(catalog, sub, alias, cols, needed, shadowed_unqualified, alias_shadowed=alias_shadowed, in_scope_ctes=in_scope_ctes)
+    }
+    _ => ()
+  }
+}
+
+fn mark_subquery_table_cols[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  alias : String,
+  cols : Array[BoundCol],
+  needed : Array[Bool],
+  parent_shadowed : Array[String],
+  alias_shadowed : Bool = false,
+  in_scope_ctes : Array[String] = [],
+) -> Unit {
+  let base_ctes : Array[String] = []
+  for c in in_scope_ctes { base_ctes.push(c) }
+  if sub.with_clause is Some(wc) {
+    for cte in wc.ctes { base_ctes.push(cte.name) }
+  }
+  let mark_branch = fn(branch : SelectStmt) -> Unit {
+    let next_ctes : Array[String] = []
+    for c in in_scope_ctes { next_ctes.push(c) }
+    if branch.with_clause is Some(wc) {
+      for cte in wc.ctes { next_ctes.push(cte.name) }
+      for cte in wc.ctes {
+        mark_subquery_table_cols(catalog, cte.query, alias, cols, needed, parent_shadowed, alias_shadowed=alias_shadowed, in_scope_ctes=next_ctes)
+      }
+    }
+    let sub_aliases : Array[String] = []
+    if branch.from is Some(tref) {
+      collect_tref_aliases(tref, sub_aliases)
+    }
+    let next_alias_shadowed = alias_shadowed || str_array_contains_icase(sub_aliases, alias)
+    let next_shadowed : Array[String] = []
+    for s in parent_shadowed { next_shadowed.push(s) }
+    if branch.from is Some(tref) {
+      collect_tref_col_names(catalog, tref, next_shadowed, in_scope_ctes=next_ctes)
+    }
+    if branch.values_rows is Some(vrows) {
+      for vr in vrows {
+        for ve in vr {
+          mark_expr_table_cols(catalog, ve, alias, cols, needed, shadowed_unqualified=next_shadowed, alias_shadowed=next_alias_shadowed, in_scope_ctes=next_ctes)
+        }
+      }
+    }
+    for item in branch.columns {
+      match item {
+        TableStar(t) =>
+        if !next_alias_shadowed && ascii_eq_ignore_case(t, alias) {
+          let mut i = 0
+          while i < needed.length() { needed[i] = true; i = i + 1 }
+        }
+        Expr(e, _, _) => mark_expr_table_cols(catalog, e, alias, cols, needed, shadowed_unqualified=next_shadowed, alias_shadowed=next_alias_shadowed, in_scope_ctes=next_ctes)
+        Star => ()
+      }
+    }
+    if branch.from is Some(tref) {
+      mark_join_cond_cols(
+        catalog,
+        tref,
+        alias,
+        cols,
+        needed,
+        shadowed_unqualified=next_shadowed,
+        alias_shadowed=next_alias_shadowed,
+        in_scope_ctes=next_ctes,
+        from_shadowed_unqualified=parent_shadowed,
+        from_alias_shadowed=alias_shadowed,
+      )
+    }
+    if branch.where_clause is Some(w) {
+      mark_expr_table_cols(catalog, w, alias, cols, needed, shadowed_unqualified=next_shadowed, alias_shadowed=next_alias_shadowed, in_scope_ctes=next_ctes)
+    }
+    for g in branch.group_by { mark_expr_table_cols(catalog, g, alias, cols, needed, shadowed_unqualified=next_shadowed, alias_shadowed=next_alias_shadowed, in_scope_ctes=next_ctes) }
+    if branch.having is Some(h) { mark_expr_table_cols(catalog, h, alias, cols, needed, shadowed_unqualified=next_shadowed, alias_shadowed=next_alias_shadowed, in_scope_ctes=next_ctes) }
+    for wd in branch.windows {
+      mark_window_spec_table_cols(catalog, wd.spec, alias, cols, needed, shadowed_unqualified=next_shadowed, alias_shadowed=next_alias_shadowed, in_scope_ctes=next_ctes)
+    }
+    for ob in branch.order_by { mark_expr_table_cols(catalog, ob.expr, alias, cols, needed, shadowed_unqualified=next_shadowed, alias_shadowed=next_alias_shadowed, in_scope_ctes=next_ctes) }
+    if branch.limit is Some(l) {
+      mark_expr_table_cols(catalog, l, alias, cols, needed, shadowed_unqualified=next_shadowed, alias_shadowed=next_alias_shadowed, in_scope_ctes=next_ctes)
+    }
+    if branch.offset is Some(o) {
+      mark_expr_table_cols(catalog, o, alias, cols, needed, shadowed_unqualified=next_shadowed, alias_shadowed=next_alias_shadowed, in_scope_ctes=next_ctes)
+    }
+  }
+  mark_branch(sub)
+  for term in sub.compound_terms {
+    mark_subquery_table_cols(catalog, term.1, alias, cols, needed, parent_shadowed, alias_shadowed=alias_shadowed, in_scope_ctes=base_ctes)
+  }
+}
+
+// The selected partial index guarantees its predicate for every candidate row.
+fn partial_join_residual(on : Expr, partial : Expr, alias : String, cols : Array[BoundCol]) -> Expr {
+  let terms : Array[Expr] = []
+  let guarantees : Array[Expr] = []
+  collect_and_conjuncts(on, terms)
+  collect_and_conjuncts(partial, guarantees)
+  let mut remaining : Option[Expr] = None
+  for term in terms {
+    let other = expr_refs_column(term, fn(qualifier, _) {
+      match qualifier { Some(q) => !ascii_eq_ignore_case(q, alias); None => true }
+    })
+    if other || !partial_where_implied(term, guarantees, alias, cols) {
+      remaining = combine_opt_and(remaining, Some(term))
+    }
+  }
+  remaining.unwrap_or(BoolLit(true))
+}
+
+fn partial_index_join_condition[C : ReadCatalog](
+  catalog : C, right : TableRef, cond : JoinCondition, selected : Option[(String, IndexMeta)] = None,
+) -> JoinCondition {
+  guard cond is JoinOn(expr) && right is RefTable(_, name, alias_opt, hint) &&
+  catalog.get_table(name) is Some(schema) else { return cond }
+  let alias = alias_opt.unwrap_or(schema.name)
+  if selected is Some((input, ix)) && ascii_eq_ignore_case(input, alias) && ascii_eq_ignore_case(ix.table_name, name) &&
+  ix.where_clause is Some(partial) {
+    return JoinOn(partial_join_residual(expr, partial, alias, table_bound_cols(schema, alias)))
+  }
+  if hint is IndexedBy(index) {
+    for ix in catalog.list_indexes(name) {
+      if ascii_eq_ignore_case(ix.name, index) && ix.where_clause is Some(partial) {
+        return JoinOn(partial_join_residual(expr, partial, alias, table_bound_cols(schema, alias)))
+      }
+    }
+  }
+  cond
+}
+
+fn join_ref_for_projection[C : ReadCatalog](
+  catalog : C, tref : TableRef, selected : Option[(String, IndexMeta)] = None,
+) -> TableRef {
+  match tref {
+    RefJoin(left, kind, right, cond) => RefJoin(
+      join_ref_for_projection(catalog, left, selected), kind, join_ref_for_projection(catalog, right, selected),
+      partial_index_join_condition(catalog, right, cond, selected=selected),
+    )
+    _ => tref
+  }
+}
+
+fn ctx_cte_names(ctx : EvalCtx) -> Array[String] {
+  let out : Array[String] = []
+  for cte in ctx.ctes { out.push(cte.name) }
+  out
+}
+
+fn mark_select_table_cols[C : ReadCatalog](
+  catalog : C,
+  sel : SelectStmt,
+  alias : String,
+  cols : Array[BoundCol],
+  needed : Array[Bool],
+  partial_where_opt : Option[Expr],
+  covered : (Expr) -> Bool = fn(_) { false },
+  selected : Option[IndexMeta] = None,
+  in_scope_ctes : Array[String] = [],
+) -> Unit {
+  let top_ctes : Array[String] = []
+  for c in in_scope_ctes { top_ctes.push(c) }
+  if sel.with_clause is Some(wc) {
+    for cte in wc.ctes { top_ctes.push(cte.name) }
+    for cte in wc.ctes {
+      mark_subquery_table_cols(catalog, cte.query, alias, cols, needed, [], in_scope_ctes=top_ctes)
+    }
+  }
+  if sel.values_rows is Some(vrows) {
+    for vr in vrows {
+      for ve in vr {
+        mark_expr_table_cols(catalog, ve, alias, cols, needed, covered=covered, in_scope_ctes=top_ctes)
+      }
+    }
+  }
+  for item in sel.columns {
+    match item {
+      Star => {
+        let mut i = 0
+        while i < needed.length() { needed[i] = true; i = i + 1 }
+      }
+      TableStar(t) =>
+      if ascii_eq_ignore_case(t, alias) {
+        let mut i = 0
+        while i < needed.length() { needed[i] = true; i = i + 1 }
+      }
+      Expr(e, _, _) => mark_expr_table_cols(catalog, e, alias, cols, needed, covered=covered, in_scope_ctes=top_ctes)
+    }
+  }
+  if sel.from is Some(tref) {
+    let picked = match selected { Some(ix) => Some((alias, ix)); None => None }
+    mark_join_cond_cols(catalog, join_ref_for_projection(catalog, tref, selected=picked), alias, cols, needed, in_scope_ctes=top_ctes)
+  }
+  if sel.where_clause is Some(w) {
+    let pw_conjuncts : Array[Expr] = []
+    if partial_where_opt is Some(pw) {
+      collect_and_conjuncts(pw, pw_conjuncts)
+    }
+    let w_conjuncts : Array[Expr] = []
+    collect_and_conjuncts(w, w_conjuncts)
+    for c in w_conjuncts {
+      let implied_by_partial = if pw_conjuncts.length() > 0 {
+        let mut hit = false
+        for pc in pw_conjuncts {
+          if single_conjunct_implies_req(pc, c, alias, cols) {
+            hit = true
+            break
+          }
+        }
+        hit
+      } else { false }
+      if !implied_by_partial {
+        mark_expr_table_cols(catalog, c, alias, cols, needed, covered=covered, in_scope_ctes=top_ctes)
+      }
+    }
+  }
+  for g in sel.group_by { mark_expr_table_cols(catalog, g, alias, cols, needed, covered=covered, in_scope_ctes=top_ctes) }
+  if sel.having is Some(h) { mark_expr_table_cols(catalog, h, alias, cols, needed, covered=covered, in_scope_ctes=top_ctes) }
+  for wd in sel.windows {
+    mark_window_spec_table_cols(catalog, wd.spec, alias, cols, needed, covered=covered, in_scope_ctes=top_ctes)
+  }
+  for ob in sel.order_by { mark_expr_table_cols(catalog, ob.expr, alias, cols, needed, covered=covered, in_scope_ctes=top_ctes) }
+  if sel.limit is Some(l) {
+    mark_expr_table_cols(catalog, l, alias, cols, needed, covered=covered, in_scope_ctes=top_ctes)
+  }
+  if sel.offset is Some(o) {
+    mark_expr_table_cols(catalog, o, alias, cols, needed, covered=covered, in_scope_ctes=top_ctes)
+  }
+  for term in sel.compound_terms {
+    mark_subquery_table_cols(catalog, term.1, alias, cols, needed, [], in_scope_ctes=top_ctes)
+  }
+}
+
+fn mark_join_cond_cols[C : ReadCatalog](
+  catalog : C,
+  tref : TableRef,
+  alias : String,
+  cols : Array[BoundCol],
+  needed : Array[Bool],
+  shadowed_unqualified : Array[String] = [],
+  alias_shadowed : Bool = false,
+  in_scope_ctes : Array[String] = [],
+  from_shadowed_unqualified : Array[String] = [],
+  from_alias_shadowed : Bool = false,
+) -> Unit {
+  match tref {
+    RefTableValued(_, args, _) => {
+      for a in args {
+        mark_expr_table_cols(
+          catalog,
+          a,
+          alias,
+          cols,
+          needed,
+          shadowed_unqualified=from_shadowed_unqualified,
+          alias_shadowed=from_alias_shadowed,
+          in_scope_ctes=in_scope_ctes,
+        )
+      }
+    }
+    RefSubquery(sub, _) =>
+    mark_subquery_table_cols(
+      catalog,
+      sub,
+      alias,
+      cols,
+      needed,
+      from_shadowed_unqualified,
+      alias_shadowed=from_alias_shadowed,
+      in_scope_ctes=in_scope_ctes,
+    )
+    RefJoin(l, _, r, cond) => {
+      mark_join_cond_cols(
+        catalog,
+        l,
+        alias,
+        cols,
+        needed,
+        shadowed_unqualified=shadowed_unqualified,
+        alias_shadowed=alias_shadowed,
+        in_scope_ctes=in_scope_ctes,
+        from_shadowed_unqualified=from_shadowed_unqualified,
+        from_alias_shadowed=from_alias_shadowed,
+      )
+      mark_join_cond_cols(
+        catalog,
+        r,
+        alias,
+        cols,
+        needed,
+        shadowed_unqualified=shadowed_unqualified,
+        alias_shadowed=alias_shadowed,
+        in_scope_ctes=in_scope_ctes,
+        from_shadowed_unqualified=from_shadowed_unqualified,
+        from_alias_shadowed=from_alias_shadowed,
+      )
+      match cond {
+        JoinOn(e) =>
+        mark_expr_table_cols(
+          catalog,
+          e,
+          alias,
+          cols,
+          needed,
+          shadowed_unqualified=shadowed_unqualified,
+          alias_shadowed=alias_shadowed,
+          in_scope_ctes=in_scope_ctes,
+        )
+        JoinUsing(names) => {
+          for name in names {
+            if !str_array_contains_icase(shadowed_unqualified, name) {
+              if resolve_column_index(cols, None, name) is Ok(Some(slot)) {
+                if slot >= 0 && slot < needed.length() { needed[slot] = true }
+              }
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+fn index_col_matches_name(ic_expr : Expr, col_name : String) -> Bool {
+  match ic_expr {
+    Column(_, cn) => ascii_eq_ignore_case(cn, col_name)
+    Collate(inner, _) => index_col_matches_name(inner, col_name)
+    _ => false
+  }
+}
+
+fn index_covers_col(
+  schema : TableSchema,
+  ix : IndexMeta,
+  cols : Array[BoundCol],
+  i : Int,
+) -> Bool {
+  let is_rowid_alias = !schema.without_rowid && (match schema.rowid_alias_col { Some(rc) => rc == i; None => false })
+  if is_rowid_alias { return true }
+  for ic in ix.columns {
+    if index_col_matches_name(ic.expr, cols[i].col_name) {
+      return true
+    }
+  }
+  if schema.without_rowid {
+    for pk_col in schema.primary_key_columns {
+      if ascii_eq_ignore_case(pk_col, cols[i].col_name) {
+        return true
+      }
+    }
+    if i < schema.columns.length() && schema.columns[i].primary_key {
+      return true
+    }
+  }
+  false
+}
+
+fn index_covers_needed_cols(
+  schema : TableSchema,
+  ix : IndexMeta,
+  cols : Array[BoundCol],
+  needed : Array[Bool],
+) -> Bool {
+  let mut i = 0
+  while i < needed.length() && i < cols.length() {
+    if needed[i] && !index_covers_col(schema, ix, cols, i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn index_covered_needed_count(
+  schema : TableSchema,
+  ix : IndexMeta,
+  cols : Array[BoundCol],
+  needed : Array[Bool],
+) -> Int {
+  let mut count = 0
+  let mut i = 0
+  while i < needed.length() && i < cols.length() {
+    if needed[i] && index_covers_col(schema, ix, cols, i) {
+      count = count + 1
+    }
+    i = i + 1
+  }
+  count
+}
+
+fn strip_outer_collate(expr : Expr) -> Expr {
+  match expr {
+    Collate(inner, _) => strip_outer_collate(inner)
+    _ => expr
+  }
+}
+
+fn select_order_by_safe_for_index(
+  order_by : Array[OrderByItem],
+  columns : Array[SelectItem],
+) -> Bool {
+  for ob in order_by {
+    match strip_outer_collate(ob.expr) {
+      IntLit(_) => return false
+      Column(None, name) => {
+        // If an unqualified ORDER BY identifier hits a SELECT projection alias
+        // that does not refer to the same simple column, SQLite binds it to the
+        // projection expression rather than the base table column.
+        for item in columns {
+          if item is Expr(pe, Some(al), _) && ascii_eq_ignore_case(al, name) {
+            let same_col = match pe {
+              Column(_, cn) => ascii_eq_ignore_case(cn, name)
+              _ => false
+            }
+            if !same_col {
+              return false
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  true
+}
+
+// Resolve only a plain column in an enclosing query. A current-table
+// column (including a shadowing unqualified name) is not a search argument.
+fn bound_outer_column_slot(expr : Expr, cols : Array[BoundCol], ctx : EvalCtx) -> Option[(OuterScope, Int)] {
+  guard expr is Column(table, name) && !is_rowid_name(name) &&
+  resolve_column_index(cols, table, name) is Ok(None) else { return None }
+  let mut i = ctx.outer_scopes.length() - 1
+  while i >= 0 {
+    let enclosing = ctx.outer_scopes[i]
+    match resolve_column_index(enclosing.cols, table, name) {
+      Ok(Some(slot)) => return Some((enclosing, slot))
+      Ok(None) => ()
+      Err(_) => return None
+    }
+    i = i - 1
+  }
+  None
+}
+
+fn bound_outer_column_value(expr : Expr, cols : Array[BoundCol], ctx : EvalCtx) -> Option[Value] {
+  guard bound_outer_column_slot(expr, cols, ctx) is Some((enclosing, slot)) &&
+  slot < enclosing.row.values.length() else { return None }
+  match deferred_get_value(enclosing.deferred_rows, enclosing.cols, enclosing.row, slot) {
+    Ok(value) => Some(value)
+    Err(_) => None
+  }
+}
+
+fn outer_index_probe_expr(expr : Expr, cols : Array[BoundCol], ctx : EvalCtx, allow_fallible : Bool = false) -> Bool {
+  ctx.outer_scopes.length() > 0 && expr_refs_column(expr, fn(_, _) { true }) &&
+  predicate_probe_expr_safe(expr, ctx.ext, fn(col) { bound_outer_column_value(col, cols, ctx) is Some(_) },
+    allow_fallible=allow_fallible)
+}
+
+fn outer_index_equality_key(
+  conjunct : Expr,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+  allow_is : Bool = false,
+  allow_expr_lhs : Bool = false,
+) -> Option[Expr] {
+  guard conjunct is Binary(op, lhs, rhs) && (op is Eq || (allow_is && op is Is)) else { return None }
+  let local_target = fn(expr : Expr) {
+    (allow_expr_lhs || strip_outer_collate(expr) is Column(_, _)) && expr_refs_current_table(expr, cols)
+  }
+  if local_target(lhs) && outer_index_probe_expr(rhs, cols, ctx, allow_fallible=true) {
+    Some(rhs)
+  } else if local_target(rhs) && outer_index_probe_expr(lhs, cols, ctx, allow_fallible=true) {
+    Some(lhs)
+  } else {
+    None
+  }
+}
+
+fn eval_index_probe[C : ReadCatalog](
+  catalog : C, expr : Expr, params : QueryParams, ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  // This is speculative planning work. The row path owns interrupts.
+  let probe_ctx = ctx.with_ext(CatalogExtHooks::{ ..ctx.ext, on_vm_step: None })
+  eval_expr_ctx(catalog, expr, [], EvalRow::empty(), None, params, probe_ctx)
+}
+
+fn expr_matches_index_key(expr : Expr, key : Expr, alias : String, cols : Array[BoundCol]) -> Bool {
+  let key_inner = strip_outer_collate(key)
+  match key_inner {
+    Column(_, _) => expr_matches_index_col(expr, key_inner, alias)
+    // Expression indexes require the same expression tree in this table's
+    // scope. The caller checks the sort collation separately.
+    _ => exprs_same_in_scope(strip_outer_collate(expr), key_inner, cols)
+  }
+}
+
+fn indexed_column_can_be_null(schema : TableSchema, name : String) -> Bool {
+  guard schema.find_column(name) is Some(slot) else { return false }
+  if schema.columns[slot].not_null || (schema.rowid_alias_col is Some(rid) && rid == slot) {
+    return false
+  }
+  if schema.without_rowid {
+    for pk in schema.primary_key_columns {
+      if ascii_eq_ignore_case(pk, name) { return false }
+    }
+  }
+  true
+}
+
+fn index_order_collation(key : IndexColumn, cols : Array[BoundCol]) -> Option[sqlite_verify_core::Collation] {
+  if key.collation is Some(_) { return key.collation }
+  match expr_collation(key.expr, cols) {
+    Ok(None) | Ok(Some(Binary)) => Some(sqlite_verify_core::Collation::Binary)
+    Ok(Some(c)) if key.expr is Column(_, _) || key.expr is Collate(_, _) => Some(c)
+    // SQLite stores keys such as CAST(col AS TEXT) and +col using BINARY,
+    // while existing Pion indexes can inherit the underlying column collation.
+    _ => None
+  }
+}
+
+fn index_effective_order_columns(
+  schema : TableSchema,
+  ix : IndexMeta,
+  cols : Array[BoundCol],
+  include_wr_pk : Bool,
+) -> Array[IndexColumn] {
+  if !include_wr_pk || !schema.without_rowid || ix.origin != "c" {
+    return ix.columns
+  }
+  let out : Array[IndexColumn] = []
+  for ic in ix.columns { out.push(ic) }
+  for i, pk_name in schema.primary_key_columns {
+    guard schema.find_column(pk_name) is Some(slot) else { continue }
+    let pk_coll = if i < schema.pk_collations.length() {
+      schema.pk_collations[i]
+    } else {
+      schema.columns[slot].collation
+    }
+    let mut present = false
+    for ic in ix.columns {
+      if strip_outer_collate(ic.expr) is Column(_, cn) && ascii_eq_ignore_case(cn, pk_name) &&
+      index_order_collation(ic, cols) is Some(ic_coll) && collations_equal(ic_coll, pk_coll) {
+        present = true
+        break
+      }
+    }
+    if !present {
+      let desc = i < schema.pk_descending.length() && schema.pk_descending[i]
+      out.push(IndexColumn::{ expr: Column(None, pk_name), collation: Some(pk_coll), desc })
+    }
+  }
+  out
+}
+
+fn index_order_by_prefix_dir(
+  schema : TableSchema,
+  ix : IndexMeta,
+  alias : String,
+  cols : Array[BoundCol],
+  eq_prefix_len : Int,
+  eq_colls : Array[sqlite_verify_core::Collation],
+  order_by : Array[OrderByItem],
+  reverse : Bool,
+  eq_suffix_len : Int,
+  include_wr_pk : Bool,
+) -> Int {
+  let eff_cols = index_effective_order_columns(schema, ix, cols, include_wr_pk)
+  let suffix_start = eq_prefix_len + 1
+  let suffix_end = suffix_start + eq_suffix_len
+  let mut k = eq_prefix_len
+  let mut used_rowid = false
+  for i, ob in order_by {
+    let ob_coll = match expr_collation(ob.expr, cols) {
+      Ok(Some(c)) => c
+      Ok(None) => sqlite_verify_core::Collation::Binary
+      Err(_) => return i
+    }
+    // Check if ob.expr is fixed by an equality column (constant across scans).
+    // Skipping is only valid when WHERE collation == index collation == ORDER BY collation!
+    let mut is_eq_fixed = false
+    let mut ei = 0
+    while ei < eq_colls.length() {
+      let col_idx = if ei < eq_prefix_len { ei } else { ei + 1 }
+      if expr_matches_index_key(ob.expr, eff_cols[col_idx].expr, alias, cols) {
+        if index_order_collation(eff_cols[col_idx], cols) is Some(eq_ix_coll) &&
+        collations_equal(eq_colls[ei], eq_ix_coll) && collations_equal(eq_ix_coll, ob_coll) {
+          is_eq_fixed = true
+        }
+        break
+      }
+      ei = ei + 1
+    }
+    if is_eq_fixed {
+      continue
+    }
+    // Check NULLS FIRST/LAST compatibility with SQLite index order (ASC => NULLS FIRST, DESC => NULLS LAST;
+    // scanning in reverse flips both key order and NULL placement simultaneously).
+    let nulls_ok = match ob.nulls {
+      None => true
+      Some(First) => !ob.desc
+      Some(Last) => ob.desc
+    }
+    if !nulls_ok {
+      return i
+    }
+    if k == suffix_start && eq_suffix_len > 0 { k = suffix_end }
+    if k < eff_cols.length() {
+      let ic = eff_cols[k]
+      let eff_desc = if reverse { !ic.desc } else { ic.desc }
+      if !expr_matches_index_key(ob.expr, ic.expr, alias, cols) || ob.desc != eff_desc {
+        return i
+      }
+      guard index_order_collation(ic, cols) is Some(ix_coll) && collations_equal(ix_coll, ob_coll) else { return i }
+      k = k + 1
+    } else if !schema.without_rowid && !used_rowid && ob.desc == reverse {
+      // Trailing implicit rowid (ASC on forward scan, DESC on reverse scan) for ROWID tables.
+      // Only treat `rowid`/`_rowid_`/`oid` as the internal rowid if no explicit user column shadows that name!
+      let is_rid = match ob.expr {
+        Column(t_opt, cn) => {
+          let tbl_ok = match t_opt { Some(t) => ascii_eq_ignore_case(t, alias); None => true }
+          if !tbl_ok { false }
+          else if is_rowid_name(cn) && schema.find_column(cn) is None { true }
+          else {
+            match schema.rowid_alias_col {
+              Some(rc) if rc < cols.length() => ascii_eq_ignore_case(cols[rc].col_name, cn)
+              _ => false
+            }
+          }
+        }
+        _ => false
+      }
+      if !is_rid {
+        return i
+      }
+      used_rowid = true
+    } else {
+      return i
+    }
+  }
+  order_by.length()
+}
+
+fn index_order_by_prefix(
+  schema : TableSchema,
+  ix : IndexMeta,
+  alias : String,
+  cols : Array[BoundCol],
+  eq_prefix_len : Int,
+  eq_colls : Array[sqlite_verify_core::Collation],
+  order_by : Array[OrderByItem],
+  eq_suffix_len : Int = 0,
+  include_wr_pk : Bool = false,
+) -> (Int, Bool) {
+  let forward = index_order_by_prefix_dir(schema, ix, alias, cols, eq_prefix_len, eq_colls, order_by, false, eq_suffix_len, include_wr_pk)
+  if forward == order_by.length() { return (forward, false) }
+  let reverse = index_order_by_prefix_dir(schema, ix, alias, cols, eq_prefix_len, eq_colls, order_by, true, eq_suffix_len, include_wr_pk)
+  if reverse > forward { (reverse, true) } else { (forward, false) }
+}
+
+fn select_group_by_safe_for_index(
+  group_by : Array[Expr],
+  columns : Array[SelectItem],
+) -> Bool {
+  for ge in group_by {
+    match strip_outer_collate(ge) {
+      IntLit(_) => return false
+      Column(None, name) => {
+        for item in columns {
+          if item is Expr(pe, Some(al), _) && ascii_eq_ignore_case(al, name) {
+            let same_col = match pe {
+              Column(_, cn) => ascii_eq_ignore_case(cn, name)
+              _ => false
+            }
+            if !same_col {
+              return false
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  true
+}
+
+fn tref_has_column[C : ReadCatalog](
+  catalog : C,
+  tref : TableRef,
+  col_name : String,
+  ctx : EvalCtx,
+) -> Option[Bool] {
+  match tref {
+    RefTable(_, tbl, _, _) => {
+      if find_cte_in_list(ctx.ctes, tbl) is Some(_) || catalog.get_view(tbl) is Some(_) {
+        return None
+      }
+      match catalog.get_table(tbl) {
+        Some(schema) => {
+          let found = schema.find_column(col_name) is Some(_) || (!schema.without_rowid && is_rowid_name(col_name))
+          Some(found)
+        }
+        None => None
+      }
+    }
+    RefJoin(l, _, r, _) =>
+    match (tref_has_column(catalog, l, col_name, ctx), tref_has_column(catalog, r, col_name, ctx)) {
+      (Some(a), Some(b)) => Some(a || b)
+      (Some(true), _) | (_, Some(true)) => Some(true)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn order_by_matches_left[C : ReadCatalog](
+  catalog : C,
+  left_ref : TableRef,
+  right_ref : TableRef,
+  order_by : Array[OrderByItem],
+  ctx : EvalCtx,
+) -> Bool {
+  if order_by.length() == 0 { return false }
+  let l_aliases : Array[String] = []
+  let r_aliases : Array[String] = []
+  collect_tref_aliases(left_ref, l_aliases)
+  collect_tref_aliases(right_ref, r_aliases)
+  for ob in order_by {
+    if expr_refs_column(ob.expr, fn(qualifier, name) {
+      match qualifier {
+        Some(t) => !str_array_contains_icase(l_aliases, t) || str_array_contains_icase(r_aliases, t)
+        None => !(tref_has_column(catalog, left_ref, name, ctx) is Some(true)) ||
+        !(tref_has_column(catalog, right_ref, name, ctx) is Some(false))
+      }
+    }, nested=Some(fn(_) { true })) {
+      return false
+    }
+  }
+  true
+}
+
+fn order_by_all_in_table(
+  schema : TableSchema,
+  alias : String,
+  cols : Array[BoundCol],
+  order_by : Array[OrderByItem],
+) -> Bool {
+  if order_by.length() == 0 { return false }
+  for ob in order_by {
+    match strip_outer_collate(ob.expr) {
+      Column(t_opt, cn) => {
+        let tbl_ok = match t_opt { Some(t) => ascii_eq_ignore_case(t, alias); None => true }
+        if !tbl_ok { return false }
+        let in_cols = resolve_column_index(cols, t_opt, cn) is Ok(Some(_))
+        let is_rid = !schema.without_rowid && is_rowid_target_expr(schema, alias, strip_outer_collate(ob.expr))
+        if !in_cols && !is_rid { return false }
+      }
+      _ => return false
+    }
+  }
+  true
+}
+
+fn index_satisfies_group_by(
+  schema : TableSchema,
+  ix : IndexMeta,
+  alias : String,
+  cols : Array[BoundCol],
+  eq_prefix_len : Int,
+  eq_colls : Array[sqlite_verify_core::Collation],
+  group_by : Array[Expr],
+  eq_suffix_len : Int = 0,
+) -> Bool {
+  if group_by.length() == 0 {
+    return false
+  }
+  let mut k = eq_prefix_len
+  let mut used_rowid = false
+  for ge in group_by {
+    let gb_coll = match expr_collation(ge, cols) {
+      Ok(Some(c)) => c
+      _ => sqlite_verify_core::Collation::Binary
+    }
+    // An IN key varies across probes. Fixed equalities after it can be
+    // skipped as soon as that key has been matched by a grouping expression.
+    let suffix_end = eq_prefix_len + 1 + eq_suffix_len
+    if k > eq_prefix_len && k < suffix_end { k = suffix_end }
+    // A group term can also name a fixed key or repeat an already matched key.
+    let mut is_fixed = false
+    let mut ei = 0
+    while ei < ix.columns.length() && (ei < k || ei < suffix_end) {
+      let fixed_suffix = ei > eq_prefix_len && ei < suffix_end
+      if (ei < k || fixed_suffix) && expr_matches_index_col(ge, ix.columns[ei].expr, alias) {
+        let ix_coll = match ix.columns[ei].collation {
+          Some(c) => c
+          None => match expr_collation(ix.columns[ei].expr, cols) {
+            Ok(Some(c)) => c
+            _ => sqlite_verify_core::Collation::Binary
+          }
+        }
+        let eq_ok = if ei < eq_prefix_len && ei < eq_colls.length() {
+          collations_equal(eq_colls[ei], ix_coll)
+        } else { true }
+        if eq_ok && collations_equal(ix_coll, gb_coll) {
+          is_fixed = true
+        }
+        break
+      }
+      ei = ei + 1
+    }
+    if is_fixed {
+      continue
+    }
+    if k < ix.columns.length() {
+      let ic = ix.columns[k]
+      if !expr_matches_index_col(ge, ic.expr, alias) {
+        return false
+      }
+      let ix_coll = match ic.collation {
+        Some(c) => c
+        None => match expr_collation(ic.expr, cols) {
+          Ok(Some(c)) => c
+          _ => sqlite_verify_core::Collation::Binary
+        }
+      }
+      if !collations_equal(ix_coll, gb_coll) {
+        return false
+      }
+      k = k + 1
+    } else if !schema.without_rowid && !used_rowid {
+      let is_rid = match strip_outer_collate(ge) {
+        Column(t_opt, cn) => {
+          let tbl_ok = match t_opt { Some(t) => ascii_eq_ignore_case(t, alias); None => true }
+          if !tbl_ok { false }
+          else if is_rowid_name(cn) && schema.find_column(cn) is None { true }
+          else {
+            match schema.rowid_alias_col {
+              Some(rc) if rc < cols.length() => ascii_eq_ignore_case(cols[rc].col_name, cn)
+              _ => false
+            }
+          }
+        }
+        _ => false
+      }
+      if !is_rid {
+        return false
+      }
+      used_rowid = true
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+pub struct RowidRangePlan {
+  lower : Option[(Value, Bool)]
+  upper : Option[(Value, Bool)]
+  pred_desc : String
+  order_by_satisfied : Bool
+  reverse : Bool
+  empty : Bool
+  computed : Bool
+}
+
+fn rowid_satisfies_order_by(
+  schema : TableSchema,
+  alias : String,
+  cols : Array[BoundCol],
+  order_by : Array[OrderByItem],
+) -> Option[Bool] {
+  if schema.without_rowid || order_by.length() == 0 {
+    return None
+  }
+  if !order_by_all_in_table(schema, alias, cols, order_by) {
+    return None
+  }
+  let ob0 = order_by[0]
+  if !is_rowid_target_expr(schema, alias, strip_outer_collate(ob0.expr)) {
+    return None
+  }
+  Some(ob0.desc)
+}
+
+fn tighten_lower_bound(cur : Option[(Value, Bool)], cand : (Value, Bool), enc : sqlite_verify_core::TextEnc) -> (Value, Bool) {
+  match cur {
+    None => cand
+    Some((cv, cincl)) => {
+      let ord = compare_values(cand.0, cv, sqlite_verify_core::Collation::Binary, enc)
+      if ord > 0 { cand }
+      else if ord < 0 { (cv, cincl) }
+      else { (cv, cincl && cand.1) }
+    }
+  }
+}
+
+fn tighten_upper_bound(cur : Option[(Value, Bool)], cand : (Value, Bool), enc : sqlite_verify_core::TextEnc) -> (Value, Bool) {
+  match cur {
+    None => cand
+    Some((cv, cincl)) => {
+      let ord = compare_values(cand.0, cv, sqlite_verify_core::Collation::Binary, enc)
+      if ord < 0 { cand }
+      else if ord > 0 { (cv, cincl) }
+      else { (cv, cincl && cand.1) }
+    }
+  }
+}
+
+val struct RowidBounds {
+  lower : Option[(Value, Bool)]
+  upper : Option[(Value, Bool)]
+  has_lower : Bool
+  has_upper : Bool
+  has_eq : Bool
+  empty : Bool
+  stopped : Bool
+  needs_terms : Bool
+}
+
+fn RowidBounds::new() -> RowidBounds {
+  RowidBounds::{ lower: None, upper: None, has_lower: false, has_upper: false, has_eq: false, empty: false, stopped: false, needs_terms: false }
+}
+
+fn RowidBounds::add(self : RowidBounds, op : SargOp, value : Value, enc : sqlite_verify_core::TextEnc) -> RowidBounds {
+  let is_lower = op is SargGt || op is SargGe
+  let is_eq = op is SargEq
+  let marked = RowidBounds::{ ..self,
+    has_eq: self.has_eq || is_eq,
+    has_lower: self.has_lower || is_lower || is_eq,
+    has_upper: self.has_upper || !is_lower,
+  }
+  let value = apply_affinity(value, AffInteger)
+  if value is Null || (is_eq && !(value is Integer(_))) {
+    return RowidBounds::{ ..marked, empty: true }
+  }
+  if value is Text(_) || value is Blob(_) {
+    return RowidBounds::{ ..marked, empty: marked.empty || is_lower }
+  }
+  let inclusive = is_eq || op is SargGe || op is SargLe
+  let bound = if value is Real(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+    let trunc = f.to_int64()
+    // Affinity already converted the exactly representable integers.
+    if is_lower {
+      (Integer(trunc + (if f > 0.0 { 1L } else { 0L })), true)
+    } else {
+      (Integer(trunc - (if f < 0.0 { 1L } else { 0L })), true)
+    }
+  } else { (value, inclusive) }
+  RowidBounds::{ ..marked,
+    lower: if is_lower || is_eq { Some(tighten_lower_bound(marked.lower, bound, enc)) } else { marked.lower },
+    upper: if !is_lower { Some(tighten_upper_bound(marked.upper, bound, enc)) } else { marked.upper },
+  }
+}
+
+fn simple_rowid_value(expr : Expr, params : QueryParams, eqp_mode : Bool) -> Option[Value] {
+  let scalar = strip_outer_collate(expr)
+  if eqp_mode {
+    return if expr_is_simple_const_or_param(scalar) { Some(Integer(0L)) } else { None }
+  }
+  match scalar {
+    Unary(Plus, inner) => simple_rowid_value(inner, params, false)
+    Unary(Minus, inner) => {
+      if simple_rowid_value(inner, params, false) is Some(value) && eval_unary_minus(value) is Ok(negated) {
+        Some(negated)
+      } else { None }
+    }
+    Cast(_, _) => None
+    _ => eval_static_const_or_param(scalar, params)
+  }
+}
+
+fn RowidBounds::defer(self : RowidBounds, expr : Expr, ext : CatalogExtHooks, eqp_mode : Bool) -> RowidBounds {
+  // Use the scalar subquery planner's volatility rules, while admitting
+  // directly evaluated expressions that are eligible for speculative seeks.
+  if !eqp_mode && expr_has_volatile_call(expr, CatalogExtHooks::{ ..ext, scalar_ext_deterministic: None }) &&
+  !expr_facts(expr, Some(ext), fn(_) { Local(0) }).allows(Speculative, 0) {
+    return RowidBounds::{ ..self, stopped: true }
+  }
+  RowidBounds::{ ..self, needs_terms: true }
+}
+
+///| Passes the first unsafe or computed conjunct to the general planner only
+///| when it can supply a Rowid key. Pure, unrelated prefix terms can be skipped.
+fn add_simple_rowid_bounds(
+  bounds : RowidBounds, schema : TableSchema, alias : String, expr : Expr, params : QueryParams,
+  ext : CatalogExtHooks, eqp_mode : Bool, include_equality : Bool, has_suffix : Bool = false,
+) -> RowidBounds {
+  match expr {
+    Binary(And, lhs, rhs) => {
+      let bounds = add_simple_rowid_bounds(bounds, schema, alias, lhs, params, ext, eqp_mode, include_equality, has_suffix=true)
+      if bounds.stopped || bounds.needs_terms || bounds.empty { return bounds }
+      return add_simple_rowid_bounds(bounds, schema, alias, rhs, params, ext, eqp_mode, include_equality, has_suffix=has_suffix)
+    }
+    Binary(op, lhs, rhs) if (include_equality && op is Eq) || op is Gt || op is Ge || op is Lt || op is Le => {
+      let (key_op, key) =
+      if is_rowid_target_expr(schema, alias, strip_outer_collate(lhs)) {
+        (sarg_comparison(op, true), rhs)
+      } else if is_rowid_target_expr(schema, alias, strip_outer_collate(rhs)) && flip_cmp_op(op) is Some(flipped) {
+        (sarg_comparison(flipped, true), lhs)
+      } else { (None, rhs) }
+      if key_op is Some(seek_op) {
+        guard simple_rowid_value(key, params, eqp_mode) is Some(v) else { return bounds.defer(key, ext, eqp_mode) }
+        return bounds.add(seek_op, v, ext.text_encoding)
+      }
+    }
+    Between(key, lo, hi, false) if is_rowid_target_expr(schema, alias, strip_outer_collate(key)) => {
+      guard simple_rowid_value(lo, params, eqp_mode) is Some(lv) && simple_rowid_value(hi, params, eqp_mode) is Some(hv) else { return bounds.defer(expr, ext, eqp_mode) }
+      return bounds.add(SargGe, lv, ext.text_encoding).add(SargLe, hv, ext.text_encoding)
+    }
+    _ => ()
+  }
+  if has_suffix && !predicate_is_pure_infallible(expr, ext) { return RowidBounds::{ ..bounds, stopped: true } }
+  bounds
+}
+
+fn RowidBounds::plan(
+  self : RowidBounds, schema : TableSchema, alias : String, cols : Array[BoundCol],
+  order_by : Array[OrderByItem], enc : sqlite_verify_core::TextEnc, eqp_mode : Bool, computed : Bool,
+) -> Option[RowidRangePlan] {
+  if !self.has_lower && !self.has_upper { return None }
+  let mut empty = self.empty
+  if !eqp_mode && self.lower is Some((lo, lo_inclusive)) && self.upper is Some((hi, hi_inclusive)) {
+    let ord = compare_values(lo, hi, sqlite_verify_core::Collation::Binary, enc)
+    if ord > 0 || (ord == 0 && !(lo_inclusive && hi_inclusive)) { empty = true }
+  }
+  let pred_desc = if self.has_eq { "rowid=?" }
+  else if self.has_lower && self.has_upper { "rowid>? AND rowid<?" }
+  else if self.has_lower { "rowid>?" }
+  else { "rowid<?" }
+  let (order_by_satisfied, reverse) = match rowid_satisfies_order_by(schema, alias, cols, order_by) {
+    Some(rev) => (true, rev)
+    None => (false, false)
+  }
+  Some(RowidRangePlan::{ lower: self.lower, upper: self.upper, pred_desc, order_by_satisfied, reverse, empty, computed })
+}
+
+fn plan_rowid_range_access[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+  order_by : Array[OrderByItem] = [],
+  outer_aliases : Array[String] = [],
+  eqp_mode : Bool = false,
+  include_equality : Bool = false,
+) -> Option[RowidRangePlan] {
+  // This compatibility entry point only evaluates literals and parameters.
+  if try_plan_rowid_range_access(catalog, schema, alias, where_clause, cols, params, ctx,
+    order_by=order_by, outer_aliases=outer_aliases, eqp_mode=eqp_mode, include_equality=include_equality, simple_only=true) is Ok(plan) {
+    return plan
+  }
+  None
+}
+
+fn try_plan_rowid_range_access[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+  order_by : Array[OrderByItem] = [],
+  outer_aliases : Array[String] = [],
+  eqp_mode : Bool = false,
+  include_equality : Bool = false,
+  simple_only : Bool = false,
+) -> Result[Option[RowidRangePlan], SqlError] {
+  guard where_clause is Some(w) && !schema.without_rowid &&
+  !ext_is_vtab(ctx.ext, schema.name) else { return Ok(None) }
+  let direct = add_simple_rowid_bounds(RowidBounds::new(), schema, alias, w, params, ctx.ext, eqp_mode, include_equality)
+  if !direct.needs_terms {
+    return Ok(direct.plan(schema, alias, cols, order_by, ctx.ext.text_encoding, eqp_mode, false))
+  }
+  let mut bounds = RowidBounds::new()
+  let (prefix, _, deferred_idx) = predicate_safe_index_prefix(catalog, where_clause, cols, params, ctx, eqp_mode=eqp_mode, defer_rowid_keys=true)
+  let outer = if ctx.outer_scopes.length() > 0 { execution_outer_meta(ctx) } else { [] }
+  let terms = sarg_terms(catalog, prefix, cols, outer, ctx.ctes, ctx.ext,
+    outer_aliases=outer_aliases, eqp_mode=eqp_mode, include_ranges=true)
+  let deferred_needed = if deferred_idx < 0 { 0 }
+  else if prefix[deferred_idx] is Between(_, _, _, false) { 2 }
+  else { 1 }
+  let mut deferred_bound = 0
+  let mut computed = false
+  let mut conjunct = -1
+  let mut skipped = -1
+  let mut prior_bounds = bounds
+  let mut prior_computed = false
+  for term in terms {
+    if deferred_idx >= 0 && term.conj > deferred_idx && deferred_bound < deferred_needed { break }
+    guard term.conj != skipped && is_rowid_target_expr(schema, alias, strip_outer_collate(term.key)) &&
+    !(term.op is SargIs) && (include_equality || !(term.op is SargEq)) &&
+    (!simple_only || term.source is KeySimple) else { continue }
+    if bounds.empty && !(prefix[term.conj] is Between(_, _, _, false)) { break }
+    if conjunct != term.conj {
+      // BETWEEN contributes two keys. If either key is unsafe, discard both
+      // and leave the complete conjunct for the residual predicate.
+      conjunct = term.conj
+      prior_bounds = bounds
+      prior_computed = computed
+    }
+    // A scalar slot guarantees independence. A registered function can still
+    // have observable effects when evaluated before the first table row.
+    let value = if eqp_mode { Some(Integer(0L)) }
+    else if !simple_only && (term.source is KeyScalar(_) || term.facts.local_mask == 2L) &&
+    expr_has_volatile_call_with_catalog(catalog, prefix[term.conj], CatalogExtHooks::{ ..ctx.ext, scalar_ext_deterministic: None }, []) {
+      None
+    } else {
+      match eval_expr_ctx(catalog, term.value, [], EvalRow::empty(), None, params, ctx) {
+        Ok(v) => Some(v)
+        Err(Runtime(msg)) if msg == "interrupted" => return Err(Runtime(msg))
+        Err(error) => {
+          // A speculative error belongs to residual evaluation.
+          let _ = error
+          None
+        }
+      }
+    }
+    guard value is Some(v) else {
+      bounds = prior_bounds
+      computed = prior_computed
+      if term.conj == deferred_idx { break }
+      skipped = term.conj
+      continue
+    }
+    bounds = bounds.add(term.op, v, ctx.ext.text_encoding)
+    if term.conj == deferred_idx { deferred_bound = deferred_bound + 1 }
+    computed = computed || !(term.source is KeySimple)
+  }
+  Ok(bounds.plan(schema, alias, cols, order_by, ctx.ext.text_encoding, eqp_mode, computed))
+}
+
+fn secondary_beats_rowid_range(index : Option[IndexPlan], rowid : RowidRangePlan, has_limit : Bool) -> Bool {
+  guard index is Some(plan) && rowid.pred_desc != "rowid=?" else { return false }
+  if plan.eq_prefix.length() > 0 { return rowid.computed || !rowid.order_by_satisfied }
+  rowid.computed && (plan.is_range || (has_limit && plan.order_by_satisfied))
+}
+
+// Count fixed equality keys guaranteed by the partial predicate and not
+// already represented in the seek prefix. This only estimates cardinality.
+fn partial_index_extra_equalities(
+  predicate : Expr,
+  ix : IndexMeta,
+  eq_prefix_len : Int,
+  alias : String,
+  cols : Array[BoundCol],
+) -> Int {
+  let terms : Array[Expr] = []
+  collect_and_conjuncts(predicate, terms)
+  let keys : Array[Expr] = []
+  for term in terms {
+    let key = match term {
+      Binary(Eq, lhs, rhs) if expr_is_simple_const_or_param(rhs) => strip_outer_collate(lhs)
+      _ => continue
+    }
+    if !(key is Column(_, _)) || !expr_refs_current_table(key, cols) { continue }
+    let mut counted = false
+    for i in 0..<eq_prefix_len {
+      if expr_matches_index_key(key, ix.columns[i].expr, alias, cols) { counted = true; break }
+    }
+    if counted { continue }
+    for prev in keys {
+      if expr_structurally_equal_for_table(prev, key, alias, cols) { counted = true; break }
+    }
+    if !counted { keys.push(key) }
+  }
+  keys.length()
+}
+
+///| Plans the best secondary index access for a single table using
+///| `sqlite_verify_core::index_usable` and `sqlite_stat1` (or heuristic costs).
+pub fn plan_secondary_index_access[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+  forced_index : Option[String] = None,
+  order_by : Array[OrderByItem] = [],
+  group_by : Array[Expr] = [],
+  has_limit : Bool = false,
+  select_for_covering : Option[SelectStmt] = None,
+  needed_for_covering : Option[Array[Bool]] = None,
+  outer_aliases : Array[String] = [],
+  eqp_mode : Bool = false,
+  eqp_join_input : Bool = false,
+) -> Option[IndexPlan] {
+  // Speculative callers only use scalar placeholders in EXPLAIN. Runtime
+  // access planning can evaluate them and propagate a progress interrupt.
+  match plan_secondary_index_access_runtime(
+    catalog, schema, alias, where_clause, cols, params, ctx, forced_index, order_by, group_by,
+    has_limit, select_for_covering, needed_for_covering, outer_aliases, eqp_mode, eqp_join_input,
+    eval_scalar_keys=false,
+  ) {
+    Ok((plan, _)) => plan
+    Err(_) => None
+  }
+}
+
+fn eval_simple_sarg_value[C : ReadCatalog](
+  catalog : C,
+  value : Expr,
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  match strip_outer_collate(value) {
+    NullLit => Ok(Value::Null)
+    IntLit(n) => Ok(Integer(n))
+    RealLit(f) => Ok(Real(f))
+    StringLit(s) => Ok(Text(s))
+    BlobLit(b) => Ok(Blob(b))
+    BoolLit(b) => Ok(Integer(if b { 1L } else { 0L }))
+    _ => eval_expr_ctx(catalog, value, [], EvalRow::empty(), None, params, ctx)
+  }
+}
+
+// Evaluates a complex SargTerm's value at most once per access-planning activation,
+// caching `(result, outer_bound)` in `eval_cache[tidx]`.
+fn eval_sarg_term_once[C : ReadCatalog](
+  catalog : C,
+  term : SargTerm,
+  params : QueryParams,
+  ctx : EvalCtx,
+  eval_cache : Array[Option[(Result[Value, SqlError], Bool)]],
+  tidx : Int,
+) -> (Result[Value, SqlError], Bool) {
+  if eval_cache[tidx] is Some(cached) { return cached }
+  let bound_value = match term.source {
+    KeyOuterExpr | KeyRowFree => eval_index_probe(catalog, term.value, params, ctx)
+    KeyScalar(_) | KeySimple | KeyOuterCol | KeyJoinExpr =>
+    eval_expr_ctx(catalog, term.value, [], EvalRow::empty(), None, params, ctx)
+  }
+  let outer_bound = term.source is KeyOuterExpr || term.source is KeyScalar(_)
+  let pair = (bound_value, outer_bound)
+  eval_cache[tidx] = Some(pair)
+  pair
+}
+
+fn core_matches_sarg_cache(
+  core : PreparedSelectCore,
+  w : Expr,
+  cols : Array[BoundCol],
+) -> Bool {
+  guard core.resolved_where is Some(rw) && physical_equal(w, rw) else { return false }
+  if cols.length() != core.schema_cols.length() { return false }
+  cols.length() == 0 || cols[0].table_alias == core.schema_cols[0].table_alias
+}
+
+fn find_sarg_cache_core(
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+  select_for_covering : Option[SelectStmt],
+) -> Option[PreparedSelectCore] {
+  guard where_clause is Some(w) && ctx.prepared_plan is Some(plan) else { return None }
+  if select_for_covering is Some(sel) && sel.plan_slot is Some(slot) &&
+  slot >= 0 && slot < plan.cores.length() {
+    let core = plan.cores[slot]
+    if core_matches_sarg_cache(core, w, cols) { return Some(core) }
+  }
+  for core in plan.cores {
+    if core_matches_sarg_cache(core, w, cols) { return Some(core) }
+  }
+  None
+}
+
+// Returns the best index and whether a safe equality proves there are no rows.
+fn plan_secondary_index_access_runtime[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+  forced_index : Option[String] = None,
+  order_by : Array[OrderByItem] = [],
+  group_by : Array[Expr] = [],
+  has_limit : Bool = false,
+  select_for_covering : Option[SelectStmt] = None,
+  needed_for_covering : Option[Array[Bool]] = None,
+  outer_aliases : Array[String] = [],
+  eqp_mode : Bool = false,
+  eqp_join_input : Bool = false,
+  eval_scalar_keys : Bool = true,
+) -> Result[(Option[IndexPlan], Bool), SqlError] {
+  let raw_conjuncts : Array[Expr] = []
+  match where_clause {
+    Some(w) => collect_and_conjuncts(w, raw_conjuncts)
+    None => ()
+  }
+  let (conjuncts, all_where_safe, _) = predicate_safe_index_prefix(
+    catalog,
+    where_clause,
+    cols,
+    params,
+    ctx,
+    eqp_mode=eqp_mode,
+    eqp_join_input=eqp_join_input,
+  )
+  let scalar_range = if eqp_join_input && eqp_mode {
+    predicate_join_scalar_range(catalog, raw_conjuncts, cols, ctx)
+  } else { None }
+  let covering_scan = where_clause is None && select_for_covering is Some(sel) &&
+  covering_scan_select(sel, schema, cols, ctx)
+  if where_clause is None && forced_index is None && order_by.length() == 0 &&
+  group_by.length() == 0 && !covering_scan { return Ok((None, false)) }
+  // A full index scan chosen for sorting/grouping can reorder residual WHERE evaluation.
+  let safe_to_reorder_where = predicate_all_pure_infallible(raw_conjuncts, ctx.ext)
+  let is_join_bound = fn(expr : Expr) { eqp_join_input && eqp_join_driver_expr(expr, cols, ctx) }
+  let can_reference_outer = fn(expr : Expr) {
+    if eqp_mode {
+      expr_only_refs_outer_or_const(expr, cols, outer_aliases) ||
+      outer_index_probe_expr(expr, cols, ctx, allow_fallible=true) || is_join_bound(expr)
+    } else {
+      !expr_refs_current_table(expr, cols)
+    }
+  }
+  let indexes = catalog.list_indexes(schema.name)
+  if indexes.length() == 0 {
+    return Ok((None, false))
+  }
+  let mut has_eq = false
+  let mut has_isnull = false
+  for conj in conjuncts {
+    match conj {
+      IsNull(_, false) | Binary(Is, _, NullLit) | Binary(Is, NullLit, _) => has_isnull = true
+      Binary(op, _, _) if op is Eq || op is Is => has_eq = true
+      _ => ()
+    }
+  }
+  let has_isnull_only = !has_eq && has_isnull
+  let terms : Option[Array[SargTerm]] = if has_eq {
+    let cache_core = if !eqp_mode && !eqp_join_input {
+      find_sarg_cache_core(where_clause, cols, ctx, select_for_covering)
+    } else { None }
+    match cache_core {
+      Some(core) if core.cached_sarg_len == conjuncts.length() && core.cached_sarg_terms is Some(cached_terms) => Some(cached_terms)
+      _ => {
+        let mut needs_outer_meta = false
+        if ctx.outer_scopes.length() > 0 {
+          for conj in conjuncts {
+            if conj is Binary(op, lhs, rhs) && (op is Eq || op is Is) {
+              let li = strip_outer_collate(lhs)
+              let ri = strip_outer_collate(rhs)
+              let l_complex = !expr_is_simple_const_or_param(li) && (eqp_mode || !(li is Column(_, _)))
+              let r_complex = !expr_is_simple_const_or_param(ri) && (eqp_mode || !(ri is Column(_, _)))
+              if l_complex || r_complex { needs_outer_meta = true; break }
+            }
+          }
+        }
+        let outer_meta = if needs_outer_meta { execution_outer_meta(ctx) } else { [] }
+        let computed = sarg_terms(
+          catalog,
+          conjuncts,
+          cols,
+          outer_meta,
+          ctx.ctes,
+          ctx.ext,
+          outer_aliases=outer_aliases,
+          eqp_mode=eqp_mode,
+          eqp_join_input=eqp_join_input,
+        )
+        if cache_core is Some(core) {
+          core.cached_sarg_len = conjuncts.length()
+          core.cached_sarg_terms = Some(computed)
+        }
+        Some(computed)
+      }
+    }
+  } else {
+    None
+  }
+  let mut eval_cache : Option[Array[Option[(Result[Value, SqlError], Bool)]]] = None
+  let table_rows = match read_stat1_for_index(catalog, schema.name, "") {
+    Some(st) if st.length() > 0 && st[0] > 0L => Some(st[0])
+    _ => None
+  }
+  let base_scan_cost = if table_rows is Some(n) { n.to_double() } else { 1000.0 }
+  let mut best : Option[IndexPlan] = None
+  let mut best_index : Option[(IndexMeta, Option[Array[Int64]], Bool, Bool, Int)] = None
+  for ix in indexes {
+    if forced_index is Some(req) && !ascii_eq_ignore_case(ix.name, req) {
+      continue
+    }
+    if ix.columns.length() == 0 {
+      continue
+    }
+    let is_partial = match ix.where_clause { Some(_) => true; None => false }
+    let partial_conjuncts = if forced_index is Some(_) { raw_conjuncts } else { conjuncts }
+    let partial_matched =
+    match ix.where_clause {
+      Some(pw) => partial_where_implied(pw, partial_conjuncts, alias, cols)
+      None => true
+    }
+    if is_partial && !partial_matched {
+      continue
+    }
+    let eq_prefix : Array[Value] = []
+    let eq_colls : Array[sqlite_verify_core::Collation] = []
+    let mut lower : Option[(Value, Bool)] = None
+    let mut upper : Option[(Value, Bool)] = None
+    let mut lower_tuple : Option[(Array[Value], Bool)] = None
+    let mut upper_tuple : Option[(Array[Value], Bool)] = None
+    let desc_parts : Array[String] = []
+    let consumed : Array[Bool] = []
+    for _ in conjuncts { consumed.push(false) }
+    let mut multi_bound = false
+    let mut has_null_eq = false
+    let mut has_nullable_is_eq = false
+    let mut ci = 0
+    while ci < ix.columns.length() {
+      let ic = ix.columns[ci]
+      let col_aff = expr_affinity(ic.expr, cols)
+      let verify_col_aff = affinity_to_verify_index_aff(col_aff)
+      guard index_order_collation(ic, cols) is Some(ix_coll) else { break }
+      let key_expr = strip_outer_collate(ic.expr)
+      let col_label =
+      match key_expr {
+        Column(_, cn) => cn
+        _ => "<expr>"
+      }
+      // 1. Try to find an equality predicate on the index key (including IS NULL).
+      let mut found_eq : Option[(Value, sqlite_verify_core::Collation, Int, Bool, Bool)] = None
+      let key_can_be_null = match key_expr {
+        Column(_, cn) => indexed_column_can_be_null(schema, cn)
+        _ => true
+      }
+      if has_isnull_only {
+        for cidx, conj in conjuncts {
+          let null_lhs = match conj {
+            IsNull(lhs, false) | Binary(Is, lhs, NullLit) | Binary(Is, NullLit, lhs) => Some(lhs)
+            _ => None
+          }
+          if null_lhs is Some(lhs) && expr_matches_index_key(lhs, ic.expr, alias, cols) {
+            found_eq = Some((Null, ix_coll, cidx, true, key_can_be_null))
+            break
+          }
+        }
+      }
+      if terms is Some(sarg_list) {
+        for tidx, term in sarg_list {
+          let cidx = term.conj
+          if term.op is SargIs && term.value is NullLit {
+            if expr_matches_index_key(term.key, ic.expr, alias, cols) {
+              found_eq = Some((Null, ix_coll, cidx, true, key_can_be_null))
+              break
+            }
+            continue
+          }
+          if !expr_matches_index_key(term.key, ic.expr, alias, cols) { continue }
+          let scalar_key = term.source is KeyScalar(_)
+          match term.source {
+            KeyScalar(_) => if !((eqp_mode || eval_scalar_keys) && all_where_safe) { continue }
+            KeyOuterExpr =>
+            if !term.facts.allows(Infallible, shape_json | shape_cast | shape_char | shape_residual_only) &&
+            !predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode) { continue }
+            KeyRowFree =>
+            if !predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode) { continue }
+            KeySimple | KeyOuterCol | KeyJoinExpr => ()
+          }
+          let (cmp_lhs, cmp_rhs) = if term.flipped { (term.value, term.key) } else { (term.key, term.value) }
+          guard pick_comparison_collation_ctx(cmp_lhs, cmp_rhs, cols, ctx) is Ok(qcoll) else { continue }
+          let rhs_aff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, term.value, cols, ctx))
+          if !sqlite_verify_core::index_usable(
+            verify_col_aff,
+            ix_coll,
+            qcoll,
+            sqlite_verify_core::IndexPredicate::IndexEq,
+            rhs_aff,
+            is_partial,
+            partial_matched,
+          ) {
+            continue
+          }
+          let is_nullable_is = term.op is SargIs && key_can_be_null
+          let simple = term.source is KeySimple
+          if eqp_mode && (!simple || expr_contains_param_or_column(term.value)) {
+            found_eq = Some((Integer(0L), qcoll, cidx, false, is_nullable_is))
+            break
+          }
+          let (bound_value, outer_bound) = match term.source {
+            KeySimple => (eval_simple_sarg_value(catalog, term.value, params, ctx), false)
+            KeyOuterCol => {
+              let outer_value = bound_outer_column_value(strip_outer_collate(term.value), cols, ctx)
+              let bv = match outer_value {
+                Some(value) => Ok(value)
+                None => eval_expr_ctx(catalog, term.value, [], EvalRow::empty(), None, params, ctx)
+              }
+              (bv, outer_value is Some(_))
+            }
+            _ => {
+              let cache = match eval_cache {
+                Some(c) => c
+                None => {
+                  let c : Array[Option[(Result[Value, SqlError], Bool)]] = Array::make(sarg_list.length(), None)
+                  eval_cache = Some(c)
+                  c
+                }
+              }
+              eval_sarg_term_once(catalog, term, params, ctx, cache, tidx)
+            }
+          }
+          if scalar_key && bound_value is Err(Runtime("interrupted")) { return Err(Runtime("interrupted")) }
+          // An invalid speculative key must leave the original row filter
+          // in charge, even if another key could produce a partial seek.
+          if (term.source is KeyOuterExpr || term.source is KeyRowFree || scalar_key) && bound_value is Err(_) {
+            return Ok((None, false))
+          }
+          if bound_value is Ok(v) {
+            if v.is_null() && term.op is SargEq {
+              // Scalar seeking requires a safe complete predicate. With
+              // a NULL key no row can satisfy it, including a NULL column.
+              if scalar_key { return Ok((None, true)) }
+              has_null_eq = true
+            } else if safe_index_seek_value(v, col_aff) is Some(sv) {
+              // A compound outer source can yield a value whose storage
+              // class differs from its declared affinity.
+              let outer_exact = if outer_bound {
+                let rhs_aff = expr_affinity_ctx(catalog, term.value, cols, ctx)
+                let compared = apply_comparison_affinities(Null, col_aff, v, rhs_aff).1
+                values_equal(sv, compared, qcoll)
+              } else { false }
+              if !outer_bound || outer_exact {
+                found_eq = Some((sv, qcoll, cidx, simple || outer_exact, is_nullable_is && v.is_null()))
+                break
+              }
+            }
+          }
+        }
+      }
+      match found_eq {
+        Some((ev, qcoll, cidx, is_det, nullable_is)) => {
+          if nullable_is { has_nullable_is_eq = true }
+          eq_prefix.push(ev)
+          eq_colls.push(qcoll)
+          if is_det && cidx >= 0 && cidx < consumed.length() { consumed[cidx] = true }
+          desc_parts.push(col_label + "=?")
+          ci = ci + 1
+          continue
+        }
+        None => ()
+      }
+      // 1b. Try row-value equality `(col1, col2, ...) = (SELECT ...)` matching a prefix starting at `ci`.
+      let mut rv_eq_advanced = false
+      for cidx, conj in conjuncts {
+        guard cidx == 0 && extract_row_value_eq_subquery(conj) is Some((rv, sub)) &&
+        predicate_is_pure_infallible(rv[0], ctx.ext) &&
+        predicate_row_value_eq_subquery_safe(catalog, sub, rv.length(), cols, ctx, eqp_join_input) else { continue }
+        let mut rv_vals_opt : Option[(Array[Value], Array[Affinity], Array[Option[sqlite_verify_core::Collation]], Array[Bool])] = None
+        if !eqp_mode {
+          guard predicate_row_value_subquery_safe(catalog, sub, rv.length(), ctx) else { continue }
+          let probe_ctx = EvalCtx::{ ..ctx, outer_scopes: [], ext: CatalogExtHooks::{ ..ctx.ext, on_vm_step: None } }
+          match eval_row_value_tuple(catalog, Subquery(sub), rv.length(), [], EvalRow::empty(), None, params, probe_ctx) {
+            Ok(tuple) => rv_vals_opt = Some(tuple)
+            Err(_) => continue
+          }
+        }
+        let used : Array[Bool] = Array::make(rv.length(), false)
+        let mut k = ci
+        while k < ix.columns.length() {
+          let kic = ix.columns[k]
+          let kaff = expr_affinity(kic.expr, cols)
+          guard index_order_collation(kic, cols) is Some(kcoll) else { break }
+          let klabel = match strip_outer_collate(kic.expr) { Column(_, cn) => cn; _ => "<expr>" }
+          let mut matched_j = -1
+          let mut matched_val = Value::Integer(0L)
+          let mut matched_qcoll = kcoll
+          for j, elem in rv {
+            if !predicate_is_pure_infallible(elem, ctx.ext) { break }
+            if used[j] || !expr_matches_index_key(elem, kic.expr, alias, cols) { continue }
+            guard expr_collation_ctx(elem, cols, ctx) is Ok(lcoll) else { continue }
+            let (qcoll, rhs_aff) = match rv_vals_opt {
+              Some((_, raffs, rcolls, rexps)) => (
+                pick_tuple_collation(lcoll, has_explicit_collate(elem), rcolls[j], rexps[j]),
+                raffs[j],
+              )
+              None => (lcoll.unwrap_or(sqlite_verify_core::Collation::Binary), AffNone)
+            }
+            if !sqlite_verify_core::index_usable(
+              affinity_to_verify_index_aff(kaff), kcoll, qcoll,
+              sqlite_verify_core::IndexPredicate::IndexEq,
+              affinity_to_verify_index_aff(rhs_aff), is_partial, partial_matched,
+            ) { continue }
+            match rv_vals_opt {
+              None => { matched_j = j; matched_qcoll = qcoll; break }
+              Some((rvals, _, _, _)) => {
+                if rvals[j].is_null() { has_null_eq = true; break }
+                if safe_index_seek_value(rvals[j], kaff) is Some(sv) {
+                  matched_j = j; matched_val = sv; matched_qcoll = qcoll; break
+                }
+              }
+            }
+          }
+          if matched_j < 0 { break }
+          used[matched_j] = true
+          eq_prefix.push(matched_val)
+          eq_colls.push(matched_qcoll)
+          desc_parts.push(klabel + "=?")
+          k = k + 1
+          rv_eq_advanced = true
+        }
+        if rv_eq_advanced {
+          ci = k
+          break
+        }
+      }
+      if rv_eq_advanced { continue }
+      // 2. No equality on column `ci`: try range predicates (`>`, `>=`, `<`, `<=`, row values) on `ic.expr`!
+      let range_desc_start = desc_parts.length()
+      for cidx, conj in conjuncts {
+        match conj {
+          Binary(op, RowValue(lhs), RowValue(rhs)) if lhs.length() == rhs.length() && lhs.length() >= 2 => {
+            let can_skip_prefix = predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode)
+            if plan_row_value_seek(catalog, schema, op, lhs, rhs, ix, ci, alias, cols, params, ctx, eqp_mode, can_skip_prefix) is Some(seek) {
+              let use_tuple = seek.values.length() > 1 || seek.exact
+              let tuple = if use_tuple { Some((seek.values, seek.inclusive)) } else { None }
+              let scalar = (seek.values[0], true)
+              if seek.lower {
+                if lower is Some(_) { multi_bound = true }
+                lower = Some(scalar)
+                if tuple is Some(_) { lower_tuple = tuple }
+              } else {
+                if upper is Some(_) { multi_bound = true }
+                upper = Some(scalar)
+                if tuple is Some(_) { upper_tuple = tuple }
+              }
+              consumed[cidx] = seek.exact
+              desc_parts.push(seek.description)
+            }
+          }
+          Binary(op, RowValue(rv), Subquery(sub)) | Binary(op, Subquery(sub), RowValue(rv)) if rv.length() >= 2 &&
+          (op is Gt || op is Ge || op is Lt || op is Le) => {
+            let flipped = conj is Binary(_, Subquery(_), RowValue(_))
+            let can_skip_prefix = predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode)
+            if plan_row_value_subquery_seek(catalog, schema, op, rv, sub, flipped, ix, ci, alias, cols, params, ctx, eqp_mode, can_skip_prefix) is Some(seek) {
+              let use_tuple = seek.values.length() > 1 || seek.exact
+              let tuple = if use_tuple { Some((seek.values, seek.inclusive)) } else { None }
+              let scalar = (seek.values[0], true)
+              if seek.lower {
+                if lower is Some(_) { multi_bound = true }
+                lower = Some(scalar)
+                if tuple is Some(_) { lower_tuple = tuple }
+              } else {
+                if upper is Some(_) { multi_bound = true }
+                upper = Some(scalar)
+                if tuple is Some(_) { upper_tuple = tuple }
+              }
+              consumed[cidx] = seek.exact
+              desc_parts.push(seek.description)
+            }
+          }
+          Binary(op, lhs, rhs) => {
+            let (matched_op, rhs_e, col_e) =
+            if expr_matches_index_col(lhs, ic.expr, alias) &&
+            (if eqp_mode { expr_only_refs_outer_or_const(rhs, cols, outer_aliases) } else { !expr_refs_current_table(rhs, cols) }) {
+              (Some(op), rhs, lhs)
+            } else if expr_matches_index_col(rhs, ic.expr, alias) &&
+            (if eqp_mode { expr_only_refs_outer_or_const(lhs, cols, outer_aliases) } else { !expr_refs_current_table(lhs, cols) }) {
+              (flip_cmp_op(op), lhs, rhs)
+            } else {
+              (None, rhs, lhs)
+            }
+            match matched_op {
+              Some(mop) =>
+              match mop {
+                Gt | Ge | Lt | Le => {
+                  let qcoll =
+                  match pick_comparison_collation_ctx(lhs, rhs, cols, ctx) {
+                    Ok(c) => c
+                    Err(_) => sqlite_verify_core::Collation::Binary
+                  }
+                  let _ = col_e
+                  let rhs_aff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, rhs_e, cols, ctx))
+                  let pred = binop_to_index_pred(mop)
+                  let usable = sqlite_verify_core::index_usable(
+                    verify_col_aff,
+                    ix_coll,
+                    qcoll,
+                    pred,
+                    rhs_aff,
+                    is_partial,
+                    partial_matched,
+                  )
+                  let rhs_inner = strip_outer_collate(rhs_e)
+                  let simple_or_outer_col = expr_is_simple_const_or_param(rhs_inner) ||
+                  bound_outer_column_value(rhs_inner, cols, ctx) is Some(_)
+                  let safe_const_probe = !simple_or_outer_col &&
+                  predicate_probe_expr_safe(rhs_e, ctx.ext, fn(_) { false }, allow_fallible=false)
+                  let outer_probe = !simple_or_outer_col && !safe_const_probe &&
+                  predicate_is_safe_outer_probe(rhs_e, cols, ctx) &&
+                  predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode)
+                  if usable && (simple_or_outer_col || safe_const_probe || outer_probe) {
+                    if eqp_mode && (!expr_is_simple_const_or_param(rhs_inner) || expr_contains_param_or_column(rhs_e)) {
+                      match mop {
+                        Gt => { lower = Some((Integer(0L), false)); desc_parts.push(col_label + ">?") }
+                        Ge => { lower = Some((Integer(0L), true)); desc_parts.push(col_label + ">?") }
+                        Lt => { upper = Some((Integer(0L), false)); desc_parts.push(col_label + "<?") }
+                        Le => { upper = Some((Integer(0L), true)); desc_parts.push(col_label + "<?") }
+                        _ => ()
+                      }
+                    } else {
+                      let bound_val = if outer_probe {
+                        eval_index_probe(catalog, rhs_e, params, ctx)
+                      } else {
+                        eval_expr_ctx(catalog, rhs_e, [], EvalRow::empty(), None, params, ctx)
+                      }
+                      if outer_probe && bound_val is Err(_) { return Ok((None, false)) }
+                      match bound_val {
+                        Ok(v) =>
+                        if !v.is_null() {
+                          match exact_index_seek_value(v, col_aff, expr_affinity_ctx(catalog, rhs_e, cols, ctx), qcoll) {
+                            Some(cv) => {
+                              let det = expr_is_simple_const_or_param(rhs_e)
+                              match mop {
+                                Gt => {
+                                  if lower is Some(_) { multi_bound = true } else if det { consumed[cidx] = true }
+                                  lower = Some((cv, false)); desc_parts.push(col_label + ">?")
+                                }
+                                Ge => {
+                                  if lower is Some(_) { multi_bound = true } else if det { consumed[cidx] = true }
+                                  lower = Some((cv, true)); desc_parts.push(col_label + ">?")
+                                }
+                                Lt => {
+                                  if upper is Some(_) { multi_bound = true } else if det { consumed[cidx] = true }
+                                  upper = Some((cv, false)); desc_parts.push(col_label + "<?")
+                                }
+                                Le => {
+                                  if upper is Some(_) { multi_bound = true } else if det { consumed[cidx] = true }
+                                  upper = Some((cv, true)); desc_parts.push(col_label + "<?")
+                                }
+                                _ => ()
+                              }
+                            }
+                            None => ()
+                          }
+                        }
+                        Err(_) => ()
+                      }
+                    }
+                  }
+                }
+                _ => ()
+              }
+              None => ()
+            }
+          }
+          Between(val_e, low_e, high_e, false) => {
+            let lo_outer = predicate_is_safe_outer_probe(low_e, cols, ctx)
+            let hi_outer = predicate_is_safe_outer_probe(high_e, cols, ctx)
+            let safe_bound = fn(bound : Expr, is_outer : Bool) {
+              expr_is_simple_const_or_param(strip_outer_collate(bound)) ||
+              bound_outer_column_value(strip_outer_collate(bound), cols, ctx) is Some(_) ||
+              predicate_probe_expr_safe(bound, ctx.ext, fn(_) { false }, allow_fallible=false) ||
+              is_outer
+            }
+            let outer_prefix_ok = !(lo_outer || hi_outer) ||
+            predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode)
+            if expr_matches_index_col(val_e, ic.expr, alias) &&
+            safe_bound(low_e, lo_outer) && safe_bound(high_e, hi_outer) && outer_prefix_ok &&
+            (if eqp_mode { expr_only_refs_outer_or_const(low_e, cols, outer_aliases) } else { !expr_refs_current_table(low_e, cols) }) &&
+            (if eqp_mode { expr_only_refs_outer_or_const(high_e, cols, outer_aliases) } else { !expr_refs_current_table(high_e, cols) }) {
+              let qcoll_l = match pick_comparison_collation_ctx(val_e, low_e, cols, ctx) { Ok(c) => c; Err(_) => sqlite_verify_core::Collation::Binary }
+              let qcoll_h = match pick_comparison_collation_ctx(val_e, high_e, cols, ctx) { Ok(c) => c; Err(_) => sqlite_verify_core::Collation::Binary }
+              let laff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, low_e, cols, ctx))
+              let haff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, high_e, cols, ctx))
+              if sqlite_verify_core::index_usable(verify_col_aff, ix_coll, qcoll_l, sqlite_verify_core::IndexPredicate::IndexGe, laff, is_partial, partial_matched) &&
+              sqlite_verify_core::index_usable(verify_col_aff, ix_coll, qcoll_h, sqlite_verify_core::IndexPredicate::IndexLe, haff, is_partial, partial_matched) {
+                if eqp_mode && (!expr_is_simple_const_or_param(strip_outer_collate(low_e)) ||
+                  !expr_is_simple_const_or_param(strip_outer_collate(high_e)) ||
+                  expr_contains_param_or_column(low_e) || expr_contains_param_or_column(high_e)) {
+                  lower = Some((Integer(0L), true))
+                  upper = Some((Integer(0L), true))
+                  desc_parts.push(col_label + ">? AND " + col_label + "<?")
+                } else {
+                  let lo_val = if lo_outer { eval_index_probe(catalog, low_e, params, ctx) } else { eval_expr_ctx(catalog, low_e, [], EvalRow::empty(), None, params, ctx) }
+                  let hi_val = if hi_outer { eval_index_probe(catalog, high_e, params, ctx) } else { eval_expr_ctx(catalog, high_e, [], EvalRow::empty(), None, params, ctx) }
+                  if (lo_outer && lo_val is Err(_)) || (hi_outer && hi_val is Err(_)) { return Ok((None, false)) }
+                  match (lo_val, hi_val) {
+                    (Ok(lv), Ok(hv)) =>
+                    if !lv.is_null() && !hv.is_null() {
+                      match (
+                        exact_index_seek_value(lv, col_aff, expr_affinity_ctx(catalog, low_e, cols, ctx), qcoll_l),
+                        exact_index_seek_value(hv, col_aff, expr_affinity_ctx(catalog, high_e, cols, ctx), qcoll_h),
+                      ) {
+                        (Some(slv), Some(shv)) => {
+                          if lower is Some(_) || upper is Some(_) {
+                            multi_bound = true
+                          } else if expr_is_simple_const_or_param(low_e) && expr_is_simple_const_or_param(high_e) {
+                            consumed[cidx] = true
+                          }
+                          lower = Some((slv, true))
+                          upper = Some((shv, true))
+                          desc_parts.push(col_label + ">? AND " + col_label + "<?")
+                        }
+                        _ => ()
+                      }
+                    }
+                    _ => ()
+                  }
+                }
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+      if ci > 0 && lower is None && upper is None &&
+      join_scalar_index_bound(catalog, scalar_range, ic, alias, cols, ctx) is Some(bound) {
+        let placeholder = Some((Integer(0L), bound.inclusive))
+        if bound.lower {
+          lower = placeholder
+          desc_parts.push(col_label + ">?")
+        } else {
+          upper = placeholder
+          desc_parts.push(col_label + "<?")
+        }
+      }
+      // SQLite adds a virtual strict lower bound for a plain nullable column.
+      // An explicit lower bound takes precedence over this synthetic bound.
+      if lower is None && key_expr is Column(_, name) && indexed_column_can_be_null(schema, name) {
+        for cidx, conj in conjuncts {
+          let operand = match conj {
+            IsNull(e, true) | Binary(IsNot, e, NullLit) => e
+            _ => continue
+          }
+          if operand is Column(_, _) && expr_matches_index_col(operand, key_expr, alias) &&
+          expr_collation(operand, cols) is Ok(Some(col_coll)) && collations_equal(col_coll, ix_coll) {
+            lower = Some((Null, false))
+            desc_parts.insert(range_desc_start, col_label + ">?")
+            consumed[cidx] = true
+            break
+          }
+        }
+      }
+      break
+    }
+    let mut all_where_consumed = all_where_safe && !is_partial && !multi_bound
+    if all_where_consumed {
+      for c in consumed {
+        if !c { all_where_consumed = false; break }
+      }
+    }
+    let has_tuple = lower_tuple is Some(_) || upper_tuple is Some(_)
+    let row_value_where_consumed = has_tuple && all_where_consumed && safe_to_reorder_where
+    let is_pk = is_without_rowid_pk(schema, ix)
+    let has_range = match lower { Some(_) => true; None => false } || match upper { Some(_) => true; None => false }
+    let is_unique_point = ix.unique && eq_prefix.length() == ix.columns.length() && !has_range && !has_nullable_is_eq
+    let single_table_query = match select_for_covering {
+      Some(sel) => sel.from is Some(RefTable(_, _, _, _))
+      None => false
+    }
+    let (order_by_prefix, prefix_reverse) = index_order_by_prefix(schema, ix, alias, cols, eq_prefix.length(), eq_colls, order_by, include_wr_pk=single_table_query)
+    let is_unique_shortcut = is_unique_point && single_table_query && !is_partial && forced_index is None
+    let unique_order_by_satisfied = if is_unique_point && single_table_query && order_by.length() > 0 {
+      let mut ok = true
+      for item in order_by {
+        if !predicate_is_pure_infallible(item.expr, ctx.ext) {
+          ok = false
+          break
+        }
+      }
+      ok
+    } else {
+      false
+    }
+    let order_by_satisfied = (order_by.length() > 0 && order_by_prefix == order_by.length()) || unique_order_by_satisfied
+    let eff_order_by_prefix = if unique_order_by_satisfied { order_by.length() } else { order_by_prefix }
+    let reverse = order_by.length() > 0 && order_by_prefix == order_by.length() && prefix_reverse
+    let group_by_satisfied = index_satisfies_group_by(schema, ix, alias, cols, eq_prefix.length(), eq_colls, group_by)
+    let full_scan_for_order = order_by_satisfied && (has_limit || is_pk || safe_to_reorder_where)
+    let full_covering_candidate = covering_scan && !is_partial && !is_pk
+    if eq_prefix.length() == 0 && !has_range && forced_index is None && !full_scan_for_order && !group_by_satisfied &&
+    !full_covering_candidate && !(is_partial && partial_matched && !has_null_eq) {
+      continue
+    }
+    let (is_covering, covered_needed) = match select_for_covering {
+      Some(sel) => {
+        let needed : Array[Bool] = []
+        for _ in cols { needed.push(false) }
+        let required = if order_by_satisfied { SelectStmt::{ ..sel, order_by: [] } } else { sel }
+        let in_scope_ctes = ctx_cte_names(ctx)
+        mark_select_table_cols(catalog, required, alias, cols, needed, ix.where_clause, selected=Some(ix), in_scope_ctes=in_scope_ctes)
+        let cov = index_covers_needed_cols(schema, ix, cols, needed) ||
+        (!(lower_tuple is Some(_) || upper_tuple is Some(_)) &&
+          expression_index_projection(catalog, required, schema, ix, alias, cols, ext=Some(ctx.ext), in_scope_ctes=in_scope_ctes) is Some(_))
+        (cov, index_covered_needed_count(schema, ix, cols, needed))
+      }
+      None => match needed_for_covering {
+        Some(needed) => (index_covers_needed_cols(schema, ix, cols, needed), index_covered_needed_count(schema, ix, cols, needed))
+        None => (false, 0)
+      }
+    }
+    let distinct_ordered = is_covering && full_covering_candidate && select_for_covering is Some(sel) &&
+    sel.distinct && index_distinct_prefix(sel, ix, cols)
+    let full_covering_scan = full_covering_candidate && is_covering &&
+    ((distinct_ordered && !schema.without_rowid) || ix.columns.length() < cols.length())
+    if eq_prefix.length() == 0 && !has_range && forced_index is None && !full_scan_for_order && !group_by_satisfied &&
+    !full_covering_scan && !(is_partial && partial_matched && !has_null_eq) { continue }
+    // Analyzed indexes already describe the subset covered by the predicate.
+    let stat = read_stat1_for_index(catalog, schema.name, ix.name)
+    let extra_equalities = if stat is None && has_limit && order_by.length() > 0 &&
+    safe_to_reorder_where && ix.where_clause is Some(predicate) {
+      partial_index_extra_equalities(predicate, ix, eq_prefix.length(), alias, cols)
+    } else { 0 }
+    // Estimate cost using `sqlite_stat1` if available, else heuristic.
+    let range_selectivity = 0.25
+    let mut est_cost =
+    match stat {
+      Some(st) => {
+        let mut c = if st.length() > 0 && st[0] > 0L { st[0].to_double() } else { base_scan_cost }
+        if eq_prefix.length() > 0 {
+          let sidx = if eq_prefix.length() < st.length() { eq_prefix.length() } else { st.length() - 1 }
+          if sidx >= 1 {
+            c = st[sidx].to_double()
+          }
+        }
+        if has_range {
+          c = c * range_selectivity
+        }
+        if c < 1.0 { 1.0 } else { c }
+      }
+      None => {
+        let mut c = base_scan_cost
+        if ix.unique && eq_prefix.length() == ix.columns.length() && !has_range {
+          c = 1.0
+        } else {
+          let mut k = 0
+          while k < eq_prefix.length() + extra_equalities {
+            c = c * 0.1
+            k = k + 1
+          }
+          if has_range {
+            c = c * range_selectivity
+          }
+        }
+        if c < 1.0 { 1.0 } else { c }
+      }
+    }
+    if is_partial && extra_equalities == 0 {
+      est_cost = est_cost * 0.5
+    }
+    if group_by_satisfied {
+      est_cost = est_cost * 0.5
+    }
+    if order_by_satisfied {
+      if has_limit && extra_equalities > 0 && !has_range && !is_covering {
+        // At equal selectivity, a range seek may win over sorting avoidance
+        // when the ordered index still needs table lookups.
+        est_cost = est_cost * range_selectivity
+      } else if has_limit {
+        let capped = if est_cost > 50.0 { 50.0 } else { est_cost }
+        est_cost = capped * 0.2
+      } else {
+        est_cost = est_cost * 0.5
+      }
+    }
+    if full_covering_scan {
+      let width = (ix.columns.length() + 1).to_double() / (cols.length() + 1).to_double()
+      est_cost = est_cost * width * (if distinct_ordered { 0.5 } else { 1.0 })
+    }
+    // Only use an index if strictly cheaper than full table scan!
+    let cost_against_scan = if is_covering { est_cost * 0.9 } else { est_cost }
+    if cost_against_scan < base_scan_cost || forced_index is Some(_) {
+      let sb = StringBuilder::new()
+      let mut di = 0
+      while di < desc_parts.length() {
+        if di > 0 { sb.write_string(" AND ") }
+        sb.write_string(desc_parts[di])
+        di = di + 1
+      }
+      let cand = IndexPlan::{
+        index_name: ix.name,
+        is_primary_key: is_pk,
+        is_range: has_range,
+        is_covering,
+        all_where_consumed: all_where_consumed && !has_tuple,
+        row_value_where_consumed,
+        order_by_satisfied,
+        order_by_prefix: eff_order_by_prefix,
+        group_by_satisfied,
+        distinct_ordered,
+        reverse,
+        eq_prefix,
+        lower,
+        upper,
+        lower_tuple,
+        upper_tuple,
+        pred_desc: sb.to_string(),
+        est_cost,
+        is_unique_point,
+        is_unique_shortcut,
+      }
+      let better = match (best, best_index) {
+        (Some(prev), Some((prev_ix, prev_stat, prev_unique_point, prev_unique_shortcut, prev_covered_needed))) => {
+          if is_unique_shortcut != prev_unique_shortcut {
+            is_unique_shortcut
+          } else if is_unique_point != prev_unique_point {
+            if is_unique_point {
+              unique_point_beats(cand, prev, prev_stat is Some(_))
+            } else {
+              !unique_point_beats(prev, cand, stat is Some(_))
+            }
+          } else if single_table_query &&
+          cand.eq_prefix.length() > 0 && prev.eq_prefix.length() > 0 &&
+          !cand.is_range && !prev.is_range &&
+          ((order_by.length() > 0 && cand.order_by_satisfied != prev.order_by_satisfied &&
+            ((ix.where_clause is None && prev_ix.where_clause is None && stat is None && prev_stat is None) ||
+              cand.eq_prefix.length() == prev.eq_prefix.length())) ||
+          (cand.is_primary_key != prev.is_primary_key && cand.eq_prefix.length() == prev.eq_prefix.length())) {
+            let sel_cols = match select_for_covering { Some(sel) => sel.columns.length(); None => 1 }
+            let (cand_run, cand_w, cand_out) = index_search_rank(schema, ix, cols, cand, stat, table_rows)
+            let (prev_run, prev_w, prev_out) = index_search_rank(schema, prev_ix, cols, prev, prev_stat, table_rows)
+            let cand_total = if order_by.length() == 0 || cand.order_by_satisfied { cand_run } else {
+              index_log_sum(cand_run, index_order_sort_cost(cand_out, order_by.length(), cand.order_by_prefix, sel_cols, has_limit))
+            }
+            let prev_total = if order_by.length() == 0 || prev.order_by_satisfied { prev_run } else {
+              index_log_sum(prev_run, index_order_sort_cost(prev_out, order_by.length(), prev.order_by_prefix, sel_cols, has_limit))
+            }
+            cand_total < prev_total || (cand_total == prev_total && (cand_w < prev_w || (cand_w == prev_w && !cand.is_primary_key)))
+          } else {
+            let cost = index_cost_against(cand, prev)
+            let prev_cost = index_cost_against(prev, cand)
+            let same_cost = cost == prev_cost &&
+            cand.eq_prefix.length() == prev.eq_prefix.length() &&
+            cand.is_covering == prev.is_covering &&
+            cand.order_by_satisfied == prev.order_by_satisfied &&
+            cand.group_by_satisfied == prev.group_by_satisfied &&
+            cand.distinct_ordered == prev.distinct_ordered
+            let tie_prefers_cand = if !same_cost { false } else if cand.pred_desc != "" && prev.pred_desc != "" {
+              let (run, width, _) = index_search_rank(schema, ix, cols, cand, stat, table_rows)
+              let (prev_run, prev_width, _) = index_search_rank(schema, prev_ix, cols, prev, prev_stat, table_rows)
+              if cand.is_primary_key != prev.is_primary_key {
+                run < prev_run || (run == prev_run && (width < prev_width || (width == prev_width && !cand.is_primary_key)))
+              } else {
+                // Catalog iteration is in creation order. Equal loops keep SQLite's
+                // first entry, which is the newest in its index list (Table.pIndex).
+                // On tied ordered non-covering loops, prefer covering more needed columns.
+                let order_tie = if !cand.is_covering && covered_needed != prev_covered_needed {
+                  covered_needed > prev_covered_needed
+                } else {
+                  width <= prev_width
+                }
+                run < prev_run || (run == prev_run && (!cand.order_by_satisfied || order_tie))
+              }
+            } else {
+              ix.columns.length() < prev_ix.columns.length() ||
+              (ix.columns.length() == prev_ix.columns.length() && !cand.is_primary_key)
+            }
+            cost < prev_cost || (cost == prev_cost && cand.eq_prefix.length() > prev.eq_prefix.length()) || tie_prefers_cand
+          }
+        }
+        _ => true
+      }
+      if better {
+        best = Some(cand)
+        best_index = Some((ix, stat, is_unique_point, is_unique_shortcut, covered_needed))
+      }
+    }
+  }
+  Ok((match best {
+    Some(plan) if plan.is_covering => Some(IndexPlan::{ ..plan, est_cost: plan.est_cost * 0.9 })
+    _ => best
+  }, false))
+}
+
+fn or_range_operand(expr : Expr) -> Option[(Expr, Bool)] {
+  match or_range_comparison(expr) {
+    Some((column, upper, _)) => Some((column, upper))
+    None => None
+  }
+}
+
+fn or_range_comparison(expr : Expr) -> Option[(Expr, Bool, Expr)] {
+  guard expr is Binary(op, lhs, rhs) && (op is Lt || op is Le || op is Gt || op is Ge) else { return None }
+  let upper = op is Lt || op is Le
+  if strip_outer_collate(lhs) is Column(_, _) && expr_is_simple_const_or_param(rhs) {
+    Some((strip_outer_collate(lhs), upper, rhs))
+  } else if strip_outer_collate(rhs) is Column(_, _) && expr_is_simple_const_or_param(lhs) {
+    Some((strip_outer_collate(rhs), !upper, lhs))
+  } else {
+    None
+  }
+}
+
+fn plan_index_or_access[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, where_clause : Option[Expr],
+  cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx,
+  select_for_covering : Option[SelectStmt] = None,
+  needed_for_covering : Option[Array[Bool]] = None,
+  eqp_mode : Bool = false,
+) -> Option[IndexOrAccess] {
+  guard where_clause is Some(predicate) && !ext_is_vtab(ctx.ext, schema.name) else { return None }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(predicate, conjuncts)
+  for i, term in conjuncts {
+    guard term is Binary(Or, lhs, rhs) else { continue }
+    let extra_terms : Array[Expr] = []
+    for j, extra in conjuncts { if i != j { extra_terms.push(extra) } }
+    if plan_multi_index_or_branches(catalog, schema, alias, term, lhs, rhs, cols, params, ctx, extra_terms,
+      select_for_covering, needed_for_covering, eqp_mode) is Some(plan) { return Some(plan) }
+  }
+  None
+}
+
+///| Generates standard SQLite 4-column `EXPLAIN QUERY PLAN` output.
+pub fn explain_query_plan[C : ReadCatalog](
+  catalog : C,
+  stmt : Stmt,
+  params : QueryParams,
+) -> Result[QueryResult, SqlError] {
+  explain_query_plan_with_ext(catalog, stmt, params, CatalogExtHooks::none())
+}
+
+///| Generates standard SQLite 4-column `EXPLAIN QUERY PLAN` output with optional extension hooks.
+///| A read-only catalog lacks the connection metadata needed to omit a DELETE scan.
+pub fn explain_query_plan_with_ext[C : ReadCatalog](
+  catalog : C,
+  stmt : Stmt,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+) -> Result[QueryResult, SqlError] {
+  explain_query_plan_impl(catalog, stmt, params, ext, false)
+}
+
+fn explain_query_plan_for_exec[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  stmt : Stmt,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+) -> Result[QueryResult, SqlError] {
+  let truncate_delete = stmt is Delete(del) && delete_eqp_uses_truncate(catalog, del, ext)
+  explain_query_plan_impl(catalog, stmt, params, ext, truncate_delete)
+}
+
+fn explain_dml_cache_where[C : ReadCatalog](
+  catalog : C,
+  table_name : String,
+  table_alias : Option[String],
+  with_clause : Option[WithClause],
+  where_clause : Option[Expr],
+  base_ctx : EvalCtx,
+) -> (Option[Expr], EvalCtx) {
+  guard catalog.get_table(table_name) is Some(schema) else { return (where_clause, base_ctx) }
+  let alias = table_alias.unwrap_or(schema.name)
+  let local = OuterMeta::{ cols: table_bound_cols(schema, alias), rowid_flags: [(alias, !schema.without_rowid)] }
+  let dml_ctx = match with_clause {
+    Some(wc) if base_ctx.ctes.length() == 0 =>
+    match bind_with_cte_stubs(catalog, wc, None, [], [], [], base_ctx.ext) {
+      Ok(stubs) => EvalCtx::{ ..base_ctx, ctes: stubs }
+      Err(_) => base_ctx
+    }
+    _ => base_ctx
+  }
+  cache_where_subqueries(catalog, where_clause, local, dml_ctx)
+}
+
+fn explain_query_plan_impl[C : ReadCatalog](
+  catalog : C,
+  stmt : Stmt,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+  truncate_delete : Bool,
+  vdbe : Option[Array[VdbeAccess]] = None,
+  ctes : Array[CteTable] = [],
+) -> Result[QueryResult, SqlError] {
+  let quiet_ext = CatalogExtHooks::{ ..ext, plan_probe: None }
+  let base_ctx = EvalCtx::{ ..EvalCtx::empty(), ctes, ext: quiet_ext }
+  let (stmt, ctx) = match stmt {
+    Select(sel) =>
+    match build_select_plan(catalog, sel, base_ctx, []) {
+      Ok(plan) => (Stmt::Select(plan.stmt), base_ctx.with_prepared_plan(plan))
+      Err(_) => (inline_stmt_ctes(stmt), base_ctx)
+    }
+    Insert(ins) if ins.source is SelectSource(sel) => {
+      let ins_plan_ctx = match ins.with_clause {
+        Some(wc) if base_ctx.ctes.length() == 0 =>
+        match bind_with_cte_stubs(catalog, wc, None, [], [], [], quiet_ext) {
+          Ok(stubs) => EvalCtx::{ ..base_ctx, ctes: stubs }
+          Err(_) => base_ctx
+        }
+        _ => base_ctx
+      }
+      match build_select_plan(catalog, sel, ins_plan_ctx, []) {
+        Ok(plan) => (Stmt::Insert(InsertStmt::{ ..ins, source: SelectSource(plan.stmt) }), base_ctx.with_prepared_plan(plan))
+        Err(_) => (inline_stmt_ctes(stmt), base_ctx)
+      }
+    }
+    Update(_) =>
+    match inline_stmt_ctes(stmt) {
+      Update(upd) => {
+        let (where_clause, upd_ctx) = explain_dml_cache_where(catalog, upd.table_name, upd.table_alias, upd.with_clause, upd.where_clause, base_ctx)
+        (Stmt::Update(UpdateStmt::{ ..upd, where_clause }), upd_ctx)
+      }
+      other => (other, base_ctx)
+    }
+    Delete(_) =>
+    match inline_stmt_ctes(stmt) {
+      Delete(del) => {
+        let (where_clause, del_ctx) = explain_dml_cache_where(catalog, del.table_name, del.table_alias, del.with_clause, del.where_clause, base_ctx)
+        (Stmt::Delete(DeleteStmt::{ ..del, where_clause }), del_ctx)
+      }
+      other => (other, base_ctx)
+    }
+    _ => (inline_stmt_ctes(stmt), base_ctx)
+  }
+  let rows : Array[Array[Value]] = []
+  let selects : Array[SelectStmt] = []
+  let nested = fn(sub : SelectStmt) { collect_eqp_selects(sub, selects) }
+  let visit = fn(expr : Expr) { visit_expr_subqueries(expr, nested, visit_in=nested) }
+  match stmt {
+    Select(sel) => nested(sel)
+    Insert(ins) if ins.source is SelectSource(sel) => {
+      collect_eqp_with_selects(ins.with_clause, nested)
+      nested(sel)
+    }
+    Update(upd) => {
+      collect_eqp_with_selects(upd.with_clause, nested)
+      for assignment in upd.assignments { visit(assignment.1) }
+      if upd.from is Some(source) { collect_eqp_source_selects(source, visit, nested) }
+      visit_optional_expr(upd.where_clause, visit)
+    }
+    Delete(del) => {
+      collect_eqp_with_selects(del.with_clause, nested)
+      visit_optional_expr(del.where_clause, visit)
+    }
+    _ => ()
+  }
+  let eqp = ExplainPlanState::{ next_id: [1L], selects, scalar_context: false, compound_context: false, vdbe }
+  explain_stmt_plan(catalog, stmt, 0L, eqp, params, ctx, rows, truncate_delete)?
+  Ok(QueryResult::{
+    columns: ["id", "parent", "notused", "detail"],
+    rows,
+  })
+}
+
+struct ExplainPlanState {
+  next_id : Array[Int64]
+  selects : Array[SelectStmt]
+  scalar_context : Bool
+  compound_context : Bool
+  vdbe : Option[Array[VdbeAccess]]
+}
+
+fn push_eqp_row(rows : Array[Array[Value]], eqp : ExplainPlanState, parent : Int64, detail : String) -> Int64 {
+  let id = eqp.next_id[0]
+  eqp.next_id[0] = id + 1L
+  rows.push([Integer(id), Integer(parent), Integer(0L), Text(detail)])
+  id
+}
+
+// SQLite clears ordinary table and index trees directly for this plan.
+fn delete_eqp_uses_truncate[C : ReadCatalog + WriteCatalog](catalog : C, del : DeleteStmt, ext : CatalogExtHooks) -> Bool {
+  if del.where_clause is Some(_) || del.returning.length() > 0 || del.order_by.length() > 0 ||
+  del.limit is Some(_) || del.offset is Some(_) || ext_is_vtab(ext, del.table_name) ||
+  has_reserved_sqlite_prefix(del.table_name) {
+    return false
+  }
+  guard catalog.get_table(del.table_name) is Some(schema) else { return false }
+  if del.index_hint is IndexedBy(name) {
+    guard catalog.get_index(name) is Some(ix) && ascii_eq_ignore_case(ix.table_name, schema.name) &&
+    ix.where_clause is None else { return false }
+  }
+  for trigger in catalog.list_triggers(schema.name) {
+    if trigger.event is TrigDelete { return false }
+  }
+  if catalog.get_foreign_keys() {
+    if schema.foreign_keys.length() > 0 || has_referencing_foreign_key(catalog, schema) {
+      return false
+    }
+  }
+  true
+}
+
+fn explain_stmt_plan[C : ReadCatalog](
+  catalog : C,
+  stmt : Stmt,
+  parent : Int64,
+  eqp : ExplainPlanState,
+  params : QueryParams,
+  ctx : EvalCtx,
+  rows : Array[Array[Value]],
+  truncate_delete : Bool,
+) -> Result[Unit, SqlError] {
+  match stmt {
+    Select(sel) => explain_select_plan(catalog, sel, parent, eqp, params, ctx, rows)
+    Insert(ins) =>
+    match ins.source {
+      SelectSource(sel) => explain_select_plan(catalog, sel, parent, eqp, params, ctx, rows, tuple_lists=true)
+      _ => {
+        let _ = push_eqp_row(rows, eqp, parent, "SCAN CONSTANT ROW")
+        Ok(())
+      }
+    }
+    Update(upd) => {
+      // With FROM, validate INDEXED BY against the original WHERE clause, but
+      // skip index access so EQP matches exec_update's full target scan.
+      explain_dml_target_plan(
+        catalog, upd.table_name, upd.table_alias, upd.index_hint, upd.where_clause,
+        parent, eqp, params, ctx, rows, with_clause=upd.with_clause, allow_index_access=(upd.from is None),
+      )
+    }
+    Delete(del) => {
+      if truncate_delete { return Ok(()) }
+      explain_dml_target_plan(
+        catalog, del.table_name, del.table_alias, del.index_hint, del.where_clause,
+        parent, eqp, params, ctx, rows, with_clause=del.with_clause,
+      )
+    }
+    _ => Ok(())
+  }
+}
+
+fn visit_expr_subqueries(
+  expr : Expr,
+  visit : (SelectStmt) -> Unit,
+  visit_in : (SelectStmt) -> Unit = fn(_) { () },
+) -> Unit {
+  visit_expr_parts(expr, fn(child) { visit_expr_subqueries(child, visit, visit_in) }, visit, visit_in)
+}
+
+fn collect_eqp_with_selects(with_clause : Option[WithClause], visit : (SelectStmt) -> Unit) -> Unit {
+  if with_clause is Some(wc) {
+    for cte in wc.ctes { visit(cte.query) }
+  }
+}
+
+fn collect_eqp_source_selects(source : TableRef, visit : (Expr) -> Unit, nested : (SelectStmt) -> Unit) -> Unit {
+  match source {
+    RefSubquery(sub, _) => nested(sub)
+    RefTableValued(_, args, _) => { for arg in args { visit(arg) } }
+    RefJoin(left, _, right, cond) => {
+      collect_eqp_source_selects(left, visit, nested)
+      collect_eqp_source_selects(right, visit, nested)
+      if cond is JoinOn(expr) { visit(expr) }
+    }
+    _ => ()
+  }
+}
+
+// SQLite numbers a SELECT core after all the subqueries parsed within it.
+fn collect_eqp_selects(
+  sel : SelectStmt,
+  selects : Array[SelectStmt],
+  compound_tail : Option[SelectStmt] = None,
+) -> Unit {
+  let nested = fn(sub : SelectStmt) { collect_eqp_selects(sub, selects) }
+  let visit = fn(expr : Expr) { visit_expr_subqueries(expr, nested, visit_in=nested) }
+  collect_eqp_with_selects(sel.with_clause, nested)
+  collect_select_items(sel.columns, visit)
+  if sel.values_rows is Some(rows) {
+    for row in rows { for expr in row { visit(expr) } }
+  }
+  if sel.from is Some(source) { collect_eqp_source_selects(source, visit, nested) }
+  visit_optional_expr(sel.where_clause, visit)
+  for expr in sel.group_by { visit(expr) }
+  visit_optional_expr(sel.having, visit)
+  for window in sel.windows { collect_window_tables(window.spec, visit) }
+  let arms = sel.compound_terms.length()
+  if arms > 0 {
+    selects.push(sel)
+    // The AST stores the trailing clauses on the first core. SQLite parses
+    // them before assigning the last core its number.
+    for i, term in sel.compound_terms {
+      let tail = if i == arms - 1 { Some(sel) } else { None }
+      collect_eqp_selects(term.1, selects, tail)
+    }
+  } else {
+    let tail = compound_tail.unwrap_or(sel)
+    for term in tail.order_by { visit(term.expr) }
+    visit_optional_expr(tail.limit, visit)
+    visit_optional_expr(tail.offset, visit)
+    selects.push(sel)
+  }
+}
+
+///| Whether any SELECT in `stmt`, however deeply nested, names a table, view or table function in its FROM that `hit` accepts.
+///| CTE names are passed to `hit` too, and views are not opened.
+pub fn select_names_table(stmt : SelectStmt, hit : (String) -> Bool) -> Bool {
+  let selects : Array[SelectStmt] = []
+  collect_eqp_selects(stmt, selects)
+  for select in selects {
+    if select.from is Some(source) && source_names_table(source, hit) { return true }
+  }
+  false
+}
+
+fn source_names_table(source : TableRef, hit : (String) -> Bool) -> Bool {
+  match source {
+    RefTable(_, name, _, _) | RefTableValued(name, _, _) => hit(name)
+    RefJoin(left, _, right, _) => source_names_table(left, hit) || source_names_table(right, hit)
+    RefSubquery(_, _) => false
+  }
+}
+
+fn eqp_select_number(sub : SelectStmt, eqp : ExplainPlanState) -> Int {
+  let arms = sub.compound_terms.length()
+  let last = if arms == 0 { sub } else { sub.compound_terms[arms - 1].1 }
+  for i, select in eqp.selects {
+    if physical_equal(last, select) { return i + 1 }
+  }
+  0
+}
+
+fn explain_nested_subqueries[C : ReadCatalog](
+  catalog : C,
+  source : Option[TableRef],
+  subqueries : Array[SelectStmt],
+  parent : Int64,
+  eqp : ExplainPlanState,
+  params : QueryParams,
+  ctx : EvalCtx,
+  rows : Array[Array[Value]],
+  list_subqueries : Bool = false,
+) -> Result[Unit, SqlError] {
+  if subqueries.length() == 0 { return Ok(()) }
+  let outer = execution_outer_meta(ctx)
+  guard bind_from_schema_ctx(catalog, source, outer, ctx.ctes, [], ctx.ext) is Ok((cols, flags)) else { return Ok(()) }
+  let placeholder = make_null_eval_row(cols.length(), flags)
+  outer.push(eval_scope_meta(cols, placeholder))
+  let sub_ctx = ctx.push_outer(cols, placeholder)
+  for sub in subqueries {
+    let uncorrelated = validate_select_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) is Ok(())
+    if !uncorrelated && validate_select_ctx(catalog, sub, outer, ctx.ctes, [], ctx.ext) is Err(_) { continue }
+    let prefix = if uncorrelated { "" } else { "CORRELATED " }
+    let kind = if list_subqueries { "LIST SUBQUERY " } else { "SCALAR SUBQUERY " }
+    let sub_num = eqp_select_number(sub, eqp)
+    let suffix = kind + sub_num.to_string()
+    if sub_num > 0 && eqp_has_subquery_detail(rows, suffix) { continue }
+    let id = push_eqp_row(rows, eqp, parent, prefix + suffix)
+    let nested_eqp = if list_subqueries { eqp } else { ExplainPlanState::{ ..eqp, scalar_context: true } }
+    explain_select_plan(catalog, sub, id, nested_eqp, params, sub_ctx, rows)?
+  }
+  Ok(())
+}
+
+fn explain_select_plan[C : ReadCatalog](
+  catalog : C,
+  sel : SelectStmt,
+  parent : Int64,
+  eqp : ExplainPlanState,
+  params : QueryParams,
+  ctx_in : EvalCtx,
+  rows : Array[Array[Value]],
+  tuple_lists : Bool = false,
+) -> Result[Unit, SqlError] {
+  let outer = execution_outer_meta(ctx_in)
+  let ctx = if sel.with_clause is Some(wc) {
+    let scoped = match bind_with_cte_stubs(catalog, wc, Some(sel), outer, ctx_in.ctes, [], ctx_in.ext) {
+      Ok(stubs) => EvalCtx::{ ..ctx_in, ctes: stubs }
+      Err(_) => ctx_in
+    }
+    explain_with_clause_ctes(catalog, wc, sel, parent, eqp, params, scoped, rows)?
+    scoped
+  } else { ctx_in }
+  if plan_wrapped_compound_merge(catalog, sel, sel.limit is Some(_), params, ctx, [], eqp_mode=true)?
+  is Some((merged, plan, _)) {
+    let eqp = ExplainPlanState::{ ..eqp, compound_context: true }
+    return explain_compound_merge_subtree(catalog, merged, plan, plan.branches.length() - 1, parent, eqp, params, ctx, rows)
+  }
+  if sel.compound_terms.length() > 0 {
+    let eqp = ExplainPlanState::{ ..eqp, compound_context: true }
+    if plan_compound_merge_union_all(catalog, sel, sel.limit is Some(_), params, ctx, [], eqp_mode=true)? is Some(merge_plan) {
+      return explain_compound_merge_subtree(catalog, sel, merge_plan, merge_plan.branches.length() - 1, parent, eqp, params, ctx, rows)
+    }
+    let cid = push_eqp_row(rows, eqp, parent, "COMPOUND QUERY")
+    let lid = push_eqp_row(rows, eqp, cid, "LEFT-MOST SUBQUERY")
+    let left_core = SelectStmt::{
+      update_cache_slot: None,
+      plan_slot: None,
+      with_clause: None,
+      distinct: sel.distinct,
+      columns: sel.columns,
+      values_rows: sel.values_rows,
+      from: sel.from,
+      where_clause: sel.where_clause,
+      group_by: sel.group_by,
+      having: sel.having,
+      windows: sel.windows,
+      compound_terms: [],
+      order_by: [],
+      limit: None,
+      offset: None,
+    }
+    explain_select_plan(catalog, left_core, lid, eqp, params, ctx, rows)?
+    for term in sel.compound_terms {
+      let (op, rc) = term
+      let detail =
+      match op {
+        Union => "UNION USING TEMP B-TREE"
+        UnionAll => "UNION ALL"
+        Intersect => "INTERSECT USING TEMP B-TREE"
+        Except => "EXCEPT USING TEMP B-TREE"
+      }
+      let rid = push_eqp_row(rows, eqp, cid, detail)
+      explain_select_plan(catalog, rc, rid, eqp, params, ctx, rows)?
+    }
+    return Ok(())
+  }
+  // ORDER BY cannot sort the single output row of an ungrouped aggregate.
+  let sel = if sel.order_by.length() > 0 && sel.group_by.length() == 0 &&
+  select_has_aggregate_for_scope(catalog, sel, outer, outer.length(), ctx) {
+    SelectStmt::{ ..sel, order_by: [] }
+  } else { sel }
+  let order_by_prefix : Array[Int] = [0]
+  let group_by_satisfied : Array[Bool] = [false]
+  let distinct_ordered = [false]
+  let is_single_table = match sel.from { Some(RefTable(_, _, _, _)) => true; _ => false }
+  let can_plan_order_by = match sel.from {
+    Some(RefTable(_, _, _, _)) | Some(RefJoin(_, _, _, _)) | Some(RefTableValued(_, _, _)) => true
+    _ => false
+  }
+  let plan_group_by = if is_single_table && sel.group_by.length() > 0 &&
+  select_group_by_safe_for_index(sel.group_by, sel.columns) {
+    sel.group_by
+  } else {
+    []
+  }
+  let plan_order_by = if can_plan_order_by && !sel.distinct &&
+  (sel.group_by.length() == 0 || plan_group_by.length() > 0) &&
+  select_order_by_safe_for_index(sel.order_by, sel.columns) {
+    sel.order_by
+  } else {
+    []
+  }
+  let has_limit = sel.limit is Some(_)
+  let outer_aliases : Array[String] = []
+  for enclosing in ctx.outer_scopes {
+    for flag in enclosing.row.table_rowids { outer_aliases.push(flag.0) }
+    for col in enclosing.cols { if col.table_alias != "" && !str_array_contains_icase(outer_aliases, col.table_alias) { outer_aliases.push(col.table_alias) } }
+  }
+  match sel.from {
+    None => {
+      let _ = push_eqp_row(rows, eqp, parent, "SCAN CONSTANT ROW")
+    }
+    Some(tref) =>
+    explain_table_ref_plan(
+      catalog,
+      tref,
+      sel.where_clause,
+      parent,
+      eqp,
+      params,
+      ctx,
+      rows,
+      select_for_covering=Some(sel),
+      order_by=plan_order_by,
+      group_by=plan_group_by,
+      has_limit=has_limit,
+      order_by_prefix=order_by_prefix,
+      group_by_satisfied=group_by_satisfied,
+      distinct_ordered=distinct_ordered,
+      outer_aliases=outer_aliases,
+      hint_predicates=collapse_parse_false_opt(sel.where_clause),
+    )?
+  }
+  let filters : Array[SelectStmt] = []
+  if sel.from is Some(tref) {
+    let join_subs : Array[SelectStmt] = []
+    collect_join_on_subqueries(tref, join_subs)
+    for sub in join_subs {
+      if validate_select_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) is Ok(()) { filters.push(sub) }
+    }
+  }
+  visit_optional_expr(sel.where_clause, fn(e) { visit_expr_subqueries(e, fn(sub) { filters.push(sub) }) })
+  explain_nested_subqueries(catalog, sel.from, filters, parent, eqp, params, ctx, rows)?
+  if tuple_lists && sel.where_clause is Some(predicate) {
+    let lists : Array[SelectStmt] = []
+    collect_tuple_list_filters(predicate, lists)
+    explain_nested_subqueries(catalog, sel.from, lists, parent, eqp, params, ctx, rows, list_subqueries=true)?
+  }
+  if sel.group_by.length() > 0 && !group_by_satisfied[0] {
+    let _ = push_eqp_row(rows, eqp, parent, "USE TEMP B-TREE FOR GROUP BY")
+  }
+  let output : Array[SelectStmt] = []
+  let visit = fn(e : Expr) { visit_expr_subqueries(e, fn(sub) { output.push(sub) }) }
+  visit_optional_expr(sel.having, visit)
+  collect_select_items(sel.columns, visit)
+  for ob in sel.order_by { visit(ob.expr) }
+  explain_nested_subqueries(catalog, sel.from, output, parent, eqp, params, ctx, rows)?
+  if sel.distinct && !distinct_ordered[0] {
+    let _ = push_eqp_row(rows, eqp, parent, "USE TEMP B-TREE FOR DISTINCT")
+  }
+  let remaining = sel.order_by.length() - order_by_prefix[0]
+  if remaining > 0 {
+    let terms = if order_by_prefix[0] == 0 { "" }
+    else if remaining == 1 { "LAST TERM OF " }
+    else { "LAST " + remaining.to_string() + " TERMS OF " }
+    let _ = push_eqp_row(rows, eqp, parent, "USE TEMP B-TREE FOR " + terms + "ORDER BY")
+  }
+  Ok(())
+}
+
+fn collect_tref_aliases(tref : TableRef, out : Array[String]) -> Unit {
+  match tref {
+    RefTable(_, name, alias_opt, _) => out.push(alias_opt.unwrap_or(name))
+    RefTableValued(name, _, alias_opt) => out.push(alias_opt.unwrap_or(name))
+    RefSubquery(_, Some(a)) => out.push(a)
+    RefSubquery(_, None) => ()
+    RefJoin(l, _, r, _) => {
+      collect_tref_aliases(l, out)
+      collect_tref_aliases(r, out)
+    }
+  }
+}
+
+fn has_eqp_rowid_lookup(
+  schema : TableSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  outer_aliases : Array[String],
+) -> Bool {
+  if schema.without_rowid { return false }
+  guard where_clause is Some(w) else { return false }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(w, conjuncts)
+  for c in conjuncts {
+    if c is Binary(Eq, lhs, rhs) {
+      let is_rid_col = fn(e : Expr) -> Bool {
+        match e {
+          Column(t_opt, cn) => {
+            let tbl_ok = match t_opt { Some(t) => ascii_eq_ignore_case(t, alias); None => true }
+            if !tbl_ok { false }
+            else if is_rowid_name(cn) { true }
+            else {
+              match schema.rowid_alias_col {
+                Some(rc) if rc < cols.length() => ascii_eq_ignore_case(cols[rc].col_name, cn)
+                _ => false
+              }
+            }
+          }
+          _ => false
+        }
+      }
+      if (is_rid_col(lhs) && expr_only_refs_outer_or_const(rhs, cols, outer_aliases)) ||
+      (is_rid_col(rhs) && expr_only_refs_outer_or_const(lhs, cols, outer_aliases)) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn explain_table_ref_plan[C : ReadCatalog](
+  catalog : C,
+  tref : TableRef,
+  where_clause : Option[Expr],
+  parent : Int64,
+  eqp : ExplainPlanState,
+  params : QueryParams,
+  ctx : EvalCtx,
+  rows : Array[Array[Value]],
+  select_for_covering : Option[SelectStmt] = None,
+  order_by : Array[OrderByItem] = [],
+  group_by : Array[Expr] = [],
+  has_limit : Bool = false,
+  order_by_prefix : Array[Int] = [0],
+  group_by_satisfied : Array[Bool] = [false],
+  outer_aliases : Array[String] = [],
+  hint_predicates : Option[Expr] = None,
+  is_left_join_right : Bool = false,
+  join_on : Option[Expr] = None,
+  join_input : Bool = false,
+  join_order_satisfied : Bool = false,
+  distinct_ordered : Array[Bool] = [false],
+) -> Result[Unit, SqlError] {
+  let lj_suffix = if is_left_join_right { " LEFT-JOIN" } else { "" }
+  match tref {
+    RefTable(_, table_name, alias_opt, hint) => {
+      let label = match alias_opt { Some(a) => a; None => table_name }
+      match catalog.get_table(table_name) {
+        Some(schema) => {
+          let alias = match alias_opt { Some(a) => a; None => schema.name }
+          if where_clause is None && hint is NoIndexHint && group_by.length() == 0 && order_by.length() == 0 &&
+          select_for_covering is Some(sel) && sel.windows.length() == 0 && !sel.distinct &&
+          sel.where_clause is None && sel.order_by.length() == 0 &&
+          sel.from is Some(RefTable(None, _, _, _)) &&
+          detect_rowid_minmax_order_select(schema, alias, sel.columns, sel.having, ctx.ext) is Some(ob) &&
+          (ctx.ctes.length() == 0 || find_cte_in_list(ctx.ctes, table_name) is None) &&
+          catalog.get_view(table_name) is None {
+            if eqp.vdbe is Some(trace) {
+              let cols = table_bound_cols(schema, alias)
+              trace.push(vdbe_access(catalog, schema, alias, cols, select_for_covering, None, false, Scan, ob.desc, true))
+            }
+            order_by_prefix[0] = 1
+            let _ = push_eqp_row(rows, eqp, parent, "SEARCH " + label + lj_suffix)
+            return Ok(())
+          }
+          let cols = table_bound_cols(schema, alias)
+          let access = fn(index : Option[String], covering : Bool, seek : VdbeSeek, reverse : Bool, ordered : Bool) {
+            if eqp.vdbe is Some(trace) {
+              trace.push(vdbe_access(catalog, schema, alias, cols, select_for_covering, index, covering, seek, reverse, ordered))
+            }
+          }
+          let hint_where = match hint_predicates { Some(_) => hint_predicates; None => collapse_parse_false_opt(where_clause) }
+          let forced = validate_index_hint(catalog, schema, alias, hint, hint_where, cols)?
+          let forced_name = match forced { Some(ix) => Some(ix.name); None => None }
+          let rowid_range_plan = if forced is None {
+            try_plan_rowid_range_access(catalog, schema, alias, where_clause, cols, params, ctx,
+              order_by=order_by, outer_aliases=outer_aliases, eqp_mode=true, include_equality=true)?
+          } else { None }
+          if forced is None && (try_extract_rowid_lookup(schema, alias, where_clause, params) is Some(_) ||
+            rowid_range_plan is Some(rp) && rp.pred_desc == "rowid=?" ||
+            has_eqp_rowid_lookup(schema, alias, where_clause, cols, outer_aliases)) {
+            if order_by_all_in_table(schema, alias, cols, order_by) { order_by_prefix[0] = order_by.length() }
+            if group_by.length() > 0 { group_by_satisfied[0] = true }
+            access(None, false, RowidLookup, false, false)
+            let _ = push_eqp_row(rows, eqp, parent, "SEARCH " + label + " USING INTEGER PRIMARY KEY (rowid=?)" + lj_suffix)
+            return Ok(())
+          }
+          if forced is None && find_eqp_rowid_in_subquery(catalog, schema, alias, cols, where_clause, join_on, outer_aliases, ctx) is Some((sub, is_corr, is_list)) {
+            if !is_list && order_by_all_in_table(schema, alias, cols, order_by) { order_by_prefix[0] = order_by.length() }
+            if !is_list && group_by.length() > 0 { group_by_satisfied[0] = true }
+            access(None, false, RowidLookup, false, false)
+            let _ = push_eqp_row(rows, eqp, parent, "SEARCH " + label + " USING INTEGER PRIMARY KEY (rowid=?)" + lj_suffix)
+            let sub_num = eqp_select_number(sub, eqp).to_string()
+            let sub_kind = if is_list { "LIST SUBQUERY " } else { "SCALAR SUBQUERY " }
+            let sub_label = (if is_corr { "CORRELATED " } else { "" }) + sub_kind + sub_num
+            let sid = push_eqp_row(rows, eqp, parent, sub_label)
+            let sub_ctx = make_eqp_outer_ctx(ctx, outer_aliases)
+            let nested_eqp = if is_list { eqp } else { ExplainPlanState::{ ..eqp, scalar_context: true } }
+            explain_select_plan(catalog, sub, sid, nested_eqp, params, sub_ctx, rows)?
+            return Ok(())
+          }
+          let sec_plan = if hint is NotIndexed { None } else { plan_secondary_index_access(
+            catalog,
+            schema,
+            alias,
+            where_clause,
+            cols,
+            params,
+            ctx,
+            forced_index=forced_name,
+            order_by=order_by,
+            group_by=group_by,
+            has_limit=has_limit,
+            select_for_covering=select_for_covering,
+            outer_aliases=outer_aliases,
+            eqp_mode=true,
+            eqp_join_input=join_input,
+          ) }
+          if rowid_range_plan is Some(rp) {
+            if !secondary_beats_rowid_range(sec_plan, rp, has_limit) {
+              if rp.order_by_satisfied { order_by_prefix[0] = order_by.length() }
+              let bound = if rp.reverse { rp.upper } else { rp.lower }
+              let start = match bound { Some((_, inclusive)) => Some(inclusive); None => None }
+              access(None, false, RowidRange(start), rp.reverse, rp.order_by_satisfied)
+              let _ = push_eqp_row(rows, eqp, parent, "SEARCH " + label + " USING INTEGER PRIMARY KEY (" + rp.pred_desc + ")" + lj_suffix)
+              return Ok(())
+            }
+          }
+          if hint is NotIndexed {
+            let direction = if ext_is_vtab(ctx.ext, schema.name) { None } else { rowid_satisfies_order_by(schema, alias, cols, order_by) }
+            if direction is Some(_) { order_by_prefix[0] = order_by.length() }
+            access(None, false, Scan, direction.unwrap_or(false), direction is Some(_))
+            let _ = push_eqp_row(rows, eqp, parent, "SCAN " + label + lj_suffix)
+            return Ok(())
+          }
+          let in_plan = match plan_index_in_access(
+            catalog,
+            schema,
+            alias,
+            where_clause,
+            cols,
+            params,
+            ctx,
+            forced_index=forced_name,
+            select_for_covering=select_for_covering,
+            outer_aliases=outer_aliases,
+            eqp_mode=true,
+            eqp_join_input=join_input,
+            multi_in=!join_input,
+            join_order_satisfied=join_order_satisfied,
+            group_by=group_by,
+            require_group_by=(sec_plan is Some(p) && p.group_by_satisfied),
+            order_by=order_by,
+            require_order_by=(has_limit && sec_plan is Some(p) && p.order_by_satisfied),
+          ) {
+            Ok(p) => p
+            Err(_) => None
+          }
+          let use_in_plan = match (in_plan, sec_plan) {
+            (Some(ip), None) => Some(ip)
+            (Some(ip), Some(sp)) if in_plan_beats_index_plan(ip, sp, has_limit) => Some(ip)
+            _ => None
+          }
+          if use_in_plan is Some(ip) {
+            access(Some(ip.index_name), ip.is_covering, IndexSeek(Some(true), Some(true)), ip.reverse, ip.order_by_satisfied)
+            if ip.order_by_satisfied { order_by_prefix[0] = order_by.length() }
+            if ip.group_by_satisfied { group_by_satisfied[0] = true }
+            let detail = format_eqp_index_access(
+              ip.is_primary_key,
+              ip.index_name,
+              label,
+              true,
+              ip.is_covering,
+              ip.pred_desc,
+              lj_suffix,
+            )
+            let _ = push_eqp_row(rows, eqp, parent, detail)
+            if ip.subquery is Some(sub) {
+              let sid = push_eqp_row(rows, eqp, parent, "LIST SUBQUERY " + eqp_select_number(sub, eqp).to_string())
+              explain_select_plan(catalog, sub, sid, eqp, params, ctx, rows)?
+            }
+            for sub in ip.extra_subqueries {
+              let sid = push_eqp_row(rows, eqp, parent, "LIST SUBQUERY " + eqp_select_number(sub, eqp).to_string())
+              explain_select_plan(catalog, sub, sid, eqp, params, ctx, rows)?
+            }
+            return Ok(())
+          }
+          if forced is None && index_or_beats_sec_plan(sec_plan) &&
+          plan_index_or_access(catalog, schema, alias, where_clause, cols, params, ctx, select_for_covering=select_for_covering, eqp_mode=true) is Some(or_plan) {
+            if !schema.without_rowid && group_by.length() == 0 && rowid_satisfies_order_by(schema, alias, cols, order_by) is Some(_) {
+              order_by_prefix[0] = order_by.length()
+            }
+            explain_index_or_plan(catalog, schema, label, lj_suffix, parent, eqp, rows, or_plan, access)
+            return Ok(())
+          }
+          match sec_plan {
+            Some(plan) => {
+              if eqp.vdbe is Some(_) {
+                access(Some(plan.index_name), plan.is_covering, vdbe_index_seek(catalog, schema, plan), plan.reverse, plan.order_by_satisfied)
+              }
+              order_by_prefix[0] = plan.order_by_prefix
+              if plan.distinct_ordered { distinct_ordered[0] = true }
+              if plan.group_by_satisfied { group_by_satisfied[0] = true }
+              let detail = format_eqp_index_access(
+                plan.is_primary_key,
+                plan.index_name,
+                label,
+                plan.eq_prefix.length() > 0 || plan.is_range,
+                plan.is_covering,
+                plan.pred_desc,
+                lj_suffix,
+              )
+              let _ = push_eqp_row(rows, eqp, parent, detail)
+              return Ok(())
+            }
+            None if forced is Some(ix) => {
+              let cov = match select_for_covering {
+                Some(sel) => {
+                  let needed : Array[Bool] = []
+                  for _ in cols { needed.push(false) }
+                  mark_select_table_cols(catalog, sel, alias, cols, needed, ix.where_clause, in_scope_ctes=ctx_cte_names(ctx))
+                  index_covers_needed_cols(schema, ix, cols, needed)
+                }
+                None => false
+              }
+              access(Some(ix.name), cov, Scan, false, false)
+              let detail = format_eqp_index_access(is_without_rowid_pk(schema, ix), ix.name, label, false, cov, "", lj_suffix)
+              let _ = push_eqp_row(rows, eqp, parent, detail)
+              return Ok(())
+            }
+            None => {
+              let direction = if !schema.without_rowid && !ext_is_vtab(ctx.ext, schema.name) {
+                rowid_satisfies_order_by(schema, alias, cols, order_by)
+              } else {
+                None
+              }
+              access(None, false, Scan, direction.unwrap_or(false), direction is Some(_))
+              if direction is Some(_) {
+                order_by_prefix[0] = order_by.length()
+              }
+              let _ = push_eqp_row(rows, eqp, parent, "SCAN " + label + lj_suffix)
+              return Ok(())
+            }
+          }
+        }
+        None => {
+          if hint is IndexedBy(req) { return Err(Bind("no such index: " + req)) }
+          if is_sqlite_schema_name(table_name) && schema_rowid_order(label, order_by) is Some(_) {
+            order_by_prefix[0] = order_by.length()
+          }
+          let _ = push_eqp_row(rows, eqp, parent, "SCAN " + label + lj_suffix)
+          Ok(())
+        }
+      }
+    }
+    RefTableValued(fn_name, args, alias_opt) => {
+      let label = alias_opt.unwrap_or(fn_name)
+      if json_each_orders_rowid(fn_name, label, order_by) { order_by_prefix[0] = order_by.length() }
+      let index = match ascii_lower_string(fn_name) {
+        "json_each" | "json_tree" | "jsonb_each" | "jsonb_tree" =>
+        if args.length() == 2 { "3" } else if args.length() == 1 { "1" } else { "0" }
+        _ => "0"
+      }
+      let _ = push_eqp_row(rows, eqp, parent, "SCAN " + label + " VIRTUAL TABLE INDEX " + index + ":")
+      Ok(())
+    }
+    RefSubquery(sub, alias_opt) => {
+      let label = match alias_opt {
+        Some(alias) => alias
+        None if eqp.scalar_context || eqp.compound_context => "(subquery-" + eqp_select_number(sub, eqp).to_string() + ")"
+        None => "SUBQUERY"
+      }
+      let sid = push_eqp_row(rows, eqp, parent, "CO-ROUTINE " + label)
+      explain_select_plan(catalog, sub, sid, eqp, params, ctx, rows)?
+      if eqp.scalar_context || eqp.compound_context {
+        let _ = push_eqp_row(rows, eqp, parent, "SCAN " + label)
+      }
+      Ok(())
+    }
+    RefJoin(l, join_type, r, cond) => {
+      if reorder_inner_join_chain(catalog, tref, where_clause, params, ctx) is Some(chain) {
+        return explain_table_ref_plan(
+          catalog,
+          chain.tref,
+          where_clause,
+          parent,
+          eqp,
+          params,
+          ctx,
+          rows,
+          select_for_covering=select_for_covering,
+          order_by=[],
+          has_limit=has_limit,
+          order_by_prefix=order_by_prefix,
+          outer_aliases=outer_aliases,
+          hint_predicates=hint_predicates,
+          join_order_satisfied=join_order_satisfied,
+        )
+      }
+      let on_expr = match cond { JoinOn(e) => Some(e); _ => None }
+      let on_hint = collapse_parse_false_opt(on_expr)
+      let base_hints = match hint_predicates { Some(_) => hint_predicates; None => collapse_parse_false_opt(where_clause) }
+      let l_where = if join_type is Left { where_clause } else { combine_opt_and(where_clause, on_expr) }
+      let l_hints = if join_type is Left { base_hints } else { combine_opt_and(base_hints, on_hint) }
+      let l_order_by = if (join_type is Inner || join_type is Cross || join_type is Left) && order_by_matches_left(catalog, l, r, order_by, ctx) {
+        order_by
+      } else { [] }
+      explain_table_ref_plan(
+        catalog,
+        l,
+        l_where,
+        parent,
+        eqp,
+        params,
+        ctx,
+        rows,
+        select_for_covering=select_for_covering,
+        order_by=l_order_by,
+        has_limit=has_limit,
+        order_by_prefix=order_by_prefix,
+        outer_aliases=outer_aliases,
+        hint_predicates=l_hints,
+        join_order_satisfied=join_order_satisfied,
+      )?
+      let r_outer : Array[String] = []
+      for a in outer_aliases { r_outer.push(a) }
+      collect_tref_aliases(l, r_outer)
+      let r_ctx = match bind_from_schema_ctx(catalog, Some(l), execution_outer_meta(ctx), ctx.ctes, [], ctx.ext) {
+        Ok((cols, flags)) => ctx.push_outer(cols, make_null_eval_row(cols.length(), flags))
+        Err(_) => ctx
+      }
+      let r_where = if join_type is Left { on_expr } else { combine_opt_and(on_expr, where_clause) }
+      let r_hints = combine_opt_and(base_hints, on_hint)
+      explain_table_ref_plan(
+        catalog,
+        r,
+        r_where,
+        parent,
+        eqp,
+        params,
+        r_ctx,
+        rows,
+        select_for_covering=select_for_covering,
+        outer_aliases=r_outer,
+        hint_predicates=r_hints,
+        is_left_join_right=join_type is Left,
+        join_on=on_expr,
+        join_input=true,
+        join_order_satisfied=join_order_satisfied || (select_for_covering is Some(sel) && order_by_prefix[0] >= sel.order_by.length()),
+      )
+    }
+  }
+}

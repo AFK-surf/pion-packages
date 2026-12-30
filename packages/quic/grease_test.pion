@@ -1,0 +1,263 @@
+import "tls13"
+
+test "grease_quic_bit is an empty transport parameter for both roles" {
+  let tp = TransportParams::default()
+  let options = QuicTransportOptions::{ ..QuicTransportOptions::default(), grease_quic_bit: true }
+  for role in [SenderRole::Client, SenderRole::Server] {
+    let wire = require_ok(encode_transport_params_with_options(tp, role, options))
+    if !bytes_equal(wire, qhx("6ab200")) { panic("expected empty 0x2ab2 parameter") }
+    let (_, grease) = require_ok(decode_transport_params_with_grease(wire, role))
+    if !grease { panic("advertisement was lost") }
+    if !(decode_transport_params_with_grease(qhx("6ab20100"), role) is Err(QuicError::InvalidTransportParam)) {
+      panic("accepted a nonempty grease_quic_bit parameter")
+    }
+  }
+}
+
+test "grease transport parameter is deterministic and ignored by the receiver" {
+  let tp = TransportParams::default()
+  let options = QuicTransportOptions::{ ..QuicTransportOptions::default(), grease_transport_seed: Some(7UL) }
+  let wire = require_ok(encode_transport_params_with_options(tp, SenderRole::Client, options))
+  let (id, p) = require_ok(read_varint(wire, 0, wire.length()))
+  let (size, start) = require_ok(read_varint(wire, p, wire.length()))
+  if !(id % 31UL == 27UL && size <= 16UL && start + size.to_int64().to_int() == wire.length()) {
+    panic("invalid reserved transport parameter")
+  }
+  if !bytes_equal(wire, require_ok(encode_transport_params_with_options(tp, SenderRole::Client, options))) { panic("seed was unstable") }
+  let other = QuicTransportOptions::{ ..options, grease_transport_seed: Some(8UL) }
+  if bytes_equal(wire, require_ok(encode_transport_params_with_options(tp, SenderRole::Client, other))) { panic("seed had no effect") }
+  let decoded = require_ok(decode_transport_params(wire, SenderRole::Client))
+  if !bytes_equal(require_ok(encode_transport_params(decoded, SenderRole::Client)), Bytes::new(0)) {
+    panic("receiver retained an unknown transport parameter")
+  }
+}
+
+test "grease Chrome profile parameter order" {
+  let (tp, options) = TransportParams::for_browser(QuicTransportProfile::Chrome, 7UL)
+  let wire = require_ok(encode_transport_params_with_options(tp, SenderRole::Client, options))
+  let mut p = 0
+  for expected in [1UL, 3UL, 4UL, 5UL, 6UL, 7UL, 8UL, 9UL, 0x2ab2UL] {
+    let (id, next) = require_ok(read_varint(wire, p, wire.length()))
+    if !(id == expected) { panic("unexpected parameter order") }
+    let (size, start) = require_ok(read_varint(wire, next, wire.length()))
+    p = start + size.to_int64().to_int()
+  }
+  let (id, _) = require_ok(read_varint(wire, p, wire.length()))
+  if !(id % 31UL == 27UL) { panic("missing reserved parameter") }
+}
+
+fn grease_saw_packet(packets : Array[Bytes], long : Bool) -> Bool {
+  for packet in packets {
+    let mut at = 0
+    while at < packet.length() {
+      let b = packet[at].to_int()
+      let is_long = (b & 0x80) != 0
+      if is_long == long && (b & 0x40) == 0 { return true }
+      if !is_long { break }
+      match next_coalesced_packet_with_grease(packet, at, 8, true) {
+        Ok((_, next)) => at = next
+        Err(_) => break
+      }
+    }
+  }
+  false
+}
+
+fn grease_test_server(client : QuicClient) -> QuicConnection {
+  let ids = client.conn.ids
+  let cid = qhx("a102030405060708")
+  let reset_token = Bytes::new(16)
+  let local = TransportParams::{
+    ..h_transport(), initial_source_connection_id: Some(cid),
+    original_destination_connection_id: Some(ids.original), stateless_reset_token: Some(reset_token),
+  }
+  let transport = QuicTransportOptions::{
+    ..QuicTransportOptions::default(), grease_quic_bit: true, grease_send_seed: Some(9UL),
+  }
+  let params = match encode_transport_params_with_options(local, SenderRole::Server, transport) {
+    Ok(wire) => wire
+    Err(_) => panic("server transport encoding")
+  }
+  let random = seq_entropy(9)
+  let entropy = tls13::ServerEntropy::{
+    random: random.random_bytes(32), x25519_secret: random.random_bytes(32), p256_secret: random.random_bytes(32),
+    p384_secret: random.random_bytes(32), mlkem_m: random.random_bytes(32), signature_rnd: random.random_bytes(32),
+  }
+  let cfg = tls13::ServerConfig::{ ..h_server_config(), supported_groups: [tls13::group_x25519] }
+  let tls = match tls13::QuicTlsServer::new(cfg, entropy, params, ids.original) {
+    Ok(value) => value
+    Err(tls13::QuicTlsError::Tls(tls13::TlsError::InvalidState(msg))) => panic(msg)
+    Err(_) => panic("server TLS configuration")
+  }
+  let cubic = Cubic::new(1200L)
+  let server = QuicConnection::build(
+    Role::Server, TlsEndpoint::Server(tls), local, cid, ids.original, cubic, None, Some(cubic),
+    CcKind::Cubic, PathAddr::unspecified(), TransportExtensions::default(), transport,
+  )
+  server.client_initial_dcid = ids.original
+  server.peer_initial_id = Some(ids.source)
+  server.ids.destination = ids.source
+  server.active.validated = true
+  let _ = server.start(1000L)
+  server
+}
+
+fn grease_deliver(target : QuicConnection, packets : Array[Bytes], now : Int64, delivered : Array[QuicEvent]) -> Array[Bytes] {
+  let sent : Array[Bytes] = []
+  for packet in packets {
+    let events = target.receive(packet, now)
+    for event in events { delivered.push(event) }
+    for next in hs_sent(events) { sent.push(next) }
+  }
+  sent
+}
+
+fn grease_handshake_and_streams(client : QuicClient, coalesce : Bool = true) -> Unit {
+  let server = grease_test_server(client)
+  let up_events : Array[QuicEvent] = []
+  let down_events : Array[QuicEvent] = []
+  let first = hs_sent(client.start(1000L))
+  if grease_saw_packet(first, true) { panic("client greased its first Initial") }
+  let flight = grease_deliver(server, first, 1000L, up_events)
+  if !grease_saw_packet(flight, true) {
+    panic("server flight has no cleared long header, datagrams=" + flight.length().to_string())
+  }
+  let incoming = if coalesce {
+    let mut combined = Bytes::new(0)
+    for packet in flight { combined = combined.concat(packet) }
+    let (_, after_first) = require_ok(next_coalesced_packet_with_grease(combined, 0, 8, true))
+    if !(after_first < combined.length()) { panic("no coalesced handshake packet") }
+    [combined]
+  } else { flight }
+  let mut up = grease_deliver(client.conn, incoming, 1000L, down_events)
+  let mut down : Array[Bytes] = []
+  for i in 1..<21 {
+    let now = 1000L + 10L * i.to_int64()
+    for packet in hs_sent(client.poll(now)) { up.push(packet) }
+    down = grease_deliver(server, up, now, up_events)
+    for packet in hs_sent(server.poll(now)) { down.push(packet) }
+    up = grease_deliver(client.conn, down, now, down_events)
+  }
+  if !(client.conn.connected && server.connected) { panic("greased handshake did not complete") }
+
+  let from_client = match client.open_stream(true) {
+    Ok(id) => id
+    Err(_) => panic("client stream open")
+  }
+  let from_server = match server.open_stream(true) {
+    Ok(id) => id
+    Err(_) => panic("server stream open")
+  }
+  let mut client_clear = false
+  let mut server_clear = false
+  for i in 0..<8 {
+    let now = 1230L + 30L * i.to_int64()
+    if !(client.write_stream(from_client, pattern(from_client, 3 * i, 3), i == 7) is Ok(3)) { panic("client write stalled") }
+    if !(server.write_stream(from_server, pattern(from_server, 3 * i, 3), i == 7) is Ok(3)) { panic("server write stalled") }
+    for packet in hs_sent(client.poll(now)) { up.push(packet) }
+    client_clear = client_clear || grease_saw_packet(up, false)
+    down = grease_deliver(server, up, now, up_events)
+    for packet in hs_sent(server.poll(now)) { down.push(packet) }
+    server_clear = server_clear || grease_saw_packet(down, false)
+    up = grease_deliver(client.conn, down, now, down_events)
+  }
+  let received_up = Sink::new()
+  let received_down = Sink::new()
+  for event in up_events { received_up.absorb(event) }
+  for event in down_events { received_down.absorb(event) }
+  if !(client_clear && server_clear && !received_up.corrupt && !received_down.corrupt &&
+    received_up.got(from_client) == 24 && received_down.got(from_server) == 24 &&
+    received_up.finished(from_client) && received_down.finished(from_server)) {
+    panic("greased stream exchange did not deliver both streams intact")
+  }
+}
+
+test "grease fixed bit through the handshake and bidirectional stream" {
+  let (params, transport) = TransportParams::for_browser(QuicTransportProfile::Chrome, 7UL)
+  let ids = seq_entropy(84)
+  let client = require_ok(QuicClient::with_transport_options(h_client_config(), h_client_entropy(83), TransportParams::{ ..params, max_udp_payload_size: 4096UL }, ids.random_bytes(8), ids.random_bytes(8), transport))
+  grease_handshake_and_streams(client)
+}
+
+test "grease fixed bit through the BBRv3 handshake and bidirectional stream" {
+  let (params, transport) = TransportParams::for_browser(QuicTransportProfile::Chrome, 7UL)
+  let ids = seq_entropy(84)
+  let client = require_ok(QuicClient::with_bbr3(
+    h_client_config(), h_client_entropy(83), TransportParams::{ ..params, max_udp_payload_size: 4096UL }, ids.random_bytes(8), ids.random_bytes(8),
+    Bbr3Config::default(), tls13::HandshakeOptions::default(), TransportExtensions::default(), transport,
+  ))
+  grease_handshake_and_streams(client)
+}
+
+test "grease enabled client keeps fixed bits when the server omits the parameter" {
+  let (params, options) = TransportParams::for_browser(QuicTransportProfile::Chrome, 7UL)
+  let ids = seq_entropy(85)
+  let client = require_ok(QuicClient::with_transport_options(h_client_config(), h_client_entropy(85), params, ids.random_bytes(8), ids.random_bytes(8), options))
+  let net = h_net_with(client, h_endpoint_config())
+  net.start()
+  if !(net.client_saw(0) && net.server_saw(0)) { panic("server without RFC 9287 did not complete the handshake") }
+  let stream = require_ok(client.open_stream(true))
+  let msg = qhx("a017d3")
+  for i in 0..<8 {
+    if !(require_ok(client.write_stream(stream, msg, i == 7)) == 3) { panic("client write stalled") }
+    net.take_client(client.poll(net.now))
+    for wire in net.to_server {
+      if grease_saw_packet([wire.data], false) { panic("client greased a packet without peer support") }
+    }
+    net.run(30L)
+  }
+  for item in net.server_events {
+    let (_, event) = item
+    if event is QuicEvent::StreamData(id, _, true) && id == stream { return }
+  }
+  panic("server did not receive the stream FIN")
+}
+
+test "grease decoder rejects a duplicate advertisement" {
+  let wire = qhx("6ab2006ab200")
+  if !(decode_transport_params_with_grease(wire, SenderRole::Client) is Err(QuicError::DuplicateTransportParam)) {
+    panic("duplicate grease_quic_bit was accepted")
+  }
+}
+
+test "grease nonempty advertisement closes a real handshake with TRANSPORT_PARAMETER_ERROR" {
+  let ids = seq_entropy(86)
+  let scid = ids.random_bytes(8)
+  let dcid = ids.random_bytes(8)
+  let local = TransportParams::{ ..h_transport(), initial_source_connection_id: Some(scid) }
+  let standard = require_ok(encode_transport_params(local, SenderRole::Client))
+  let tls = require_ok(tls13::QuicTlsClient::new(h_client_config(), h_client_entropy(86), standard.concat(qhx("6ab20100")), dcid))
+  let cubic = Cubic::new(1200L)
+  let conn = QuicConnection::build(
+    Role::Client, TlsEndpoint::Client(tls), local, scid, dcid, cubic, None, Some(cubic),
+    CcKind::Cubic, PathAddr::unspecified(), TransportExtensions::default(), QuicTransportOptions::default(),
+  )
+  let net = h_net_with(QuicClient::{ conn: conn }, h_endpoint_config())
+  net.start()
+  for item in net.server_events {
+    let (_, event) = item
+    if event is QuicEvent::Closed(close) && !close.is_app && close.error_code == 0x08UL { return }
+  }
+  panic("server did not close with TRANSPORT_PARAMETER_ERROR")
+}
+
+fn grease_short_fixture(client : QuicClient, fixed_bit : Int) -> Bytes {
+  let cid = client.conn.ids.source
+  let keys = require_some(client.conn.keys[2].rx.current)
+  let offset = 1 + cid.length()
+  let mut header = Bytes::new(offset + 4)
+  header[0] = (fixed_bit | 3).to_byte()
+  cid.blit_to(header, 0, 1, cid.length())
+  let payload = require_ok(encode_frames([Frame::Ping]))
+  require_ok(protect_packet(keys, header, offset, 4, 0UL, payload))
+}
+
+test "grease unadvertised connection drops an authenticated short header with the QUIC bit cleared" {
+  let tp = h_transport()
+  let client = fixture_app(tp, tp)
+  let before = client.conn.stat_auth_packets_received
+  let _ = client.receive(grease_short_fixture(client, 0), 1L)
+  if !(client.conn.stat_auth_packets_received == before) { panic("accepted clear bit without advertisement") }
+  let _ = client.receive(grease_short_fixture(client, 0x40), 2L)
+  if !(client.conn.stat_auth_packets_received == before + 1UL) { panic("control packet was not authenticated") }
+}

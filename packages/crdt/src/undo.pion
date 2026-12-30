@@ -1,0 +1,585 @@
+///| Configuration for explicit, transaction-based undo history.
+pub struct UndoOptions {
+  pub tracked_origins : Array[String]
+  pub capture_timeout_ms : Int64
+  pub max_stack_items : Int
+  pub max_history_bytes : Int
+  pub ignore_remote_map_changes : Bool
+}
+
+pub fn UndoOptions::default() -> UndoOptions {
+  UndoOptions::{
+    tracked_origins: [],
+    capture_timeout_ms: 500L,
+    max_stack_items: 100,
+    max_history_bytes: 1048576,
+    ignore_remote_map_changes: false,
+  }
+}
+
+///| Local links between an old deletion and the new items that restored it.
+///| These are document metadata and never go on the wire.
+struct UndoLineage {
+  redone : Map[Int, Id]
+  original_type : Map[Int, Int]
+}
+
+struct UndoEntry {
+  inserted : DeleteSet
+  deleted : DeleteSet
+  origin : String
+  mut bytes : Int64
+}
+
+///| Bounded, caller-driven undo history for a single document.
+pub struct UndoManager {
+  priv scoped_types : Map[Int, Bool]
+  priv tracked_origins : Map[String, Bool]
+  priv options : UndoOptions
+  priv undo_stack : Array[UndoEntry]
+  priv redo_stack : Array[UndoEntry]
+  priv mut last_capture_ms : Option[Int64]
+  priv mut bytes : Int64
+  priv mut document : Option[Doc]
+}
+
+pub fn UndoManager::new(scope_type_ids : Array[Int], opts : UndoOptions) -> UndoManager {
+  let scoped_types : Map[Int, Bool] = Map::new()
+  let tracked_origins : Map[String, Bool] = Map::new()
+  for type_id in scope_type_ids {
+    scoped_types.set(type_id, true)
+  }
+  for origin in opts.tracked_origins {
+    tracked_origins.set(origin, true)
+  }
+  UndoManager::{
+    scoped_types: scoped_types,
+    tracked_origins: tracked_origins,
+    options: opts,
+    undo_stack: Array::new(),
+    redo_stack: Array::new(),
+    last_capture_ms: None,
+    bytes: 0L,
+    document: None,
+  }
+}
+
+fn Doc::original_undo_type(self : Doc, type_id : Int) -> Int {
+  match self.undo_lineage {
+    Some(lineage) => match lineage.original_type.get(type_id) {
+      Some(original) => original
+      None => type_id
+    }
+    None => type_id
+  }
+}
+
+fn UndoManager::includes(self : UndoManager, doc : Doc, item : Item) -> Bool {
+  let mut type_id = item.parent_id
+  while type_id >= 0 {
+    if self.scoped_types.contains(type_id) || self.scoped_types.contains(doc.original_undo_type(type_id)) {
+      return true
+    }
+    let carrier = doc.types[type_id].item_idx
+    type_id = if carrier >= 0 { doc.store.items[carrier].parent_id } else { -1 }
+  }
+  false
+}
+
+///| Capture clock intervals, not values. Tombstone contents stay in the document.
+fn UndoManager::capture_range(self : UndoManager, doc : Doc, out : DeleteSet, client : UInt64, first : UInt64, end : UInt64) -> Unit {
+  let mut clock = first
+  while clock < end {
+    let idx = doc.store.get_item_idx_cc(client, clock)
+    if idx < 0 {
+      break
+    }
+    let item = doc.store.items[idx]
+    let next = u64_sat_add(item.id.clock, item.len_u64)
+    let last = if next < end { next } else { end }
+    if !item.is_gc && self.includes(doc, item) {
+      out.add(client, clock, last - clock)
+    }
+    clock = last
+  }
+}
+
+fn UndoManager::capture(self : UndoManager, doc : Doc, commit : Commit) -> UndoEntry {
+  let inserted = DeleteSet::new()
+  let deleted = DeleteSet::new()
+  let client = doc.client_id
+  self.capture_range(doc, inserted, client, commit.before_sv.get(client), commit.after_sv.get(client))
+  for key in commit.delete_set.clients.keys() {
+    match commit.delete_set.clients.get(key) {
+      Some(ranges) => {
+        for range in ranges {
+          self.capture_range(doc, deleted, key.to_uint64(), range.clock, u64_sat_add(range.clock, range.len))
+        }
+      }
+      None => ()
+    }
+  }
+  inserted.ensure_sorted()
+  deleted.ensure_sorted()
+  let entry = UndoEntry::{ inserted: inserted, deleted: deleted, origin: commit.origin, bytes: 0L }
+  entry.bytes = entry.measure()
+  entry
+}
+
+///| Charge fixed overhead per entry, client bucket and interval, plus the origin bytes.
+fn UndoEntry::measure(self : UndoEntry) -> Int64 {
+  let mut bytes = 256L + self.origin.length().to_int64()
+  for changes in [self.inserted, self.deleted] {
+    for key in changes.clients.keys() {
+      match changes.clients.get(key) {
+        Some(ranges) => bytes = bytes + 128L + 64L * ranges.length().to_int64()
+        None => ()
+      }
+    }
+  }
+  bytes
+}
+
+fn UndoManager::discard(self : UndoManager, stack : Array[UndoEntry]) -> Unit {
+  for entry in stack {
+    self.bytes = self.bytes - entry.bytes
+  }
+  stack.clear()
+}
+
+///| Drop the base of a stack while retaining its LIFO order.
+fn UndoManager::evict(self : UndoManager, stack : Array[UndoEntry]) -> Unit {
+  self.bytes = self.bytes - stack[0].bytes
+  let mut i = 1
+  while i < stack.length() {
+    stack[i - 1] = stack[i]
+    i = i + 1
+  }
+  let _ = stack.pop()
+}
+
+fn UndoManager::trim(self : UndoManager, other : Array[UndoEntry], current : Array[UndoEntry]) -> Unit {
+  while self.undo_len().to_int64() + self.redo_len().to_int64() > self.options.max_stack_items.to_int64() ||
+  self.bytes > self.options.max_history_bytes.to_int64() {
+    if !other.is_empty() {
+      self.evict(other)
+    } else if !current.is_empty() {
+      self.evict(current)
+    } else {
+      break
+    }
+  }
+}
+
+///| Record a completed local edit from this document exactly once, in commit order.
+///| Returns true when the edit is retained in history.
+pub fn UndoManager::record(self : UndoManager, doc : Doc, commit : Commit, now_ms : Int64) -> Bool {
+  if !commit.local || commit.history_replay || doc.transaction.is_some() ||
+  self.options.max_stack_items <= 0 || self.options.max_history_bytes <= 0 {
+    return false
+  }
+  match self.document {
+    Some(bound) => if !physical_equal(bound, doc) { return false }
+    None => {
+      for type_id in self.scoped_types.keys() {
+        self.scoped_types.set(doc.original_undo_type(type_id), true)
+      }
+      self.document = Some(doc)
+    }
+  }
+  if self.tracked_origins.length() > 0 && !self.tracked_origins.contains(commit.origin) {
+    self.stop_capturing()
+    return false
+  }
+  let entry = self.capture(doc, commit)
+  if entry.inserted.clients.length() == 0 && entry.deleted.clients.length() == 0 {
+    return false
+  }
+  self.discard(self.redo_stack)
+  let n = self.undo_stack.length()
+  let within_window = match self.last_capture_ms {
+    Some(previous) => now_ms >= previous && self.options.capture_timeout_ms > 0L &&
+    now_ms.to_uint64() - previous.to_uint64() < self.options.capture_timeout_ms.to_uint64()
+    None => false
+  }
+  if n > 0 && within_window && self.undo_stack[n - 1].origin == commit.origin {
+    let last = self.undo_stack[n - 1]
+    self.bytes = self.bytes - last.bytes
+    last.inserted.merge_from(entry.inserted)
+    last.deleted.merge_from(entry.deleted)
+    last.inserted.ensure_sorted()
+    last.deleted.ensure_sorted()
+    last.bytes = last.measure()
+    self.bytes = self.bytes + last.bytes
+  } else {
+    self.undo_stack.push(entry)
+    self.bytes = self.bytes + entry.bytes
+  }
+  self.trim(self.redo_stack, self.undo_stack)
+  let retained = !self.undo_stack.is_empty()
+  self.last_capture_ms = if retained { Some(now_ms) } else { None }
+  retained
+}
+
+fn Doc::redone_id(self : Doc, idx : Int) -> Option[Id] {
+  match self.undo_lineage {
+    Some(lineage) => lineage.redone.get(idx)
+    None => None
+  }
+}
+
+val struct UndoSlice {
+  id : Id
+  idx : Int
+  len : UInt64
+}
+
+///| Follow a clock through replacements, constraining its run to every block boundary.
+///| No splitting is needed until the caller actually modifies the returned range.
+fn Doc::follow_undo(self : Doc, id : Id, len : UInt64) -> UndoSlice {
+  let mut current = id
+  let mut remaining = len
+  while true {
+    let idx = self.store.get_item_idx(current)
+    if idx < 0 {
+      return UndoSlice::{ id: current, idx: -1, len: remaining }
+    }
+    let item = self.store.items[idx]
+    let offset = current.clock - item.id.clock
+    let available = item.len_u64 - offset
+    if available < remaining {
+      remaining = available
+    }
+    match self.redone_id(idx) {
+      Some(next) => current = Id::new(next.client, next.clock + offset)
+      None => return UndoSlice::{ id: current, idx: idx, len: remaining }
+    }
+  }
+  UndoSlice::{ id: current, idx: -1, len: remaining }
+}
+
+///| The stable history is clock-based. Isolate a run even if a later edit split or
+///| coalesced its original block.
+fn Doc::isolate_undo_slice(self : Doc, id : Id, len : UInt64) -> Int {
+  let idx = self.get_item_clean_start(id)
+  if idx >= 0 && self.store.items[idx].len_u64 > len {
+    let _ = self.split_item_u64(idx, len)
+  }
+  idx
+}
+
+fn Doc::undo_items(self : Doc, changes : DeleteSet, follow : Bool) -> Array[Int] {
+  let items : Array[Int] = Array::new()
+  for key in changes.clients.keys() {
+    match changes.clients.get(key) {
+      Some(ranges) => {
+        for range in ranges {
+          let end = u64_sat_add(range.clock, range.len)
+          let mut clock = range.clock
+          while clock < end {
+            let id = Id::new(key.to_uint64(), clock)
+            let part = if follow {
+              self.follow_undo(id, end - clock)
+            } else {
+              let idx = self.store.get_item_idx(id)
+              if idx < 0 {
+                break
+              }
+              let item = self.store.items[idx]
+              let available = item.len_u64 - (clock - item.id.clock)
+              UndoSlice::{ id: id, idx: idx, len: if available < end - clock { available } else { end - clock } }
+            }
+            if part.idx < 0 {
+              break
+            }
+            let idx = self.isolate_undo_slice(part.id, part.len)
+            if idx >= 0 {
+              items.push(idx)
+            }
+            clock = clock + part.len
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  items
+}
+
+fn UndoManager::known_map_successor(self : UndoManager, doc : Doc, idx : Int, removed : DeleteSet) -> Bool {
+  let id = doc.store.items[idx].id
+  if removed.is_deleted(id.client, id.clock) || doc.redone_id(idx).is_some() {
+    return true
+  }
+  for stack in [self.undo_stack, self.redo_stack] {
+    for previous in stack {
+      if previous.deleted.is_deleted(id.client, id.clock) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///| Resolve an old neighbor against the restored parent. Cross-parent origins
+///| would cause a peer to infer the wrong parent from the update.
+fn Doc::undo_neighbor(self : Doc, start : Int, parent_id : Int, left : Bool) -> Int {
+  let mut idx = start
+  while idx >= 0 {
+    let item = self.store.items[idx]
+    if item.parent_id == parent_id {
+      return idx
+    }
+    let id = if left { item.last_id() } else { item.id }
+    let target = self.follow_undo(id, 1UL)
+    if target.idx >= 0 && self.store.items[target.idx].parent_id == parent_id {
+      return if left { self.get_item_clean_end(target.id) } else { self.get_item_clean_start(target.id) }
+    }
+    idx = if left { item.left } else { item.right }
+  }
+  -1
+}
+
+fn undo_copy_array[T](source : Array[T]) -> Array[T] {
+  let copy = Array::with_capacity(source.length())
+  for value in source {
+    copy.push(value)
+  }
+  copy
+}
+
+fn UndoManager::restore_item(self : UndoManager, doc : Doc, idx : Int, type_id : Int, removed : DeleteSet, lineage : UndoLineage) -> Bool {
+  let item = doc.store.items[idx]
+  match item.parent_sub {
+    Some(key) => {
+      let key_tip = match doc.types[type_id].map.get(key) { Some(tip) => tip; None => -1 }
+      if !self.options.ignore_remote_map_changes {
+        let mut right = item.right
+        while right >= 0 {
+          if !self.known_map_successor(doc, right, removed) {
+            return false
+          }
+          // A successor restored by history supersedes the intervening map items.
+          // Check for a conflict after its latest replacement.
+          let latest = doc.follow_undo(doc.store.items[right].id, 1UL).idx
+          if latest < 0 {
+            return false
+          }
+          right = doc.store.items[latest].right
+        }
+        if item.parent_id != type_id && key_tip >= 0 && !self.known_map_successor(doc, key_tip, removed) {
+          return false
+        }
+      }
+    }
+    None => ()
+  }
+  let content = match item.content {
+    Content::Deleted(_) | Content::Gc(_) => return false
+    Content::AnyList(values) => Content::AnyList(undo_copy_array(values))
+    Content::Json(values) => Content::Json(undo_copy_array(values))
+    Content::Type(old_id) => {
+      let original = doc.types[old_id]
+      let new_id = doc.alloc_nested_type_raw(original.raw_type_ref, original.node_name)
+      lineage.original_type.set(new_id, doc.original_undo_type(old_id))
+      Content::Type(new_id)
+    }
+    value => value
+  }
+  let replacement = match item.parent_sub {
+    Some(key) => doc.map_set_content(type_id, key, content)
+    None => {
+      let left = doc.undo_neighbor(item.left, type_id, true)
+      let right = doc.undo_neighbor(idx, type_id, false)
+      clear_markers(doc.types[type_id])
+      doc.insert_item_between(type_id, left, right, content)
+    }
+  }
+  if replacement < 0 {
+    return false
+  }
+  let restored = doc.store.items[replacement]
+  restored.raw_any_bytes = item.raw_any_bytes
+  lineage.redone.set(idx, restored.id)
+  true
+}
+
+///| Restore a deleted parent before its children. The explicit chain avoids
+///| recursion through shared types nested by an update.
+fn UndoManager::restore(self : UndoManager, doc : Doc, idx : Int, candidates : Map[Int, Bool], removed : DeleteSet, lineage : UndoLineage) -> Bool {
+  let ancestors : Array[Int] = Array::new()
+  let mut current = idx
+  let mut parent_id = -1
+  while true {
+    let item = doc.store.items[current]
+    if !item.deleted || doc.redone_id(current).is_some() || item.parent_id < 0 {
+      return false
+    }
+    ancestors.push(current)
+    parent_id = item.parent_id
+    let carrier = doc.types[parent_id].item_idx
+    if carrier < 0 || !doc.store.items[carrier].deleted {
+      break
+    }
+    let target = doc.follow_undo(doc.store.items[carrier].id, 1UL).idx
+    if target < 0 {
+      return false
+    }
+    let parent = doc.store.items[target]
+    if !parent.deleted {
+      match parent.content {
+        Content::Type(tid) => parent_id = tid
+        _ => return false
+      }
+      break
+    }
+    if !candidates.contains(target) {
+      return false
+    }
+    current = target
+  }
+  let mut changed = false
+  while !ancestors.is_empty() {
+    match ancestors.pop() {
+      Some(old_idx) => {
+        if !self.restore_item(doc, old_idx, parent_id, removed, lineage) {
+          break
+        }
+        changed = true
+        if !ancestors.is_empty() {
+          let replacement = doc.follow_undo(doc.store.items[old_idx].id, 1UL).idx
+          match doc.store.items[replacement].content {
+            Content::Type(tid) => parent_id = tid
+            _ => break
+          }
+        }
+      }
+      None => break
+    }
+  }
+  changed
+}
+
+fn UndoManager::invert(self : UndoManager, doc : Doc, entry : UndoEntry) -> Bool {
+  // Split at original insertion boundaries before subtracting canceled ranges.
+  let _ = doc.undo_items(entry.inserted, false)
+  let to_restore = doc.undo_items(entry.deleted, false)
+  let candidates : Map[Int, Bool] = Map::new()
+  for idx in to_restore {
+    let item = doc.store.items[idx]
+    if item.deleted && !entry.inserted.is_deleted(item.id.client, item.id.clock) {
+      match item.content {
+        Content::Deleted(_) | Content::Gc(_) => ()
+        _ => candidates.set(idx, true)
+      }
+    }
+  }
+  let mut changed = false
+  if candidates.length() > 0 {
+    let removed = DeleteSet::new()
+    for idx in doc.undo_items(entry.inserted, true) {
+      let item = doc.store.items[idx]
+      removed.add(item.id.client, item.id.clock, item.len_u64)
+    }
+    removed.merge_from(entry.inserted)
+    removed.ensure_sorted()
+    let lineage = match doc.undo_lineage {
+      Some(lineage) => lineage
+      None => {
+        let lineage = UndoLineage::{ redone: Map::new(), original_type: Map::new() }
+        doc.undo_lineage = Some(lineage)
+        lineage
+      }
+    }
+    for idx in to_restore {
+      if candidates.contains(idx) && self.restore(doc, idx, candidates, removed, lineage) {
+        changed = true
+      }
+    }
+  }
+  let to_delete = doc.undo_items(entry.inserted, true)
+  let mut i = to_delete.length()
+  while i > 0 {
+    i = i - 1
+    let idx = to_delete[i]
+    let item = doc.store.items[idx]
+    if !item.deleted && self.includes(doc, item) {
+      clear_markers(doc.types[item.parent_id])
+      doc.delete_item(idx)
+      changed = true
+    }
+  }
+  changed
+}
+
+fn UndoManager::apply_history(self : UndoManager, doc : Doc, origin : String, source : Array[UndoEntry], dest : Array[UndoEntry]) -> Option[Commit] {
+  if source.is_empty() || doc.transaction.is_some() {
+    return None
+  }
+  match self.document {
+    Some(bound) => if !physical_equal(bound, doc) { return None }
+    None => return None
+  }
+  self.stop_capturing()
+  let (changed, commit) = doc.transact(origin, true, fn(d : Doc) {
+    while !source.is_empty() {
+      match source.pop() {
+        Some(entry) => {
+          self.bytes = self.bytes - entry.bytes
+          if self.invert(d, entry) {
+            return true
+          }
+        }
+        None => break
+      }
+    }
+    false
+  })
+  if !changed {
+    return None
+  }
+  commit.history_replay = true
+  let inverse = self.capture(doc, commit)
+  if inverse.inserted.clients.length() > 0 || inverse.deleted.clients.length() > 0 {
+    dest.push(inverse)
+    self.bytes = self.bytes + inverse.bytes
+    self.trim(source, dest)
+  }
+  Some(commit)
+}
+
+///| Reverse the latest effective scoped change and return the update for peers.
+pub fn UndoManager::undo(self : UndoManager, doc : Doc, origin~ : String = "undo") -> Option[Commit] {
+  self.apply_history(doc, origin, self.undo_stack, self.redo_stack)
+}
+
+///| Reverse the latest effective undo and return the update for peers.
+pub fn UndoManager::redo(self : UndoManager, doc : Doc, origin~ : String = "redo") -> Option[Commit] {
+  self.apply_history(doc, origin, self.redo_stack, self.undo_stack)
+}
+
+pub fn UndoManager::can_undo(self : UndoManager) -> Bool {
+  self.undo_len() > 0
+}
+
+pub fn UndoManager::can_redo(self : UndoManager) -> Bool {
+  self.redo_len() > 0
+}
+
+pub fn UndoManager::undo_len(self : UndoManager) -> Int {
+  self.undo_stack.length()
+}
+
+pub fn UndoManager::redo_len(self : UndoManager) -> Int {
+  self.redo_stack.length()
+}
+
+pub fn UndoManager::clear(self : UndoManager) -> Unit {
+  self.discard(self.undo_stack)
+  self.discard(self.redo_stack)
+  self.stop_capturing()
+}
+
+pub fn UndoManager::stop_capturing(self : UndoManager) -> Unit {
+  self.last_capture_ms = None
+}

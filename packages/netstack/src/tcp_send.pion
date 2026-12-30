@@ -1,0 +1,611 @@
+///|
+fn TcpConnection::sample_ack(self : TcpConnection, ack : UInt, now : Int64) -> Unit {
+  if self.rtt_at < 0L || sequence_distance(ack, self.rtt_seq) < 0 {
+    return
+  }
+  let sample = max64(1L, min64(now - self.rtt_at, 60000L))
+  self.rtt_at = -1L
+  if self.srtt == 0L {
+    self.srtt = sample
+    self.rttvar = sample / 2L
+  } else {
+    let delta = max64(self.srtt - sample, sample - self.srtt)
+    self.rttvar = (3L * self.rttvar + delta) / 4L
+    self.srtt = (7L * self.srtt + sample) / 8L
+  }
+  self.rto = self.measured_rto()
+  self.tlp_needs_rtt = false
+}
+
+///| RFC 6298 §2.3 with Linux's 200 ms floor rather than the conservative 1 s.
+fn TcpConnection::measured_rto(self : TcpConnection) -> Int64 {
+  max64(200L, min64(60000L, self.srtt + max64(1L, 4L * self.rttvar)))
+}
+
+///| RFC 8985 §7.2 Tail Loss Probe timeout (PTO), clamped to the RTO deadline when PTO >= RTO.
+fn TcpConnection::arm_tlp(self : TcpConnection, now : Int64, path_ms~ : Int64 = 0L) -> Unit {
+  let flight = self.flight()
+  if (self.srtt <= 0L && self.syn_timeouts == 0) || self.recovering || self.tlp_sent || self.tlp_needs_rtt || self.retries > 0 || self.snd_wnd == 0 || flight <= 0 || flight > self.snd_wnd || self.scoreboard.length() > 0 || self.rto_at <= 0L {
+    self.tlp_at = -1L
+    return
+  }
+  match self.state {
+    TcpState::SynSent | TcpState::SynReceived | TcpState::Closed | TcpState::Listen | TcpState::TimeWait => {
+      self.tlp_at = -1L
+      return
+    }
+    _ => ()
+  }
+  let mss = self.mss()
+  let extra = if flight <= mss { 25L } else { 10L }
+  // After a SYN timeout, allow one probe before the first RTT sample, an exception
+  // to RFC 8985 §7.3. Use a fresh path estimate or §7.2's 1 s fallback.
+  // tlp_needs_rtt gates further probes until a valid sample. The hint never seeds
+  // connection RTT or changes RFC 6298 §5.7's 3 s data RTO.
+  let estimate = if self.srtt > 0L { self.srtt } else { path_ms }
+  let pto = if estimate > 0L { max64(20L, 2L * estimate + extra) } else { 1000L }
+  self.tlp_at = min64(now + pto, self.rto_at)
+}
+
+///| Emit a single highest-sequence tail probe (data segment or lone FIN) without resetting RTO or RTT sampling.
+fn TcpConnection::send_tlp(self : TcpConnection, output : Array[NetEffect], options : Bytes) -> Unit {
+  let flight = self.flight()
+  if flight <= 0 {
+    self.tlp_at = -1L
+    return
+  }
+  let mss = max_int(1, self.mss() - options.length())
+  if self.sent_fin {
+    let data_flight = min_int(max_int(0, flight - 1), self.send_len)
+    let len = min_int(data_flight, mss)
+    let seq = self.snd_nxt - (len + 1).to_uint()
+    self.emit_data(output, seq, len, true, options)
+  } else {
+    let len = min_int(min_int(flight, self.send_len), mss)
+    if len <= 0 {
+      self.tlp_at = -1L
+      return
+    }
+    let seq = self.snd_nxt - len.to_uint()
+    self.emit_data(output, seq, len, false, options)
+  }
+  self.tlp_sent = true
+  self.tlp_end = self.snd_nxt
+  self.tlp_needs_rtt = true
+  self.tlp_at = -1L
+  self.rtt_at = -1L
+  self.retransmitted += 1
+}
+
+///|
+fn TcpConnection::flight(self : TcpConnection) -> Int {
+  sequence_distance(self.snd_nxt, self.snd_una)
+}
+
+///|
+fn TcpConnection::clear_sacks(self : TcpConnection) -> Unit {
+  while self.scoreboard.length() > 0 {
+    let _ = self.scoreboard.pop()
+  }
+}
+
+///|
+fn prune_ranges(ranges : Array[(UInt, UInt)], base : UInt) -> Unit {
+  let mut kept = 0
+  for i in 0..<ranges.length() {
+    let (left, right) = ranges[i]
+    if sequence_distance(right, base) > 0 {
+      let start = if sequence_distance(left, base) < 0 { base } else { left }
+      ranges[kept] = (start, right)
+      kept += 1
+    }
+  }
+  while ranges.length() > kept {
+    let _ = ranges.pop()
+  }
+}
+
+///| Insert a received or selectively acknowledged range into a bounded ordered list.
+fn record_range(board : Array[(UInt, UInt)], left : UInt, right : UInt) -> Bool {
+  let mut start = left
+  let mut end = right
+  let mut i = 0
+  while i < board.length() {
+    let (_, block_end) = board[i]
+    if sequence_distance(block_end, start) >= 0 {
+      break
+    }
+    i += 1
+  }
+  let mut j = i
+  while j < board.length() {
+    let (block_start, block_end) = board[j]
+    if sequence_distance(block_start, end) > 0 {
+      break
+    }
+    if sequence_distance(block_start, start) < 0 {
+      start = block_start
+    }
+    if sequence_distance(block_end, end) > 0 {
+      end = block_end
+    }
+    j += 1
+  }
+  if j == i {
+    if board.length() >= 32 {
+      return false
+    }
+    board.push((start, end))
+    let mut k = board.length() - 1
+    while k > i {
+      board[k] = board[k - 1]
+      k -= 1
+    }
+  } else {
+    let old_length = board.length()
+    let mut from = j
+    let mut to = i + 1
+    while from < old_length {
+      board[to] = board[from]
+      from += 1
+      to += 1
+    }
+    while board.length() > to {
+      let _ = board.pop()
+    }
+  }
+  board[i] = (start, end)
+  true
+}
+
+///| Bytes the scoreboard covers; its ranges are disjoint.
+fn sacked_bytes(board : Array[(UInt, UInt)]) -> Int {
+  let mut total = 0
+  for block in board {
+    let (left, right) = block
+    total += sequence_distance(right, left)
+  }
+  total
+}
+
+///|
+fn TcpConnection::schedule_repair(self : TcpConnection, bytes : Int, use_sack : Bool) -> Unit {
+  let flight = self.flight()
+  if flight <= 0 {
+    return
+  }
+  self.repair_at = self.snd_una
+  self.repair_end = self.snd_una + min_int(flight, bytes).to_uint()
+  self.use_sack = use_sack
+}
+
+///|
+fn TcpConnection::fast_repair(self : TcpConnection) -> Unit {
+  let board = self.scoreboard
+  self.schedule_repair(self.mss(), board.length() > 0)
+  if board.length() > 0 {
+    // Several SACKed ranges can identify separate holes in one flight.
+    self.repair_end = self.sack_repair_end()
+  }
+}
+
+///| The repair pass reaches the highest SACKed byte, at most a window past `snd_una`; the scoreboard is not empty.
+fn TcpConnection::sack_repair_end(self : TcpConnection) -> UInt {
+  let (_, right) = self.scoreboard[self.scoreboard.length() - 1]
+  self.snd_una + min_int(sequence_distance(right, self.snd_una), self.cwnd).to_uint()
+}
+
+///|
+fn TcpConnection::receive_ack(self : TcpConnection, seg : TcpSegment, advance : Int, now : Int64) -> Unit {
+  let old_window = self.snd_wnd
+  let seq_order = sequence_distance(seg.seq, self.snd_wl1)
+  if seq_order > 0 || (seq_order == 0 && sequence_distance(seg.ack, self.snd_wl2) >= 0) {
+    self.snd_wnd = seg.window << max_int(0, self.peer_scale)
+    self.snd_wl1 = seg.seq
+    self.snd_wl2 = seg.ack
+  }
+  if advance > 0 {
+    self.advance_send(seg.ack, advance, now)
+  }
+  let sacked_before = sacked_bytes(self.scoreboard)
+  if self.peer_sack {
+    for block in seg.sacks {
+      let (left, right) = block
+      let data_right = self.snd_una + min_int(self.send_len, self.flight()).to_uint()
+      let left_offset = sequence_distance(left, self.snd_una)
+      let right_offset = sequence_distance(right, self.snd_una)
+      if left_offset > 0 && right_offset > left_offset && sequence_distance(right, data_right) <= 0 {
+        let _ = record_range(self.scoreboard, left, right)
+      }
+    }
+  }
+  if self.snd_wnd > 0 && old_window == 0 {
+    self.persist_at = 0L
+    self.persist_delay = 1000L
+    self.schedule_repair(self.mss(), false)
+    self.rto_at = if self.flight() > 0 { now + self.rto } else { 0L }
+    self.tlp_at = -1L
+  }
+  if self.flight() <= 0 || self.snd_wnd == 0 {
+    self.tlp_at = -1L
+    return
+  }
+  if self.scoreboard.length() > 0 || self.flight() > self.snd_wnd {
+    self.tlp_at = -1L
+  }
+  if advance > 0 {
+    if self.recovering {
+      self.fast_repair()
+    }
+    return
+  }
+  // RFC 6675 §2: an ACK that SACKs bytes not SACKed before is a duplicate even when it also moves the window, as a
+  // receiver growing its buffer does with every ACK. Without new SACK information, a window change is only an update
+  // and repeated SACK blocks are no new evidence; a plain duplicate without SACK blocks counts as in RFC 5681.
+  let new_sack = sacked_bytes(self.scoreboard) > sacked_before
+  if segment_length(seg) != 0 || (!new_sack && (old_window != self.snd_wnd || (self.peer_sack && seg.sacks.length() > 0))) {
+    return
+  }
+  self.duplicate_acks += 1
+  let mss = self.mss()
+  // RFC 6675 §4-5: three duplicates, or more than (DupThresh - 1) segments' worth of SACKed bytes (`IsLost`) when ACKs
+  // arrive coalesced.
+  if !self.recovering && (self.duplicate_acks >= 3 || sacked_bytes(self.scoreboard) > 2 * mss) {
+    self.threshold = max_int(self.flight() / 2, 2 * mss)
+    self.cwnd = self.threshold + 3 * mss
+    self.avoidance_bytes = 0
+    self.recovering = true
+    self.tlp_at = -1L
+    self.recovery_end = self.snd_nxt
+    self.fast_repair()
+  } else if self.recovering {
+    if self.duplicate_acks > 3 {
+      self.cwnd = min_int(self.cwnd + mss, 1048576)
+    }
+    // RFC 6675 §5: holes SACK reveals during recovery join the pass already under way. Extending it, rather than
+    // restarting at `snd_una`, never sends the holes it has repaired again.
+    if new_sack && self.scoreboard.length() > 0 {
+      if sequence_distance(self.repair_at, self.snd_una) < 0 {
+        self.repair_at = self.snd_una
+      }
+      self.use_sack = true
+      let end = self.sack_repair_end()
+      if sequence_distance(end, self.repair_end) > 0 {
+        self.repair_end = end
+      }
+    }
+  }
+}
+
+///|
+fn TcpConnection::advance_send(self : TcpConnection, ack : UInt, advance : Int, now : Int64) -> Unit {
+  self.sample_ack(ack, now)
+  if self.srtt > 0L {
+    // New data was acknowledged, so the path works again: drop the exponential backoff.
+    self.rto = self.measured_rto()
+  }
+  let consumed = min_int(advance, self.send_len)
+  self.send_len -= consumed
+  if consumed > 0 {
+    self.send_head = (self.send_head + consumed) % self.outbound.length()
+  }
+  if self.send_len == 0 && self.outbound.length() > 0 && self.budget.pressured() {
+    // Return an idle send ring to the shared budget.
+    self.set_outbound(empty_payload)
+    self.send_head = 0
+  }
+  self.snd_una = ack
+  self.last_active = now
+  self.retries = 0
+  if self.tlp_sent && sequence_distance(ack, self.tlp_end) >= 0 {
+    self.tlp_sent = false
+  }
+  self.duplicate_acks = 0
+  prune_ranges(self.scoreboard, self.snd_una)
+  self.rto_at = if self.flight() > 0 { now + self.rto } else { 0L }
+  if sequence_distance(self.repair_at, ack) < 0 {
+    self.repair_at = ack
+  }
+  let mss = self.mss()
+  if self.recovering {
+    if sequence_distance(ack, self.recovery_end) >= 0 {
+      self.recovering = false
+      self.cwnd = min_int(self.threshold, max_int(self.flight(), mss) + mss)
+    } else {
+      self.cwnd = max_int(mss, self.cwnd - consumed + (if consumed >= mss { mss } else { 0 }))
+    }
+  } else if self.cwnd < self.threshold {
+    self.cwnd = min_int(1048576, self.cwnd + min_int(consumed, mss))
+  } else {
+    self.avoidance_bytes += consumed
+    if self.avoidance_bytes >= self.cwnd {
+      self.avoidance_bytes -= self.cwnd
+      self.cwnd = min_int(1048576, self.cwnd + mss)
+    }
+  }
+  if self.sent_fin && self.flight() == 0 {
+    self.set_outbound(empty_payload)
+    self.state = match self.state {
+      TcpState::FinWait1 => TcpState::FinWait2
+      TcpState::Closing => TcpState::TimeWait
+      TcpState::LastAck => TcpState::Closed
+      state => state
+    }
+  }
+  if self.flight() > 0 {
+    self.arm_tlp(now)
+  } else {
+    self.tlp_at = -1L
+  }
+}
+
+///|
+fn NetStack::poll_syn(self : NetStack, c : TcpConnection, output : Array[NetEffect], now : Int64) -> Unit {
+  let timeout = c.syn_sent && now >= c.rto_at
+  if !c.syn_force && !timeout {
+    return
+  }
+  if timeout && c.syn_timeouts >= 5 {
+    self.reset_tcp(c, now)
+    return
+  }
+  if !c.syn_sent {
+    c.rtt_at = now
+    c.rtt_seq = c.iss + 1U
+  } else {
+    c.rtt_at = -1L
+    if timeout {
+      if c.syn_timeouts >= 1 {
+        self.path_rtt.invalidate(c.flow.remote.address)
+      }
+      c.syn_timeouts += 1
+      c.rto = min64(60000L, max64(200L, c.rto * 2L))
+    }
+  }
+  let synack = c.state == TcpState::SynReceived
+  let flags = tcp_syn | (if synack { tcp_ack } else { 0 })
+  let scale = if synack && c.peer_scale < 0 { -1 } else { c.local_scale }
+  let mss = c.path_mtu - ip_header_size(c.flow.local.address, c.flow.remote.address) - 20
+  let options = syn_options(mss, scale, !synack || c.peer_sack)
+  let window = min_int(65535, c.receive_space())
+  output.push(NetEffect::Transmit(tcp_packet(c.flow, c.iss, c.recv_next, flags, window, options, empty_payload)))
+  c.syn_force = false
+  if !c.syn_sent || timeout {
+    c.rto_at = now + c.rto
+  }
+  c.syn_sent = true
+  c.snd_nxt = c.iss + 1U
+}
+
+///|
+fn TcpConnection::advertised_window(self : TcpConnection) -> Int {
+  let shift = if self.peer_scale < 0 { 0 } else { self.local_scale }
+  min_int(65535, self.receive_space() >> shift)
+}
+
+///|
+fn TcpConnection::emit_data(self : TcpConnection, output : Array[NetEffect], seq : UInt, len : Int, fin : Bool, options : Bytes) -> Unit {
+  let flags = tcp_ack | (if fin { tcp_fin } else { 0 })
+  let offset = if len == 0 { 0 } else {
+    (self.send_head + sequence_distance(seq, self.snd_una)) % self.outbound.length()
+  }
+  let packet = tcp_packet_from_ring(self.flow, seq, self.recv_next, flags, self.advertised_window(), options, self.outbound, offset, len)
+  output.push(NetEffect::Transmit(packet))
+  self.ack_pending = false
+}
+
+///| Retransmissions stay inside both the peer window and cwnd, measured from `snd_una`.
+fn TcpConnection::repair_window(self : TcpConnection) -> Int {
+  min_int(self.snd_wnd, self.cwnd)
+}
+
+///|
+fn TcpConnection::repair(self : TcpConnection, output : Array[NetEffect], limit : Int, options : Bytes) -> Unit {
+  let mss = self.mss() - options.length()
+  while output.length() < limit && sequence_distance(self.repair_end, self.repair_at) > 0 {
+    let seq = self.repair_at
+    let window_left = self.repair_window() - sequence_distance(seq, self.snd_una)
+    if window_left <= 0 {
+      return
+    }
+    let mut span = min_int(window_left, min_int(mss, sequence_distance(self.repair_end, seq)))
+    if self.use_sack {
+      for block in self.scoreboard {
+        let (left, right) = block
+        if sequence_distance(right, seq) <= 0 {
+          continue
+        }
+        let until = sequence_distance(left, seq)
+        if until <= 0 {
+          self.repair_at = right
+          span = 0
+        } else {
+          span = min_int(span, until)
+        }
+        break
+      }
+    }
+    if span == 0 {
+      continue
+    }
+    let available = self.send_len - sequence_distance(seq, self.snd_una)
+    let len = max_int(0, min_int(available, span))
+    let fin = self.sent_fin && len < span
+    if len == 0 && !fin {
+      self.repair_at = self.repair_end
+      return
+    }
+    self.emit_data(output, seq, len, fin, options)
+    self.repair_at += (len + (if fin { 1 } else { 0 })).to_uint()
+    self.retransmitted += 1
+    if self.use_sack {
+      self.selective_retransmitted += 1
+    }
+    self.rtt_at = -1L
+  }
+}
+
+///|
+fn TcpConnection::send_new(self : TcpConnection, output : Array[NetEffect], limit : Int, options : Bytes, now : Int64, path : PathRttCache) -> Unit {
+  let mss = self.mss() - options.length()
+  while output.length() < limit {
+    let flight = self.flight()
+    let available = min_int(self.snd_wnd, self.cwnd) - flight
+    if available <= 0 {
+      return
+    }
+    let remaining = self.send_len - flight
+    let len = max_int(0, min_int(mss, min_int(available, remaining)))
+    let fin = !self.sent_fin && self.want_fin && remaining == len && available > len && len < mss
+    if len == 0 && !fin {
+      return
+    }
+    let sequence = self.snd_nxt
+    self.emit_data(output, sequence, len, fin, options)
+    self.snd_nxt += (len + (if fin { 1 } else { 0 })).to_uint()
+    if self.rtt_at < 0L && self.retries == 0 && !self.recovering {
+      self.rtt_at = now
+      self.rtt_seq = self.snd_nxt
+    }
+    if flight == 0 {
+      self.rto_at = now + self.rto
+    }
+    if fin {
+      self.sent_fin = true
+      self.last_active = now
+      self.state = if self.state == TcpState::CloseWait { TcpState::LastAck } else { TcpState::FinWait1 }
+    }
+    let hint = if self.srtt <= 0L && self.syn_timeouts == 1 && !self.passive {
+      match path.fresh(self.flow.remote.address, now) { Some(entry) => entry.srtt_ms; None => 0L }
+    } else { 0L }
+    self.arm_tlp(now, path_ms=hint)
+  }
+}
+
+///| RFC 8985 §7.3: send 1 new segment as a TLP probe, bypassing cwnd while respecting peer `snd_wnd` and `mss`.
+fn TcpConnection::send_tlp_new(self : TcpConnection, output : Array[NetEffect], options : Bytes, now : Int64) -> Bool {
+  let mss = self.mss() - options.length()
+  if mss <= 0 {
+    return false
+  }
+  let flight = self.flight()
+  let available = self.snd_wnd - flight
+  if available <= 0 {
+    return false
+  }
+  let remaining = self.send_len - flight
+  let len = max_int(0, min_int(mss, min_int(available, remaining)))
+  let fin = !self.sent_fin && self.want_fin && remaining == len && available > len && len < mss
+  if len == 0 && !fin {
+    return false
+  }
+  let sequence = self.snd_nxt
+  self.emit_data(output, sequence, len, fin, options)
+  self.snd_nxt += (len + (if fin { 1 } else { 0 })).to_uint()
+  if self.rtt_at < 0L && self.retries == 0 && !self.recovering {
+    self.rtt_at = now
+    self.rtt_seq = self.snd_nxt
+  }
+  if fin {
+    self.sent_fin = true
+    self.last_active = now
+    self.state = if self.state == TcpState::CloseWait { TcpState::LastAck } else { TcpState::FinWait1 }
+  }
+  true
+}
+
+///|
+fn TcpConnection::poll_persist(self : TcpConnection, output : Array[NetEffect], options : Bytes, now : Int64) -> Unit {
+  if self.send_len == 0 && !self.want_fin {
+    return
+  }
+  if self.persist_at == 0L {
+    self.persist_at = now + self.persist_delay
+    return
+  }
+  if now < self.persist_at {
+    return
+  }
+  let len = if self.send_len > 0 { 1 } else { 0 }
+  let seq = if len == 0 { self.snd_una - 1U } else { self.snd_una }
+  self.emit_data(output, seq, len, false, options)
+  if len > 0 && self.flight() == 0 {
+    self.snd_nxt += 1U
+  }
+  self.rtt_at = -1L
+  self.probes += 1
+  self.persist_delay = min64(60000L, 2L * self.persist_delay)
+  self.persist_at = now + self.persist_delay
+}
+
+///|
+fn NetStack::poll_tcp(self : NetStack, c : TcpConnection, output : Array[NetEffect], now : Int64, budget : Int) -> Unit {
+  match c.state {
+    TcpState::SynSent | TcpState::SynReceived => {
+      self.poll_syn(c, output, now)
+      return
+    }
+    TcpState::Closed | TcpState::Listen => return
+    _ => ()
+  }
+  let limit = output.length() + budget
+  let sack = if c.ack_pending { c.sack_options() } else { empty_payload }
+  if c.state == TcpState::TimeWait {
+    if c.ack_pending {
+      c.emit_data(output, c.snd_nxt, 0, false, sack)
+    }
+    return
+  }
+  let options = if c.mss() > sack.length() { sack } else { empty_payload }
+  if c.snd_wnd == 0 {
+    c.tlp_at = -1L
+    c.poll_persist(output, options, now)
+  } else {
+    // An expired RTO takes precedence because sending a probe would restart its timer.
+    if c.flight() > 0 && c.rto_at > 0L && now >= c.rto_at {
+      if c.retries >= 11 {
+        self.reset_tcp(c, now)
+        return
+      }
+      let mss = c.mss()
+      c.threshold = max_int(c.flight() / 2, 2 * mss)
+      c.cwnd = mss
+      c.avoidance_bytes = 0
+      c.duplicate_acks = 0
+      c.recovering = false
+      c.tlp_at = -1L
+      c.clear_sacks()
+      c.rto = min64(60000L, c.rto * 2L)
+      c.rto_at = now + c.rto
+      c.retries += 1
+      // Go-back-N: the whole flight is presumed lost and resent as slow start reopens cwnd.
+      c.schedule_repair(c.flight(), false)
+    }
+    if c.tlp_at >= 0L && now >= c.tlp_at {
+      let flight = c.flight()
+      if flight > 0 && flight <= c.snd_wnd && !c.tlp_sent && !c.tlp_needs_rtt && !c.recovering && c.retries == 0 && c.scoreboard.length() == 0 && sequence_distance(c.repair_end, c.repair_at) <= 0 {
+        if output.length() >= limit {
+          return
+        }
+        // RFC 8985 §7.3: prefer sending 1 allowed new segment (bypassing cwnd, respecting peer snd_wnd); otherwise retransmit the tail segment.
+        if c.send_tlp_new(output, options, now) {
+          c.tlp_sent = true
+          c.tlp_end = c.snd_nxt
+          c.tlp_needs_rtt = true
+          c.tlp_at = -1L
+          c.rto_at = now + c.rto
+        } else {
+          c.send_tlp(output, options)
+          c.rto_at = now + c.rto
+        }
+      } else {
+        c.tlp_at = -1L
+      }
+    }
+    c.repair(output, limit, options)
+    c.send_new(output, limit, options, now, self.path_rtt)
+  }
+  if c.ack_pending && output.length() < limit {
+    c.emit_data(output, c.snd_nxt, 0, false, sack)
+  }
+}

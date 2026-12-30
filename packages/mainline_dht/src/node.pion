@@ -1,0 +1,416 @@
+///| Routing table entries (upstream `common/node.rs`) and the closest-nodes
+///| set of a query with its DHT size estimate (`common/closest_nodes.rs`).
+///| Times are the host's monotonic milliseconds.
+import "netaddr"
+
+/// A node last seen longer ago is replaced in a full bucket.
+pub let stale_time_ms : Int64 = 900000L
+let min_ping_backoff_ms : Int64 = 10000L
+
+/// Tokens rotate every 5 minutes; one received longer ago is invalid.
+pub let token_rotate_interval_ms : Int64 = 300000L
+
+/// K: the size of a k-bucket and of a lookup's closest set. n0-mainline
+/// uses 20 (BEP 5 suggests 8).
+pub let max_bucket_size_k : Int = 20
+
+/// An IPv4 endpoint.
+pub val struct Addr {
+  /// IPv4 address, first octet in the high bits.
+  pub ip : UInt
+  pub port : Int
+}
+
+pub fn Addr::new(a : Int, b : Int, c : Int, d : Int, port : Int) -> Addr {
+  Addr::{ ip: ((a << 24) | (b << 16) | (c << 8) | d).reinterpret_as_uint(), port: port }
+}
+
+pub fn Addr::from_socket_addr(sa : netaddr::SocketAddr) -> Option[Addr] {
+  match sa.ip() {
+    netaddr::IpAddr::V4(v4) => Some(Addr::{ ip: v4.bits, port: sa.port().to_int() })
+    netaddr::IpAddr::V6(_) => None
+  }
+}
+
+pub fn Addr::eq(self : Addr, other : Addr) -> Bool {
+  self.ip == other.ip && self.port == other.port
+}
+
+pub fn Addr::to_string(self : Addr) -> String {
+  ((self.ip >> 24) & 255U).to_string() + "." + ((self.ip >> 16) & 255U).to_string() + "." + ((self.ip >> 8) & 255U).to_string() + "." + (self.ip & 255U).to_string() + ":" + self.port.to_string()
+}
+
+/// A node: id, address, the write token it gave us (if any), and when we
+/// last heard from it. `secure` caches BEP 42 validity of id for address.
+pub struct Node {
+  pub id : Id
+  pub addr : Addr
+  pub token : Option[Bytes]
+  pub last_seen : Int64
+  pub secure : Bool
+}
+
+pub fn Node::new(id : Id, addr : Addr, now : Int64) -> Node {
+  Node::{ id: id, addr: addr, token: None, last_seen: now, secure: id.is_valid_for_ip(addr.ip) }
+}
+
+pub fn Node::new_with_token(id : Id, addr : Addr, token : Bytes, now : Int64) -> Node {
+  Node::{ id: id, addr: addr, token: Some(token), last_seen: now, secure: id.is_valid_for_ip(addr.ip) }
+}
+
+pub fn Node::is_stale(self : Node, now : Int64) -> Bool {
+  now - self.last_seen > stale_time_ms
+}
+
+pub fn Node::valid_token(self : Node, now : Int64) -> Bool {
+  now - self.last_seen <= token_rotate_interval_ms
+}
+
+pub fn Node::should_ping(self : Node, now : Int64) -> Bool {
+  now - self.last_seen > min_ping_backoff_ms
+}
+
+pub fn Node::same_address(self : Node, other : Node) -> Bool {
+  self.addr.eq(other.addr)
+}
+
+pub fn Node::same_ip(self : Node, other : Node) -> Bool {
+  self.addr.ip == other.addr.ip
+}
+
+/// One non-secure node, or up to eight secure ones differing in their
+/// first 21 bits, per IP.
+pub fn Node::already_exists(self : Node, nodes : Array[Node]) -> Bool {
+  for e in nodes {
+    if self.same_ip(e) && (!e.secure || self.id.first_21_bits() == e.id.first_21_bits()) {
+      return true
+    }
+  }
+  false
+}
+
+/// The nodes closest to a target, secure ones first, then by XOR distance.
+///
+/// `add` appends in O(1) (hash sets for the one-per-IP rule and for
+/// duplicates); the order is restored lazily, once, when the nodes are read:
+/// the same set and order as upstream's insertion into a sorted vector,
+/// without its O(n) shifts per insertion.
+pub struct ClosestNodes {
+  pub target : Id
+  mut nodes : Array[Node]
+  // per node, in the same order: XOR distance to the target and security
+  mut dist : Array[Id]
+  mut secure : Array[Bool]
+  mut sorted : Bool
+  // open-addressed (IP, first 21 bits + 1 or `not_secure_tag`) entries
+  mut slot_ip : FixedArray[UInt]
+  mut slot_tag : FixedArray[UInt]
+  // open-addressed (distance, secure) entries: hi, mid, (lo << 1 | secure) + 1
+  mut slot_hi : FixedArray[UInt64]
+  mut slot_mid : FixedArray[UInt64]
+  mut slot_lo : FixedArray[UInt64]
+}
+
+let not_secure_tag : UInt = 0xFFFFFFFFU
+
+/// Nodes a closest set keeps at most (responses could add without bound).
+pub let max_closest_nodes : Int = 1024
+
+pub fn ClosestNodes::new(target : Id) -> ClosestNodes {
+  ClosestNodes::{
+    target: target,
+    nodes: [],
+    dist: [],
+    secure: [],
+    sorted: true,
+    slot_ip: FixedArray::make(64, 0U),
+    slot_tag: FixedArray::make(64, 0U),
+    slot_hi: FixedArray::make(64, 0UL),
+    slot_mid: FixedArray::make(64, 0UL),
+    slot_lo: FixedArray::make(64, 0UL),
+  }
+}
+
+/// Secure first, then nearer first.
+fn closer(sa : Bool, da : Id, sb : Bool, db : Id) -> Bool {
+  if sa != sb {
+    return sa
+  }
+  if da.hi != db.hi {
+    da.hi < db.hi
+  } else if da.mid != db.mid {
+    da.mid < db.mid
+  } else {
+    da.lo < db.lo
+  }
+}
+
+fn ClosestNodes::ensure_sorted(self : ClosestNodes) -> Unit {
+  if self.sorted {
+    return
+  }
+  self.sorted = true
+  let n = self.nodes.length()
+  // bottom-up merge sort of an index permutation
+  let mut perm = FixedArray::make(n, 0)
+  let mut tmp = FixedArray::make(n, 0)
+  for i in 0..<n {
+    perm[i] = i
+  }
+  let d = self.dist
+  let sec = self.secure
+  let mut width = 1
+  while width < n {
+    let mut lo = 0
+    while lo < n {
+      let mid = if lo + width < n { lo + width } else { n }
+      let hi = if lo + 2 * width < n { lo + 2 * width } else { n }
+      let mut i = lo
+      let mut j = mid
+      let mut k = lo
+      while i < mid && j < hi {
+        let pi = perm[i]
+        let pj = perm[j]
+        if closer(sec[pj], d[pj], sec[pi], d[pi]) {
+          tmp[k] = pj
+          j = j + 1
+        } else {
+          tmp[k] = pi
+          i = i + 1
+        }
+        k = k + 1
+      }
+      while i < mid {
+        tmp[k] = perm[i]
+        i = i + 1
+        k = k + 1
+      }
+      while j < hi {
+        tmp[k] = perm[j]
+        j = j + 1
+        k = k + 1
+      }
+      lo = hi
+    }
+    let t = perm
+    perm = tmp
+    tmp = t
+    width = width * 2
+  }
+  let mut nodes : Array[Node] = []
+  let mut dist : Array[Id] = []
+  let mut secure : Array[Bool] = []
+  for i in 0..<n {
+    let p = perm[i]
+    nodes.push(self.nodes[p])
+    dist.push(d[p])
+    secure.push(sec[p])
+  }
+  self.nodes = nodes
+  self.dist = dist
+  self.secure = secure
+}
+
+pub fn ClosestNodes::nodes(self : ClosestNodes) -> Array[Node] {
+  self.ensure_sorted()
+  self.nodes
+}
+
+pub fn ClosestNodes::length(self : ClosestNodes) -> Int {
+  self.nodes.length()
+}
+
+pub fn ClosestNodes::is_empty(self : ClosestNodes) -> Bool {
+  self.nodes.length() == 0
+}
+
+fn mix64(x : UInt64) -> UInt64 {
+  let mut z = x * 0x9E3779B97F4A7C15UL
+  z = z ^ (z >> 29)
+  z
+}
+
+fn ClosestNodes::grow(self : ClosestNodes) -> Unit {
+  let cap = self.slot_ip.length() * 2
+  let old_ip = self.slot_ip
+  let old_tag = self.slot_tag
+  let old_hi = self.slot_hi
+  let old_mid = self.slot_mid
+  let old_lo = self.slot_lo
+  self.slot_ip = FixedArray::make(cap, 0U)
+  self.slot_tag = FixedArray::make(cap, 0U)
+  self.slot_hi = FixedArray::make(cap, 0UL)
+  self.slot_mid = FixedArray::make(cap, 0UL)
+  self.slot_lo = FixedArray::make(cap, 0UL)
+  let mask = cap - 1
+  for i in 0..<old_ip.length() {
+    if old_tag[i] != 0U {
+      let mut k = ((old_ip[i] * 0x9E3779B1U) >> 16).to_int() & mask
+      while self.slot_tag[k] != 0U {
+        k = (k + 1) & mask
+      }
+      self.slot_ip[k] = old_ip[i]
+      self.slot_tag[k] = old_tag[i]
+    }
+    if old_lo[i] != 0UL {
+      let mut k = (mix64(old_hi[i] ^ old_mid[i] ^ old_lo[i]) >> 40).to_int() & mask
+      while self.slot_lo[k] != 0UL {
+        k = (k + 1) & mask
+      }
+      self.slot_hi[k] = old_hi[i]
+      self.slot_mid[k] = old_mid[i]
+      self.slot_lo[k] = old_lo[i]
+    }
+  }
+}
+
+pub fn ClosestNodes::add(mut self : ClosestNodes, node : Node) -> Unit {
+  // one non-secure node, or secure nodes differing in their first 21 bits,
+  // per IP (`Node::already_exists`)
+  let ip = node.addr.ip
+  let f21 = node.id.first_21_bits() + 1U
+  let mask = self.slot_ip.length() - 1
+  let mut i = ((ip * 0x9E3779B1U) >> 16).to_int() & mask
+  while self.slot_tag[i] != 0U {
+    if self.slot_ip[i] == ip {
+      let tag = self.slot_tag[i]
+      if tag == not_secure_tag || tag == f21 {
+        return
+      }
+    }
+    i = (i + 1) & mask
+  }
+  // the same node (id and security) only once
+  let sec = node.secure
+  let d = node.id.xor(self.target)
+  let lo_key = ((d.lo.to_uint64() << 1) | (if sec { 1UL } else { 0UL })) + 1UL
+  let mut j = (mix64(d.hi ^ d.mid ^ lo_key) >> 40).to_int() & mask
+  while self.slot_lo[j] != 0UL {
+    if self.slot_lo[j] == lo_key && self.slot_hi[j] == d.hi && self.slot_mid[j] == d.mid {
+      return
+    }
+    j = (j + 1) & mask
+  }
+  self.slot_ip[i] = ip
+  self.slot_tag[i] = if sec { f21 } else { not_secure_tag }
+  self.slot_hi[j] = d.hi
+  self.slot_mid[j] = d.mid
+  self.slot_lo[j] = lo_key
+  let n = self.nodes.length()
+  if self.sorted && n > 0 && !closer(self.secure[n - 1], self.dist[n - 1], sec, d) {
+    self.sorted = false
+  }
+  self.nodes.push(node)
+  self.dist.push(d)
+  self.secure.push(sec)
+  if n + 1 >= 2 * max_closest_nodes {
+    self.trim()
+  } else if (n + 1) * 2 > self.slot_ip.length() {
+    self.grow()
+  }
+}
+
+/// Keeps the `max_closest_nodes` best; the sets then hold only those (a
+/// dropped node may come back, still ordered last).
+fn ClosestNodes::trim(self : ClosestNodes) -> Unit {
+  self.ensure_sorted()
+  let nodes = self.nodes
+  self.nodes = []
+  self.dist = []
+  self.secure = []
+  self.sorted = true
+  self.slot_ip = FixedArray::make(64, 0U)
+  self.slot_tag = FixedArray::make(64, 0U)
+  self.slot_hi = FixedArray::make(64, 0UL)
+  self.slot_mid = FixedArray::make(64, 0UL)
+  self.slot_lo = FixedArray::make(64, 0UL)
+  let mut me = self
+  for i in 0..<max_closest_nodes {
+    me.add(nodes[i])
+  }
+}
+
+fn distance128(target : Id, node : Node) -> Double {
+  node.id.xor(target).top128_as_double()
+}
+
+fn subnet6(node : Node) -> Int {
+  ((node.addr.ip >> 26) & 63U).to_int()
+}
+
+let u128_max : Double = 340282366920938463463374607431768211455.0
+
+/// Enough of the closest nodes to be safe from sybils: at least k, and on
+/// until the expected distance of the k-th node for the estimated DHT size
+/// is reached and the subnets seen match the average.
+pub fn ClosestNodes::take_until_secure(self : ClosestNodes, previous_dht_size_estimate : Int, average_subnets : Int) -> Array[Node] {
+  self.ensure_sorted()
+  let expected_dk = 20.0 * u128_max / (previous_dht_size_estimate.to_double() + 1.0)
+  let mut seen = Array::make(64, false)
+  let mut subnets = 0
+  let mut until = 0
+  for node in self.nodes {
+    let d = distance128(self.target, node)
+    let s = subnet6(node)
+    if !seen[s] {
+      seen[s] = true
+      subnets = subnets + 1
+    }
+    if d >= expected_dk && subnets >= average_subnets {
+      break
+    }
+    until = until + 1
+  }
+  let mut take = if until > max_bucket_size_k { until } else { max_bucket_size_k }
+  if take > self.nodes.length() {
+    take = self.nodes.length()
+  }
+  let mut out : Array[Node] = []
+  for i in 0..<take {
+    out.push(self.nodes[i])
+  }
+  out
+}
+
+/// Distinct 6-bit IPv4 prefixes among the first k (20 when empty).
+pub fn ClosestNodes::subnets_count(self : ClosestNodes) -> Int {
+  self.ensure_sorted()
+  if self.nodes.length() == 0 {
+    return 20
+  }
+  let mut seen = Array::make(64, false)
+  let mut n = 0
+  let mut i = 0
+  for node in self.nodes {
+    if i >= max_bucket_size_k {
+      break
+    }
+    let s = subnet6(node)
+    if !seen[s] {
+      seen[s] = true
+      n = n + 1
+    }
+    i = i + 1
+  }
+  n
+}
+
+/// DHT size estimate from the distances of the k closest nodes (least
+/// squares fit, nuhvi/mainline `docs/dht_size_estimate.md`).
+pub fn ClosestNodes::dht_size_estimate(self : ClosestNodes) -> Double {
+  self.ensure_sorted()
+  let mut sum = 0.0
+  let mut count = 0
+  for node in self.nodes {
+    if count >= max_bucket_size_k {
+      break
+    }
+    count = count + 1
+    sum = sum + count.to_double() * distance128(self.target, node)
+  }
+  if count == 0 || sum <= 0.0 {
+    return 0.0
+  }
+  let lsq = (count * (count + 1) * (2 * count + 1) / 6).to_double()
+  lsq * u128_max / sum
+}

@@ -1,0 +1,256 @@
+///| End-to-end tests for DeferredSeek (lazy table lookup on secondary index scans)
+///| and strict short-circuit evaluation (`coalesce`, `ifnull`, `AND`, `OR`, `CASE WHEN`).
+
+fn make_large_json_payload(id : String, target_kb : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"id\":\"")
+  sb.write_string(id)
+  sb.write_string("\",\"x\":\"from_payload\",\"pad\":\"")
+  let unit = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" // 64 bytes
+  let reps = target_kb * 16
+  let mut i = 0
+  while i < reps {
+    sb.write_string(unit)
+    i = i + 1
+  }
+  sb.write_string("\"}")
+  sb.to_string()
+}
+
+fn deferred_target_query() -> String {
+  "SELECT s.address, s.confirmed, " +
+  "coalesce(json_remove(p.brief, '$.x'), json_object('id', s.payload->'$.id')), " +
+  "json_extract(CASE WHEN p.origin_rev IS NULL THEN CASE WHEN json_valid(s.payload) THEN s.payload END ELSE p.origin END, '$'), " +
+  "json_type(coalesce(p.brief, s.payload), '$.x') " +
+  "FROM items s " +
+  "LEFT JOIN parts p ON p.address = s.address AND p.brief_rev IS NOT NULL " +
+  "WHERE s.kind = 'overview' " +
+  "AND (p.brief IS NOT NULL OR json_valid(s.payload)) " +
+  "ORDER BY s.address, s.confirmed"
+}
+
+fn run_deferred_seek_cold_check(world : World, without_rowid : Bool, wal_mode : Bool) -> Unit {
+  let tag = (if without_rowid { "wr-" } else { "rid-" }) + (if wal_mode { "wal-" } else { "del-" })
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-dseek-" + tag) is Ok(dir) else {
+    panic("create temp dir")
+  }
+  let db_path = dir + "/dseek.db"
+  let big_hit = make_large_json_payload("item-1", 120)
+  let big_fallback = make_large_json_payload("item-2", 120)
+  let items_ddl = if without_rowid {
+    "CREATE TABLE items(address TEXT PRIMARY KEY, kind TEXT, confirmed INT, payload TEXT) WITHOUT ROWID;"
+  } else {
+    "CREATE TABLE items(address TEXT PRIMARY KEY, kind TEXT, confirmed INT, payload TEXT);"
+  }
+  let parts_ddl = if without_rowid {
+    "CREATE TABLE parts(address TEXT PRIMARY KEY, brief TEXT, origin TEXT, brief_rev INT, origin_rev INT) WITHOUT ROWID;"
+  } else {
+    "CREATE TABLE parts(address TEXT PRIMARY KEY, brief TEXT, origin TEXT, brief_rev INT, origin_rev INT);"
+  }
+
+  let w = must_db(Db::open(world, db_path))
+  if wal_mode {
+    must_db(w.exec("PRAGMA journal_mode = WAL"))
+  }
+  must_db(w.exec_all(
+    items_ddl +
+    "CREATE INDEX idx_items_kind_addr ON items(kind, address, confirmed);" +
+    parts_ddl,
+  ))
+  must_db(w.exec("BEGIN"))
+  must_db(w.exec("INSERT INTO items VALUES ('addr-1', 'overview', 10, '" + big_hit + "')"))
+  must_db(w.exec("INSERT INTO parts VALUES ('addr-1', '{\"a\":1,\"x\":2}', '{\"orig\":true}', 1, 1)"))
+  must_db(w.exec("COMMIT"))
+  guard query_text(w, "PRAGMA integrity_check") == "ok" else { panic(tag + "integrity_check") }
+  must_db(w.close())
+
+  // 1. Cold read when p.brief IS NOT NULL & p.origin_rev IS NOT NULL:
+  //    must NOT touch items table B-tree or 120 KiB payload overflow chain (cache_misses <= 3).
+  let c1 = must_db(Db::open(world, db_path))
+  let _ = c1.cache_misses(reset=true)
+  let rows1 = must_db(proj_query_rows(c1, deferred_target_query()))
+  let cold_misses = c1.cache_misses()
+  guard rows1.length() == 1 else { panic(tag + "expected 1 row") }
+  guard rows1[0][0] is Text("addr-1") && rows1[0][1] is Integer(10L) else { panic(tag + "wrong addr/confirmed") }
+  guard rows1[0][2] is Text("{\"a\":1}") else { panic(tag + "wrong brief json_remove") }
+  guard rows1[0][3] is Text("{\"orig\":true}") else { panic(tag + "wrong origin json_extract") }
+  guard rows1[0][4] is Text("integer") else { panic(tag + "wrong brief json_type") }
+  guard cold_misses <= 3L else {
+    panic(tag + "expected cold cache_misses <= 3 (no 120 KiB table/overflow read), got " + cold_misses.to_string())
+  }
+  must_db(c1.close())
+
+  // 2. Add a second row where p.brief IS NULL (no matching part) so fallback MUST load full 120 KiB payload.
+  let w2 = must_db(Db::open(world, db_path))
+  must_db(w2.exec("INSERT INTO items VALUES ('addr-2', 'overview', 20, '" + big_fallback + "')"))
+  must_db(w2.close())
+
+  let c2 = must_db(Db::open(world, db_path))
+  let _ = c2.cache_misses(reset=true)
+  let rows2 = must_db(proj_query_rows(c2, deferred_target_query()))
+  let fallback_misses = c2.cache_misses()
+  guard rows2.length() == 2 else { panic(tag + "expected 2 rows") }
+  guard rows2[0][0] is Text("addr-1") && rows2[0][2] is Text("{\"a\":1}") else { panic(tag + "row 0 mismatch") }
+  guard rows2[1][0] is Text("addr-2") && rows2[1][1] is Integer(20L) else { panic(tag + "row 1 addr mismatch") }
+  guard rows2[1][2] is Text("{\"id\":\"item-2\"}") else { panic(tag + "row 1 fallback json_object mismatch") }
+  guard rows2[1][3] is Text(got_payload) && got_payload == big_fallback else {
+    panic(tag + "row 1 120 KiB payload byte mismatch")
+  }
+  guard rows2[1][4] is Text("text") else { panic(tag + "row 1 fallback json_type mismatch") }
+  guard fallback_misses >= 25L else {
+    panic(tag + "expected fallback to read 120 KiB overflow pages, got misses=" + fallback_misses.to_string())
+  }
+  must_db(c2.close())
+}
+
+test "DeferredSeek cold cache_misses <= 3 on 120 KiB rowid and WITHOUT ROWID tables in DELETE and WAL modes" (world : World) {
+  run_deferred_seek_cold_check(world, false, false)
+  run_deferred_seek_cold_check(world, true, false)
+  run_deferred_seek_cold_check(world, false, true)
+  run_deferred_seek_cold_check(world, true, true)
+}
+
+test "strict short-circuit evaluation for coalesce, ifnull, AND, OR, CASE WHEN with tick() and overflow" {
+  let db = must_db(Db::open_in_memory())
+  let ticks = [0]
+  must_db(db.register_scalar(TickFunc::{ calls: ticks }))
+
+  // coalesce(1, abs(-9223372036854775808)) and ifnull(1, abs(-9223372036854775808)) must not overflow
+  guard query_int(db, "SELECT coalesce(1, abs(-9223372036854775808))") == 1L else { panic("coalesce overflow") }
+  guard query_int(db, "SELECT ifnull(1, abs(-9223372036854775808))") == 1L else { panic("ifnull overflow") }
+
+  // coalesce(1, tick(0)) -> tick called 0 times
+  ticks[0] = 0
+  guard query_int(db, "SELECT coalesce(1, tick(0))") == 1L else { panic("coalesce(1, tick(0)) value") }
+  guard ticks[0] == 0 else { panic("coalesce(1, tick(0)) called tick " + ticks[0].to_string() + " times") }
+
+  // coalesce(NULL, tick(0)) -> tick called 1 time
+  ticks[0] = 0
+  guard query_int(db, "SELECT coalesce(NULL, tick(0))") == 1L else { panic("coalesce(NULL, tick(0)) value") }
+  guard ticks[0] == 1 else { panic("coalesce(NULL, tick(0)) called tick " + ticks[0].to_string() + " times") }
+
+  // ifnull(1, tick(0)) -> tick called 0 times
+  ticks[0] = 0
+  guard query_int(db, "SELECT ifnull(1, tick(0))") == 1L else { panic("ifnull(1, tick(0)) value") }
+  guard ticks[0] == 0 else { panic("ifnull(1, tick(0)) called tick " + ticks[0].to_string() + " times") }
+
+  // Literal AND/OR + predicate WHERE AND/OR short-circuit (matching C SQLite 3.55.0)
+  guard query_int(db, "SELECT 0 AND abs(-9223372036854775808)") == 0L else { panic("0 AND overflow") }
+  guard query_int(db, "SELECT 1 OR abs(-9223372036854775808)") == 1L else { panic("1 OR overflow") }
+  ticks[0] = 0
+  let r_and = must_db(proj_query_rows(db, "SELECT 1 WHERE (1 = 2) AND tick(0) = 1"))
+  guard r_and.length() == 0 && ticks[0] == 0 else { panic("WHERE false AND tick called tick") }
+  ticks[0] = 0
+  let r_or = must_db(proj_query_rows(db, "SELECT 1 WHERE (1 = 1) OR tick(0) = 1"))
+  guard r_or.length() == 1 && ticks[0] == 0 else { panic("WHERE true OR tick called tick") }
+
+  // CASE WHEN short-circuit
+  ticks[0] = 0
+  guard query_int(db, "SELECT CASE WHEN 1 = 1 THEN 42 ELSE tick(0) END") == 42L else { panic("CASE value") }
+  guard ticks[0] == 0 else { panic("CASE called untaken branch") }
+
+  must_db(db.close())
+}
+
+test "DeferredSeek preserves COLLATE NOCASE, same-named columns, 1-to-N joins, and transaction rollback" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE items(address TEXT COLLATE NOCASE PRIMARY KEY, kind TEXT COLLATE NOCASE, confirmed INT, payload TEXT);" +
+    "CREATE INDEX idx_items_kc ON items(kind COLLATE NOCASE, address COLLATE NOCASE, confirmed);" +
+    "CREATE TABLE parts(address TEXT COLLATE NOCASE, seq INT, payload TEXT, brief TEXT, PRIMARY KEY(address, seq));" +
+    "INSERT INTO items VALUES ('Addr-A', 'OverView', 1, '{\"v\":\"alpha\"}');" +
+    "INSERT INTO items VALUES ('Addr-B', 'overview', 2, '{\"v\":\"beta\"}');" +
+    "INSERT INTO parts VALUES ('addr-a', 1, 'part-p1', 'brief-1');" +
+    "INSERT INTO parts VALUES ('addr-a', 2, 'part-p2', NULL);" +
+    "INSERT INTO parts VALUES ('addr-a', 3, 'part-p3', NULL);"
+  ))
+
+  // 1-to-N join + COLLATE NOCASE + same column name `payload` in both tables
+  let rows = must_db(proj_query_rows(
+    db,
+    "SELECT s.address, p.seq, coalesce(p.brief, s.payload), p.payload " +
+    "FROM items s LEFT JOIN parts p ON p.address = s.address " +
+    "WHERE s.kind = 'OVERVIEW' ORDER BY s.address, p.seq",
+  ))
+  guard rows.length() == 4 else { panic("expected 4 rows, got " + rows.length().to_string()) }
+  guard rows[0][0] is Text("Addr-A") && rows[0][2] is Text("brief-1") && rows[0][3] is Text("part-p1") else { panic("row 0 mismatch") }
+  guard rows[1][0] is Text("Addr-A") && rows[1][2] is Text("{\"v\":\"alpha\"}") && rows[1][3] is Text("part-p2") else { panic("row 1 mismatch") }
+  guard rows[2][0] is Text("Addr-A") && rows[2][2] is Text("{\"v\":\"alpha\"}") && rows[2][3] is Text("part-p3") else { panic("row 2 mismatch") }
+  guard rows[3][0] is Text("Addr-B") && rows[3][2] is Text("{\"v\":\"beta\"}") && rows[3][3] is Null else { panic("row 3 mismatch") }
+
+  // Transaction uncommitted modification + ROLLBACK visibility
+  must_db(db.exec("BEGIN"))
+  must_db(db.exec("UPDATE items SET payload = '{\"v\":\"uncommitted\"}' WHERE address = 'addr-b'"))
+  let r_un = must_db(proj_query_rows(
+    db,
+    "SELECT s.address, coalesce(p.brief, s.payload) FROM items s LEFT JOIN parts p ON p.address = s.address WHERE s.kind = 'overview' AND s.address = 'addr-b'",
+  ))
+  guard r_un.length() == 1 && r_un[0][1] is Text("{\"v\":\"uncommitted\"}") else { panic("uncommitted deferred read mismatch") }
+  must_db(db.exec("ROLLBACK"))
+  let r_rb = must_db(proj_query_rows(
+    db,
+    "SELECT s.address, coalesce(p.brief, s.payload) FROM items s LEFT JOIN parts p ON p.address = s.address WHERE s.kind = 'overview' AND s.address = 'addr-b'",
+  ))
+  guard r_rb.length() == 1 && r_rb[0][1] is Text("{\"v\":\"beta\"}") else { panic("post-rollback deferred read mismatch") }
+
+  must_db(db.close())
+}
+
+fn run_correlated_deferred_check(world : World, without_rowid : Bool, wal_mode : Bool, with_inner_idx : Bool) -> Unit {
+  let tag = (if without_rowid { "wr-" } else { "rid-" }) + (if wal_mode { "wal-" } else { "del-" }) + (if with_inner_idx { "idx-" } else { "noidx-" })
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-dseek-corr-" + tag) is Ok(dir) else {
+    panic("create temp dir")
+  }
+  let db_path = dir + "/corr.db"
+  let db = must_db(Db::open(world, db_path))
+  if wal_mode { must_db(db.exec("PRAGMA journal_mode = WAL")) }
+  let t_ddl = if without_rowid {
+    "CREATE TABLE t(g INT PRIMARY KEY, v TEXT) WITHOUT ROWID;"
+  } else {
+    "CREATE TABLE t(g INT PRIMARY KEY, v TEXT);"
+  }
+  must_db(db.exec_all(
+    t_ddl +
+    "CREATE INDEX i ON t(g);" +
+    "INSERT INTO t VALUES(1, 'a'), (2, NULL);" +
+    "CREATE TABLE r(v TEXT);" +
+    (if with_inner_idx { "CREATE INDEX j ON r(v);" } else { "" }) +
+    "INSERT INTO r VALUES('a'), (NULL);"
+  ))
+  let r_is = must_db(proj_query_rows(db, "SELECT t.v, (SELECT count(*) FROM r WHERE r.v IS t.v) FROM t INDEXED BY i WHERE g=1"))
+  guard r_is.length() == 1 && r_is[0][0] is Text("a") && r_is[0][1] is Integer(1L) else {
+    panic(tag + "correlated IS mismatch")
+  }
+  let r_eq = must_db(proj_query_rows(db, "SELECT t.v, (SELECT v FROM r WHERE r.v = t.v) FROM t INDEXED BY i WHERE g=1"))
+  guard r_eq.length() == 1 && r_eq[0][0] is Text("a") && r_eq[0][1] is Text("a") else {
+    panic(tag + "correlated = mismatch")
+  }
+  let r_plus = must_db(proj_query_rows(db, "SELECT t.v, (SELECT v FROM r WHERE r.v = +t.v) FROM t INDEXED BY i WHERE g=1"))
+  guard r_plus.length() == 1 && r_plus[0][0] is Text("a") && r_plus[0][1] is Text("a") else {
+    panic(tag + "correlated +t.v mismatch")
+  }
+  let r_case = must_db(proj_query_rows(db, "SELECT t.v, (SELECT v FROM r WHERE r.v = CASE WHEN t.v IS NOT NULL THEN t.v ELSE 'x' END) FROM t INDEXED BY i WHERE g=1"))
+  guard r_case.length() == 1 && r_case[0][0] is Text("a") && r_case[0][1] is Text("a") else {
+    panic(tag + "correlated CASE WHEN mismatch")
+  }
+  // Verify genuine NULL outer column still matches NULL via IS and does not match via =
+  let r_null_is = must_db(proj_query_rows(db, "SELECT t.v, (SELECT count(*) FROM r WHERE r.v IS t.v) FROM t INDEXED BY i WHERE g=2"))
+  guard r_null_is.length() == 1 && r_null_is[0][0] is Null && r_null_is[0][1] is Integer(1L) else {
+    panic(tag + "correlated NULL IS mismatch")
+  }
+  let r_null_eq = must_db(proj_query_rows(db, "SELECT t.v, (SELECT v FROM r WHERE r.v = t.v) FROM t INDEXED BY i WHERE g=2"))
+  guard r_null_eq.length() == 1 && r_null_eq[0][0] is Null && r_null_eq[0][1] is Null else {
+    panic(tag + "correlated NULL = mismatch")
+  }
+  must_db(db.close())
+}
+
+test "DeferredSeek correlated subqueries read deferred outer columns in planner and executor" (world : World) {
+  for without_rowid in [false, true] {
+    for wal_mode in [false, true] {
+      for with_inner_idx in [true, false] {
+        run_correlated_deferred_check(world, without_rowid, wal_mode, with_inner_idx)
+      }
+    }
+  }
+}

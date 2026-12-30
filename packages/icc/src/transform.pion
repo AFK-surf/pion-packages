@@ -1,0 +1,2028 @@
+///| High-speed ICC -> sRGB color transform engine.
+///| Uses precomputed Q14 256-entry input linearization LUTs, Q14 3x3 integer matrix multiply,
+///| and an immutable 8193-entry linear -> sRGB output LUT (zero floating-point ops in the pixel hot loop,
+///| zero per-pixel allocations, zero mutable module globals).
+
+///| Precomputed immutable ICC -> sRGB transform.
+pub struct Transform {
+  pub is_identity : Bool
+  pub is_gray : Bool
+  same_lut : Bool
+  lut_r : FixedArray[Int]
+  lut_g : FixedArray[Int]
+  lut_b : FixedArray[Int]
+  gray_lut : FixedArray[Byte]
+  m00 : Int
+  m01 : Int
+  m02 : Int
+  m10 : Int
+  m11 : Int
+  m12 : Int
+  m20 : Int
+  m21 : Int
+  m22 : Int
+  clut_mode : Int
+  in_channels : Int
+  lut3_33 : FixedArray[Float]
+  lut4_17 : FixedArray[Float]
+  bary : BaryWeights256
+  use_tetra : Bool
+  n_pipe : Option[NChanPipeline]
+}
+
+fn empty_bary_weights() -> BaryWeights256 {
+  let e_i : FixedArray[Int] = FixedArray::make(1, 0)
+  let e_f : FixedArray[Float] = FixedArray::make(1, f32_zero)
+  BaryWeights256::{ lo: e_i, hi: e_i, w: e_f }
+}
+
+fn empty_float_array() -> FixedArray[Float] {
+  FixedArray::make(1, f32_zero)
+}
+
+fn tone_curve_equals(a : ToneCurve, b : ToneCurve) -> Bool {
+  match (a, b) {
+    (ToneCurve::Identity, ToneCurve::Identity) => true
+    (ToneCurve::Gamma(ga), ToneCurve::Gamma(gb)) => ga == gb
+    (
+      ToneCurve::Parametric(ta, ga, aa, ba, ca, da, ea, fa),
+      ToneCurve::Parametric(tb, gb, ab, bb, cb, db, eb, fb),
+    ) =>
+    ta == tb &&
+    ga == gb &&
+    aa == ab &&
+    ba == bb &&
+    ca == cb &&
+    da == db &&
+    ea == eb &&
+    fa == fb
+    (ToneCurve::Table(ea), ToneCurve::Table(eb)) => {
+      let n = ea.length()
+      if n != eb.length() {
+        return false
+      }
+      if n > 0 && (ea[0] != eb[0] || ea[n - 1] != eb[n - 1]) {
+        return false
+      }
+      let mut i = 1
+      while i < n - 1 {
+        if ea[i] != eb[i] {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn is_exact_srgb_para3(curve : ToneCurve) -> Bool {
+  match curve {
+    ToneCurve::Parametric(3, g, a, b, c, d, _, _) =>
+    f64_abs(g - 2.4) < 0.001 &&
+    f64_abs(a - 0.947867298578) < 0.0005 &&
+    f64_abs(b - 0.052132701422) < 0.0005 &&
+    f64_abs(c - 0.077399380805) < 0.0005 &&
+    f64_abs(d - 0.04045) < 0.001
+    _ => false
+  }
+}
+
+fn build_input_lut_q14(curve : ToneCurve) -> FixedArray[Int] {
+  if is_exact_srgb_para3(curve) {
+    return build_srgb_eotf_q14()
+  }
+  let lut : FixedArray[Int] = FixedArray::make(256, 0)
+  match curve {
+    ToneCurve::Identity => {
+      let mut i = 0
+      while i < 256 {
+        lut[i] = (i * 16384 + 127) / 255
+        i = i + 1
+      }
+    }
+    ToneCurve::Table(entries) => {
+      let n = entries.length()
+      if n == 0 {
+        let mut i = 0
+        while i < 256 {
+          lut[i] = (i * 16384 + 127) / 255
+          i = i + 1
+        }
+      } else if n == 1 {
+        let mut q = ((entries[0].to_int64() * 16384L + 32767L) / 65535L).to_int()
+        if q < 0 {
+          q = 0
+        } else if q > 16384 {
+          q = 16384
+        }
+        let mut i = 0
+        while i < 256 {
+          lut[i] = q
+          i = i + 1
+        }
+      } else {
+        let nm1 = n - 1
+        let inv_scale = 16384.0 / 16711425.0
+        let inv_65535 = 16384.0 / 65535.0
+        let mut i = 0
+        while i < 256 {
+          let scaled = i * nm1
+          let lo = ((scaled.to_int64() * 2155905153L) >> 39).to_int()
+          let rem = scaled - lo * 255
+          let q = if lo >= nm1 {
+            (entries[nm1].to_double() * inv_65535 + 0.5).to_int()
+          } else if rem == 0 {
+            (entries[lo].to_double() * inv_65535 + 0.5).to_int()
+          } else {
+            let interp = entries[lo] * (255 - rem) + entries[lo + 1] * rem
+            (interp.to_double() * inv_scale + 0.5).to_int()
+          }
+          lut[i] = if q < 0 { 0 } else if q > 16384 { 16384 } else { q }
+          i = i + 1
+        }
+      }
+    }
+    ToneCurve::Gamma(g) => {
+      if g <= 0.0 || !f64_is_finite(g) {
+        let mut i = 0
+        while i < 256 {
+          lut[i] = (i * 16384 + 127) / 255
+          i = i + 1
+        }
+      } else if g >= 0.5 && g <= 4.0 {
+        lut[0] = 0
+        lut[255] = 16384
+        let inv255 = 1.0 / 255.0
+        let mut i = 1
+        while i <= 32 {
+          let lin = f64_clamp01(f64_pow_unit_fast(i.to_double() * inv255, g))
+          let q = (lin * 16384.0 + 0.5).to_int()
+          lut[i] = if q > 16384 { 16384 } else { q }
+          i = i + 1
+        }
+        i = 36
+        while i <= 252 {
+          let lin = f64_clamp01(f64_pow_unit_fast(i.to_double() * inv255, g))
+          let q = (lin * 16384.0 + 0.5).to_int()
+          lut[i] = if q > 16384 { 16384 } else { q }
+          i = i + 4
+        }
+        let mut k = 32
+        while k <= 244 {
+          let mid = (-lut[k - 4] + 9 * lut[k] + 9 * lut[k + 4] - lut[k + 8] + 8) >> 4
+          lut[k + 2] = if mid < 0 { 0 } else if mid > 16384 { 16384 } else { mid }
+          k = k + 4
+        }
+        lut[250] = (lut[248] + lut[252] + 1) >> 1
+        k = 32
+        while k < 252 {
+          lut[k + 1] = (lut[k] + lut[k + 2] + 1) >> 1
+          k = k + 2
+        }
+        lut[253] = (lut[252] * 2 + 16385) / 3
+        lut[254] = (lut[252] + 32769) / 3
+      } else {
+        lut[0] = 0
+        lut[255] = 16384
+        let inv255 = 1.0 / 255.0
+        let mut i = 1
+        while i < 255 {
+          let lin = f64_clamp01(f64_pow_unit_fast(i.to_double() * inv255, g))
+          let q = round_to_int(lin * 16384.0)
+          lut[i] = if q < 0 { 0 } else if q > 16384 { 16384 } else { q }
+          i = i + 1
+        }
+      }
+    }
+    ToneCurve::Parametric(3, g, a, b, c, d, _, _) => {
+      let inv255 = 1.0 / 255.0
+      let d_idx = if d <= 0.0 { 0 } else if d >= 1.0 { 256 } else { (d * 255.0).to_int() + 1 }
+      let start = if d_idx < 28 { 32 } else { (d_idx + 7) & -4 }
+      if g >= 0.5 &&
+      g <= 4.0 &&
+      a > 0.0 &&
+      a + b <= 1.001 &&
+      start <= 240 &&
+      a * ((start - 4).to_double() * inv255) + b > 0.0 {
+        let mut i = 0
+        while i <= start {
+          let v = i.to_double() * inv255
+          let y = if v >= d {
+            let base = a * v + b
+            if base > 0.0 {
+              if base <= 1.0 { f64_pow_unit_fast(base, g) } else { f64_pow(base, g) }
+            } else {
+              0.0
+            }
+          } else {
+            c * v
+          }
+          let q = (f64_clamp01(y) * 16384.0 + 0.5).to_int()
+          lut[i] = if q > 16384 { 16384 } else { q }
+          i = i + 1
+        }
+        i = start + 4
+        while i <= 252 {
+          let base = a * (i.to_double() * inv255) + b
+          let y = if base <= 1.0 { f64_pow_unit_fast(base, g) } else { f64_pow(base, g) }
+          let q = (f64_clamp01(y) * 16384.0 + 0.5).to_int()
+          lut[i] = if q > 16384 { 16384 } else { q }
+          i = i + 4
+        }
+        let base255 = a + b
+        let y255 = if base255 <= 1.0 { f64_pow_unit_fast(base255, g) } else { f64_pow(base255, g) }
+        let q255 = (f64_clamp01(y255) * 16384.0 + 0.5).to_int()
+        lut[255] = if q255 > 16384 { 16384 } else { q255 }
+        let mut k = start
+        while k <= 244 {
+          let mid = (-lut[k - 4] + 9 * lut[k] + 9 * lut[k + 4] - lut[k + 8] + 8) >> 4
+          lut[k + 2] = if mid < 0 { 0 } else if mid > 16384 { 16384 } else { mid }
+          k = k + 4
+        }
+        lut[250] = (lut[248] + lut[252] + 1) >> 1
+        k = start
+        while k < 252 {
+          lut[k + 1] = (lut[k] + lut[k + 2] + 1) >> 1
+          k = k + 2
+        }
+        lut[253] = (lut[252] * 2 + lut[255] + 1) / 3
+        lut[254] = (lut[252] + lut[255] * 2 + 1) / 3
+      } else {
+        let mut i = 0
+        while i < 256 {
+          let v = i.to_double() * inv255
+          let y = if v >= d {
+            let base = a * v + b
+            if base > 0.0 {
+              if base <= 1.0 && f64_is_finite(g) {
+                f64_pow_unit_fast(base, g)
+              } else {
+                f64_pow(base, g)
+              }
+            } else {
+              0.0
+            }
+          } else {
+            c * v
+          }
+          let q = round_to_int(f64_clamp01(y) * 16384.0)
+          lut[i] = if q < 0 { 0 } else if q > 16384 { 16384 } else { q }
+          i = i + 1
+        }
+      }
+    }
+    _ => {
+      let inv255 = 1.0 / 255.0
+      let mut i = 0
+      while i < 256 {
+        let lin = eval_tone_curve(curve, i.to_double() * inv255)
+        let q = round_to_int(lin * 16384.0)
+        lut[i] = if q < 0 { 0 } else if q > 16384 { 16384 } else { q }
+        i = i + 1
+      }
+    }
+  }
+  lut
+}
+
+fn lut_is_exact_srgb_identity(lut : FixedArray[Int]) -> Bool {
+  let s = srgb_oetf_lo7
+  let mut k = 0
+  while k < 256 {
+    let idx = (lut[k] + 1) >> 1
+    let lo = s.code_unit_at(idx)
+    let enc = if idx >= 1754 { lo | 128 } else { lo }
+    if enc != k {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+fn is_curv_trc(c : ToneCurve) -> Bool {
+  match c {
+    ToneCurve::Identity => true
+    ToneCurve::Gamma(_) => true
+    ToneCurve::Table(_) => true
+    ToneCurve::Parametric(_, _, _, _, _, _, _, _) => false
+  }
+}
+
+///| Matches `moxcms 0.8.1` `ColorProfile::are_all_trc_the_same`: all three must be `curv` or all three `para`,
+///| and either `rTRC == gTRC` or `gTRC == bTRC` (in which case moxcms uses `rTRC` for all 3 channels).
+fn are_all_trc_the_same_moxcms(rt : ToneCurve, gt : ToneCurve, bt : ToneCurve) -> Bool {
+  let all_curv = is_curv_trc(rt) && is_curv_trc(gt) && is_curv_trc(bt)
+  let all_para = !is_curv_trc(rt) && !is_curv_trc(gt) && !is_curv_trc(bt)
+  if !all_curv && !all_para {
+    return false
+  }
+  tone_curve_equals(rt, gt) || tone_curve_equals(gt, bt)
+}
+
+fn check_matrix_finite(m : Matrix3x3) -> Result[Unit, IccError] {
+  if !f64_is_finite(m.m00) ||
+  !f64_is_finite(m.m01) ||
+  !f64_is_finite(m.m02) ||
+  !f64_is_finite(m.m10) ||
+  !f64_is_finite(m.m11) ||
+  !f64_is_finite(m.m12) ||
+  !f64_is_finite(m.m20) ||
+  !f64_is_finite(m.m21) ||
+  !f64_is_finite(m.m22) {
+    return Err(IccError::InvalidTag("non-finite primary matrix"))
+  }
+  Ok(())
+}
+
+fn check_matrix_valid(m : Matrix3x3) -> Result[Unit, IccError] {
+  if !f64_is_finite(m.m00) ||
+  !f64_is_finite(m.m01) ||
+  !f64_is_finite(m.m02) ||
+  !f64_is_finite(m.m10) ||
+  !f64_is_finite(m.m11) ||
+  !f64_is_finite(m.m12) ||
+  !f64_is_finite(m.m20) ||
+  !f64_is_finite(m.m21) ||
+  !f64_is_finite(m.m22) {
+    return Err(IccError::InvalidTag("non-finite primary matrix"))
+  }
+  let r0 = f64_abs(m.m00) + f64_abs(m.m01) + f64_abs(m.m02)
+  let r1 = f64_abs(m.m10) + f64_abs(m.m11) + f64_abs(m.m12)
+  let r2 = f64_abs(m.m20) + f64_abs(m.m21) + f64_abs(m.m22)
+  if r0 > 7.5 || r1 > 7.5 || r2 > 7.5 {
+    return Err(IccError::UnsupportedProfile("color matrix gain exceeds safe range"))
+  }
+  Ok(())
+}
+
+///| Build an ICC -> sRGB transform from a parsed `Profile`.
+fn build_clut_transform(
+  profile : Profile,
+  stage : LutStage,
+  use_tetra : Bool,
+) -> Result[Transform, IccError] {
+  let is_lab_pcs = match profile.pcs {
+    ColorSpace::Lab => true
+    ColorSpace::Xyz => false
+    _ =>
+    return Err(
+      IccError::UnsupportedProfile(
+        "unsupported PCS '" + profile.pcs.signature() + "' (expected 'XYZ ' or 'Lab ')",
+      ),
+    )
+  }
+  let ch = profile.color_space.channels()
+  if ch < 1 || ch > 15 {
+    return Err(
+      IccError::UnsupportedProfile(
+        "unsupported color space '" + profile.color_space.signature() + "'",
+      ),
+    )
+  }
+  let is_v2_lab = is_lab_pcs && profile.version.major < 4
+  let empty_i : FixedArray[Int] = FixedArray::make(1, 0)
+  let empty_b : FixedArray[Byte] = FixedArray::make(1, b'\x00')
+  if ch == 4 {
+    let lut4 = match bake_lut4_17(stage, is_lab_pcs, is_v2_lab, use_tetra) {
+      Ok(l) => l
+      Err(e) => return Err(e)
+    }
+    Ok(
+      Transform::{
+        is_identity: false,
+        is_gray: false,
+        same_lut: false,
+        lut_r: empty_i,
+        lut_g: empty_i,
+        lut_b: empty_i,
+        gray_lut: empty_b,
+        m00: 16384,
+        m01: 0,
+        m02: 0,
+        m10: 0,
+        m11: 16384,
+        m12: 0,
+        m20: 0,
+        m21: 0,
+        m22: 16384,
+        clut_mode: 2,
+        in_channels: 4,
+        lut3_33: empty_float_array(),
+        lut4_17: lut4,
+        bary: build_bary_weights_256(17),
+        use_tetra: use_tetra,
+        n_pipe: None,
+      },
+    )
+  } else if ch == 3 {
+    let lut3 = match bake_lut3_33(stage, is_lab_pcs, is_v2_lab, use_tetra) {
+      Ok(l) => l
+      Err(e) => return Err(e)
+    }
+    Ok(
+      Transform::{
+        is_identity: false,
+        is_gray: false,
+        same_lut: false,
+        lut_r: empty_i,
+        lut_g: empty_i,
+        lut_b: empty_i,
+        gray_lut: empty_b,
+        m00: 16384,
+        m01: 0,
+        m02: 0,
+        m10: 0,
+        m11: 16384,
+        m12: 0,
+        m20: 0,
+        m21: 0,
+        m22: 16384,
+        clut_mode: 1,
+        in_channels: 3,
+        lut3_33: lut3,
+        lut4_17: empty_float_array(),
+        bary: build_bary_weights_256(33),
+        use_tetra: use_tetra,
+        n_pipe: None,
+      },
+    )
+  } else {
+    let pipe = match prepare_nchan_pipeline(stage, ch, is_lab_pcs, is_v2_lab, use_tetra) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    Ok(
+      Transform::{
+        is_identity: false,
+        is_gray: false,
+        same_lut: false,
+        lut_r: empty_i,
+        lut_g: empty_i,
+        lut_b: empty_i,
+        gray_lut: empty_b,
+        m00: 16384,
+        m01: 0,
+        m02: 0,
+        m10: 0,
+        m11: 16384,
+        m12: 0,
+        m20: 0,
+        m21: 0,
+        m22: 16384,
+        clut_mode: 3,
+        in_channels: ch,
+        lut3_33: empty_float_array(),
+        lut4_17: empty_float_array(),
+        bary: empty_bary_weights(),
+        use_tetra: use_tetra,
+        n_pipe: Some(pipe),
+      },
+    )
+  }
+}
+
+///| Compile a strict `moxcms 0.8.1` `create_in_place_transform_8bit` (wasm32) transform
+///| for RGB→XYZ matrix-shaper profiles using `TransformMatrixShaperOptScalar`/`Scalar` f32 math.
+///| Returns `Err(UnsupportedProfile)` for non-RGB, non-XYZ-PCS, or incomplete matrix-shaper profiles
+///| (matching `moxcms 0.8.1` `create_in_place_transform_8bit`, even if `A2B0` is present).
+pub fn Transform::to_srgb_in_place_moxcms(
+  profile : Profile,
+) -> Result[Transform, IccError] {
+  if !profile.is_matrix_shaper() {
+    return Err(
+      IccError::UnsupportedProfile("in-place transform requires RGB matrix-shaper profile"),
+    )
+  }
+  match profile.pcs {
+    ColorSpace::Xyz => ()
+    _ =>
+    return Err(
+      IccError::UnsupportedProfile(
+        "unsupported PCS '" + profile.pcs.signature() + "' (expected 'XYZ ')",
+      ),
+    )
+  }
+  let src_m = match profile.matrix() {
+    Some(m) => m
+    None => return Err(IccError::UnsupportedProfile("RGB profile missing XYZ matrix"))
+  }
+  let (rt, gt, bt) = match (profile.red_trc, profile.green_trc, profile.blue_trc) {
+    (Some(r), Some(g), Some(b)) => (r, g, b)
+    _ => return Err(IccError::UnsupportedProfile("RGB profile missing rTRC/gTRC/bTRC tags"))
+  }
+  let m_mox = mat3_mul(moxcms_srgb_inv_matrix_f64(), src_m)
+  match check_matrix_finite(m_mox) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let same_trc = are_all_trc_the_same_moxcms(rt, gt, bt)
+  let gamma4096 = build_srgb_gamma_4096()
+  let pack = if same_trc {
+    build_moxcms_scalar_pack(rt, rt, rt, src_m, profile.cicp)
+  } else {
+    build_moxcms_scalar_pack(rt, gt, bt, src_m, profile.cicp)
+  }
+  let empty_i : FixedArray[Int] = FixedArray::make(1, 0)
+  Ok(
+    Transform::{
+      is_identity: false,
+      is_gray: false,
+      same_lut: same_trc,
+      lut_r: empty_i,
+      lut_g: empty_i,
+      lut_b: empty_i,
+      gray_lut: gamma4096,
+      m00: 0,
+      m01: 0,
+      m02: 0,
+      m10: 0,
+      m11: 0,
+      m12: 0,
+      m20: 0,
+      m21: 0,
+      m22: 0,
+      clut_mode: 5,
+      in_channels: 3,
+      lut3_33: empty_float_array(),
+      lut4_17: pack,
+      bary: empty_bary_weights(),
+      use_tetra: false,
+      n_pipe: None,
+    },
+  )
+}
+
+///| Compile a reusable `Transform` from `profile` to sRGB using `options`.
+pub fn Transform::to_srgb_with_options(
+  profile : Profile,
+  options : TransformOptions,
+) -> Result[Transform, IccError] {
+  if options.in_place && profile.is_matrix_shaper() {
+    match profile.pcs {
+      ColorSpace::Xyz => return Transform::to_srgb_in_place_moxcms(profile)
+      _ => ()
+    }
+  }
+  let use_tetra = match options.interpolation_method {
+    InterpolationMethod::Tetrahedral => true
+    InterpolationMethod::Linear => false
+  }
+  if profile.has_clut() ||
+  profile.has_tag("A2B0") ||
+  profile.has_tag("A2B1") ||
+  profile.has_tag("A2B2") {
+    match profile.device_to_pcs(options.rendering_intent) {
+      Some(stage) => return build_clut_transform(profile, stage, use_tetra)
+      None =>
+      return Err(
+        IccError::UnsupportedProfile(
+          "CLUT profile missing A2B LUT for rendering intent " +
+          options.rendering_intent.to_string(),
+        ),
+      )
+    }
+  }
+  to_srgb_matrix_trc(profile, options.exact_moxcms)
+}
+
+///| Compile a reusable `Transform` from `profile` to sRGB for an explicit `RenderingIntent`.
+pub fn Transform::to_srgb_with_intent(
+  profile : Profile,
+  intent : RenderingIntent,
+) -> Result[Transform, IccError] {
+  Transform::to_srgb_with_options(
+    profile,
+    TransformOptions::{
+      rendering_intent: intent,
+      interpolation_method: InterpolationMethod::Linear,
+      exact_moxcms: false,
+      in_place: false,
+    },
+  )
+}
+
+///| Compile a reusable `Transform` from `profile` to sRGB (honoring A2B0/A2B1/A2B2 CLUT when present).
+pub fn Transform::to_srgb(profile : Profile) -> Result[Transform, IccError] {
+  if profile.has_clut() ||
+  profile.has_tag("A2B0") ||
+  profile.has_tag("A2B1") ||
+  profile.has_tag("A2B2") {
+    let stage_opt = match profile.device_to_pcs(profile.rendering_intent) {
+      Some(s) => Some(s)
+      None =>
+      match profile.a2b0 {
+        Some(s) => Some(s)
+        None =>
+        match profile.a2b1 {
+          Some(s) => Some(s)
+          None => profile.a2b2
+        }
+      }
+    }
+    match stage_opt {
+      Some(stage) => return build_clut_transform(profile, stage, false)
+      None =>
+      return Err(
+        IccError::UnsupportedProfile("CLUT tag present but unreadable"),
+      )
+    }
+  }
+  to_srgb_matrix_trc(profile, false)
+}
+
+fn to_srgb_matrix_trc(
+  profile : Profile,
+  exact_moxcms : Bool,
+) -> Result[Transform, IccError] {
+  match profile.pcs {
+    ColorSpace::Xyz => ()
+    _ =>
+    return Err(
+      IccError::UnsupportedProfile(
+        "unsupported PCS '" + profile.pcs.signature() + "' (expected 'XYZ ')",
+      ),
+    )
+  }
+
+  let tag_len = profile.tags.length()
+  let mut rtrc_off = -1
+  let mut rtrc_sz = -1
+  let mut gtrc_off = -1
+  let mut gtrc_sz = -1
+  let mut btrc_off = -1
+  let mut btrc_sz = -1
+  let mut ti = 0
+  while ti < tag_len {
+    let rec = profile.tags[ti]
+    let s = rec.signature
+    if s == "rTRC" {
+      rtrc_off = rec.offset
+      rtrc_sz = rec.size
+    } else if s == "gTRC" {
+      gtrc_off = rec.offset
+      gtrc_sz = rec.size
+    } else if s == "bTRC" {
+      btrc_off = rec.offset
+      btrc_sz = rec.size
+    }
+    ti = ti + 1
+  }
+
+  match profile.color_space {
+    ColorSpace::Gray => {
+      let ktrc = match profile.gray_trc {
+        Some(c) => c
+        None => return Err(IccError::UnsupportedProfile("GRAY profile missing kTRC tag"))
+      }
+      let (gray_lut, all_id) = if exact_moxcms {
+        build_moxcms_gray_lut_4096(ktrc)
+      } else {
+        let gl : FixedArray[Byte] = FixedArray::make(256, b'\x00')
+        let mut id = true
+        let mut i = 0
+        while i < 256 {
+          let lin = eval_tone_curve(ktrc, i.to_double() / 255.0)
+          let mut v = round_to_int(srgb_oetf(lin) * 255.0)
+          if v < 0 {
+            v = 0
+          } else if v > 255 {
+            v = 255
+          }
+          if v != i {
+            id = false
+          }
+          gl[i] = v.to_byte()
+          i = i + 1
+        }
+        (gl, id)
+      }
+      let empty_i : FixedArray[Int] = FixedArray::make(1, 0)
+      Ok(
+        Transform::{
+          is_identity: all_id,
+          is_gray: true,
+          same_lut: true,
+          lut_r: empty_i,
+          lut_g: empty_i,
+          lut_b: empty_i,
+          gray_lut: gray_lut,
+          m00: 16384,
+          m01: 0,
+          m02: 0,
+          m10: 0,
+          m11: 16384,
+          m12: 0,
+          m20: 0,
+          m21: 0,
+          m22: 16384,
+          clut_mode: 0,
+          in_channels: 1,
+          lut3_33: empty_float_array(),
+          lut4_17: empty_float_array(),
+          bary: empty_bary_weights(),
+          use_tetra: false,
+          n_pipe: None,
+        },
+      )
+    }
+    ColorSpace::Rgb => {
+      let src_m = match profile.matrix() {
+        Some(m) => m
+        None =>
+        return Err(
+          IccError::UnsupportedProfile("RGB profile missing rXYZ/gXYZ/bXYZ tags"),
+        )
+      }
+      let (rt, gt, bt) = match (profile.red_trc, profile.green_trc, profile.blue_trc) {
+        (Some(r), Some(g), Some(b)) => (r, g, b)
+        _ =>
+        return Err(
+          IccError::UnsupportedProfile("RGB profile missing rTRC/gTRC/bTRC tags"),
+        )
+      }
+      if exact_moxcms {
+        if !profile.is_matrix_shaper() {
+          return Err(
+            IccError::UnsupportedProfile("RGB profile has zero colorant or missing TRC"),
+          )
+        }
+        let m_mox = mat3_mul(moxcms_srgb_inv_matrix_f64(), src_m)
+        match check_matrix_finite(m_mox) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        let same_trc = are_all_trc_the_same_moxcms(rt, gt, bt)
+        let gamma4096 = build_srgb_gamma_4096()
+        if same_trc {
+          let lut_r = build_moxcms_q2_13_lut(rt, profile.cicp)
+          let (qm00, qm01, qm02, qm10, qm11, qm12, qm20, qm21, qm22) = moxcms_q2_13_matrix(
+            src_m,
+          )
+          return Ok(
+            Transform::{
+              is_identity: false,
+              is_gray: false,
+              same_lut: true,
+              lut_r: lut_r,
+              lut_g: lut_r,
+              lut_b: lut_r,
+              gray_lut: gamma4096,
+              m00: qm00,
+              m01: qm01,
+              m02: qm02,
+              m10: qm10,
+              m11: qm11,
+              m12: qm12,
+              m20: qm20,
+              m21: qm21,
+              m22: qm22,
+              clut_mode: 4,
+              in_channels: 3,
+              lut3_33: empty_float_array(),
+              lut4_17: empty_float_array(),
+              bary: empty_bary_weights(),
+              use_tetra: false,
+              n_pipe: None,
+            },
+          )
+        } else {
+          let empty_i : FixedArray[Int] = FixedArray::make(1, 0)
+          let pack = build_moxcms_scalar_pack(rt, gt, bt, src_m, profile.cicp)
+          return Ok(
+            Transform::{
+              is_identity: false,
+              is_gray: false,
+              same_lut: false,
+              lut_r: empty_i,
+              lut_g: empty_i,
+              lut_b: empty_i,
+              gray_lut: gamma4096,
+              m00: 0,
+              m01: 0,
+              m02: 0,
+              m10: 0,
+              m11: 0,
+              m12: 0,
+              m20: 0,
+              m21: 0,
+              m22: 0,
+              clut_mode: 5,
+              in_channels: 3,
+              lut3_33: empty_float_array(),
+              lut4_17: pack,
+              bary: empty_bary_weights(),
+              use_tetra: false,
+              n_pipe: None,
+            },
+          )
+        }
+      }
+      // ICC rXYZ/gXYZ/bXYZ are already adapted to PCS D50; convert D50 XYZ -> D65 linear sRGB.
+      let m = mat3_mul(xyz_d50_to_srgb_linear(), src_m)
+      match check_matrix_valid(m) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+
+      // Tight matrix identity guard: 0.00015 * 12.92 * 255 = 0.49 LSB max
+      let eps = 0.00015
+      let mat_near_id = f64_abs(m.m00 - 1.0) <= eps &&
+      f64_abs(m.m01) <= eps &&
+      f64_abs(m.m02) <= eps &&
+      f64_abs(m.m10) <= eps &&
+      f64_abs(m.m11 - 1.0) <= eps &&
+      f64_abs(m.m12) <= eps &&
+      f64_abs(m.m20) <= eps &&
+      f64_abs(m.m21) <= eps &&
+      f64_abs(m.m22 - 1.0) <= eps
+
+      let has_cicp = match profile.cicp {
+        Some(c) => cicp_has_transfer_curve(c.transfer_characteristics)
+        None => false
+      }
+      // Fast O(1) path for exact sRGB para3 + identity matrix (when CICP does not override TRC)
+      if !has_cicp &&
+      mat_near_id &&
+      is_exact_srgb_para3(rt) &&
+      is_exact_srgb_para3(gt) &&
+      is_exact_srgb_para3(bt) {
+        let empty_i : FixedArray[Int] = FixedArray::make(1, 0)
+        let empty_b : FixedArray[Byte] = FixedArray::make(1, b'\x00')
+        return Ok(
+          Transform::{
+            is_identity: true,
+            is_gray: false,
+            same_lut: true,
+            lut_r: empty_i,
+            lut_g: empty_i,
+            lut_b: empty_i,
+            gray_lut: empty_b,
+            m00: 16384,
+            m01: 0,
+            m02: 0,
+            m10: 0,
+            m11: 16384,
+            m12: 0,
+            m20: 0,
+            m21: 0,
+            m22: 16384,
+            clut_mode: 0,
+            in_channels: 3,
+            lut3_33: empty_float_array(),
+            lut4_17: empty_float_array(),
+            bary: empty_bary_weights(),
+            use_tetra: false,
+            n_pipe: None,
+          },
+        )
+      }
+
+      let (lut_r, lut_g, lut_b, g_eq_r, b_eq_r) = match profile.cicp {
+        Some(c) if cicp_has_transfer_curve(c.transfer_characteristics) => {
+          let tc = c.transfer_characteristics
+          let cicp_q14 : FixedArray[Int] = FixedArray::make(256, 0)
+          let inv255 = Double::from_bits(0x3F70101010101010L)
+          let scale16384 = Double::from_bits(0x40D0000000000000L)
+          for k = 0; k < 256; k = k + 1 {
+            let lin = f64_clamp01(cicp_linearize_f64(tc, k.to_double() * inv255))
+            cicp_q14[k] = round_to_int(lin * scale16384)
+          }
+          (cicp_q14, cicp_q14, cicp_q14, true, true)
+        }
+        _ => {
+          let ger = (rtrc_off >= 0 && gtrc_off == rtrc_off && gtrc_sz == rtrc_sz) ||
+          tone_curve_equals(gt, rt)
+          let ber = (rtrc_off >= 0 && btrc_off == rtrc_off && btrc_sz == rtrc_sz) ||
+          tone_curve_equals(bt, rt)
+          let lr = build_input_lut_q14(rt)
+          let lg = if ger { lr } else { build_input_lut_q14(gt) }
+          let lb = if ber {
+            lr
+          } else if (gtrc_off >= 0 && btrc_off == gtrc_off && btrc_sz == gtrc_sz) ||
+          tone_curve_equals(bt, gt) {
+            lg
+          } else {
+            build_input_lut_q14(bt)
+          }
+          (lr, lg, lb, ger, ber)
+        }
+      }
+
+      // Integer LUT identity check (0 transcendental ops)
+      if mat_near_id {
+        let r_id = lut_is_exact_srgb_identity(lut_r)
+        let g_id = if !r_id { false } else if g_eq_r { true } else { lut_is_exact_srgb_identity(lut_g) }
+        let b_id = if !g_id { false } else if b_eq_r { true } else { lut_is_exact_srgb_identity(lut_b) }
+        if b_id {
+          let empty_i : FixedArray[Int] = FixedArray::make(1, 0)
+          let empty_b : FixedArray[Byte] = FixedArray::make(1, b'\x00')
+          return Ok(
+            Transform::{
+              is_identity: true,
+              is_gray: false,
+              same_lut: true,
+              lut_r: empty_i,
+              lut_g: empty_i,
+              lut_b: empty_i,
+              gray_lut: empty_b,
+              m00: 16384,
+              m01: 0,
+              m02: 0,
+              m10: 0,
+              m11: 16384,
+              m12: 0,
+              m20: 0,
+              m21: 0,
+              m22: 16384,
+              clut_mode: 0,
+              in_channels: 3,
+              lut3_33: empty_float_array(),
+              lut4_17: empty_float_array(),
+              bary: empty_bary_weights(),
+              use_tetra: false,
+              n_pipe: None,
+            },
+          )
+        }
+      }
+
+      let empty_b : FixedArray[Byte] = FixedArray::make(1, b'\x00')
+      Ok(
+        Transform::{
+          is_identity: false,
+          is_gray: false,
+          same_lut: g_eq_r && b_eq_r,
+          lut_r: lut_r,
+          lut_g: lut_g,
+          lut_b: lut_b,
+          gray_lut: empty_b,
+          m00: round_to_int(m.m00 * 16384.0),
+          m01: round_to_int(m.m01 * 16384.0),
+          m02: round_to_int(m.m02 * 16384.0),
+          m10: round_to_int(m.m10 * 16384.0),
+          m11: round_to_int(m.m11 * 16384.0),
+          m12: round_to_int(m.m12 * 16384.0),
+          m20: round_to_int(m.m20 * 16384.0),
+          m21: round_to_int(m.m21 * 16384.0),
+          m22: round_to_int(m.m22 * 16384.0),
+          clut_mode: 0,
+          in_channels: 3,
+          lut3_33: empty_float_array(),
+          lut4_17: empty_float_array(),
+          bary: empty_bary_weights(),
+          use_tetra: false,
+          n_pipe: None,
+        },
+      )
+    }
+    _ =>
+    Err(
+      IccError::UnsupportedProfile(
+        "unsupported color space '" + profile.color_space.signature() + "'",
+      ),
+    )
+  }
+}
+
+///| Return whether this transform is an exact O(1) identity no-op.
+///| Return the expected source channel count for this `Transform` (`1`, `3`, `4`, or `N`).
+pub fn Transform::input_channels(self : Transform) -> Int {
+  self.in_channels
+}
+
+///| Return `true` if this transform is an exact byte-for-byte identity mapping.
+pub fn Transform::is_identity(self : Transform) -> Bool {
+  self.is_identity
+}
+
+///| Transform a single 8-bit grayscale value to sRGB luminance.
+pub fn Transform::transform_gray_pixel(self : Transform, v : Byte) -> Byte {
+  if self.is_identity {
+    return v
+  }
+  if self.is_gray {
+    return self.gray_lut[v.to_int()]
+  }
+  if self.clut_mode == 3 && self.in_channels == 1 {
+    match self.n_pipe {
+      Some(pipe) => {
+        let coords : FixedArray[Float] = FixedArray::make(
+          1,
+          v.to_int().to_double().to_float() * f32_inv_255,
+        )
+        let (r, _, _) = eval_nchan_pixel(pipe, coords)
+        return r
+      }
+      None => ()
+    }
+  }
+  let (r, _, _) = self.transform_rgb_pixel(v, v, v)
+  r
+}
+
+///| Transform a single 8-bit 3-channel (RGB / Lab / 3CLR) pixel to sRGB.
+pub fn Transform::transform_rgb_pixel(
+  self : Transform,
+  r : Byte,
+  g : Byte,
+  b : Byte,
+) -> (Byte, Byte, Byte) {
+  if self.is_identity {
+    return (r, g, b)
+  }
+  if self.clut_mode == 1 {
+    return eval_lut3_33_pixel(
+      self.lut3_33,
+      self.bary,
+      self.use_tetra,
+      r.to_int(),
+      g.to_int(),
+      b.to_int(),
+    )
+  }
+  if self.clut_mode == 4 {
+    let lr = self.lut_r[r.to_int()]
+    let lg = self.lut_g[g.to_int()]
+    let lb = self.lut_b[b.to_int()]
+    let gamma = self.gray_lut
+    let rr = q2_13_gamma_at(
+      lr * self.m00 + lg * self.m01 + lb * self.m02 + 4096,
+      gamma,
+    )
+    let gg = q2_13_gamma_at(
+      lr * self.m10 + lg * self.m11 + lb * self.m12 + 4096,
+      gamma,
+    )
+    let bb = q2_13_gamma_at(
+      lr * self.m20 + lg * self.m21 + lb * self.m22 + 4096,
+      gamma,
+    )
+    return (rr, gg, bb)
+  }
+  if self.clut_mode == 5 {
+    return eval_moxcms_scalar_pixel(
+      self.lut4_17,
+      self.gray_lut,
+      r.to_int(),
+      g.to_int(),
+      b.to_int(),
+    )
+  }
+  if self.is_gray {
+    let gl = self.gray_lut
+    return (gl[r.to_int()], gl[g.to_int()], gl[b.to_int()])
+  }
+  let lr = self.lut_r[r.to_int()].to_int64()
+  let lg = self.lut_g[g.to_int()].to_int64()
+  let lb = self.lut_b[b.to_int()].to_int64()
+  let mut ri = ((((self.m00.to_int64() * lr + 4096L) >> 13) +
+    ((self.m01.to_int64() * lg + 4096L) >> 13) +
+    ((self.m02.to_int64() * lb + 4096L) >> 13) +
+    2L) >>
+  2).to_int()
+  let mut gi = ((((self.m10.to_int64() * lr + 4096L) >> 13) +
+    ((self.m11.to_int64() * lg + 4096L) >> 13) +
+    ((self.m12.to_int64() * lb + 4096L) >> 13) +
+    2L) >>
+  2).to_int()
+  let mut bi = ((((self.m20.to_int64() * lr + 4096L) >> 13) +
+    ((self.m21.to_int64() * lg + 4096L) >> 13) +
+    ((self.m22.to_int64() * lb + 4096L) >> 13) +
+    2L) >>
+  2).to_int()
+  if ri < 0 {
+    ri = 0
+  } else if ri > 8192 {
+    ri = 8192
+  }
+  if gi < 0 {
+    gi = 0
+  } else if gi > 8192 {
+    gi = 8192
+  }
+  if bi < 0 {
+    bi = 0
+  } else if bi > 8192 {
+    bi = 8192
+  }
+  (srgb_oetf_at(ri), srgb_oetf_at(gi), srgb_oetf_at(bi))
+}
+
+fn matrix_swar_bias(self : Transform) -> Int {
+  let m00 = self.m00
+  let m01 = self.m01
+  let m02 = self.m02
+  let m10 = self.m10
+  let m11 = self.m11
+  let m12 = self.m12
+  let m20 = self.m20
+  let m21 = self.m21
+  let m22 = self.m22
+  let mut min_c = m00
+  if m01 < min_c { min_c = m01 }
+  if m02 < min_c { min_c = m02 }
+  if m10 < min_c { min_c = m10 }
+  if m11 < min_c { min_c = m11 }
+  if m12 < min_c { min_c = m12 }
+  if m20 < min_c { min_c = m20 }
+  if m21 < min_c { min_c = m21 }
+  if m22 < min_c { min_c = m22 }
+
+  let p0 = (if m00 > 0 { m00 } else { 0 }) +
+  (if m01 > 0 { m01 } else { 0 }) +
+  (if m02 > 0 { m02 } else { 0 })
+  let p1 = (if m10 > 0 { m10 } else { 0 }) +
+  (if m11 > 0 { m11 } else { 0 }) +
+  (if m12 > 0 { m12 } else { 0 })
+  let p2 = (if m20 > 0 { m20 } else { 0 }) +
+  (if m21 > 0 { m21 } else { 0 }) +
+  (if m22 > 0 { m22 } else { 0 })
+  let mut max_p = p0
+  if p1 > max_p { max_p = p1 }
+  if p2 > max_p { max_p = p2 }
+
+  if min_c >= -4096 && max_p <= 20480 {
+    8192
+  } else if min_c >= -16384 && max_p <= 32768 {
+    32768
+  } else {
+    0
+  }
+}
+
+fn build_padded_oetf(bias_per_tab : Int) -> FixedArray[Byte] {
+  let zero_off = (bias_per_tab * 3) >> 2
+  let total_len = if bias_per_tab == 8192 { 16385 } else { 40961 }
+  let out : FixedArray[Byte] = FixedArray::make(total_len, b'\x00')
+  let s = srgb_oetf_lo7
+  let mut k = 0
+  while k < 1754 {
+    out[zero_off + k] = s.code_unit_at(k).to_byte()
+    k = k + 1
+  }
+  while k <= 8192 {
+    out[zero_off + k] = (s.code_unit_at(k) | 128).to_byte()
+    k = k + 1
+  }
+  let mut j = zero_off + 8193
+  while j < total_len {
+    out[j] = 255.to_byte()
+    j = j + 1
+  }
+  out
+}
+
+fn build_swar_noclamp_table(self : Transform, bias_per_tab : Int) -> FixedArray[Int64] {
+  let tab : FixedArray[Int64] = FixedArray::make(768, 0L)
+  let lut_r = self.lut_r
+  let lut_g = self.lut_g
+  let lut_b = self.lut_b
+  let m00 = self.m00.to_int64()
+  let m01 = self.m01.to_int64()
+  let m02 = self.m02.to_int64()
+  let m10 = self.m10.to_int64()
+  let m11 = self.m11.to_int64()
+  let m12 = self.m12.to_int64()
+  let m20 = self.m20.to_int64()
+  let m21 = self.m21.to_int64()
+  let m22 = self.m22.to_int64()
+  let b64 = bias_per_tab.to_int64()
+  let br64 = b64 + 2L
+  let mut i = 0
+  while i < 256 {
+    let lr = lut_r[i].to_int64()
+    let r0 = ((m00 * lr + 4096L) >> 13) + br64
+    let g0 = ((m10 * lr + 4096L) >> 13) + br64
+    let b0 = ((m20 * lr + 4096L) >> 13) + br64
+    tab[i] = (r0 << 42) | (g0 << 21) | b0
+
+    let lg = lut_g[i].to_int64()
+    let r1 = ((m01 * lg + 4096L) >> 13) + b64
+    let g1 = ((m11 * lg + 4096L) >> 13) + b64
+    let b1 = ((m21 * lg + 4096L) >> 13) + b64
+    tab[256 + i] = (r1 << 42) | (g1 << 21) | b1
+
+    let lb = lut_b[i].to_int64()
+    let r2 = ((m02 * lb + 4096L) >> 13) + b64
+    let g2 = ((m12 * lb + 4096L) >> 13) + b64
+    let b2 = ((m22 * lb + 4096L) >> 13) + b64
+    tab[512 + i] = (r2 << 42) | (g2 << 21) | b2
+    i = i + 1
+  }
+  tab
+}
+
+fn rgba_swar_noclamp_array_loop(
+  buf : Array[Byte],
+  n : Int,
+  tab : FixedArray[Int64],
+  out : FixedArray[Byte],
+) -> Unit {
+  let bp = unsafe { array_data_ptr(buf) }
+  let tp = unsafe { fixed_array_data_ptr(tab) }
+  let op = unsafe { fixed_array_data_ptr(out) }
+  let mut i = 0
+  while i < n {
+    let i64 = i.to_int64()
+    let s = unsafe { ptr_read_i64(tp, (ptr_read_u8(bp, i64) << 3).to_int64()) } +
+    unsafe { ptr_read_i64(tp, ((256 + ptr_read_u8(bp, i64 + 1L)) << 3).to_int64()) } +
+    unsafe { ptr_read_i64(tp, ((512 + ptr_read_u8(bp, i64 + 2L)) << 3).to_int64()) }
+    unsafe { ptr_write_u8(bp, i64, ptr_read_u8(op, s >> 44)) }
+    unsafe { ptr_write_u8(bp, i64 + 1L, ptr_read_u8(op, (s >> 23) & 0x7FFFFL)) }
+    unsafe { ptr_write_u8(bp, i64 + 2L, ptr_read_u8(op, (s >> 2) & 0x7FFFFL)) }
+    i = i + 4
+  }
+  let _ = buf
+  let _ = tab
+  let _ = out
+}
+
+fn rgb_swar_noclamp_array_loop(
+  buf : Array[Byte],
+  n : Int,
+  tab : FixedArray[Int64],
+  out : FixedArray[Byte],
+) -> Unit {
+  let bp = unsafe { array_data_ptr(buf) }
+  let tp = unsafe { fixed_array_data_ptr(tab) }
+  let op = unsafe { fixed_array_data_ptr(out) }
+  let mut i = 0
+  while i < n {
+    let i64 = i.to_int64()
+    let s = unsafe { ptr_read_i64(tp, (ptr_read_u8(bp, i64) << 3).to_int64()) } +
+    unsafe { ptr_read_i64(tp, ((256 + ptr_read_u8(bp, i64 + 1L)) << 3).to_int64()) } +
+    unsafe { ptr_read_i64(tp, ((512 + ptr_read_u8(bp, i64 + 2L)) << 3).to_int64()) }
+    unsafe { ptr_write_u8(bp, i64, ptr_read_u8(op, s >> 44)) }
+    unsafe { ptr_write_u8(bp, i64 + 1L, ptr_read_u8(op, (s >> 23) & 0x7FFFFL)) }
+    unsafe { ptr_write_u8(bp, i64 + 2L, ptr_read_u8(op, (s >> 2) & 0x7FFFFL)) }
+    i = i + 3
+  }
+  let _ = buf
+  let _ = tab
+  let _ = out
+}
+
+fn build_swar_table(self : Transform) -> FixedArray[Int64] {
+  let tab : FixedArray[Int64] = FixedArray::make(768, 0L)
+  let lut_r = self.lut_r
+  let lut_g = self.lut_g
+  let lut_b = self.lut_b
+  let m00 = self.m00.to_int64()
+  let m01 = self.m01.to_int64()
+  let m02 = self.m02.to_int64()
+  let m10 = self.m10.to_int64()
+  let m11 = self.m11.to_int64()
+  let m12 = self.m12.to_int64()
+  let m20 = self.m20.to_int64()
+  let m21 = self.m21.to_int64()
+  let m22 = self.m22.to_int64()
+  let mut i = 0
+  while i < 256 {
+    let lr = lut_r[i].to_int64()
+    let r0 = ((m00 * lr + 4096L) >> 13) + 262146L
+    let g0 = ((m10 * lr + 4096L) >> 13) + 262146L
+    let b0 = ((m20 * lr + 4096L) >> 13) + 262146L
+    tab[i] = (r0 << 42) | (g0 << 21) | b0
+
+    let lg = lut_g[i].to_int64()
+    let r1 = ((m01 * lg + 4096L) >> 13) + 262144L
+    let g1 = ((m11 * lg + 4096L) >> 13) + 262144L
+    let b1 = ((m21 * lg + 4096L) >> 13) + 262144L
+    tab[256 + i] = (r1 << 42) | (g1 << 21) | b1
+
+    let lb = lut_b[i].to_int64()
+    let r2 = ((m02 * lb + 4096L) >> 13) + 262144L
+    let g2 = ((m12 * lb + 4096L) >> 13) + 262144L
+    let b2 = ((m22 * lb + 4096L) >> 13) + 262144L
+    tab[512 + i] = (r2 << 42) | (g2 << 21) | b2
+    i = i + 1
+  }
+  tab
+}
+
+fn rgb_swar_array_loop(
+  buf : Array[Byte],
+  n : Int,
+  tab : FixedArray[Int64],
+  out : FixedArray[Byte],
+) -> Unit {
+  let bp = unsafe { array_data_ptr(buf) }
+  let tp = unsafe { fixed_array_data_ptr(tab) }
+  let op = unsafe { fixed_array_data_ptr(out) }
+  let mut i = 0
+  while i < n {
+    let i64 = i.to_int64()
+    let s = unsafe { ptr_read_i64(tp, (ptr_read_u8(bp, i64) << 3).to_int64()) } +
+    unsafe { ptr_read_i64(tp, ((256 + ptr_read_u8(bp, i64 + 1L)) << 3).to_int64()) } +
+    unsafe { ptr_read_i64(tp, ((512 + ptr_read_u8(bp, i64 + 2L)) << 3).to_int64()) }
+    let mut ri = ((s >> 42).to_int() - 786432) >> 2
+    ri = ri & ((ri >> 31) ^ -1)
+    let dr = 8192 - ri
+    ri = ri + (dr & (dr >> 31))
+    unsafe { ptr_write_u8(bp, i64, ptr_read_u8(op, ri.to_int64())) }
+
+    let mut gi = (((s >> 21).to_int() & 0x1FFFFF) - 786432) >> 2
+    gi = gi & ((gi >> 31) ^ -1)
+    let dg = 8192 - gi
+    gi = gi + (dg & (dg >> 31))
+    unsafe { ptr_write_u8(bp, i64 + 1L, ptr_read_u8(op, gi.to_int64())) }
+
+    let mut bi = ((s.to_int() & 0x1FFFFF) - 786432) >> 2
+    bi = bi & ((bi >> 31) ^ -1)
+    let db = 8192 - bi
+    bi = bi + (db & (db >> 31))
+    unsafe { ptr_write_u8(bp, i64 + 2L, ptr_read_u8(op, bi.to_int64())) }
+    i = i + 3
+  }
+  let _ = buf
+  let _ = tab
+  let _ = out
+}
+
+fn rgba_swar_array_loop(
+  buf : Array[Byte],
+  n : Int,
+  tab : FixedArray[Int64],
+  out : FixedArray[Byte],
+) -> Unit {
+  let bp = unsafe { array_data_ptr(buf) }
+  let tp = unsafe { fixed_array_data_ptr(tab) }
+  let op = unsafe { fixed_array_data_ptr(out) }
+  let mut i = 0
+  while i < n {
+    let i64 = i.to_int64()
+    let s = unsafe { ptr_read_i64(tp, (ptr_read_u8(bp, i64) << 3).to_int64()) } +
+    unsafe { ptr_read_i64(tp, ((256 + ptr_read_u8(bp, i64 + 1L)) << 3).to_int64()) } +
+    unsafe { ptr_read_i64(tp, ((512 + ptr_read_u8(bp, i64 + 2L)) << 3).to_int64()) }
+    let mut ri = ((s >> 42).to_int() - 786432) >> 2
+    ri = ri & ((ri >> 31) ^ -1)
+    let dr = 8192 - ri
+    ri = ri + (dr & (dr >> 31))
+    unsafe { ptr_write_u8(bp, i64, ptr_read_u8(op, ri.to_int64())) }
+
+    let mut gi = (((s >> 21).to_int() & 0x1FFFFF) - 786432) >> 2
+    gi = gi & ((gi >> 31) ^ -1)
+    let dg = 8192 - gi
+    gi = gi + (dg & (dg >> 31))
+    unsafe { ptr_write_u8(bp, i64 + 1L, ptr_read_u8(op, gi.to_int64())) }
+
+    let mut bi = ((s.to_int() & 0x1FFFFF) - 786432) >> 2
+    bi = bi & ((bi >> 31) ^ -1)
+    let db = 8192 - bi
+    bi = bi + (db & (db >> 31))
+    unsafe { ptr_write_u8(bp, i64 + 2L, ptr_read_u8(op, bi.to_int64())) }
+    i = i + 4
+  }
+  let _ = buf
+  let _ = tab
+  let _ = out
+}
+
+fn eval_q2_13_batch(
+  self : Transform,
+  buf : Array[Byte],
+  n : Int,
+  stride : Int,
+) -> Unit {
+  let bp = unsafe { array_data_ptr(buf) }
+  let rp = unsafe { fixed_array_data_ptr(self.lut_r) }
+  let gp = unsafe { fixed_array_data_ptr(self.lut_g) }
+  let blp = unsafe { fixed_array_data_ptr(self.lut_b) }
+  let gamp = unsafe { fixed_array_data_ptr(self.gray_lut) }
+  let m00 = self.m00
+  let m01 = self.m01
+  let m02 = self.m02
+  let m10 = self.m10
+  let m11 = self.m11
+  let m12 = self.m12
+  let m20 = self.m20
+  let m21 = self.m21
+  let m22 = self.m22
+  let mut i = 0
+  while i < n {
+    let i64 = i.to_int64()
+    let lr = unsafe { ptr_read_i32(rp, (ptr_read_u8(bp, i64) << 2).to_int64()) }
+    let lg = unsafe { ptr_read_i32(gp, (ptr_read_u8(bp, i64 + 1L) << 2).to_int64()) }
+    let lb = unsafe { ptr_read_i32(blp, (ptr_read_u8(bp, i64 + 2L) << 2).to_int64()) }
+    let sr = lr * m00 + lg * m01 + lb * m02 + 4096
+    let sg = lr * m10 + lg * m11 + lb * m12 + 4096
+    let sb = lr * m20 + lg * m21 + lb * m22 + 4096
+    let ir = if sr <= 0 { 0 } else { let q = sr >> 13; if q > 4095 { 4095 } else { q } }
+    let ig = if sg <= 0 { 0 } else { let q = sg >> 13; if q > 4095 { 4095 } else { q } }
+    let ib = if sb <= 0 { 0 } else { let q = sb >> 13; if q > 4095 { 4095 } else { q } }
+    unsafe { ptr_write_u8(bp, i64, ptr_read_u8(gamp, ir.to_int64())) }
+    unsafe { ptr_write_u8(bp, i64 + 1L, ptr_read_u8(gamp, ig.to_int64())) }
+    unsafe { ptr_write_u8(bp, i64 + 2L, ptr_read_u8(gamp, ib.to_int64())) }
+    i = i + stride
+  }
+  let _ = buf
+  let _ = self
+}
+
+///| Transform packed 8-bit RGB pixels in place. Buffer length must be a multiple of 3.
+pub fn Transform::transform_rgb_in_place(
+  self : Transform,
+  buf : Array[Byte],
+) -> Result[Unit, IccError] {
+  let n = buf.length()
+  if n % 3 != 0 {
+    return Err(
+      IccError::InvalidBuffer(
+        "RGB buffer length " + n.to_string() + " is not a multiple of 3",
+      ),
+    )
+  }
+  if self.is_identity || n == 0 {
+    return Ok(())
+  }
+  if self.in_channels != 3 && !self.is_gray {
+    return Err(
+      IccError::InvalidBuffer(
+        "transform expects " + self.in_channels.to_string() + " channels, not 3-channel RGB",
+      ),
+    )
+  }
+  if self.clut_mode == 1 {
+    eval_lut3_33_batch(self.lut3_33, self.bary, self.use_tetra, buf, n, 3)
+    return Ok(())
+  }
+  if self.clut_mode == 4 {
+    eval_q2_13_batch(self, buf, n, 3)
+    return Ok(())
+  }
+  if self.clut_mode == 5 {
+    eval_moxcms_scalar_batch(self.lut4_17, self.gray_lut, buf, n, 3)
+    return Ok(())
+  }
+  if self.is_gray {
+    let gl = self.gray_lut
+    let mut i = 0
+    while i < n {
+      buf[i] = gl[buf[i].to_int()]
+      buf[i + 1] = gl[buf[i + 1].to_int()]
+      buf[i + 2] = gl[buf[i + 2].to_int()]
+      i = i + 3
+    }
+    return Ok(())
+  }
+  if n >= 2048 {
+    let bias = matrix_swar_bias(self)
+    if bias > 0 {
+      let tab = build_swar_noclamp_table(self, bias)
+      let out = build_padded_oetf(bias)
+      rgb_swar_noclamp_array_loop(buf, n, tab, out)
+    } else {
+      let tab = build_swar_table(self)
+      let out = decode_srgb_oetf_8193()
+      rgb_swar_array_loop(buf, n, tab, out)
+    }
+    return Ok(())
+  }
+  let lut_r = self.lut_r
+  let lut_g = self.lut_g
+  let lut_b = self.lut_b
+  let out_s = srgb_oetf_lo7
+  let m00 = self.m00.to_int64()
+  let m01 = self.m01.to_int64()
+  let m02 = self.m02.to_int64()
+  let m10 = self.m10.to_int64()
+  let m11 = self.m11.to_int64()
+  let m12 = self.m12.to_int64()
+  let m20 = self.m20.to_int64()
+  let m21 = self.m21.to_int64()
+  let m22 = self.m22.to_int64()
+  let mut i = 0
+  while i < n {
+    let lr = lut_r[buf[i].to_int()].to_int64()
+    let lg = lut_g[buf[i + 1].to_int()].to_int64()
+    let lb = lut_b[buf[i + 2].to_int()].to_int64()
+    let mut ri = ((((m00 * lr + 4096L) >> 13) +
+      ((m01 * lg + 4096L) >> 13) +
+      ((m02 * lb + 4096L) >> 13) +
+      2L) >>
+    2).to_int()
+    let mut gi = ((((m10 * lr + 4096L) >> 13) +
+      ((m11 * lg + 4096L) >> 13) +
+      ((m12 * lb + 4096L) >> 13) +
+      2L) >>
+    2).to_int()
+    let mut bi = ((((m20 * lr + 4096L) >> 13) +
+      ((m21 * lg + 4096L) >> 13) +
+      ((m22 * lb + 4096L) >> 13) +
+      2L) >>
+    2).to_int()
+    if ri < 0 {
+      ri = 0
+    } else if ri > 8192 {
+      ri = 8192
+    }
+    if gi < 0 {
+      gi = 0
+    } else if gi > 8192 {
+      gi = 8192
+    }
+    if bi < 0 {
+      bi = 0
+    } else if bi > 8192 {
+      bi = 8192
+    }
+    let ro = out_s.code_unit_at(ri)
+    let go = out_s.code_unit_at(gi)
+    let bo = out_s.code_unit_at(bi)
+    buf[i] = (if ri >= 1754 { ro | 128 } else { ro }).to_byte()
+    buf[i + 1] = (if gi >= 1754 { go | 128 } else { go }).to_byte()
+    buf[i + 2] = (if bi >= 1754 { bo | 128 } else { bo }).to_byte()
+    i = i + 3
+  }
+  Ok(())
+}
+
+///| Transform packed 8-bit RGBA pixels in place, preserving Alpha bytes untouched.
+///| Buffer length must be a multiple of 4.
+pub fn Transform::transform_rgba_in_place(
+  self : Transform,
+  buf : Array[Byte],
+) -> Result[Unit, IccError] {
+  let n = buf.length()
+  if (n & 3) != 0 {
+    return Err(
+      IccError::InvalidBuffer(
+        "RGBA buffer length " + n.to_string() + " is not a multiple of 4",
+      ),
+    )
+  }
+  if self.is_identity || n == 0 {
+    return Ok(())
+  }
+  if self.in_channels != 3 && !self.is_gray {
+    return Err(
+      IccError::InvalidBuffer(
+        "transform expects " + self.in_channels.to_string() + " channels, not RGBA",
+      ),
+    )
+  }
+  if self.clut_mode == 1 {
+    eval_lut3_33_batch(self.lut3_33, self.bary, self.use_tetra, buf, n, 4)
+    return Ok(())
+  }
+  if self.clut_mode == 4 {
+    eval_q2_13_batch(self, buf, n, 4)
+    return Ok(())
+  }
+  if self.clut_mode == 5 {
+    eval_moxcms_scalar_batch(self.lut4_17, self.gray_lut, buf, n, 4)
+    return Ok(())
+  }
+  if self.is_gray {
+    let gl = self.gray_lut
+    let mut i = 0
+    while i < n {
+      buf[i] = gl[buf[i].to_int()]
+      buf[i + 1] = gl[buf[i + 1].to_int()]
+      buf[i + 2] = gl[buf[i + 2].to_int()]
+      i = i + 4
+    }
+    return Ok(())
+  }
+  if n >= 2048 {
+    let bias = matrix_swar_bias(self)
+    if bias > 0 {
+      let tab = build_swar_noclamp_table(self, bias)
+      let out = build_padded_oetf(bias)
+      rgba_swar_noclamp_array_loop(buf, n, tab, out)
+    } else {
+      let tab = build_swar_table(self)
+      let out = decode_srgb_oetf_8193()
+      rgba_swar_array_loop(buf, n, tab, out)
+    }
+    return Ok(())
+  }
+  let m00 = self.m00.to_int64()
+  let m01 = self.m01.to_int64()
+  let m02 = self.m02.to_int64()
+  let m10 = self.m10.to_int64()
+  let m11 = self.m11.to_int64()
+  let m12 = self.m12.to_int64()
+  let m20 = self.m20.to_int64()
+  let m21 = self.m21.to_int64()
+  let m22 = self.m22.to_int64()
+  let out_s = srgb_oetf_lo7
+  let lut_r = self.lut_r
+  let lut_g = self.lut_g
+  let lut_b = self.lut_b
+  let mut i = 0
+  while i < n {
+    let lr = lut_r[buf[i].to_int()].to_int64()
+    let lg = lut_g[buf[i + 1].to_int()].to_int64()
+    let lb = lut_b[buf[i + 2].to_int()].to_int64()
+    let mut ri = ((((m00 * lr + 4096L) >> 13) +
+      ((m01 * lg + 4096L) >> 13) +
+      ((m02 * lb + 4096L) >> 13) +
+      2L) >>
+    2).to_int()
+    let mut gi = ((((m10 * lr + 4096L) >> 13) +
+      ((m11 * lg + 4096L) >> 13) +
+      ((m12 * lb + 4096L) >> 13) +
+      2L) >>
+    2).to_int()
+    let mut bi = ((((m20 * lr + 4096L) >> 13) +
+      ((m21 * lg + 4096L) >> 13) +
+      ((m22 * lb + 4096L) >> 13) +
+      2L) >>
+    2).to_int()
+    if ri < 0 {
+      ri = 0
+    } else if ri > 8192 {
+      ri = 8192
+    }
+    if gi < 0 {
+      gi = 0
+    } else if gi > 8192 {
+      gi = 8192
+    }
+    if bi < 0 {
+      bi = 0
+    } else if bi > 8192 {
+      bi = 8192
+    }
+    let ro = out_s.code_unit_at(ri)
+    let go = out_s.code_unit_at(gi)
+    let bo = out_s.code_unit_at(bi)
+    buf[i] = (if ri >= 1754 { ro | 128 } else { ro }).to_byte()
+    buf[i + 1] = (if gi >= 1754 { go | 128 } else { go }).to_byte()
+    buf[i + 2] = (if bi >= 1754 { bo | 128 } else { bo }).to_byte()
+    i = i + 4
+  }
+  Ok(())
+}
+
+///| Transform a single 8-bit 4-channel (CMYK / 4CLR) pixel to sRGB.
+pub fn Transform::transform_cmyk_pixel(
+  self : Transform,
+  c : Byte,
+  m : Byte,
+  y : Byte,
+  k : Byte,
+) -> (Byte, Byte, Byte) {
+  if self.clut_mode == 2 {
+    return eval_lut4_17_pixel(
+      self.lut4_17,
+      self.bary,
+      self.use_tetra,
+      c.to_int(),
+      m.to_int(),
+      y.to_int(),
+      k.to_int(),
+    )
+  }
+  match self.n_pipe {
+    Some(pipe) =>
+    if pipe.input_channels == 4 {
+      let coords : FixedArray[Float] = FixedArray::make(4, f32_zero)
+      coords[0] = c.to_int().to_double().to_float() * f32_inv_255
+      coords[1] = m.to_int().to_double().to_float() * f32_inv_255
+      coords[2] = y.to_int().to_double().to_float() * f32_inv_255
+      coords[3] = k.to_int().to_double().to_float() * f32_inv_255
+      return eval_nchan_pixel(pipe, coords)
+    }
+    None => ()
+  }
+  self.transform_rgb_pixel(c, m, y)
+}
+
+///| Transform packed CMYK 4-byte pixels in `src` to packed RGB 3-byte pixels in `dst`.
+pub fn Transform::transform_cmyk_to_rgb(
+  self : Transform,
+  src : Array[Byte],
+  dst : Array[Byte],
+) -> Result[Unit, IccError] {
+  if self.in_channels != 4 {
+    return Err(
+      IccError::InvalidBuffer(
+        "transform_cmyk_to_rgb requires 4-channel transform (got " +
+        self.in_channels.to_string() +
+        ")",
+      ),
+    )
+  }
+  let sn = src.length()
+  if (sn & 3) != 0 {
+    return Err(
+      IccError::InvalidBuffer("CMYK buffer length " + sn.to_string() + " is not a multiple of 4"),
+    )
+  }
+  let expected_dst = (sn / 4) * 3
+  if dst.length() != expected_dst {
+    return Err(
+      IccError::InvalidBuffer(
+        "destination RGB buffer length " +
+        dst.length().to_string() +
+        " does not match expected " +
+        expected_dst.to_string(),
+      ),
+    )
+  }
+  if self.clut_mode == 2 {
+    unsafe { eval_lut4_17_batch(self.lut4_17, self.bary, self.use_tetra, array_data_ptr(src), array_data_ptr(dst), sn, false) }
+    let _ = src
+    let _ = dst
+    return Ok(())
+  }
+  self.transform_to_rgb(src, dst)
+}
+
+///| Transform packed CMYK 4-byte pixels in `src` to packed RGBA 4-byte pixels in `dst` (alpha=255).
+pub fn Transform::transform_cmyk_to_rgba(
+  self : Transform,
+  src : Array[Byte],
+  dst : Array[Byte],
+) -> Result[Unit, IccError] {
+  if self.in_channels != 4 {
+    return Err(
+      IccError::InvalidBuffer(
+        "transform_cmyk_to_rgba requires 4-channel transform (got " +
+        self.in_channels.to_string() +
+        ")",
+      ),
+    )
+  }
+  let sn = src.length()
+  if (sn & 3) != 0 {
+    return Err(
+      IccError::InvalidBuffer("CMYK buffer length " + sn.to_string() + " is not a multiple of 4"),
+    )
+  }
+  if dst.length() != sn {
+    return Err(
+      IccError::InvalidBuffer(
+        "destination RGBA buffer length " +
+        dst.length().to_string() +
+        " does not match expected " +
+        sn.to_string(),
+      ),
+    )
+  }
+  if self.clut_mode == 2 {
+    unsafe { eval_lut4_17_batch(self.lut4_17, self.bary, self.use_tetra, array_data_ptr(src), array_data_ptr(dst), sn, true) }
+    let _ = src
+    let _ = dst
+    return Ok(())
+  }
+  self.transform_to_rgba(src, dst)
+}
+
+///| Transform `count` packed CMYK pixels of `src`, starting at byte `src_off`, to packed RGBA (alpha 255)
+///| when `rgba` or packed RGB otherwise, written to `dst` from byte `dst_off`. Gives the same bytes as
+///| `transform_cmyk_pixel` per pixel. `dst` may be `src` with `dst_off == src_off` (in place, RGBA or RGB);
+///| other overlaps are not supported.
+pub fn Transform::transform_cmyk_batch(
+  self : Transform,
+  src : Bytes,
+  src_off : Int,
+  dst : Bytes,
+  dst_off : Int,
+  count : Int,
+  rgba : Bool,
+) -> Result[Unit, IccError] {
+  if self.in_channels != 4 {
+    return Err(
+      IccError::InvalidBuffer(
+        "transform_cmyk_batch requires 4-channel transform (got " + self.in_channels.to_string() + ")",
+      ),
+    )
+  }
+  let step = if rgba { 4L } else { 3L }
+  let n = count.to_int64()
+  if src_off < 0 || dst_off < 0 || count < 0 || src_off.to_int64() + n * 4L > src.length().to_int64() ||
+  dst_off.to_int64() + n * step > dst.length().to_int64() {
+    return Err(IccError::InvalidBuffer("CMYK batch range out of bounds"))
+  }
+  if count == 0 { return Ok(()) }
+  if self.clut_mode == 2 {
+    let sp = unsafe { ptr_offset(bytes_data_ptr(src), src_off.to_int64()) }
+    let dp = unsafe { ptr_offset(bytes_data_ptr(dst), dst_off.to_int64()) }
+    unsafe { eval_lut4_17_batch(self.lut4_17, self.bary, self.use_tetra, sp, dp, count * 4, rgba) }
+    let _ = src
+    let _ = dst
+    return Ok(())
+  }
+  let st = step.to_int()
+  for i in 0..<count {
+    let s = src_off + i * 4
+    let (r, g, b) = self.transform_cmyk_pixel(src[s], src[s + 1], src[s + 2], src[s + 3])
+    let d = dst_off + i * st
+    dst[d] = r
+    dst[d + 1] = g
+    dst[d + 2] = b
+    if rgba { dst[d + 3] = (255).to_byte() }
+  }
+  Ok(())
+}
+
+///| Transform a single N-channel pixel (`channels.length() == input_channels()`) to sRGB.
+pub fn Transform::transform_pixel(
+  self : Transform,
+  channels : Array[Byte],
+) -> Result[(Byte, Byte, Byte), IccError] {
+  if channels.length() != self.in_channels {
+    return Err(
+      IccError::InvalidBuffer(
+        "expected " +
+        self.in_channels.to_string() +
+        " channels, got " +
+        channels.length().to_string(),
+      ),
+    )
+  }
+  if self.in_channels == 1 && self.clut_mode != 3 {
+    let g = self.transform_gray_pixel(channels[0])
+    return Ok((g, g, g))
+  }
+  if self.in_channels == 3 {
+    return Ok(self.transform_rgb_pixel(channels[0], channels[1], channels[2]))
+  }
+  if self.in_channels == 4 {
+    return Ok(
+      self.transform_cmyk_pixel(channels[0], channels[1], channels[2], channels[3]),
+    )
+  }
+  match self.n_pipe {
+    Some(pipe) => {
+      let coords : FixedArray[Float] = FixedArray::make(self.in_channels, f32_zero)
+      for d = 0; d < self.in_channels; d = d + 1 {
+        coords[d] = channels[d].to_int().to_double().to_float() * f32_inv_255
+      }
+      Ok(eval_nchan_pixel(pipe, coords))
+    }
+    None =>
+    Err(
+      IccError::UnsupportedProfile("missing multi-channel pipeline"),
+    )
+  }
+}
+
+///| Transform packed N-channel pixels in `src` (`N = input_channels()`) to packed RGB in `dst`.
+pub fn Transform::transform_to_rgb(
+  self : Transform,
+  src : Array[Byte],
+  dst : Array[Byte],
+) -> Result[Unit, IccError] {
+  let ch = self.in_channels
+  let sn = src.length()
+  if ch <= 0 || sn % ch != 0 {
+    return Err(
+      IccError::InvalidBuffer(
+        "source buffer length " +
+        sn.to_string() +
+        " is not a multiple of " +
+        ch.to_string(),
+      ),
+    )
+  }
+  let px_count = sn / ch
+  if dst.length() != px_count * 3 {
+    return Err(
+      IccError::InvalidBuffer(
+        "destination RGB buffer length " +
+        dst.length().to_string() +
+        " does not match expected " +
+        (px_count * 3).to_string(),
+      ),
+    )
+  }
+  if ch == 4 {
+    return self.transform_cmyk_to_rgb(src, dst)
+  }
+  let mut si = 0
+  let mut di = 0
+  if ch == 1 && self.clut_mode != 3 {
+    while si < sn {
+      let g = self.transform_gray_pixel(src[si])
+      dst[di] = g
+      dst[di + 1] = g
+      dst[di + 2] = g
+      si = si + 1
+      di = di + 3
+    }
+    return Ok(())
+  }
+  if ch == 3 {
+    let sp = unsafe { array_data_ptr(src) }
+    let dp = unsafe { array_data_ptr(dst) }
+    while si < sn {
+      let si64 = si.to_int64()
+      unsafe { ptr_write_u8(dp, si64, ptr_read_u8(sp, si64)) }
+      unsafe { ptr_write_u8(dp, si64 + 1L, ptr_read_u8(sp, si64 + 1L)) }
+      unsafe { ptr_write_u8(dp, si64 + 2L, ptr_read_u8(sp, si64 + 2L)) }
+      si = si + 3
+    }
+    let _ = src
+    let _ = dst
+    return self.transform_rgb_in_place(dst)
+  }
+  match self.n_pipe {
+    Some(pipe) => {
+      let coords : FixedArray[Float] = FixedArray::make(ch, f32_zero)
+      while si < sn {
+        for d = 0; d < ch; d = d + 1 {
+          coords[d] = src[si + d].to_int().to_double().to_float() * f32_inv_255
+        }
+        let (r, g, b) = eval_nchan_pixel(pipe, coords)
+        dst[di] = r
+        dst[di + 1] = g
+        dst[di + 2] = b
+        si = si + ch
+        di = di + 3
+      }
+      Ok(())
+    }
+    None => Err(IccError::UnsupportedProfile("missing multi-channel pipeline"))
+  }
+}
+
+///| Transform packed N-channel pixels in `src` (`N = input_channels()`) to packed RGBA in `dst` (alpha=255).
+pub fn Transform::transform_to_rgba(
+  self : Transform,
+  src : Array[Byte],
+  dst : Array[Byte],
+) -> Result[Unit, IccError] {
+  let ch = self.in_channels
+  let sn = src.length()
+  if ch <= 0 || sn % ch != 0 {
+    return Err(
+      IccError::InvalidBuffer(
+        "source buffer length " +
+        sn.to_string() +
+        " is not a multiple of " +
+        ch.to_string(),
+      ),
+    )
+  }
+  let px_count = sn / ch
+  if dst.length() != px_count * 4 {
+    return Err(
+      IccError::InvalidBuffer(
+        "destination RGBA buffer length " +
+        dst.length().to_string() +
+        " does not match expected " +
+        (px_count * 4).to_string(),
+      ),
+    )
+  }
+  if ch == 4 {
+    return self.transform_cmyk_to_rgba(src, dst)
+  }
+  let mut si = 0
+  let mut di = 0
+  if ch == 1 && self.clut_mode != 3 {
+    while si < sn {
+      let g = self.transform_gray_pixel(src[si])
+      dst[di] = g
+      dst[di + 1] = g
+      dst[di + 2] = g
+      dst[di + 3] = b'\xFF'
+      si = si + 1
+      di = di + 4
+    }
+    return Ok(())
+  }
+  if ch == 3 {
+    let sp = unsafe { array_data_ptr(src) }
+    let dp = unsafe { array_data_ptr(dst) }
+    while si < sn {
+      let si64 = si.to_int64()
+      let di64 = di.to_int64()
+      unsafe { ptr_write_u8(dp, di64, ptr_read_u8(sp, si64)) }
+      unsafe { ptr_write_u8(dp, di64 + 1L, ptr_read_u8(sp, si64 + 1L)) }
+      unsafe { ptr_write_u8(dp, di64 + 2L, ptr_read_u8(sp, si64 + 2L)) }
+      unsafe { ptr_write_u8(dp, di64 + 3L, 255) }
+      si = si + 3
+      di = di + 4
+    }
+    let _ = src
+    let _ = dst
+    return self.transform_rgba_in_place(dst)
+  }
+  match self.n_pipe {
+    Some(pipe) => {
+      let coords : FixedArray[Float] = FixedArray::make(ch, f32_zero)
+      while si < sn {
+        for d = 0; d < ch; d = d + 1 {
+          coords[d] = src[si + d].to_int().to_double().to_float() * f32_inv_255
+        }
+        let (r, g, b) = eval_nchan_pixel(pipe, coords)
+        dst[di] = r
+        dst[di + 1] = g
+        dst[di + 2] = b
+        dst[di + 3] = b'\xFF'
+        si = si + ch
+        di = di + 4
+      }
+      Ok(())
+    }
+    None => Err(IccError::UnsupportedProfile("missing multi-channel pipeline"))
+  }
+}

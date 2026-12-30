@@ -1,0 +1,1037 @@
+///| QUIC long and short packet construction, scheduling, and datagram coalescing.
+let min_send_udp_payload_size : Int = 1200
+let max_send_udp_payload_limit : Int = 1500
+let max_cid_length : Int = 20
+let max_pn_length : Int = 4
+let aead_tag_length : Int = 16
+let datagram_type_length : Int = 1
+
+fn QuicConnection::effective_send_udp_payload_size(self : QuicConnection) -> Int {
+  let peer_limit = match self.peer {
+    Some(p) => {
+      let clamped = min_u64(p.max_udp_payload_size, max_send_udp_payload_limit.to_int64().to_uint64())
+      max_i64(min_send_udp_payload_size.to_int64(), clamped.to_int64()).to_int()
+    }
+    None => self.max_send_udp_payload_size
+  }
+  let local_limit = if self.pmtud.enabled { self.pmtud.current } else { self.max_send_udp_payload_size }
+  if local_limit < peer_limit {
+    local_limit
+  } else {
+    peer_limit
+  }
+}
+
+fn QuicConnection::space_send_mtu(self : QuicConnection, index : Int) -> Int {
+  if index < 2 { min_send_udp_payload_size } else { self.effective_send_udp_payload_size() }
+}
+
+fn QuicConnection::header_prefix_size(self : QuicConnection, index : Int) -> Int {
+  self.prefix_size_for(index, self.tx_dst().length())
+}
+
+fn QuicConnection::prefix_size_for(self : QuicConnection, index : Int, dst : Int) -> Int {
+  if index == 2 { return 1 + dst }
+  let prefix = 7 + dst + self.ids.source.length() + 2 // Long-header Length uses a two-byte varint.
+  if index != 0 || self.role is Role::Server { return prefix + (if index == 0 { 1 } else { 0 }) }
+  let token = self.retry_token.length()
+  prefix + (if token < 64 { 1 } else { 2 }) + token
+}
+
+///| Bytes this endpoint may still put on the active path: unlimited except for a server whose
+///| client address is unvalidated (RFC 9000 §8.1).
+fn QuicConnection::send_room(self : QuicConnection) -> Int {
+  if !self.amplification_limited() { return 65535 }
+  let left = self.active.amplification_room() - self.pending_bytes.to_int64()
+  if left <= 0L { 0 } else { min_i64(left, 65535L).to_int() }
+}
+
+fn QuicConnection::seal(self : QuicConnection, index : Int, frames : Bytes, pad_to_mtu : Bool) -> Result[Bytes, QuicError] {
+  let pad = if index == 0 || pad_to_mtu { min_send_udp_payload_size } else { 0 }
+  self.seal_to(index, frames, pad, self.tx_dst(), self.space_send_mtu(index))
+}
+
+///| Protect one packet to `dst` carrying `frames`, padded to `pad_total` bytes when nonzero
+///| and at most `limit` bytes.
+fn QuicConnection::seal_to(self : QuicConnection, index : Int, frames : Bytes, pad_total : Int, dst : Bytes, limit : Int) -> Result[Bytes, QuicError] {
+  let packet = self.seal_packet_raw(index, self.spaces[index], self.keys[index].tx, false, None, false, frames, frames.length(), pad_total, dst, limit)
+  if packet.length() == 0 && self.tx_error is Some(e) {
+    self.tx_error = None
+    return Err(e)
+  }
+  Ok(packet)
+}
+
+///| Assemble header || PADDING || frames || tag in one buffer and protect it in place. The frames
+///| are, in order: `raw` (pre-encoded), the queued item's pre-encoded extension frame, the ACK
+///| written straight from the space's ACK history when `ack` (PATH_ACK when `ack_path` is
+///| nonzero), and the queued item's frame (or a PING when `ping`).
+fn QuicConnection::seal_packet_raw(
+  self : QuicConnection,
+  index : Int,
+  space : PacketSpace,
+  direction : KeyDirection,
+  ack : Bool,
+  item : Option[Transmission],
+  ping : Bool,
+  raw : Bytes,
+  frames_len : Int,
+  pad_total : Int,
+  dst : Bytes,
+  limit : Int,
+  ack_path : UInt64 = 0UL,
+) -> Bytes {
+  let mut keys = match direction.current {
+    Some(k) => k
+    None => return self.tx_fail(QuicError::CryptoFailed)
+  }
+  if direction.packets >= encryption_limit(keys) - 1UL && index == 2 {
+    if self.update_keys() is Ok(_) && direction.current is Some(updated) { keys = updated }
+  }
+  if direction.packets >= encryption_limit(keys) { return self.tx_fail(QuicError::CryptoFailed) }
+  let pn = space.next_pn
+  let pn_len = pn_len_fast(pn, space.largest_acked)
+  if pn_len == 0 { return self.tx_fail(QuicError::InvalidPacketNumber) }
+  let truncated = pn & pn_mask(pn_len)
+  let prefix = self.prefix_size_for(index, dst.length())
+  let overhead = prefix + pn_len + 16
+  if overhead + frames_len > limit { return self.tx_fail(QuicError::BufferTooSmall) }
+  let min_payload = if pad_total > 0 { pad_total - overhead } else { 4 - pn_len }
+  let payload_len = if frames_len >= min_payload { frames_len } else { min_payload }
+  let header_len = prefix + pn_len
+  // Fresh bytes are zero: unused payload bytes are PADDING frames (type 0x00).
+  let mut out = Bytes::new(header_len + payload_len + 16)
+  let fixed_bit = if self.peer_grease_quic_bit && self.transport_options.grease_send_seed is Some(seed) {
+    let mut input = self.grease_send_input
+    put_u64(mut input, 0, grease_packet_space + index.to_int64().to_uint64())
+    put_u64(mut input, 8, pn)
+    put_u64(mut input, 16, self.cur_path_id())
+    if (siphash24(seed, grease_key_suffix, input, 0, 24) & 1UL) == 0UL { 0 } else { 0x40 }
+  } else { 0x40 }
+  if index == 2 {
+    let phase = if direction.phase() { 4 } else { 0 }
+    out[0] = (fixed_bit | phase | (pn_len - 1)).to_byte()
+    dst.blit_to(out, 0, 1, dst.length())
+  } else {
+    let kind = if index == 0 { 0x80 } else { 0xa0 }
+    out[0] = (kind | fixed_bit | (pn_len - 1)).to_byte()
+    write_u32_be(mut out, 1, quic_v1_version)
+    out[5] = dst.length().to_byte()
+    dst.blit_to(out, 0, 6, dst.length())
+    let after_dst = 6 + dst.length()
+    let src = self.ids.source
+    out[after_dst] = src.length().to_byte()
+    src.blit_to(out, 0, after_dst + 1, src.length())
+    if index == 0 {
+      let token = if self.role is Role::Server { self.empty } else { self.retry_token }
+      let len = match write_varint(mut out, after_dst + 1 + src.length(), token.length().to_int64().to_uint64()) {
+        Ok(n) => n
+        Err(e) => return self.tx_fail(e)
+      }
+      token.blit_to(out, 0, len, token.length())
+    }
+    let length = pn_len + payload_len + 16
+    write_u16_be(mut out, prefix - 2, 0x4000 | length)
+  }
+  for i in 0..<pn_len { out[prefix + i] = ((truncated >> ((pn_len - 1 - i) * 8)) & 0xffUL).to_int64().to_int().to_byte() }
+  // PADDING goes first: a DATAGRAM without a length field must end the packet.
+  let mut at = header_len + payload_len - frames_len
+  if raw.length() > 0 {
+    raw.blit_to(out, 0, at, raw.length())
+    at = at + raw.length()
+  }
+  match item {
+    Some(t) => {
+      let ext = t.ext
+      if ext.length() > 0 {
+        // A pre-encoded extension frame goes before the ACK.
+        ext.blit_to(out, 0, at, ext.length())
+        at = at + ext.length()
+        if ack { at = self.put_ack(space, out, at, index, ack_path) }
+      } else {
+        if ack { at = self.put_ack(space, out, at, index, ack_path) }
+        if t.lazy {
+          at = put_lazy_stream_frame(out, at, t.stream_id, t.stream_offset, t.stream_fin, t.src, t.src_start, t.stream_bytes)
+        } else {
+          match put_frame(out, at, t.frame) {
+            Ok(n) => at = n
+            Err(e) => return self.tx_fail(e)
+          }
+        }
+        if index == 2 && self.tx_extra_scratch.length() > 0 {
+          for extra_t in self.tx_extra_scratch {
+            if extra_t.lazy {
+              at = put_lazy_stream_frame(out, at, extra_t.stream_id, extra_t.stream_offset, extra_t.stream_fin, extra_t.src, extra_t.src_start, extra_t.stream_bytes)
+            } else {
+              match put_frame(out, at, extra_t.frame) {
+                Ok(n) => at = n
+                Err(e) => return self.tx_fail(e)
+              }
+            }
+          }
+        }
+      }
+    }
+    None => {
+      if ack { at = self.put_ack(space, out, at, index, ack_path) }
+      if ping {
+        out[at] = 0x01.to_byte()
+        at = at + 1
+      }
+    }
+  }
+  if index == 2 && self.mp.negotiated { keys.set_path(self.cur_path_id()) }
+  if !keys.seal_in_place(out, prefix, pn_len, pn) { return self.tx_fail(QuicError::CryptoFailed) }
+  space.next_pn = pn + 1UL
+  direction.packets = direction.packets + 1UL
+  self.stat_packets_sent = self.stat_packets_sent + 1UL
+  self.mp.path_counters().sent += 1UL
+  out
+}
+
+///| Write the ACK (PATH_ACK for `ack_path` when nonzero) of `space` at `out[at]` from its history.
+fn QuicConnection::put_ack(self : QuicConnection, space : PacketSpace, out : Bytes, at : Int, index : Int, ack_path : UInt64) -> Int {
+  let exponent = self.local.ack_delay_exponent.to_int64().to_int()
+  space.history.write_into(out, at, self.now, exponent, index == 2, ack_path)
+}
+
+///| A PING is ack-eliciting and can be used to confirm a transmit key phase.
+pub fn QuicConnection::ping(self : QuicConnection) -> Result[Unit, QuicClientError] {
+  if !self.connected || self.closed { return Err(QuicClientError::InvalidState) }
+  self.spaces[2].enqueue(Frame::Ping, false, 0)
+  Ok(())
+}
+
+let max_pacing_granularity_us : Int64 = 20000L
+
+///| Make at most `limit` 1-RTT packets for each path in one call (0: as many as may leave, the default; `InvalidConfig`
+///| below 0). While more may leave, `next_timeout_us` is now: a host that sends what one call made before it calls
+///| again keeps its bursts that short with no wait added (noq's `max_datagrams`). Initial and Handshake packets, path
+///| validation and CONNECTION_CLOSE are not counted and never held back.
+pub fn QuicConnection::set_max_transmit_datagrams(self : QuicConnection, limit : Int) -> Result[Unit, QuicClientError] {
+  if limit < 0 { return Err(QuicClientError::InvalidConfig) }
+  self.max_transmit_datagrams = limit
+  Ok(())
+}
+
+///| Configure the host event loop's timer sleep granularity in microseconds (`0..=20000`, default `0`).
+///| When positive, sub-granularity 1-RTT pacing deferrals coalesce until `max(pace_at, now + granularity_us)`
+///| instead of exposing sub-millisecond `next_timeout_us` deadlines that cause non-blocking poll spins and
+///| single-packet UDP sends, and BBRv1 timely sleep-credit redemption scales to match the sleep quantum.
+///| ACKs, PTO probes, handshake frames, and empty-queue interactive sends are never delayed.
+pub fn QuicConnection::set_pacing_granularity_us(self : QuicConnection, granularity_us : Int64) -> Result[Unit, QuicClientError] {
+  if granularity_us < 0L || granularity_us > max_pacing_granularity_us {
+    return Err(QuicClientError::InvalidConfig)
+  }
+  if granularity_us == 0L {
+    self.pace_gate_at = 0L
+    for slot in self.mp.slots {
+      slot.s_pace_gate_at = 0L
+    }
+  } else if granularity_us < self.pacing_granularity_us {
+    let due = self.now + granularity_us
+    if self.pace_gate_at > 0L {
+      self.pace_gate_at = min_i64(self.pace_gate_at, max_i64(self.pace_at, due))
+    }
+    for slot in self.mp.slots {
+      if slot.s_pace_gate_at > 0L {
+        slot.s_pace_gate_at = min_i64(slot.s_pace_gate_at, max_i64(slot.s_pace_at, due))
+      }
+    }
+  }
+  self.pacing_granularity_us = granularity_us
+  Ok(())
+}
+
+///| Configured host pacing granularity in microseconds (`0` when disabled).
+pub fn QuicConnection::pacing_granularity_us(self : QuicConnection) -> Int64 {
+  self.pacing_granularity_us
+}
+
+fn QuicConnection::paced_release_at(self : QuicConnection) -> Int64 {
+  max_i64(self.pace_at, self.pace_gate_at)
+}
+
+///| Only bulk continuation STREAM chunks (`>= 16 KiB` connection send backlog, outside the `<= 2048 B`
+///| initial-frame Tier 2 lane) and deep DATAGRAM queues (`>= 8` queued) on paths whose minimum RTT is
+///| at least `4 * pacing_granularity_us` wait on `pace_gate_at`; sub-4x-granularity LAN paths, loss/PTO
+///| repairs, control frames, and short/interactive initial stream frames obey raw `pace_at` directly.
+fn QuicConnection::can_gate_item(self : QuicConnection, item : Transmission) -> Bool {
+  if self.pacing_granularity_us <= 0L || item.is_repair { return false }
+  if self.rtt.latest_rtt_us > 0L && self.rtt.min_rtt_us < self.pacing_granularity_us * 4L { return false }
+  if item.stream_bytes > 0 {
+    return !item.is_initial_stream_frame() && self.streams.buffered >= 16384
+  }
+  item.frame is Frame::Datagram(_, _) && self.streams.datagrams_queued >= 8
+}
+
+///| Do not make a ready Tier 2 frame yield to a Tier 3 frame behind the host pacing gate.
+fn QuicConnection::send_head(self : QuicConnection, index : Int) -> Option[Transmission] {
+  let space = self.spaces[index]
+  let head = space.peek()
+  if index == 2 && self.pace_gate_at > self.pace_at && self.now < self.pace_gate_at && !self.unpaced() &&
+  space.fair is Some(fq) && (fq.selected_kind == 5 || fq.selected_kind == 6) &&
+  head is Some(item) && self.can_gate_item(item) && fq.peek_tier2() is Some(tier2) {
+    return Some(tier2)
+  }
+  head
+}
+
+///| Self-delimited 1-RTT frames eligible for multi-frame packet packing when host granularity batching is active.
+fn can_pack_1rtt_small(item : Transmission) -> Bool {
+  if item.ext.length() > 0 { return false }
+  if item.lazy { return true }
+  match item.frame {
+    Frame::Stream(sf) => sf.has_length
+    Frame::Datagram(_, _) | Frame::PathResponse(_) | Frame::PathChallenge(_) | Frame::Padding(_) | Frame::Ack(_) | Frame::ConnectionClose(_) => false
+    _ => true
+  }
+}
+
+///| Configure the caller's maximum outgoing UDP payload size (`1200..=1500`, default `1200`).
+///| Must be called before `start`. Bounded within default minimum congestion window without DPLPMTUD;
+///| effective 1-RTT packet size is `min(configured, peer.max_udp_payload_size)`.
+pub fn QuicConnection::set_max_send_udp_payload_size(self : QuicConnection, size : Int) -> Result[Unit, QuicClientError] {
+  if size < min_send_udp_payload_size || size > max_send_udp_payload_limit {
+    return Err(QuicClientError::InvalidConfig)
+  }
+  if self.started || self.closed { return Err(QuicClientError::InvalidState) }
+  self.max_send_udp_payload_size = size
+  self.sync_cc_path_mtu()
+  Ok(())
+}
+
+///| Conservative maximum DATAGRAM application payload size in bytes for the configured send limit
+///| and peer limits (reserving worst-case 20B DCID, 4B PN, 16B AEAD tag, and 1B 0x30 type),
+///| or `None` before handshake completion, after close, or without peer DATAGRAM support.
+pub fn QuicConnection::max_datagram_size(self : QuicConnection) -> Option[Int] {
+  let size = self.max_datagram_size_or_neg()
+  if size < 0 { None } else { Some(size) }
+}
+
+fn QuicConnection::max_datagram_size_or_neg(self : QuicConnection) -> Int {
+  if !self.connected || self.closed { return -1 }
+  let peer = match self.peer {
+    Some(p) => p
+    None => return -1
+  }
+  let frame_limit = match peer.max_datagram_frame_size {
+    Some(n) => n
+    None => return -1
+  }
+  if frame_limit == 0UL { return -1 }
+  let by_frame_u64 = frame_limit - 1UL
+  let overhead = 1 + max_cid_length + max_pn_length + aead_tag_length + datagram_type_length
+  let by_packet = self.space_send_mtu(2) - overhead
+  if by_packet < 0 { return -1 }
+  let by_packet_u64 = by_packet.to_int64().to_uint64()
+  (if by_frame_u64 < by_packet_u64 { by_frame_u64 } else { by_packet_u64 }).to_int()
+}
+
+///| Packets an idle sender may send back to back before pacing spaces them.
+let pacing_burst : Int64 = 10L
+
+///| Datagrams that may wait in the 1-RTT send queue before `send_datagram` returns `WouldBlock`.
+let default_datagram_queue_limit : Int = 64
+let min_datagram_queue_limit : Int = 16
+let max_datagram_queue_limit : Int = 1024
+
+///| Configure how many unreliable DATAGRAM frames may wait in the 1-RTT send queue
+///| (`16..=1024`, default `64`). Must be called on a client connection before `start`.
+pub fn QuicConnection::set_datagram_queue_limit(self : QuicConnection, limit : Int) -> Result[Unit, QuicClientError] {
+  if limit < min_datagram_queue_limit || limit > max_datagram_queue_limit {
+    return Err(QuicClientError::InvalidConfig)
+  }
+  if self.started || self.closed { return Err(QuicClientError::InvalidState) }
+  self.streams.datagram_queue_limit = limit
+  Ok(())
+}
+
+///| How many more `send_datagram` calls the queue would accept now: zero before handshake
+///| completion, after close, or without peer DATAGRAM support. Lets a tunnel apply
+///| backpressure before it takes packets from its source.
+pub fn QuicConnection::datagram_room(self : QuicConnection) -> Int {
+  if self.max_datagram_size_or_neg() < 0 { return 0 }
+  let room = self.streams.datagram_queue_limit - self.streams.datagrams_queued
+  if room > 0 { room } else { 0 }
+}
+
+///| Queue one unreliable DATAGRAM. Limits apply to the complete encoded frame.
+pub fn QuicConnection::send_datagram(self : QuicConnection, data : Bytes) -> Result[Unit, QuicClientError] {
+  if !self.connected || self.closed { return Err(QuicClientError::InvalidState) }
+  if data.length() > self.max_datagram_size_or_neg() { return Err(QuicClientError::DatagramTooLarge) }
+  if self.streams.datagrams_queued >= self.streams.datagram_queue_limit { return Err(QuicClientError::WouldBlock) }
+  self.streams.datagrams_queued = self.streams.datagrams_queued + 1
+  self.spaces[2].enqueue_datagram(data, self.streams.spare_datagrams)
+  Ok(())
+}
+
+///| RFC 9000 §9.1 probing frames: a packet of only these does not migrate a connection.
+fn frame_probing(frame : Frame) -> Bool {
+  match frame {
+    Frame::PathChallenge(_) | Frame::PathResponse(_) | Frame::NewConnectionId(_) | Frame::Padding(_) => true
+    _ => false
+  }
+}
+
+fn frame_eliciting(frame : Frame) -> Bool {
+  match frame {
+    Frame::Ack(_) | Frame::Padding(_) | Frame::ConnectionClose(_) => false
+    _ => true
+  }
+}
+
+fn QuicConnection::packet_wire_size_for_len(
+  self : QuicConnection,
+  index : Int,
+  pad_to_mtu : Bool,
+  frame_len : Int,
+) -> Result[Int, QuicError] {
+  let space = self.spaces[index]
+  let pn_len = pn_len_fast(space.next_pn, space.largest_acked)
+  if pn_len == 0 { return Err(QuicError::InvalidPacketNumber) }
+  Ok(wire_size_for(index, self.header_prefix_size(index), pn_len, pad_to_mtu, frame_len))
+}
+
+///| UDP bytes of a level-`index` packet with `prefix` header bytes before a `pn_len`-byte packet
+///| number and `frame_len` frame bytes, padded to the minimum datagram size when `pad_to_mtu`
+///| (always for Initial packets), plus the AEAD tag.
+fn wire_size_for(index : Int, prefix : Int, pn_len : Int, pad_to_mtu : Bool, frame_len : Int) -> Int {
+  let overhead = prefix + pn_len + aead_tag_length
+  let min_payload = if index == 0 || pad_to_mtu {
+    min_send_udp_payload_size - overhead
+  } else {
+    4 - pn_len
+  }
+  overhead + (if frame_len >= min_payload { frame_len } else { min_payload })
+}
+
+fn QuicConnection::packet_wire_size(self : QuicConnection, index : Int, frame : Frame) -> Result[Int, QuicError] {
+  let frame_len = frame_len_fast(frame)?
+  self.packet_wire_size_for_len(index, frame is Frame::PathResponse(_), frame_len)
+}
+
+///| Encoded length of a queued transmission's frame.
+// Return -1 for frames that need the checked encoder.
+fn item_frame_len_fast(item : Transmission) -> Int {
+  if item.lazy { return lazy_stream_frame_len(item.stream_id, item.stream_offset, item.stream_bytes) }
+  if item.ext.length() > 0 { return item.ext.length() }
+  match item.frame {
+    Frame::Stream(sf) => if sf.has_length { stream_frame_len(sf) } else { -1 }
+    Frame::Datagram(has_len, d) => datagram_frame_len(has_len, d)
+    _ => -1
+  }
+}
+
+fn item_frame_len(item : Transmission) -> Result[Int, QuicError] {
+  let n = item_frame_len_fast(item)
+  if n >= 0 { Ok(n) } else { frame_len_fast(item.frame) }
+}
+
+fn QuicConnection::item_wire_size(self : QuicConnection, index : Int, item : Transmission) -> Result[Int, QuicError] {
+  let frame_len = item_frame_len(item)?
+  self.packet_wire_size_for_len(index, item.frame is Frame::PathResponse(_), frame_len)
+}
+
+///| Record a send failure for `flush_path` (`tx_error`) and return no packet.
+fn QuicConnection::tx_fail(self : QuicConnection, e : QuicError) -> Bytes {
+  self.tx_error = Some(e)
+  self.empty
+}
+
+///| True when an outgoing 1-RTT pass ran out of application data rather than transport, flow-control,
+///| or send-buffer backpressure. When a stream write saturates `send_buffer_limit`, `saturated_remaining`
+///| tracks the exact byte horizon of that saturated flight until an equivalent byte count is acknowledged or cancelled;
+///| marking those flights `app_limited` while ACKs arrive before `write_stream` refills would freeze
+///| `filled_pipe` and `btl_bw` in Startup.
+fn QuicConnection::bbr_truly_app_limited(self : QuicConnection, bbr : Bbr, mtu : Int) -> Bool {
+  if bbr.in_flight <= 0L { return false }
+  if self.streams.buffered > 0 && self.streams.sent >= self.streams.send_limit { return false }
+  if self.streams.has_flow_blocked_stream() { return false }
+  let limit = self.streams.send_buffer_limit
+  if limit > 0 && (self.streams.buffered >= limit || self.streams.saturated_remaining > 0) {
+    return false
+  }
+  self.cc.can_send(mtu.to_int64())
+}
+
+///| Record that an external upper-layer send budget backpressured a stream write below `send_buffer_limit`,
+///| arming `saturated_remaining` so ACK-before-refill turns do not falsely mark the flight `app_limited`.
+pub fn QuicConnection::note_send_saturated(self : QuicConnection) -> Unit {
+  if self.streams.buffered > 0 {
+    self.streams.saturated_remaining = self.streams.buffered
+  }
+}
+
+///| Upper bound for queued bytes sent on this path without packing. A STREAM
+///| header needs at most 25 bytes. Lazy splits carve off at least one worst-case payload;
+///| materialized splits halve an oversized frame, so each split piece is at least half
+///| that payload. Charge extra headers if the queue could contain such oversized chunks.
+fn QuicConnection::max_queued_data_wire(self : QuicConnection, space : PacketSpace, mtu : Int, prefix : Int) -> Int64 {
+  let stream_overhead = prefix + max_pn_length + aead_tag_length + 25
+  let payload = space.unsent_stream_bytes()
+  let min_full_payload = mtu - stream_overhead
+  let split_bound = if payload > min_full_payload { payload / (min_full_payload / 2) } else { 0 }
+  let own_slots = if self.mp.slots.length() > 0 {
+    let slot = self.mp.slots[self.mp.cur]
+    slot.own.length() + (if slot.report_pending { 1 } else { 0 })
+  } else { 0 }
+  // The ACK already pending can add bytes via piggybacking on an in-flight packet.
+  let ack_slot = if space.history.pending > 0 { 1 } else { 0 }
+  let other_slots = self.streams.datagrams_queued + space.unsent_non_stream_slots() + own_slots + ack_slot
+  payload.to_int64() +
+  (space.unsent_stream_chunks().to_int64() + split_bound.to_int64()) * stream_overhead.to_int64() +
+  other_slots.to_int64() * mtu.to_int64()
+}
+
+fn QuicConnection::mark_bbr_app_limited(self : QuicConnection, bbr : Bbr) -> Unit {
+  let already_marked = self.app_limited_until > self.delivered
+  let until = self.delivered + bbr.in_flight
+  if until > self.app_limited_until { self.app_limited_until = until }
+  // The first mark covers the whole ring. Every later send uses the same horizon,
+  // and ACK processing only removes packets or ends the horizon. Path slots store
+  // the horizon together with their ring, and congestion reset clears it.
+  if already_marked { return }
+  let sent = self.spaces[2].sent
+  for i in 0..<sent.len {
+    sent.get(i).is_app_limited = true
+  }
+}
+
+///| Clear pacing state and mark BBR app-limited when a 1-RTT send pass finds nothing left to send.
+fn QuicConnection::finish_empty_send(self : QuicConnection, index : Int, mtu : Int) -> Bytes {
+  if index == 2 {
+    self.pace_deferred = false
+    self.pace_armed = false
+    self.pace_gate_at = 0L
+    if self.bbr is Some(bbr) && self.bbr_truly_app_limited(bbr, mtu) {
+      self.mark_bbr_app_limited(bbr)
+    }
+  }
+  self.empty
+}
+
+///| The next packet of level `index`, or an empty `Bytes` when there is nothing to send. A failure
+///| is left in `tx_error` (no `Result` per packet); the path MTU, destination CID, header size and
+///| packet-number length are looked up once per packet.
+fn QuicConnection::make_packet_raw(self : QuicConnection, index : Int, mtu : Int) -> Bytes {
+  if index == 2 && self.cubic is Some(cubic) {
+    cubic.set_path_mtu(mtu.to_int64())
+  }
+  let space = self.spaces[index]
+  let tx = self.keys[index].tx
+  if space.retired || tx.current is None { return self.empty }
+  let probing = self.probes > 0 && self.probe_space == index
+  // Multipath: frames bound to this path come first; only the primary path takes the shared queue.
+  let multipath = index == 2 && self.mp.slots.length() > 0
+  let own = if multipath { self.mp_own() } else { self.mp.empty_own }
+  let from_own = own.length() > 0
+  let shared = !multipath || self.mp.data_allowed
+  let mut peeked = if from_own { Some(own[0]) } else if shared { self.send_head(index) } else { None }
+  let history = space.history
+  let ack_due = history.deadline != no_instant && self.now >= history.deadline
+  if !from_own && peeked is None && !probing && !ack_due {
+    return self.finish_empty_send(index, mtu)
+  }
+  let dst = self.tx_dst()
+  let prefix = self.prefix_size_for(index, dst.length())
+  let pn_len = pn_len_fast(space.next_pn, space.largest_acked)
+  let cc = self.cc
+  // The encoded frame length of the queue head, once computed (-1 before).
+  let mut head_len = -1
+  while !from_own && peeked is Some(item) {
+    if item.lazy || item.frame is Frame::Stream(_) {
+      head_len = item_frame_len_fast(item)
+      if head_len < 0 { head_len = match frame_len_fast(item.frame) { Ok(n) => n; Err(e) => return self.tx_fail(e) } }
+      if pn_len == 0 { return self.tx_fail(QuicError::InvalidPacketNumber) }
+      if wire_size_for(index, prefix, pn_len, false, head_len) <= mtu { break }
+      // The path MTU shrank (black hole detection): split the chunk to fit.
+      head_len = -1
+      if !space.split_head(mtu - prefix - pn_len - aead_tag_length) { break }
+      peeked = self.send_head(index)
+    } else if item.frame is Frame::Datagram(_, _) {
+      head_len = item_frame_len_fast(item)
+      if head_len < 0 { head_len = match frame_len_fast(item.frame) { Ok(n) => n; Err(e) => return self.tx_fail(e) } }
+      if pn_len == 0 { return self.tx_fail(QuicError::InvalidPacketNumber) }
+      if wire_size_for(index, prefix, pn_len, false, head_len) <= mtu { break }
+      // The path MTU shrank below a queued DATAGRAM: drop it before it blocks the queue head
+      // (it is unreliable anyway). Loop iteratively to avoid recursion on large queues.
+      space.take()
+      self.streams.datagrams_queued = self.streams.datagrams_queued - 1
+      head_len = -1
+      peeked = self.send_head(index)
+    } else {
+      break
+    }
+  }
+  if !from_own && peeked is None && !probing && !ack_due {
+    return self.finish_empty_send(index, mtu)
+  }
+  if index == 2 && (self.now >= self.paced_release_at() || self.unpaced()) {
+    if self.pace_armed {
+      self.note_pacer_wakeup()
+    }
+    self.pace_gate_at = 0L
+  }
+  let gate_head = index == 2 && (match peeked { Some(it) => self.can_gate_item(it); None => false })
+  let effective_pace_at = if gate_head { self.paced_release_at() } else { self.pace_at }
+  let pacing_blocked = !probing && index == 2 && self.now < effective_pace_at && !self.unpaced()
+  // Data that only the pacer holds back still counts against the window (RFC 9002, section 7.8).
+  if !from_own && pacing_blocked && peeked is Some(_) && self.cubic is Some(cubic) {
+    let demand = self.streams.buffered.to_int64() + self.streams.datagrams_queued.to_int64() * mtu.to_int64()
+    cubic.on_pacing_limited(self.now, demand)
+  }
+  // One look at the head: whether it goes out now (`has_item`: it is the packet's body) and what
+  // sending it releases.
+  let mut has_item = false
+  let mut padded_response = false
+  let mut item_datagram = false
+  let mut item_ext = false
+  match peeked {
+    Some(item) => {
+      item_datagram = item.frame is Frame::Datagram(_, _)
+      item_ext = item.ext.length() > 0
+      if !probing && !pacing_blocked {
+        if head_len < 0 {
+          head_len = item_frame_len_fast(item)
+          if head_len < 0 { head_len = match frame_len_fast(item.frame) { Ok(n) => n; Err(e) => return self.tx_fail(e) } }
+        }
+        if pn_len == 0 { return self.tx_fail(QuicError::InvalidPacketNumber) }
+      }
+      padded_response = item.frame is Frame::PathResponse(_)
+      has_item = probing || (!pacing_blocked && cc.can_send(wire_size_for(index, prefix, pn_len, padded_response, head_len).to_int64()))
+      if index == 2 && !pacing_blocked && !has_item && self.bbr is Some(bbr) && bbr.v3 is Some(v3) {
+        v3.cwnd_limited_this_round = true
+      }
+      if has_item && head_len < 0 {
+        head_len = item_frame_len_fast(item)
+        if head_len < 0 { head_len = match frame_len_fast(item.frame) { Ok(n) => n; Err(e) => return self.tx_fail(e) } }
+      }
+    }
+    None => ()
+  }
+  let mut probe_ping = probing && !has_item
+  if !has_item && !probe_ping && !ack_due {
+    if index == 2 {
+      self.pace_deferred = peeked is Some(_)
+      self.pace_armed = false
+      if pacing_blocked && peeked is Some(item) {
+        let len = if head_len >= 0 { Ok(head_len) } else { item_frame_len(item) }
+        if len is Ok(n) && pn_len != 0 {
+          let wire = wire_size_for(index, prefix, pn_len, padded_response, n)
+          self.pace_armed = cc.can_send(wire.to_int64()) && (!self.amplification_limited() || wire <= self.send_room())
+        }
+      }
+      if self.pace_armed {
+        if gate_head && self.pacing_granularity_us > 0L && self.pace_gate_at <= self.now {
+          self.pace_gate_at = max_i64(self.pace_at, self.now + self.pacing_granularity_us)
+        }
+      } else {
+        self.pace_gate_at = 0L
+      }
+    }
+    return self.empty
+  }
+  // The queued item's frame, or a PING for a probe without one.
+  let mut body_len = if has_item { head_len } else if probe_ping { 1 } else { 0 }
+  if !has_item { padded_response = false }
+  let mut send_ack = false
+  let mut ack_len = 0
+  if pn_len == 0 { return self.tx_fail(QuicError::InvalidPacketNumber) }
+  let max_frame_bytes = mtu - prefix - pn_len - aead_tag_length
+  // Paths other than 0 are acknowledged with PATH_ACK, written straight into the packet.
+  let ack_path = if multipath { self.cur_path_id() } else { 0UL }
+  if history.pending > 0 {
+    let exponent = self.local.ack_delay_exponent.to_int64().to_int()
+    let len = history.encoded_len(self.now, exponent, index == 2, ack_path)
+    if len < 0 { return self.tx_fail(QuicError::VarintOverflow) }
+    let ack_fits_mtu = len + body_len <= max_frame_bytes
+    let ack_fits_cwnd = probing || !has_item || cc.can_send(wire_size_for(index, prefix, pn_len, padded_response, len + body_len).to_int64())
+    if ack_fits_mtu && ack_fits_cwnd {
+      ack_len = len
+      send_ack = true
+    } else if ack_due && len <= max_frame_bytes {
+      ack_len = len
+      send_ack = true
+      has_item = false
+      probe_ping = false
+      padded_response = false
+      body_len = 0
+    }
+  }
+  let mut data_len = ack_len + body_len
+  if data_len == 0 { return self.empty }
+  if self.amplification_limited() && wire_size_for(index, prefix, pn_len, padded_response, data_len) > self.send_room() {
+    self.amplification_blocked = true
+    return self.empty
+  }
+  self.tx_extra_scratch.clear()
+  let mut took_primary = false
+  if index == 2 && self.pacing_granularity_us > 0L && !probing && !from_own && has_item && !padded_response && body_len <= 512 {
+    if peeked is Some(first_item) && can_pack_1rtt_small(first_item) {
+      // Every empty return from seal_packet_raw records a fatal tx_error.
+      // The queue can advance here to expose the next frame before sealing.
+      space.take()
+      took_primary = true
+      while self.tx_extra_scratch.length() < 31 {
+        match self.send_head(index) {
+          Some(next_item) => {
+            if !can_pack_1rtt_small(next_item) { break }
+            let next_gate = self.can_gate_item(next_item)
+            let next_pace = if next_gate { self.paced_release_at() } else { self.pace_at }
+            if !self.unpaced() && self.now < next_pace { break }
+            let mut next_len = item_frame_len_fast(next_item)
+            if next_len < 0 {
+              next_len = match frame_len_fast(next_item.frame) {
+                Ok(n) => n
+                Err(_) => break
+              }
+            }
+            if next_len <= 0 || next_len > 512 || data_len + next_len > max_frame_bytes { break }
+            let next_wire = wire_size_for(index, prefix, pn_len, false, data_len + next_len)
+            if !cc.can_send(next_wire.to_int64()) { break }
+            if self.amplification_limited() && next_wire > self.send_room() { break }
+            space.take()
+            self.tx_extra_scratch.push(next_item)
+            body_len = body_len + next_len
+            data_len = ack_len + body_len
+          }
+          None => break
+        }
+      }
+    }
+  }
+  let pn = space.next_pn
+  let pad = if index == 0 || padded_response { min_send_udp_payload_size } else { 0 }
+  let queued = if has_item { peeked } else { None }
+  let packet = self.seal_packet_raw(index, space, tx, send_ack, queued, probe_ping, self.empty, data_len, pad, dst, mtu, ack_path)
+  if packet.length() == 0 {
+    self.tx_extra_scratch.clear()
+    return packet
+  }
+  // Every packet of a marked datagram counts toward the ten testing packets (P1-5).
+  if self.datagram_marked { self.ecn.on_marked_sent() }
+  if send_ack {
+    history.pending = 0
+    history.deadline = no_instant
+  }
+  if has_item && !took_primary {
+    if from_own {
+      own.remove(0)
+      if !item_ext && multipath { self.mp.slots[self.mp.cur].ping_queued = false }
+    } else {
+      if item_datagram {
+        // The packet owns its encoded bytes. Only cache snapshots that left the shared queue.
+        if queued is Some(t) && self.streams.spare_datagrams.length() < self.streams.datagram_queue_limit {
+          self.streams.spare_datagrams.push(t)
+        }
+        self.streams.datagrams_queued = self.streams.datagrams_queued - 1
+      }
+      space.take()
+    }
+  }
+  let eliciting = has_item || probe_ping
+  let in_flight = eliciting || index == 0 || pn_len + data_len < 4
+  if in_flight {
+    let size = packet.length().to_int64()
+    let has_more_data = shared && space.has_pending()
+    let flight_count = space.in_flight_count()
+    // Old generations stay in the ring for reliable delivery. Current packets, if any, are last.
+    let stale_flight = index == 2 && flight_count > 0 && self.bbr is Some(bbr) && bbr.v3 is Some(_) &&
+    space.sent.get(flight_count - 1).path_generation != self.path_generation
+    let app_in_flight_empty = index == 2 && (flight_count == 0 || stale_flight)
+    if app_in_flight_empty {
+      self.first_sent_time_us = self.now
+      self.delivered_time_us = self.now
+    }
+    cc.on_packet_sent(size, self.now, has_more_data)
+    if probing && eliciting { self.probes = self.probes - 1 }
+    if eliciting {
+      let prev_last_eliciting = space.last_eliciting
+      space.last_eliciting = self.now
+      if self.reset_idle_on_send {
+        self.restart_idle()
+        self.reset_idle_on_send = false
+      }
+      if index == 2 && !self.unpaced() {
+        let recent_send = !app_in_flight_empty && prev_last_eliciting != no_instant && self.now - prev_last_eliciting < 1000L
+        self.pace_sent(size, mtu.to_int64(), self.pace_deferred || recent_send)
+      }
+    }
+    let mut in_probe_rtt = false
+    match self.bbr {
+      Some(bbr) => {
+        if index == 2 &&
+        ((!has_more_data && own.length() == 0) || (!probing && size < mtu.to_int64() &&
+          bbr.in_flight + self.max_queued_data_wire(space, mtu, prefix) < bbr.cwnd_bytes())) &&
+        self.bbr_truly_app_limited(bbr, mtu) {
+          self.mark_bbr_app_limited(bbr)
+        }
+        in_probe_rtt = bbr.is_probe_rtt()
+      }
+      None => ()
+    }
+    let pkt_app_limited = index == 2 && (self.app_limited_until > self.delivered || in_probe_rtt)
+    let slot = space.sent.reserve()
+    slot.number = pn
+    slot.sent_at = self.now
+    slot.size = size
+    slot.eliciting = eliciting
+    slot.generation = tx.generation
+    // DATAGRAMs never need a payload for retry.
+    slot.item = if item_datagram { None } else { queued }
+    slot.extra = if self.tx_extra_scratch.length() > 0 {
+      let extra : Array[Transmission] = Array::with_capacity(self.tx_extra_scratch.length())
+      for item in self.tx_extra_scratch { extra.push(item) }
+      self.tx_extra_scratch.clear()
+      Some(extra)
+    } else {
+      None
+    }
+    if self.bbr is Some(bbr) && bbr.v3 is Some(v3) {
+      slot.bbr3_inflight_at_send = bbr.in_flight
+      slot.bbr3_lost_at_send = v3.lost
+    }
+    slot.delivered_at_send = self.delivered
+    slot.delivered_time_at_send = self.delivered_time_us
+    slot.first_sent_at = self.first_sent_time_us
+    slot.is_app_limited = pkt_app_limited
+    slot.ecn_marked = index == 2 && self.datagram_marked
+    slot.path_generation = self.path_generation
+  } else {
+    space.remember_ack_only(pn, self.now, tx.generation, self.path_generation)
+  }
+  packet
+}
+
+///| Default and maximum burst windows (ps), plus the packet cap.
+let pacing_max_burst_ps : Int64 = 10000000000L
+let pacing_max_overshoot_ps : Int64 = 64000000000L
+let pacing_max_burst_packets : Int64 = 256L
+let bbr1_timely_burst_ps : Int64 = 2000000000L
+let bbr1_timely_burst_packets : Int64 = 96L
+let bbr_wan_timely_burst_ps : Int64 = 1250000000L
+let bbr_wan_timely_burst_packets : Int64 = 32L
+let bbr_wan_min_rtt_threshold_us : Int64 = 10000L
+
+fn QuicConnection::note_pacer_wakeup(self : QuicConnection) -> Unit {
+  let due_at = self.paced_release_at()
+  let late_us = min_i64(max_i64(0L, self.now - due_at), pacing_max_overshoot_ps / 1000000L)
+  let needed_ps = min_i64(pacing_max_overshoot_ps, max_i64(pacing_max_burst_ps, late_us * 1250000L))
+  self.pace_quantum_ps = if needed_ps >= self.pace_quantum_ps {
+    needed_ps
+  } else {
+    max_i64(needed_ps, self.pace_quantum_ps * 3L / 4L)
+  }
+  self.pace_armed = false
+}
+
+///| Bytes whose pacing delay fixes the rate: the delay of one megabyte in microseconds is the
+///| cost of one byte in picoseconds.
+let pacing_rate_bytes : Int64 = 1000000L
+
+///| Token-bucket pacing of an application packet of `size` bytes just sent, in its GCRA form: the
+///| release time advances by the packet's cost at the pacing rate and may lag `now` by at most the
+///| bucket's depth. An idle sender gets `pacing_burst` packets (RFC 9002 §7.7); a backlogged one
+///| keeps an adaptive window of the rate, at least `pacing_burst` and at most `pacing_max_burst_packets`
+///| full packets. The lag is credit already earned, so an event loop that wakes every 1 ms sends 1 ms
+///| of the rate at a time, and one that wakes late still sends what its sleep earned, up to that depth.
+///| Sending waits only once the bucket is empty.
+fn QuicConnection::pace_sent(self : QuicConnection, size : Int64, mtu : Int64, backlogged : Bool) -> Unit {
+  // Picoseconds per byte, at least 1 (a controller with no rate still bounds one instant's burst)
+  // and at most 10 ms (below 100 B/s the window alone limits the sender).
+  let rate = min_i64(max_i64(1L, self.cc.pacing_delay_us(pacing_rate_bytes, self.rtt.smoothed_rtt_us)), 10000000000L)
+  let cost = size * rate
+  let unit = mtu * rate
+  let timely_bbr1 = self.bbr is Some(bbr) && bbr.v3 is None && self.pace_quantum_ps <= pacing_max_burst_ps
+  let wan_rtt = self.rtt.latest_rtt_us > 0L && self.rtt.min_rtt_us >= bbr_wan_min_rtt_threshold_us
+  let gran_us = self.pacing_granularity_us
+  let burst_packets = if timely_bbr1 {
+    if wan_rtt {
+      if gran_us > 0L { bbr1_timely_burst_packets } else { bbr_wan_timely_burst_packets }
+    } else if gran_us > 0L {
+      pacing_max_burst_packets
+    } else {
+      bbr1_timely_burst_packets
+    }
+  } else {
+    pacing_max_burst_packets
+  }
+  let burst_ps = if timely_bbr1 {
+    let target_ps = if wan_rtt {
+      if gran_us > 0L { max_i64(bbr_wan_timely_burst_ps, gran_us * 2500000L) } else { bbr_wan_timely_burst_ps }
+    } else if gran_us > 0L {
+      max_i64(bbr1_timely_burst_ps, gran_us * 3000000L)
+    } else {
+      bbr1_timely_burst_ps
+    }
+    min_i64(self.pace_quantum_ps, target_ps)
+  } else {
+    self.pace_quantum_ps
+  }
+  let depth = if backlogged {
+    min_i64(burst_packets * unit, max_i64(pacing_burst * unit, burst_ps)) - unit
+  } else {
+    (pacing_burst - 1L) * cost
+  }
+  // The release time relative to now, in picoseconds; a lag beyond the depth is clamped first so
+  // the product stays in range.
+  let ahead_us = min_i64(max_i64(self.pace_at - self.now, -1L - depth / 1000000L), 1000000000L)
+  let release = max_i64(ahead_us * 1000000L - self.pace_frac_ps, 0L - depth) + cost
+  let release_us = if release >= 0L { (release + 999999L) / 1000000L } else { 0L - (0L - release) / 1000000L }
+  self.pace_at = self.now + release_us
+  self.pace_frac_ps = release_us * 1000000L - release
+}
+
+///| A path whose measured RTT is below the clock's 1 µs resolution (loopback, in-memory links)
+///| has no meaningful pacing rate: send as the congestion window allows, as noq does.
+fn QuicConnection::unpaced(self : QuicConnection) -> Bool {
+  self.rtt.latest_rtt_us > 0L && self.rtt.smoothed_rtt_us <= 1L
+}
+
+fn QuicConnection::emit(self : QuicConnection, out : Array[QuicEvent], data : Bytes) -> Unit {
+  self.active.sent = self.active.sent + data.length().to_int64()
+  self.stat_bytes_sent = self.stat_bytes_sent + data.length().to_int64().to_uint64()
+  if self.explicit_paths || self.datagram_marked || self.mp.cur != 0 {
+    let ecn = if self.datagram_marked { EcnCodepoint::Ect0 } else { EcnCodepoint::NotEct }
+    self.push_transmit(out, self.active.addr, ecn, data)
+  } else {
+    out.push(QuicEvent::SendDatagram(data))
+  }
+}
+
+fn QuicConnection::flush(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  if !self.started || self.closed { return }
+  if self.handshake_done_pending {
+    // RFC 9001 §4.1.2 / §4.9.2: the server's handshake is confirmed at completion.
+    self.handshake_done_pending = false
+    self.retire_space(1)
+    out.push(QuicEvent::HandshakeConfirmed)
+  }
+  if self.mp_active() {
+    self.flush_multipath(out)
+    return
+  }
+  self.flush_path(out)
+}
+
+///| Whether this call leaves the current path's next 1-RTT packet to a later one: `made` of them are out, and another
+///| could follow at once (`path_part_deadline` is then now). A queue that is empty, paced or out of window is left to
+///| `make_packet_raw`, which makes nothing of it and takes note why.
+fn QuicConnection::leaves_rest(self : QuicConnection, made : Int) -> Bool {
+  if self.max_transmit_datagrams == 0 || made < self.max_transmit_datagrams { return false }
+  let space = self.spaces[2]
+  if self.probes > 0 && self.probe_space == 2 { return true }
+  if space.history.deadline != no_instant && self.now >= space.history.deadline { return true }
+  let multipath = self.mp.slots.length() > 0
+  let own = if multipath { self.mp_own() } else { self.mp.empty_own }
+  let head = if own.length() > 0 { Some(own[0]) } else if !multipath || self.mp.data_allowed { self.fitted_head() } else { None }
+  match head {
+    Some(item) => {
+      if self.now < self.release_at(Some(item)) { return false }
+      let cost = match self.item_wire_size(2, item) { Ok(n) => n; Err(_) => return false }
+      self.cc.can_send(cost.to_int64())
+    }
+    None => false
+  }
+}
+
+///| The head of the 1-RTT queue once it fits the path, as `make_packet_raw` would make it: a longer stream chunk is
+///| split, a longer DATAGRAM dropped. `path_part_deadline` weighs the head against the window, so a call cut short must
+///| not leave it a chunk of many packets: with room for some of them only, nothing would be due.
+fn QuicConnection::fitted_head(self : QuicConnection) -> Option[Transmission] {
+  let space = self.spaces[2]
+  let mtu = self.space_send_mtu(2)
+  let budget = mtu - self.prefix_size_for(2, self.tx_dst().length()) - pn_len_fast(space.next_pn, space.largest_acked) - aead_tag_length
+  while self.send_head(2) is Some(item) {
+    let fits = match self.item_wire_size(2, item) { Ok(n) => n <= mtu; Err(_) => true }
+    if fits { return Some(item) }
+    if item.lazy || item.frame is Frame::Stream(_) {
+      if !space.split_head(budget) { return Some(item) }
+    } else if item.frame is Frame::Datagram(_, _) {
+      space.take()
+      self.streams.datagrams_queued = self.streams.datagrams_queued - 1
+    } else {
+      return Some(item)
+    }
+  }
+  None
+}
+
+///| When pacing lets the next 1-RTT packet go. An unpaced path keeps no such time; only a limited call leaves it more
+///| to send.
+fn QuicConnection::release_at(self : QuicConnection, head : Option[Transmission]) -> Int64 {
+  if self.unpaced() {
+    if self.max_transmit_datagrams > 0 { self.now } else { self.pace_at }
+  } else if head is Some(item) && self.can_gate_item(item) {
+    self.paced_release_at()
+  } else {
+    self.pace_at
+  }
+}
+
+///| Send what the current path may send: path validation, then packets of each level coalesced.
+fn QuicConnection::flush_path(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  if !self.flush_paths(out) { return }
+  let mut datagram = self.empty
+  let mut last_level = -1
+  // 1-RTT packets made, one that shares a handshake datagram included.
+  let mut made = 0
+  self.pending_bytes = 0
+  self.datagram_marked = self.connected && self.ecn.marking()
+  let first_level = if self.mp.cur != 0 { 2 } else { 0 }
+  for i in first_level..<3 {
+    // A retired level has nothing to send (`make_packet_raw` would return at once).
+    if self.spaces[i].retired { continue }
+    // Nothing a packet of this level does while it is built changes the path MTU.
+    let mtu = self.space_send_mtu(i)
+    while !self.closed {
+      if i == 2 && self.leaves_rest(made) { break }
+      // Mark per packet: the ECN state can leave Testing mid-flush (P1-5). A datagram carries
+      // one IP ECN field, so a change starts a new datagram.
+      let mark = self.connected && self.ecn.marking()
+      if mark != self.datagram_marked {
+        if datagram.length() > 0 {
+          self.emit(out, datagram)
+          datagram = self.empty
+          self.pending_bytes = 0
+        }
+        self.datagram_marked = mark
+      }
+      let packet = self.make_packet_raw(i, mtu)
+      match self.tx_error {
+        Some(e) => {
+          self.tx_error = None
+          if datagram.length() > 0 { self.emit(out, datagram) }
+          self.pending_bytes = 0
+          self.transport_close(if quic_error_eq(e, QuicError::CryptoFailed) { 0x0fUL } else { 0x01UL }, 0UL, out)
+          return
+        }
+        None => ()
+      }
+      // An empty packet means nothing more to send at this level.
+      if packet.length() == 0 { break }
+      if i == 2 { made = made + 1 }
+      if datagram.length() > 0 && (last_level >= i || datagram.length() + packet.length() > mtu) {
+        self.emit(out, datagram)
+        datagram = self.empty
+        self.pending_bytes = 0
+      }
+      // A short header ends the datagram. Charge its bytes immediately
+      // instead of keeping them in pending_bytes until the next packet.
+      if i == 2 && datagram.length() == 0 {
+        self.emit(out, packet)
+        continue
+      }
+      datagram = if datagram.length() == 0 { packet } else { datagram.concat(packet) }
+      self.pending_bytes = datagram.length()
+      last_level = i
+      if i == 1 && self.role is Role::Client && !self.spaces[0].retired { self.retire_space(0) }
+    }
+  }
+  if datagram.length() > 0 { self.emit(out, datagram) }
+  self.pending_bytes = 0
+  self.datagram_marked = false
+  // (a path MTU probe is a packet too: it stays due)
+  if self.max_transmit_datagrams == 0 || made < self.max_transmit_datagrams { self.probe_mtu(out) }
+}

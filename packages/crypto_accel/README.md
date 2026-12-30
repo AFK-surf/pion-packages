@@ -1,0 +1,249 @@
+# crypto_accel
+
+Cached AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 keys. Each key supports
+`seal`, `open`, and in-place forms with the same ranges, errors and 16-byte
+appended tag as `crypto`. Authentication failure leaves the input buffer
+unchanged. Call `key.wipe()` with exclusive access to erase the key and
+invalidate its aliases. Allocate a separate ChaCha20-Poly1305 key per
+concurrent direction because each instance owns working storage.
+
+For a 12-byte nonce, the AES keys use AES-NI, PCLMULQDQ and SSSE3 when the
+x86-64 CPU reports them, and VAES with VPCLMULQDQ on 256-bit registers when the CPU and
+OS support AVX2 state. On Apple arm64, or Linux and Android arm64 with AES and
+PMULL, they use the corresponding ARM instructions. Seal and open run CTR and
+GHASH in one pass over 128-byte chunks (H^1..H^8, one reduction per chunk). Open
+decrypts while hashing and, when the tag does not match, re-applies the
+keystream, so a failed open still leaves the buffer unchanged. CPU features are
+detected once per process. Unsupported CPUs, Windows arm64, RV64 and Wasm32 use
+`crypto`, as do other AES nonce lengths. `new_software_only` is available for
+backend parity tests.
+
+Since 0.1.15 the fused native path encrypts the tag counter J0 alongside the
+last payload counters. One to three payload blocks share a four-lane batch
+with J0. Five to seven share an eight-lane batch with J0. Empty tails
+and tails of four or eight blocks use a separate J0 encryption. The final GHASH includes the length
+block in the same reduction whenever it fits. Empty AAD needs no hash
+operation and a header of 1 to 16 bytes needs one field multiplication.
+
+ChaCha20-Poly1305 keys use a native kernel on the same native targets. ChaCha20 runs
+AVX-512F (sixteen word-sliced blocks per iteration), AVX2 (eight) or SSSE3 (four) on
+x86-64, NEON (four) on AArch64 and portable C elsewhere; Poly1305 uses four interleaved
+radix-2^26 accumulators on AVX2 for long inputs and 64x64->128-bit products otherwise.
+`chacha20_poly1305_seal` / `chacha20_poly1305_open` are one-shot forms with the results and
+errors of `crypto::chacha20_poly1305_seal` / `_open`; open checks the tag in constant time
+before decrypting and returns no plaintext on `AuthenticationFailed`.
+
+## ML-KEM-768
+
+`mlkem768_keygen(d, z)`, `mlkem768_keygen_seed(seed)`, `mlkem768_encaps(ek, m)` and
+`mlkem768_decaps(dk, ct)` are FIPS 203 `KeyGen_internal`, `Encaps_internal` and
+`Decaps_internal` with caller randomness. Keys, ciphertexts, shared secrets and errors are
+those of the `mlkem768` package (`keygen_internal`, `keygen`, `encapsulate`, `decapsulate`),
+including the §7.2 encapsulation-key modulus check, the §7.3 decapsulation-key hash check and
+implicit rejection. The native C11 kernel (Keccak, NTT over Z_3329, AVX2 on x86-64 when present)
+has no secret-dependent branch or memory index; Wasm32 and the other targets call `mlkem768`.
+`mlkem768_is_native()` says which one runs. The tests check the ACVP keyGen vectors and compare
+every result and error with the package.
+
+## Ed25519 verifying keys
+
+`Ed25519VerifyingKey::from_bytes(public_key)` decodes and checks a key once (canonical, on the
+curve, not of small order; the errors `ed25519_verify_strict` would give) and keeps the 32 odd
+multiples of `-A`, so `verify_strict(msg, signature)` skips the point decompression and table
+build that `ed25519_verify_strict` repeats per call. Results are those of
+`ed25519_verify_strict` for the same key. On the native targets a strict verification is one
+call (SHA-512 included): width-5 NAF of `k` (width-7 with a prepared key) against the multiples
+of `-A`, width-8 NAF of `S` against a static base-point table. The key holds only `Bytes` and can
+be shared between threads.
+
+## RSA-2048 key generation
+
+`rsa_generate_2048(seed)` makes an RSA-2048 key (e = 65537) deterministically from a seed of at
+least 32 bytes from the OS CSPRNG (this package has no `World`), for client identities such as
+an ADB or Android TV TLS key. The seed is expanded with HMAC-SHA-256 into the prime candidates
+(1024 bits, top two bits set) and 64 Miller-Rabin bases per prime; `|p - q| > 2^924`. The native
+C kernel (Montgomery arithmetic on 64-bit limbs, constant-time fixed-window exponentiation) and
+the portable Pion code (`rsa_generate_2048_software`, used on Wasm32) give the same key for the
+same seed. `RsaGeneratedKey` holds the PKCS#8 private key DER (`wipe()` erases it in place), the
+SPKI DER, the modulus and the public exponent; the keys parse, sign and verify with `crypto`, and
+the native kernel's keys pass OpenSSL 3.5 `EVP_PKEY_check`, private and pairwise checks.
+Since 0.1.9 the kernel reduces and divides by the small primes and e in 32-bit halves with 64-bit
+arithmetic, so it needs no 128-bit division routine (`__umodti3`, absent from the MSVC runtime)
+when built with Clang for `x86_64-pc-windows-msvc`; keys are byte-identical to 0.1.8.
+
+## Benchmarks
+
+The [benchmark ledger](../../BENCHMARKS.md#crypto_accel-015-chacha20-poly1305-ml-kem-768-ed25519-verifying-keys-and-rsa-2048-key-generation)
+covers the native and portable comparisons and records the individual drivers.
+
+## In-place AES-GCM without a `Result` (0.1.6)
+
+`Aes128GcmKey` and `Aes256GcmKey` have `seal_in_place_fast(buf, off, pt_len, nonce, aad)` and
+`open_in_place_fast(buf, off, ct_and_tag_len, nonce, aad)`, the `Int`-returning forms
+`ChaCha20Poly1305Key` already had: the sealed length (`pt_len + 16`) or the plaintext length, -2
+for a forged tag (the buffer is left unchanged) and -1 for invalid inputs. Same bytes as
+`seal_in_place` / `open_in_place` on both backends (`aes_gcm_fast_test.pion`), but no `Result` is
+built per call on the native hardware path with a 12-byte nonce, which calls the fused kernel
+directly: with Pion `974cc451` a `Result[Int, CryptoError]` is a heap object, and a QUIC packet
+path that seals and opens every packet paid two of them. Other nonce lengths and the portable
+backend (Wasm32 and the other targets) go through the `Result` forms, so they still allocate. `quic` 0.3.3 uses them.
+
+## Associated data in front of the payload (0.1.10)
+
+`Aes128GcmKey` and `Aes256GcmKey` have `seal_aad_prefix_fast(buf, off, pt_len, nonce)` and
+`open_aad_prefix_fast(buf, off, ct_and_tag_len, nonce)`: `seal_in_place_fast` /
+`open_in_place_fast` whose associated data is `buf[0, off)`, the packet header in front of its
+payload, so the caller copies no header out. `buf` is written in place and not passed `mut`: with
+Pion `974cc451` a `mut` argument costs a retain and release of it and of every other argument at
+each call layer, about 12 RC operations per AEAD call on the QUIC packet path, 0 now. Same
+results as the separate-AAD forms (sealed length, plaintext length, -2 for a forged header or tag
+with the buffer unchanged, -1 for invalid inputs) on both backends; the native hardware path with
+a 12-byte nonce passes the prefix to the fused kernel directly, other nonce lengths and the
+portable backend copy the header and run the separate-AAD form (`aes_gcm_fast_test.pion`). No C
+source changed.
+
+Native backend implementation history and performance comparisons for 0.1.11
+through 0.1.13 are in the
+[benchmark ledger](../../BENCHMARKS.md#crypto_accel-0113-curve25519-tables-and-group-operations-on-radix-264).
+
+## Single AES blocks
+
+`AesBlockKey::new(key)` expands a 16- or 32-byte AES key once; `encrypt_block_into(src,
+src_off, dst, dst_off)` encrypts one 16-byte block between two buffers without allocating,
+on the same AES instructions as AES-GCM (portable `crypto` elsewhere). QUIC header protection
+(RFC 9001 §5.4.3) uses it with one key per packet-protection key. The tests check the FIPS-197
+Appendix C vectors. `encrypt_block_fast(src, src_off, dst, dst_off)` (0.1.10) is the same without a
+`Result` and without a `mut` buffer: true, or false for a wiped key or out-of-range offsets, with
+no RC traffic on the native path (`quic` header protection: 29 RC operations per packet before, 2
+after).
+
+## X25519, Ed25519 and SHA-256
+
+`x25519`, `x25519_public_key`, `ed25519_public_key`, `ed25519_sign`,
+`ed25519_verify_strict`, `sha256`, `hmac_sha256` and `blake3` / `Blake3Hasher`
+have the signatures, results and errors of `crypto`. On native targets they run
+radix-2^51/2^64 Curve25519 kernels, SHA-256 (SHA-NI / ARMv8 SHA2 / AVX2 / SSSE3),
+and SIMD BLAKE3 (ARM64 NEON 4-way, x86-64 AVX2 8-way / SSE4.1 4-way, portable C;
+streaming state in 1872-byte `Bytes`, bench `bench/run_blake3_bench.sh`); the
+SHA-512 of Ed25519 runs in C as well. Wasm32 and other targets call `crypto`.
+Secret paths use no secret-dependent branches or memory indices, and
+intermediate secrets are erased. `native/ed25519_tables.h` is generated by
+`native/gen_ed25519_tables.py`.
+
+Per operation on one pinned core of a shared AMD Ryzen 7 PRO 8845HS (load ~25), `--release`,
+4,000 operations (100 MiB for SHA-256), including the Pion wrapper and allocations:
+
+| Operation | `crypto` (Pion) | `crypto_accel` native | Speedup |
+| --- | ---: | ---: | ---: |
+| X25519 shared secret (ladder) | 166 µs | 45 µs | 3.7× |
+| X25519 public key | 158 µs | 18 µs | 8.7× |
+| Ed25519 sign (130 B) | 184 µs | 36 µs | 5.1× |
+| Ed25519 verify (130 B) | 189 µs | 48 µs | 4.0× |
+| SHA-256 throughput | 268 MB/s | 2,019 MB/s | 7.5× |
+
+## Streaming SHA-256 and Ed25519 key pairs
+
+`Sha256Accel` is a streaming SHA-256 with the API of `crypto::Sha256`: `new`, `update`,
+`update_slice(data, start, end)` (clamped to the buffer exactly like `crypto::Sha256`), `finalize`
+and `finalize_hex` (both leave the state as it was, so more data can follow), `reset` and `wipe`.
+Full 64-byte blocks go from the caller's buffer to the native block function in one call; only a
+partial block is copied. The block function uses the x86-64 SHA extensions or, on Apple arm64 and
+Linux / Android arm64 with the SHA2 hardware capability, the ARMv8 SHA-256 instructions. On x86-64
+without SHA extensions (0.1.8) it computes the message schedule four words at a time in vector
+registers, two blocks per 256-bit register with AVX2 (RORX from BMI2 in the rounds; YMM use also
+requires OSXSAVE and XCR0 to enable the XMM and YMM state) or one block with SSSE3, and runs the
+rounds in scalar registers. Since 0.1.14 the AVX2 path interleaves schedule expansion with
+compression in groups of 4 rounds. The first block consumes four words at a time directly from
+the low lane. Only the second block needs a 256-byte schedule buffer, wiped before return.
+An odd trailing block uses the same interleaving without a schedule array.
+See the [compiler and workload comparisons](../../BENCHMARKS.md#crypto_accel-0114-sha-256-on-avx2-and-bmi2).
+Other CPUs use portable C. CPU features are detected once per
+process. Wasm32 and the other targets run `crypto::Sha256`. The hasher holds only
+bytes and integers (a 32-byte chaining value, a 64-byte block buffer, the fill and an `Int64`
+message length): there is no native handle to free, and it can be moved to another thread or
+shared in a `Mutex`. `clone()` (0.1.7) returns an independent copy (its own chaining value, block
+buffer and length, on the native and the portable path), so one prefix can be continued two ways
+without hashing it twice.
+
+On a Xeon @ 2.20 GHz VM without SHA extensions (AVX2, one pinned core), 256 MiB in 16 KiB updates
+runs at 300.6 MB/s with 0.1.8 against 180.8 MB/s with 0.1.7 (OpenSSL 3.0: 369.3 MB/s), 64-byte
+updates at 233.6 against 170.7 MB/s; CPUs with SHA extensions are unchanged
+([BENCHMARKS.md](../../BENCHMARKS.md#crypto_accel-018-sha-256-on-x86-64-without-sha-extensions)).
+The tests run every kernel the CPU has against `crypto::sha256` (FIPS 180-4 vectors; lengths
+around one and two blocks up to 64 KiB; unaligned input; blocks fed in groups of 1–5 or 9).
+
+`Ed25519KeyPair::from_seed(seed)` expands a seed once (clamped scalar, nonce prefix and public
+key) so `sign` / `try_sign` skip the seed hash and the public-key base-point multiplication that
+`ed25519_sign(seed, msg)` repeats on every call. Signatures are byte-identical to
+`ed25519_sign` and `crypto::ed25519_sign`. `wipe()` erases the scalar and prefix in place, after
+which `try_sign` returns `InvalidKey`; `public_key()` returns a copy. A key pair can be shared
+between threads in a `Mutex`. Wasm32 uses `crypto::Ed25519KeyPair`.
+
+Same machine, one pinned core, 256 MiB hashed in pieces / 20,000 signatures of 130 bytes,
+against Rust `sha2` 0.10.9 and `ed25519-dalek` 2.2.0 (release, LTO), identical stdout
+(`sh packages/crypto_accel/bench/run_stream_bench.sh /tmp/crypto-accel-stream`, details in
+[BENCHMARKS.md](../../BENCHMARKS.md#crypto_accel-014-streaming-sha-256-and-ed25519-key-pair)):
+
+| Workload | `crypto` (Pion) | `crypto_accel` | Rust | `crypto_accel` vs Rust |
+| --- | ---: | ---: | ---: | ---: |
+| SHA-256, 16 KiB updates | 281 MB/s | 2,105 MB/s | 2,265 MB/s | 0.93× |
+| SHA-256, 4 KiB updates | 258 MB/s | 2,074 MB/s | 2,052 MB/s | 1.01× |
+| SHA-256, 1,350 B updates | 263 MB/s | 2,171 MB/s | 2,222 MB/s | 0.98× |
+| SHA-256, 64 B updates | 288 MB/s | 1,733 MB/s | 1,973 MB/s | 0.88× |
+| Ed25519 sign, `Ed25519KeyPair` | 72.2 µs | 16.5 µs | 14.6 µs | 0.89× |
+| Ed25519 sign, `ed25519_sign(seed, msg)` | | 28.0 µs | | 0.52× |
+
+The tests check RFC 7748, RFC 8032, FIPS 180-4 and RFC 4231 vectors and compare
+every result and error with `crypto`; the Wasm smoke prints the same bytes in all
+four build modes. The C kernels were also run under QEMU on AArch64 (portable C,
+ARM AES/PMULL and ARMv8 SHA-256 paths) against the x86-64 AVX2/VAES/SHA-NI paths with
+identical output. A message past 2^32 bytes (4 GiB + 77) checks the 64-bit length on the
+native targets, and `thread_smoke` runs 8 threads that stream, sign with one shared key pair
+and append to one shared hasher.
+
+The [Wycheproof](https://github.com/C2SP/wycheproof/tree/c0cfeee0654850a5f407628a00381e6e685227cd/testvectors_v1)
+fixtures include all 316 AES-GCM, 325 ChaCha20-Poly1305, 210 Ed25519 and 518 X25519
+records at that revision. The 103 AES-192 records exercise rejection of unsupported key
+lengths. The remaining AEAD records exercise their algorithm's nonce and authentication
+contract on both default dispatch and forced software. The Ed25519 records run through
+`ed25519_verify_strict`, `Ed25519VerifyingKey` and `crypto::ed25519_verify_strict`, which
+must agree: valid signatures are accepted, the invalid ones (malleable or non-canonical S,
+non-canonical R, truncated or padded signatures, edge values) rejected, the 8 small-order
+public keys rejected and the 21 acceptable mixed-order ones accepted (their signatures
+satisfy the cofactorless equation). The X25519 records (twist points, non-canonical and bit-255 u,
+low-order u, edge-case scalars) run through `x25519` and `crypto::x25519`; the 31 low-order
+inputs with an all-zero secret are `SmallOrderPoint`. On a native x86-64 test machine with
+BMI2 and ADX they exercise the `fe64` kernels; the Wasm32 run exercises `crypto`. See the
+[Wycheproof license](testdata/WYCHEPROOF-LICENSE).
+
+`sh packages/crypto_accel/ctgrind/run.sh` (CI, Linux x86-64) checks the AES-GCM, X25519,
+Ed25519, SHA-512 and SHA-256 / HMAC kernels for secret-dependent branches and memory
+addresses under Valgrind memcheck: keys, scalars, seeds, nonces and plaintexts are marked
+undefined, the kernels are built at `-O2`, and the run must report 0 errors on both the
+`fe64` (MULX/ADX) and radix-2^51 curve code, the AES-NI/PCLMULQDQ AES-GCM code at 0 to
+1,000 bytes (seal, fused seal, open with a valid and a forged tag) and every SHA-256 kernel.
+The one declassified value is the tag-comparison mask of AES-GCM open (whether a tag
+verifies is public). Each secret-derived output must still be undefined before it is
+compared with its known answer, so lost taint fails the run. Controls guard against a blind
+checker: a secret branch, a secret table index and an early-exit compare must each be
+reported, and with the tag mask left secret the tag verdict of open must be the only report.
+Valgrind cannot run the VAES/VPCLMULQDQ AES-GCM path, so that path is not covered, and
+memcheck does not see variable-latency instructions.
+
+Run the Go standard library comparison with
+`sh packages/crypto_accel/bench/run_bench.sh /tmp/crypto-accel-bench` from the
+repository root on a supported native machine.
+
+## ML-KEM-768 (0.1.16)
+
+The AVX2 path now runs all seven forward and inverse NTT layers in vectors
+and accumulates the three polynomial products before interleaving the result.
+Matrix expansion uses scalar SHAKE for the ninth polynomial.
+The constant-time gate exercises scalar and available AVX2 paths, including
+implicit rejection. It treats the public matrix seed and encapsulation key
+as public while tracking the secret noise seed, private coefficients and messages.
+
+On a Ryzen 7 PRO 8845HS the median for keygen, encapsulation and decapsulation
+fell from 70.25 to 53.83 µs per triplet. aws-lc-rs took 43.99 µs. See the
+[benchmark results](../../BENCHMARKS.md#ml-kem-768-and-endpoint-benchmarks-crypto_accel-0116-quic-0315-iroh_endpoint-038)
+for the paired ratios and run conditions.

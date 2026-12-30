@@ -1,0 +1,1356 @@
+///| Cached validation and static column-slot binding for top-level prepared `SELECT` statements.
+///| Callers own schema/extension version invalidation and pass a fresh `PreparedSelectPlan`
+///| whenever main schema, temp schema, or extension/virtual-table registrations change.
+
+import "sqlite_verify_core"
+
+pub struct PreparedSelectCore {
+  table_aliases : Array[(String, String)]
+  schema_cols : Array[BoundCol]
+  schema_flags : Array[(String, Bool)]
+  out_names : Array[String]
+  proj_exprs : Array[Expr]
+  bound_proj_exprs : Array[Expr]
+  aliases : Array[(String, Expr)]
+  out_meta : Array[(Affinity, sqlite_verify_core::Collation)]
+  resolved_where : Option[Expr]
+  bound_where : Option[Expr]
+  where_has_match : Bool
+  resolved_group_by : Array[Expr]
+  resolved_having : Option[Expr]
+  bound_having : Option[Expr]
+  is_agg : Bool
+  has_window : Bool
+  bound_order_by : Array[BoundOrderByKey]
+  fast_index : Option[PreparedSelectFastIndex]
+  fast_scan : Option[PreparedTableScanFilter]
+  fast_nofrom : Option[PreparedSelectNoFrom]
+  priv mut table_access_state : Int
+  priv mut table_access_epoch : Int64
+  priv mut table_access : Option[PreparedTableAccess]
+  cte_plan : Option[Array[(Int, Array[BoundCol])]]
+  priv mut from_plan_state : Int
+  priv mut from_plan_epoch : Int64
+  priv mut from_plan : Option[PreparedFromPlan]
+  priv mut derived_stream_state : Int
+  priv mut derived_stream_epoch : Int64
+  priv mut derived_stream_plan : Option[DerivedStreamPlan]
+  priv mut deferred_slot_epoch : Int64
+  priv mut deferred_slot_cache : Option[(Array[Option[(Array[BoundCol], Array[String], Array[Int])]], Array[Int])]
+  ///| Programs of `bound_where` and of the residual of either fast path.
+  priv where_prog : ProgSlot
+  priv index_prog : ProgSlot
+  priv scan_prog : ProgSlot
+  ///| Per-statement cache of metadata-only `sarg_terms` for this core.
+  priv mut cached_sarg_len : Int
+  priv mut cached_sarg_terms : Option[Array[SargTerm]]
+  ///| Its clauses or join conditions contain subqueries.
+  has_subquery : Bool
+  ///| Result slots that hold only for one execution of this core.
+  fresh_slots : Array[Int]
+  ///| It is the body of an `EXISTS` whose select list is never evaluated.
+  exists_probe : Bool
+  priv exists_body : Option[SelectStmt]
+  priv mut exists_scratch : Option[ExistsScratch]
+  ///| Single-column projection reads a heterogeneous-arm compound scalar subquery.
+  first_col_het_compound : Bool
+  ///| Per-column heterogeneous-arm compound scalar flags (empty when none are set).
+  col_het_compound : Array[Bool]
+  priv mut const_once_slot : Int
+  priv mut const_once_slots : Array[Bool]
+}
+
+struct StaticIndexPlan {
+  index_name : String
+  is_primary_key : Bool
+  is_range : Bool
+  reverse : Bool
+  all_where_consumed : Bool
+  has_tuple : Bool
+  eq_exprs : Array[(Expr, Affinity)]
+  lower_expr : Option[(Expr, Affinity, Bool)]
+  upper_expr : Option[(Expr, Affinity, Bool)]
+  lower_tuple_exprs : Option[(Array[(Expr, Affinity)], Bool)]
+  upper_tuple_exprs : Option[(Array[(Expr, Affinity)], Bool)]
+  guard_exprs : Array[Expr]
+}
+
+enum StaticIndexEval {
+  StaticEmpty
+  StaticFallback
+  StaticReady(
+    Array[Value],
+    Option[(Value, Bool)],
+    Option[(Value, Bool)],
+    Option[(Array[Value], Bool)],
+    Option[(Array[Value], Bool)],
+  )
+}
+
+struct PreparedSelectFastIndex {
+  alias : String
+  has_rid : Bool
+  plan : StaticIndexPlan
+  bound_residual : Option[Expr]
+  needed_mask : Option[Array[Bool]]
+  all_bound_cols : Bool
+  proj_slots : Array[Int]
+}
+
+fn eval_static_const_or_param(expr : Expr, params : QueryParams) -> Option[Value] {
+  match strip_outer_collate(expr) {
+    NullLit => Some(Null)
+    IntLit(i) => Some(Integer(i))
+    RealLit(d) => Some(Value::from_double(d))
+    StringLit(s) => Some(Text(s))
+    BlobLit(b) => Some(Blob(b))
+    BoolLit(b) => Some(bool_to_value(b))
+    Unary(Minus, IntLit(i)) if i != -9223372036854775807L - 1L => Some(Integer(-i))
+    Unary(Minus, RealLit(d)) => Some(Value::from_double(-d))
+    Param(Anonymous(idx)) | Param(Indexed(idx)) => Some(params.get_positional(idx))
+    Param(Named(name)) => Some(params.get_named(name))
+    Cast(inner, type_name) => match eval_static_const_or_param(inner, params) {
+      Some(v) => Some(cast_value(v, derive_cast_affinity(type_name)))
+      None => None
+    }
+    _ => None
+  }
+}
+
+fn is_static_const_or_param(expr : Expr) -> Bool {
+  match strip_outer_collate(expr) {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
+    Unary(Minus, IntLit(i)) => i != -9223372036854775807L - 1L
+    Unary(Minus, RealLit(_)) => true
+    Cast(inner, _) | Collate(inner, _) => is_static_const_or_param(inner)
+    Unary(_, _) | Column(_, _) | BoundColumn(_) | ColumnSlot(_, _, _) | Binary(_, _, _) |
+    IsNull(_, _) | IsBool(_, _, _) | Between(_, _, _, _) | InList(_, _, _) | InSubquery(_, _, _) |
+    Like(_, _, _, _) | Glob(_, _, _) | Match(_, _, _) | MatchRowids(_, _, _) | Case(_, _, _) |
+    Call(_, _, _, _) | WindowCall(_, _, _, _, _, _, _) | Subquery(_) | Exists(_, _) |
+    RowValue(_) | RaiseExpr(_, _) => false
+  }
+}
+
+/// Whether `expr` compares something pure with a constant or parameter, which may be CAST.
+fn static_key_term_is_pure(expr : Expr, ext : CatalogExtHooks) -> Bool {
+  guard expr is Binary(Eq, lhs, rhs) else { return false }
+  (is_static_const_or_param(rhs) && predicate_is_pure_infallible(lhs, ext)) ||
+  (is_static_const_or_param(lhs) && predicate_is_pure_infallible(rhs, ext))
+}
+
+fn exprs_contain_match(xs : Array[Expr]) -> Bool {
+  for x in xs { if expr_contains_match(x) { return true } }
+  false
+}
+
+fn expr_contains_match(expr : Expr) -> Bool {
+  match expr {
+    Match(_, _, _) => true
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) |
+    Param(_) | Column(_, _) | BoundColumn(_) | ColumnSlot(_, _, _) | MatchRowids(_, _, _) |
+    RaiseExpr(_, _) | Subquery(_) | Exists(_, _) | InSubquery(_, _, _) => false
+    Unary(_, a) | IsNull(a, _) | IsBool(a, _, _) | Cast(a, _) | Collate(a, _) => expr_contains_match(a)
+    Binary(_, a, b) | Glob(a, b, _) => expr_contains_match(a) || expr_contains_match(b)
+    Like(a, b, esc, _) => expr_contains_match(a) || expr_contains_match(b) || (esc is Some(c) && expr_contains_match(c))
+    Between(a, b, c, _) => expr_contains_match(a) || expr_contains_match(b) || expr_contains_match(c)
+    InList(a, xs, _) => expr_contains_match(a) || exprs_contain_match(xs)
+    RowValue(xs) | Call(_, _, xs, _) => exprs_contain_match(xs)
+    Case(base, whens, els) => {
+      if base is Some(b) && expr_contains_match(b) { return true }
+      for p in whens { if expr_contains_match(p.0) || expr_contains_match(p.1) { return true } }
+      els is Some(e) && expr_contains_match(e)
+    }
+    WindowCall(_, _, args, _, obs, f, _) => {
+      if exprs_contain_match(args) { return true }
+      for ob in obs { if expr_contains_match(ob.expr) { return true } }
+      f is Some(fe) && expr_contains_match(fe)
+    }
+  }
+}
+
+fn build_static_index_plan[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  ext : CatalogExtHooks,
+  order_by : Array[OrderByItem] = [],
+  has_limit : Bool = false,
+  needed_cols : Option[Array[Bool]] = None,
+  allow_static_guards : Bool = false,
+) -> Option[StaticIndexPlan] {
+  if ext_is_vtab(ext, schema.name) { return None }
+  let conjuncts : Array[Expr] = []
+  let guard_exprs : Array[Expr] = []
+  let mut has_excluded_conjuncts = false
+  match where_clause {
+    Some(w) => {
+      if (if allow_static_guards { expr_contains_match(w) } else { where_needs_match_prep(w) }) { return None }
+      if !schema.without_rowid {
+        if w is Binary(Eq, lhs, rhs) && (is_rowid_target_expr(schema, alias, lhs) || is_rowid_target_expr(schema, alias, rhs)) {
+          return None
+        }
+      }
+      let all_conjuncts : Array[Expr] = []
+      collect_and_conjuncts(w, all_conjuncts)
+      for conj in all_conjuncts {
+        if expr_has_subquery(conj) {
+          if conj is Exists(_, _) || conj is Unary(Not, Exists(_, _)) {
+            has_excluded_conjuncts = true
+            continue
+          }
+          return None
+        }
+        if (if allow_static_guards { expr_contains_match(conj) } else { where_needs_match_prep(conj) }) ||
+        !(predicate_is_pure_infallible(conj, ext) || (allow_static_guards && static_key_term_is_pure(conj, ext))) { return None }
+        if allow_static_guards && static_match_expr(conj) { guard_exprs.push(conj) }
+        match conj {
+          Binary(Or, _, _) | InList(_, _, _) | InSubquery(_, _, _) | Between(_, _, _, _) => return None
+          Binary(op, RowValue(lhs), RowValue(rhs)) => {
+            if !(op is Gt || op is Ge || op is Lt || op is Le) || lhs.length() != rhs.length() || lhs.length() < 2 {
+              return None
+            }
+          }
+          Binary(_, RowValue(_), _) | Binary(_, _, RowValue(_)) => return None
+          _ => ()
+        }
+        conjuncts.push(conj)
+      }
+      if conjuncts.length() == 0 && order_by.length() == 0 { return None }
+    }
+    None => if order_by.length() == 0 { return None }
+  }
+  let index_where = if has_excluded_conjuncts {
+    combine_conjuncts_and(conjuncts, Array::make(conjuncts.length(), false))
+  } else {
+    where_clause
+  }
+  let plan_ext = CatalogExtHooks::{ ..ext, on_vm_step: None }
+  let ctx = EvalCtx::empty().with_ext(plan_ext).with_table_aliases([(alias, schema.name)])
+  guard plan_secondary_index_access(
+    catalog, schema, alias, index_where, cols, QueryParams::empty(), ctx,
+    order_by=order_by, has_limit=has_limit, needed_for_covering=needed_cols, eqp_mode=true,
+  ) is Some(plan) else { return None }
+  let has_tuple = plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)
+  if has_tuple && ext.seek_index_tuple_range is None { return None }
+  if plan.eq_prefix.length() == 0 && !plan.is_range && !(order_by.length() > 0 && plan.order_by_satisfied) { return None }
+  if order_by.length() > 0 && !plan.order_by_satisfied { return None }
+  let mut matched_ix : Option[IndexMeta] = None
+  for ix in catalog.list_indexes(schema.name) {
+    if ascii_eq_ignore_case(ix.name, plan.index_name) {
+      matched_ix = Some(ix)
+      break
+    }
+  }
+  guard matched_ix is Some(ix) else { return None }
+  if ix.where_clause is Some(_) { return None }
+  for ic in ix.columns {
+    if !(strip_outer_collate(ic.expr) is Column(_, _)) { return None }
+  }
+  let is_partial = false
+  let partial_matched = true
+  let eq_exprs : Array[(Expr, Affinity)] = []
+  let mut lower_expr : Option[(Expr, Affinity, Bool)] = None
+  let mut upper_expr : Option[(Expr, Affinity, Bool)] = None
+  let mut lower_tuple_exprs : Option[(Array[(Expr, Affinity)], Bool)] = None
+  let mut upper_tuple_exprs : Option[(Array[(Expr, Affinity)], Bool)] = None
+  let mut ci = 0
+  while ci < ix.columns.length() {
+    let ic = ix.columns[ci]
+    let col_aff = expr_affinity(ic.expr, cols)
+    let verify_col_aff = affinity_to_verify_index_aff(col_aff)
+    guard index_order_collation(ic, cols) is Some(ix_coll) else { break }
+    let mut found_eq : Option[Expr] = None
+    for conj in conjuncts {
+      if conj is Binary(Eq, lhs, rhs) {
+        let rhs_e = if expr_matches_index_key(lhs, ic.expr, alias, cols) && is_static_const_or_param(rhs) {
+          rhs
+        } else if expr_matches_index_key(rhs, ic.expr, alias, cols) && is_static_const_or_param(lhs) {
+          lhs
+        } else { continue }
+        guard pick_comparison_collation_ctx(lhs, rhs, cols, ctx) is Ok(qcoll) else { continue }
+        let rhs_aff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, rhs_e, cols, ctx))
+        if sqlite_verify_core::index_usable(
+          verify_col_aff, ix_coll, qcoll,
+          sqlite_verify_core::IndexPredicate::IndexEq, rhs_aff, is_partial, partial_matched,
+        ) {
+          found_eq = Some(rhs_e)
+          break
+        }
+      }
+    }
+    if found_eq is Some(re) {
+      eq_exprs.push((re, col_aff))
+      ci = ci + 1
+      continue
+    }
+    for conj in conjuncts {
+      match conj {
+        Binary(op, RowValue(lhs), RowValue(rhs)) if lhs.length() == rhs.length() && lhs.length() >= 2 => {
+          let first_key = strip_outer_collate(ic.expr)
+          let (mop_opt, keys, vals) = if expr_matches_index_col(lhs[0], first_key, alias) {
+            (Some(op), lhs, rhs)
+          } else if expr_matches_index_col(rhs[0], first_key, alias) {
+            (flip_cmp_op(op), rhs, lhs)
+          } else { (None, lhs, rhs) }
+          if mop_opt is Some(mop) && (mop is Gt || mop is Ge || mop is Lt || mop is Le) {
+            let t_exprs : Array[(Expr, Affinity)] = []
+            let mut matched = 0
+            while matched < keys.length() && ci + matched < ix.columns.length() {
+              let rhs_e = vals[matched]
+              if !is_static_const_or_param(rhs_e) { break }
+              let field = ix.columns[ci + matched]
+              if field.desc != ic.desc || !expr_matches_index_col(keys[matched], strip_outer_collate(field.expr), alias) {
+                break
+              }
+              guard index_order_collation(field, cols) is Some(f_coll) else { break }
+              guard pick_comparison_collation_ctx(lhs[matched], rhs[matched], cols, ctx) is Ok(qcoll) else { break }
+              let f_aff = expr_affinity(field.expr, cols)
+              let rhs_aff = expr_affinity_ctx(catalog, rhs_e, cols, ctx)
+              if !sqlite_verify_core::index_usable(
+                affinity_to_verify_index_aff(f_aff), f_coll, qcoll,
+                binop_to_index_pred(mop), affinity_to_verify_index_aff(rhs_aff), is_partial, partial_matched,
+              ) { break }
+              t_exprs.push((rhs_e, f_aff))
+              matched = matched + 1
+            }
+            if matched < keys.length() && ci + matched == ix.columns.length() && !schema.without_rowid && !ic.desc {
+              let rhs_e = vals[matched]
+              if is_static_const_or_param(rhs_e) &&
+              is_rowid_target_expr(schema, alias, strip_outer_collate(keys[matched])) &&
+              pick_comparison_collation_ctx(lhs[matched], rhs[matched], cols, ctx) is Ok(qcoll) {
+                let rhs_aff = expr_affinity_ctx(catalog, rhs_e, cols, ctx)
+                if sqlite_verify_core::index_usable(
+                  affinity_to_verify_index_aff(AffInteger), sqlite_verify_core::Collation::Binary, qcoll,
+                  binop_to_index_pred(mop), affinity_to_verify_index_aff(rhs_aff), is_partial, partial_matched,
+                ) {
+                  t_exprs.push((rhs_e, AffInteger))
+                  matched = matched + 1
+                }
+              }
+            }
+            if matched != keys.length() { return None }
+            let incl = mop is Ge || mop is Le
+            if mop is Gt || mop is Ge {
+              if lower_tuple_exprs is Some(_) || lower_expr is Some(_) { return None }
+              lower_tuple_exprs = Some((t_exprs, incl))
+            } else {
+              if upper_tuple_exprs is Some(_) || upper_expr is Some(_) { return None }
+              upper_tuple_exprs = Some((t_exprs, incl))
+            }
+          }
+        }
+        Binary(op, lhs, rhs) => {
+          let (mop_opt, rhs_e) = if expr_matches_index_col(lhs, ic.expr, alias) && is_static_const_or_param(rhs) {
+            (Some(op), rhs)
+          } else if expr_matches_index_col(rhs, ic.expr, alias) && is_static_const_or_param(lhs) {
+            (flip_cmp_op(op), lhs)
+          } else { (None, rhs) }
+          if mop_opt is Some(mop) && (mop is Gt || mop is Ge || mop is Lt || mop is Le) {
+            guard pick_comparison_collation_ctx(lhs, rhs, cols, ctx) is Ok(qcoll) else { continue }
+            let rhs_aff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, rhs_e, cols, ctx))
+            if !sqlite_verify_core::index_usable(
+              verify_col_aff, ix_coll, qcoll, binop_to_index_pred(mop), rhs_aff, is_partial, partial_matched,
+            ) { continue }
+            match mop {
+              Gt => { if lower_expr is Some(_) || lower_tuple_exprs is Some(_) { return None }; lower_expr = Some((rhs_e, col_aff, false)) }
+              Ge => { if lower_expr is Some(_) || lower_tuple_exprs is Some(_) { return None }; lower_expr = Some((rhs_e, col_aff, true)) }
+              Lt => { if upper_expr is Some(_) || upper_tuple_exprs is Some(_) { return None }; upper_expr = Some((rhs_e, col_aff, false)) }
+              Le => { if upper_expr is Some(_) || upper_tuple_exprs is Some(_) { return None }; upper_expr = Some((rhs_e, col_aff, true)) }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    break
+  }
+  if eq_exprs.length() != plan.eq_prefix.length() { return None }
+  match plan.lower_tuple {
+    Some((pv, _)) => {
+      guard lower_tuple_exprs is Some((arr, _)) && arr.length() == pv.length() && lower_expr is None else { return None }
+    }
+    None => {
+      if lower_tuple_exprs is Some(_) || (lower_expr is Some(_)) != (plan.lower is Some(_)) { return None }
+    }
+  }
+  match plan.upper_tuple {
+    Some((pv, _)) => {
+      guard upper_tuple_exprs is Some((arr, _)) && arr.length() == pv.length() && upper_expr is None else { return None }
+    }
+    None => {
+      if upper_tuple_exprs is Some(_) || (upper_expr is Some(_)) != (plan.upper is Some(_)) { return None }
+    }
+  }
+  Some(StaticIndexPlan::{
+    index_name: plan.index_name,
+    is_primary_key: plan.is_primary_key,
+    is_range: plan.is_range,
+    reverse: plan.reverse,
+    all_where_consumed: !has_excluded_conjuncts && (if has_tuple { plan.row_value_where_consumed } else { plan.all_where_consumed }),
+    has_tuple,
+    eq_exprs,
+    lower_expr,
+    upper_expr,
+    lower_tuple_exprs,
+    upper_tuple_exprs,
+    guard_exprs,
+  })
+}
+
+fn materialize_static_index_plan[C : ReadCatalog](catalog : C, plan : StaticIndexPlan, params : QueryParams, ctx : EvalCtx) -> StaticIndexEval {
+  for g in plan.guard_exprs {
+    match eval_expr_ctx(catalog, g, [], EvalRow::empty(), None, params, ctx) {
+      Ok(v) => if !value_is_truthy(v) { return StaticEmpty }
+      Err(_) => return StaticFallback
+    }
+  }
+  let eq_prefix : Array[Value] = Array::with_capacity(plan.eq_exprs.length())
+  for pair in plan.eq_exprs {
+    guard eval_static_const_or_param(pair.0, params) is Some(v) else { return StaticFallback }
+    if v.is_null() { return StaticEmpty }
+    guard safe_index_seek_value(v, pair.1) is Some(sv) else { return StaticFallback }
+    eq_prefix.push(sv)
+  }
+  let lower = match plan.lower_expr {
+    Some((e, aff, incl)) => {
+      guard eval_static_const_or_param(e, params) is Some(v) else { return StaticFallback }
+      if v.is_null() { return StaticEmpty }
+      guard safe_index_seek_value(v, aff) is Some(sv) else { return StaticFallback }
+      Some((sv, incl))
+    }
+    None => None
+  }
+  let upper = match plan.upper_expr {
+    Some((e, aff, incl)) => {
+      guard eval_static_const_or_param(e, params) is Some(v) else { return StaticFallback }
+      if v.is_null() { return StaticEmpty }
+      guard safe_index_seek_value(v, aff) is Some(sv) else { return StaticFallback }
+      Some((sv, incl))
+    }
+    None => None
+  }
+  let lower_tuple = match plan.lower_tuple_exprs {
+    Some((exprs, incl)) => {
+      let vals : Array[Value] = Array::with_capacity(exprs.length())
+      for pair in exprs {
+        guard eval_static_const_or_param(pair.0, params) is Some(v) else { return StaticFallback }
+        if v.is_null() { return StaticFallback }
+        guard safe_index_seek_value(v, pair.1) is Some(sv) else { return StaticFallback }
+        vals.push(sv)
+      }
+      Some((vals, incl))
+    }
+    None => None
+  }
+  let upper_tuple = match plan.upper_tuple_exprs {
+    Some((exprs, incl)) => {
+      let vals : Array[Value] = Array::with_capacity(exprs.length())
+      for pair in exprs {
+        guard eval_static_const_or_param(pair.0, params) is Some(v) else { return StaticFallback }
+        if v.is_null() { return StaticFallback }
+        guard safe_index_seek_value(v, pair.1) is Some(sv) else { return StaticFallback }
+        vals.push(sv)
+      }
+      Some((vals, incl))
+    }
+    None => None
+  }
+  StaticReady(eq_prefix, lower, upper, lower_tuple, upper_tuple)
+}
+
+pub struct PreparedSelectPlan {
+  ///| The statement after CTE rewriting, carrying plan and cache slots.
+  stmt : SelectStmt
+  cores : Array[PreparedSelectCore]
+  once_slots : Int
+  has_subquery : Bool
+  has_read_source : Bool
+  compound_merge : Option[PreparedCompoundMerge]
+  priv persisted_cache : Array[Option[CachedUpdateQuery]]
+  priv mut persisted_cache_epoch : Int64
+  priv mut in_use : Bool
+}
+
+pub fn PreparedSelectPlan::out_names(self : PreparedSelectPlan) -> Option[Array[String]] {
+  match planned_core_for(self.stmt, self) { Some(core) => Some(core.out_names); None => None }
+}
+
+pub fn PreparedSelectPlan::has_compound_merge(self : PreparedSelectPlan) -> Bool { self.compound_merge is Some(_) }
+
+// Defensive runtime-state reset: isolates mutable per-execution caches/slots across connections.
+fn PreparedSelectCore::clone_fresh_runtime(self : PreparedSelectCore, plan_epoch : Int64) -> PreparedSelectCore {
+  let table_access = match self.table_access { Some(ta) => Some(ta.clone_fresh_runtime()); None => None }
+  let from_plan = match self.from_plan { Some(fp) => Some(fp.clone_fresh_runtime()); None => None }
+  PreparedSelectCore::{
+    ..self, table_access_epoch: if self.table_access_state == 2 { plan_epoch } else { -1L }, table_access,
+    from_plan_epoch: if self.from_plan_state == 2 { plan_epoch } else { -1L }, from_plan,
+    where_prog: ProgSlot::new(), index_prog: ProgSlot::new(), scan_prog: ProgSlot::new(),
+    cached_sarg_len: -1, cached_sarg_terms: None, exists_scratch: None,
+  }
+}
+
+pub fn PreparedSelectPlan::clone_fresh_runtime(self : PreparedSelectPlan, plan_epoch : Int64) -> PreparedSelectPlan {
+  let cores : Array[PreparedSelectCore] = Array::with_capacity(self.cores.length())
+  for c in self.cores { cores.push(c.clone_fresh_runtime(plan_epoch)) }
+  PreparedSelectPlan::{ ..self, cores, persisted_cache: Array::make(self.once_slots, None), persisted_cache_epoch: -1L, in_use: false }
+}
+
+fn table_ref_has_tvf(tref : TableRef) -> Bool {
+  match tref {
+    RefTableValued(_, _, _) => true
+    RefJoin(l, _, r, _) => table_ref_has_tvf(l) || table_ref_has_tvf(r)
+    RefTable(_, _, _, _) | RefSubquery(_, _) => false
+  }
+}
+
+fn prebuild_core_plans[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, core : PreparedSelectCore, ctx : EvalCtx, cores : Array[PreparedSelectCore],
+  visited_views : Array[String], allow_table_access : Bool = true, has_limit_override : Option[Bool] = None,
+) -> Unit {
+  guard stmt.from is Some(tref) else { return }
+  let need_ta = allow_table_access && core.table_access_state == 0 && tref is RefTable(None, _, _, _)
+  let need_fp = core.from_plan_state == 0 && (tref is RefSubquery(_, _) || (tref is RefJoin(_, _, _, _) && !table_ref_has_tvf(tref)))
+  if !need_ta && !need_fp { return }
+  let can_plan_ob = tref is RefTable(_, _, _, _) || tref is RefJoin(_, _, _, _) || tref is RefTableValued(_, _, _)
+  let plan_order_by = if !core.has_window && !stmt.distinct && stmt.order_by.length() > 0 && can_plan_ob &&
+  (!core.is_agg || (core.resolved_group_by.length() > 0 && tref is RefTable(_, _, _, _))) &&
+  select_order_by_safe_for_index(stmt.order_by, stmt.columns) { stmt.order_by } else { [] }
+  let written_limit = match has_limit_override { Some(v) => v; None => stmt.limit is Some(_) }
+  let plan_has_limit = !core.is_agg && !core.has_window && !stmt.distinct && written_limit
+  let stub_plan = PreparedSelectPlan::{
+    stmt, cores, once_slots: 0, has_subquery: false, has_read_source: false,
+    compound_merge: None, persisted_cache: [], persisted_cache_epoch: -1L, in_use: false,
+  }
+  let plan_ctx = EvalCtx::{ ..ctx, ext: CatalogExtHooks::{ ..ctx.ext, on_vm_step: None, plan_probe: None }, prepared_plan: Some(stub_plan) }
+  let cur_epoch = catalog.plan_epoch()
+  if need_ta {
+    core.table_access_state = 2; core.table_access_epoch = cur_epoch
+    core.table_access = build_prepared_table_access(
+      catalog, stmt, stmt, plan_ctx, core.schema_cols, core.bound_proj_exprs, core.resolved_where,
+      core.resolved_group_by, core.resolved_having, core.is_agg, core.has_window, core.has_subquery,
+      core.bound_order_by, plan_order_by, plan_has_limit, hint_where=select_hint_where(stmt.where_clause, core.resolved_where),
+    )
+  } else if need_fp {
+    core.from_plan_state = 2; core.from_plan_epoch = cur_epoch
+    core.from_plan = build_prepared_from_plan(catalog, stmt, tref, core, plan_order_by, plan_ctx, visited_views)
+  }
+}
+
+fn PreparedSelectPlan::acquire_update_cache[C : ReadCatalog](
+  self : PreparedSelectPlan, catalog : C,
+) -> (Array[Option[CachedUpdateQuery]], Bool) {
+  if self.once_slots == 0 && !self.has_subquery { return ([], false) }
+  if self.in_use { return (Array::make(self.once_slots, None), false) }
+  self.in_use = true
+  let epoch = catalog.plan_epoch()
+  let epoch_ok = self.persisted_cache_epoch == epoch
+  self.persisted_cache_epoch = epoch
+  let cache = self.persisted_cache
+  let const_slots : Array[Bool] = if self.cores.length() > 0 { self.cores[0].const_once_slots } else { [] }
+  let mut i = 0
+  while i < cache.length() {
+    match cache[i] {
+      Some(CorrelatedExists(_)) if epoch_ok => ()
+      Some(QueryRows(_, _, _, _)) if epoch_ok && i < const_slots.length() && const_slots[i] => ()
+      Some(_) => cache[i] = None
+      None => ()
+    }
+    i = i + 1
+  }
+  while cache.length() > self.once_slots && cache[cache.length() - 1] is None {
+    let _ = cache.pop()
+  }
+  (cache, true)
+}
+
+fn PreparedSelectPlan::release_update_cache(self : PreparedSelectPlan, borrowed : Bool) -> Unit {
+  if borrowed { self.in_use = false }
+}
+
+fn where_needs_match_prep(expr : Expr) -> Bool {
+  match expr {
+    Match(_, _, _) => true
+    Binary(And, left, right) =>
+    static_match_expr(left) || static_match_expr(right) ||
+    where_needs_match_prep(left) || where_needs_match_prep(right)
+    Binary(Or, left, right) =>
+    static_match_expr(left) || where_needs_match_prep(left) || where_needs_match_prep(right)
+    _ => false
+  }
+}
+
+struct SelectCoreSetup {
+  stmt : SelectStmt
+  ctx : EvalCtx
+  schema_cols : Array[BoundCol]
+  schema_flags : Array[(String, Bool)]
+  out_names : Array[String]
+  proj_exprs : Array[Expr]
+  aliases : Array[(String, Expr)]
+  out_meta : Array[(Affinity, sqlite_verify_core::Collation)]
+  resolved_where_base : Option[Expr]
+  where_has_match : Bool
+  resolved_group_by : Array[Expr]
+  resolved_having : Option[Expr]
+  is_agg : Bool
+  has_window : Bool
+  core : PreparedSelectCore
+}
+
+///| Binds one SELECT core against its FROM columns and the metadata in `ctx`.
+fn build_select_core[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  owner : SelectStmt,
+  ctx : EvalCtx,
+  schema_cols : Array[BoundCol],
+  schema_flags : Array[(String, Bool)],
+  has_subquery : Bool,
+  fresh_slots : Array[Int],
+  with_fast : Bool = false,
+  planned_cores~ : Array[PreparedSelectCore] = [],
+  cte_plan : Option[Array[(Int, Array[BoundCol])]] = None,
+) -> Result[PreparedSelectCore, SqlError] {
+  let outer_meta = execution_outer_meta(ctx)
+  let (out_names, proj_exprs, aliases) = expand_select_list(stmt.columns, schema_cols, from_ref=stmt.from)?
+  let mut has_het_col = false
+  for c in schema_cols { if c.het_compound_scalar { has_het_col = true; break } }
+  if !has_het_col {
+    for sc in ctx.outer_scopes {
+      for c in sc.cols { if c.het_compound_scalar { has_het_col = true; break } }
+      if has_het_col { break }
+    }
+  }
+  let out_meta : Array[(Affinity, sqlite_verify_core::Collation)] = []
+  let mut col_het_compound : Array[Bool] = []
+  for idx, pe in proj_exprs {
+    let aff = expr_affinity_ctx(catalog, pe, schema_cols, ctx)
+    let coll = match expr_collation_ctx(pe, schema_cols, ctx)? {
+      Some(c) => c
+      None => sqlite_verify_core::Collation::Binary
+    }
+    out_meta.push((aff, coll))
+    let check_het = match pe {
+      Subquery(_) | Collate(_, _) => true
+      Column(_, _) | ColumnSlot(_, _, _) | BoundColumn(_) => has_het_col
+      _ => false
+    }
+    if check_het && expr_is_het_compound_scalar(catalog, pe, schema_cols, ctx, known_aff=Some(aff), planned_cores~) {
+      if col_het_compound.length() == 0 {
+        for _ in 0..<proj_exprs.length() { col_het_compound.push(false) }
+      }
+      col_het_compound[idx] = true
+    }
+  }
+  let first_col_het_compound = proj_exprs.length() == 1 && col_het_compound.length() > 0 && col_het_compound[0]
+  let resolved_where = match stmt.where_clause {
+    Some(w) => Some(substitute_aliases(w, schema_cols, aliases))
+    None => None
+  }
+  let resolved_group_by : Array[Expr] = []
+  for ge in stmt.group_by {
+    match ge {
+      IntLit(ord) => resolved_group_by.push(proj_exprs[ord.to_int() - 1])
+      _ => resolved_group_by.push(substitute_aliases(ge, schema_cols, aliases))
+    }
+  }
+  let resolved_having = match stmt.having {
+    Some(h) => Some(substitute_aliases(h, schema_cols, aliases))
+    None => None
+  }
+  let mut is_agg = resolved_group_by.length() > 0
+  let mut has_window = false
+  if outer_meta.length() == 0 && !has_subquery {
+    for pe in proj_exprs {
+      if !is_agg && expr_contains_aggregate_ctx(pe, ctx.ext) { is_agg = true }
+      if !has_window && expr_contains_window(pe) { has_window = true }
+    }
+    if !is_agg && resolved_having is Some(h) && expr_contains_aggregate_ctx(h, ctx.ext) { is_agg = true }
+  } else {
+    let local_scope = OuterMeta::{ cols: schema_cols, rowid_flags: schema_flags }
+    for item in owner.columns {
+      if !is_agg && item is SelectItem::Expr(e, _, _) && expr_has_owned_aggregate(catalog, e, local_scope, outer_meta, ctx) { is_agg = true }
+    }
+    for pe in proj_exprs { if !has_window && expr_contains_window(pe) { has_window = true } }
+    if !is_agg && owner.having is Some(h) &&
+    expr_has_owned_aggregate(catalog, substitute_aliases(h, schema_cols, aliases), local_scope, outer_meta, ctx) {
+      is_agg = true
+    }
+  }
+  for ob in stmt.order_by {
+    if !has_window && expr_contains_window(ob.expr) { has_window = true }
+  }
+  let where_has_match = match resolved_where { Some(w) => where_needs_match_prep(w); None => false }
+  let bound_order_by = if !has_window && stmt.order_by.length() > 0 {
+    bind_order_by_keys(stmt.order_by, out_names, out_meta, aliases, schema_cols)?
+  } else {
+    []
+  }
+  let bound_proj_exprs = if has_window || schema_cols.length() == 0 { proj_exprs } else { bind_expr_list(proj_exprs, schema_cols) }
+  let bound_where = if where_has_match { None } else if schema_cols.length() == 0 { resolved_where } else { bind_opt_expr(resolved_where, schema_cols) }
+  let bound_having = if schema_cols.length() == 0 { resolved_having } else { bind_opt_expr(resolved_having, schema_cols) }
+  let fast_index = if with_fast && stmt.from is Some(RefTable(_, _, _, _)) {
+    build_prepared_select_fast_index(catalog, stmt, schema_cols, proj_exprs, bound_proj_exprs, resolved_where, bound_where, is_agg, has_window, ctx.ext)
+  } else { None }
+  let fast_scan = if with_fast && fast_index is None && resolved_where is Some(_) && stmt.from is Some(RefTable(_, _, _, _)) {
+    build_prepared_table_scan_filter(catalog, stmt, schema_cols, proj_exprs, bound_proj_exprs, resolved_where, is_agg, has_window, ctx.ext)
+  } else { None }
+  let fast_nofrom = if with_fast && stmt.from is None {
+    try_build_fast_nofrom_select(stmt, out_names, proj_exprs, resolved_where, is_agg, has_window, where_has_match)
+  } else { None }
+  let table_access_state = if fast_index is Some(_) || is_agg || has_window || stmt.distinct ||
+  resolved_group_by.length() > 0 || resolved_having is Some(_) ||
+  !(stmt.from is Some(RefTable(None, _, _, hint)) && !(hint is NotIndexed)) {
+    2
+  } else {
+    0
+  }
+  let from_plan_state = if stmt.from is Some(RefJoin(_, _, _, _)) || stmt.from is Some(RefSubquery(_, _)) { 0 } else { 2 }
+  let derived_stream_state = if stmt.from is Some(RefSubquery(_, _)) && !is_agg && !has_window && !stmt.distinct &&
+  resolved_group_by.length() == 0 && resolved_having is None && stmt.order_by.length() == 0 && !where_has_match { 0 } else { 2 }
+  Ok(PreparedSelectCore::{
+    table_aliases: ctx.table_aliases,
+    schema_cols,
+    schema_flags,
+    out_names,
+    proj_exprs,
+    bound_proj_exprs,
+    aliases,
+    out_meta,
+    resolved_where,
+    bound_where,
+    where_has_match,
+    resolved_group_by,
+    resolved_having,
+    bound_having,
+    is_agg,
+    has_window,
+    bound_order_by,
+    fast_index,
+    fast_scan,
+    fast_nofrom,
+    table_access_state,
+    table_access_epoch: -1L,
+    table_access: None,
+    cte_plan,
+    from_plan_state,
+    from_plan_epoch: -1L,
+    from_plan: None,
+    derived_stream_state,
+    derived_stream_epoch: -1L,
+    derived_stream_plan: None,
+    deferred_slot_epoch: -1L,
+    deferred_slot_cache: None,
+    where_prog: ProgSlot::new(),
+    index_prog: ProgSlot::new(),
+    scan_prog: ProgSlot::new(),
+    cached_sarg_len: -1,
+    cached_sarg_terms: None,
+    has_subquery,
+    fresh_slots,
+    exists_probe: false,
+    exists_body: None,
+    exists_scratch: None,
+    first_col_het_compound,
+    col_het_compound,
+    const_once_slot: -1,
+    const_once_slots: [],
+  })
+}
+
+///| Plans a single-table core outside any plan tree, with its fast path.
+fn build_prepared_select_core[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  ext : CatalogExtHooks,
+) -> Result[PreparedSelectCore, SqlError] {
+  let ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(collect_from_table_aliases(stmt.from))
+  let (cols, flags) = bind_from_schema_ctx(catalog, stmt.from, [], [], [], ext)?
+  Ok(with_fast_path(catalog, stmt, build_select_core(catalog, stmt, stmt, ctx, cols, flags, false, [])?, ext))
+}
+
+fn where_allows_residual_exists(e : Expr) -> Int {
+  match e {
+    Binary(And, l, r) => {
+      let a = where_allows_residual_exists(l)
+      let b = if a < 0 { -1 } else { where_allows_residual_exists(r) }
+      if b < 0 { -1 } else if a > 0 || b > 0 { 1 } else { 0 }
+    }
+    Exists(_, _) | Unary(Not, Exists(_, _)) => 0
+    _ => if expr_has_subquery(e) { -1 } else { 1 }
+  }
+}
+
+fn subquery_allows_fast_index(stmt : SelectStmt) -> Bool {
+  guard stmt.where_clause is Some(w) else { return false }
+  let st = where_allows_residual_exists(w)
+  if st < 0 || (st == 0 && stmt.order_by.length() == 0) { return false }
+  for item in stmt.columns { if item is SelectItem::Expr(e, _, _) && expr_has_subquery(e) { return false } }
+  for ge in stmt.group_by { if expr_has_subquery(ge) { return false } }
+  if stmt.having is Some(h) && expr_has_subquery(h) { return false }
+  for ob in stmt.order_by { if expr_has_subquery(ob.expr) { return false } }
+  for win in stmt.windows { if window_refs_expr(win.spec, expr_has_subquery) { return false } }
+  if stmt.limit is Some(l) && expr_has_subquery(l) { return false }
+  if stmt.offset is Some(o) && expr_has_subquery(o) { return false }
+  true
+}
+
+fn with_fast_path[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, core : PreparedSelectCore, ext : CatalogExtHooks,
+) -> PreparedSelectCore {
+  if stmt.from is None {
+    let fast_nofrom = try_build_fast_nofrom_select(
+      stmt, core.out_names, core.proj_exprs, core.resolved_where, core.is_agg, core.has_window, core.where_has_match,
+    )
+    return if fast_nofrom is Some(_) { PreparedSelectCore::{ ..core, fast_nofrom } } else { core }
+  }
+  if !(stmt.from is Some(RefTable(_, _, _, _))) || stmt.values_rows is Some(_) { return core }
+  let has_subq = subquery_excludes_fast_path(stmt)
+  if has_subq && !subquery_allows_fast_index(stmt) { return core }
+  let fast_index = build_prepared_select_fast_index(
+    catalog, stmt, core.schema_cols, core.proj_exprs, core.bound_proj_exprs, core.resolved_where, core.bound_where,
+    core.is_agg, core.has_window, ext,
+  )
+  let fast_scan = if fast_index is None && !has_subq && core.resolved_where is Some(_) {
+    build_prepared_table_scan_filter(
+      catalog, stmt, core.schema_cols, core.proj_exprs, core.bound_proj_exprs, core.resolved_where,
+      core.is_agg, core.has_window, ext,
+    )
+  } else { None }
+  if fast_index is None && fast_scan is None { return core }
+  let table_access_state = if fast_index is Some(_) { 2 } else { core.table_access_state }
+  PreparedSelectCore::{ ..core, fast_index, fast_scan, table_access_state, table_access_epoch: -1L, table_access: None }
+}
+
+fn build_prepared_select_fast_index[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  schema_cols : Array[BoundCol],
+  proj_exprs : Array[Expr],
+  bound_proj_exprs : Array[Expr],
+  resolved_where : Option[Expr],
+  bound_where : Option[Expr],
+  is_agg : Bool,
+  has_window : Bool,
+  ext : CatalogExtHooks,
+) -> Option[PreparedSelectFastIndex] {
+  if is_agg || has_window || stmt.distinct || stmt.group_by.length() > 0 || stmt.having is Some(_) {
+    return None
+  }
+  if stmt.order_by.length() > 0 && !select_order_by_safe_for_index(stmt.order_by, stmt.columns) {
+    return None
+  }
+  guard stmt.from is Some(RefTable(None, table_name, alias_opt, NoIndexHint)) else { return None }
+  if catalog.get_view(table_name) is Some(_) { return None }
+  guard catalog.get_table(table_name) is Some(schema) else { return None }
+  if catalog.list_indexes(schema.name).length() == 0 { return None }
+  let alias = match alias_opt { Some(a) => a; None => schema.name }
+  // The rowid names one row; an index chosen here would be used before it.
+  if extract_rowid_conjunct(schema, alias, resolved_where, schema_cols, ext) is Some(_) { return None }
+  let proj = ColumnProjection::new(schema_cols)
+  for pe in proj_exprs { proj.collect_expr(pe) }
+  let proj_only_mask = if mask_has_false(proj.needed) { Some(proj.needed) } else { None }
+  let full_proj = ColumnProjection::new(schema_cols)
+  for pe in proj_exprs { full_proj.collect_expr(pe) }
+  if resolved_where is Some(rw) { full_proj.collect_expr(rw) }
+  let full_needed_mask = if mask_has_false(full_proj.needed) { Some(full_proj.needed) } else { None }
+  guard build_static_index_plan(
+    catalog, schema, alias, resolved_where, schema_cols, ext,
+    order_by=stmt.order_by, has_limit=stmt.limit is Some(_), needed_cols=full_needed_mask,
+  ) is Some(plan) else { return None }
+  let bound_residual = if plan.all_where_consumed { None } else { bound_where }
+  let needed_mask = if plan.all_where_consumed { proj_only_mask } else { full_needed_mask }
+  let proj_slots : Array[Int] = []
+  let mut all_bound_cols = true
+  for pe in bound_proj_exprs {
+    match pe {
+      BoundColumn(idx) => proj_slots.push(idx)
+      _ => { all_bound_cols = false; break }
+    }
+  }
+  Some(PreparedSelectFastIndex::{
+    alias,
+    has_rid: !schema.without_rowid,
+    plan,
+    bound_residual,
+    needed_mask,
+    all_bound_cols,
+    proj_slots,
+  })
+}
+
+fn eval_select_limit_opt[C : ReadCatalog](
+  catalog : C, limit_expr : Option[Expr], params : QueryParams, eval_ctx : EvalCtx,
+) -> Result[Option[Int], SqlError] {
+  match limit_expr {
+    Some(le) => {
+      let v = parse_strict_limit_int(eval_expr_ctx(catalog, le, [], EvalRow::empty(), None, params, eval_ctx)?)?
+      Ok(if v < 0L { None } else if v > 2147483647L { Some(2147483647) } else { Some(v.to_int()) })
+    }
+    None => Ok(None)
+  }
+}
+
+fn eval_select_offset_n[C : ReadCatalog](
+  catalog : C, offset_expr : Option[Expr], params : QueryParams, eval_ctx : EvalCtx,
+) -> Result[Int, SqlError] {
+  match offset_expr {
+    Some(oe) => {
+      let v = parse_strict_limit_int(eval_expr_ctx(catalog, oe, [], EvalRow::empty(), None, params, eval_ctx)?)?
+      Ok(if v <= 0L { 0 } else if v > 2147483647L { 2147483647 } else { v.to_int() })
+    }
+    None => Ok(0)
+  }
+}
+
+fn try_execute_fast_select_rows[C : ReadCatalog](
+  catalog : C,
+  limit_expr : Option[Expr],
+  cap_opt : Option[Int],
+  params : QueryParams,
+  ext : CatalogExtHooks,
+  core : PreparedSelectCore,
+  fi : PreparedSelectFastIndex,
+  pre_eval : Option[StaticIndexEval] = None,
+  offset_expr : Option[Expr] = None,
+  plan_opt : Option[PreparedSelectPlan] = None,
+  update_cache : Option[Array[Option[CachedUpdateQuery]]] = None,
+) -> Result[Option[Array[Array[Value]]], SqlError] {
+  if fi.plan.has_tuple {
+    if ext.seek_index_tuple_range is None { return Ok(None) }
+  } else if fi.plan.reverse && ext.seek_index_range_reverse is None {
+    return Ok(None)
+  }
+  let mut eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(core.table_aliases)
+  if plan_opt is Some(p) { eval_ctx = eval_ctx.with_prepared_plan(p) }
+  if update_cache is Some(c) {
+    eval_ctx = EvalCtx::{ ..eval_ctx, update_cache: Some(c) }
+  }
+  let eval_limit = fn() -> Result[Option[Int], SqlError] {
+    let stmt_lim = eval_select_limit_opt(catalog, limit_expr, params, eval_ctx)?
+    Ok(match (stmt_lim, cap_opt) {
+      (Some(a), Some(b)) => Some(if a < b { a } else { b })
+      (Some(a), None) => Some(a)
+      (None, Some(b)) => Some(b)
+      (None, None) => None
+    })
+  }
+  let eval_res = match pre_eval {
+    Some(ev) => ev
+    None => materialize_static_index_plan(catalog, fi.plan, params, eval_ctx)
+  }
+  let (eq_prefix, lower, upper, lower_tuple, upper_tuple) = match eval_res {
+    StaticFallback => return Ok(None)
+    StaticEmpty => {
+      tick_vm_step(ext)?
+      let limit_opt = eval_limit()?
+      if limit_opt is Some(0) { return Ok(Some([])) }
+      let _ = eval_select_offset_n(catalog, offset_expr, params, eval_ctx)?
+      return Ok(Some([]))
+    }
+    StaticReady(eq, lo, hi, lot, hit) => (eq, lo, hi, lot, hit)
+  }
+  tick_vm_step(ext)?
+  let limit_opt = eval_limit()?
+  if limit_opt is Some(0) {
+    return Ok(Some([]))
+  }
+  let offset_n = eval_select_offset_n(catalog, offset_expr, params, eval_ctx)?
+  stream_prepared_index_rows(
+    catalog, core, fi.alias, fi.has_rid, fi.plan.index_name, fi.plan.is_range, fi.plan.reverse, fi.plan.has_tuple,
+    eq_prefix, lower, upper, lower_tuple, upper_tuple, fi.bound_residual, core.index_prog, fi.needed_mask,
+    fi.all_bound_cols, fi.proj_slots, limit_opt, offset_n, params, eval_ctx,
+  )
+}
+
+fn stream_prepared_index_rows[C : ReadCatalog](
+  catalog : C, core : PreparedSelectCore, alias : String, has_rid : Bool, index_name : String,
+  is_range : Bool, reverse : Bool, has_tuple : Bool, eq_prefix : Array[Value],
+  lower : Option[(Value, Bool)], upper : Option[(Value, Bool)],
+  lower_tuple : Option[(Array[Value], Bool)], upper_tuple : Option[(Array[Value], Bool)],
+  bound_residual : Option[Expr], residual_slot : ProgSlot, needed_mask : Option[Array[Bool]],
+  all_bound_cols : Bool, proj_slots : Array[Int], limit_opt : Option[Int], offset_n : Int,
+  params : QueryParams, eval_ctx : EvalCtx,
+) -> Result[Option[Array[Array[Value]]], SqlError] {
+  let ext = eval_ctx.ext
+  let skip_rem = [offset_n]
+  let residual = WhereFilter::from_opt(bound_residual, core.schema_cols, slot=Some(residual_slot))
+  let out_rows : Array[Array[Value]] = []
+  let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+    if limit_opt is Some(max_n) && out_rows.length() >= max_n { return Ok(false) }
+    tick_vm_step(ext)?
+    let mut er_opt : Option[EvalRow] = None
+    if residual is Some(filter) {
+      let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+      if !filter.test(catalog, er, params, eval_ctx)? {
+        return Ok(true)
+      }
+      er_opt = Some(er)
+    }
+    if skip_rem[0] > 0 {
+      skip_rem[0] = skip_rem[0] - 1
+      return Ok(true)
+    }
+    if all_bound_cols {
+      tick_vm_step(ext)?
+      let proj_row : Array[Value] = Array::with_capacity(proj_slots.length())
+      for slot in proj_slots {
+        tick_vm_step(ext)?
+        proj_row.push(r.values[slot])
+      }
+      out_rows.push(proj_row)
+    } else {
+      tick_vm_step(ext)?
+      let er = match er_opt {
+        Some(e) => e
+        None => EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+      }
+      let proj_row : Array[Value] = Array::with_capacity(core.bound_proj_exprs.length())
+      for pe in core.bound_proj_exprs {
+        match pe {
+          BoundColumn(idx) => {
+            tick_vm_step(ext)?
+            proj_row.push(r.values[idx])
+          }
+          _ => proj_row.push(eval_expr_ctx(catalog, pe, core.schema_cols, er, None, params, eval_ctx)?)
+        }
+      }
+      out_rows.push(proj_row)
+    }
+    match limit_opt {
+      Some(max_n) => Ok(out_rows.length() < max_n)
+      None => Ok(true)
+    }
+  }
+  if has_tuple {
+    guard ext.seek_index_tuple_range is Some(tf) else { return Ok(None) }
+    let lo_t = match lower_tuple {
+      Some(_) => lower_tuple
+      None => match lower { Some((v, incl)) => Some(([v], incl)); None => None }
+    }
+    let hi_t = match upper_tuple {
+      Some(_) => upper_tuple
+      None => match upper { Some((v, incl)) => Some(([v], incl)); None => None }
+    }
+    tf(index_name, eq_prefix, lo_t, hi_t, reverse, needed_mask, visitor)?
+  } else if reverse {
+    match ext.seek_index_range_reverse {
+      Some(rf) => rf(index_name, eq_prefix, lower, upper, needed_mask, visitor)?
+      None => return Ok(None)
+    }
+  } else {
+    match (ext.seek_index_covering, needed_mask) {
+      (Some(cf), Some(mask)) => cf(index_name, eq_prefix, lower, upper, mask, visitor)?
+      _ =>
+      if is_range || eq_prefix.length() == 0 {
+        match ext.seek_index_range {
+          Some(f) => f(index_name, eq_prefix, lower, upper, visitor)?
+          None => default_seek_index_range(catalog, index_name, eq_prefix, lower, upper, visitor, eval_ctx)?
+        }
+      } else {
+        catalog.seek_index(index_name, eq_prefix, visitor)?
+      }
+    }
+  }
+  Ok(Some(out_rows))
+}
+
+fn try_execute_fast_select[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+  core : PreparedSelectCore,
+  fi : PreparedSelectFastIndex,
+  plan_opt : Option[PreparedSelectPlan] = None,
+  update_cache : Option[Array[Option[CachedUpdateQuery]]] = None,
+) -> Result[Option[QueryResult], SqlError] {
+  match try_execute_fast_select_rows(catalog, stmt.limit, None, params, ext, core, fi, offset_expr=stmt.offset, plan_opt=plan_opt, update_cache=update_cache)? {
+    Some(rows) => Ok(Some(QueryResult::{ columns: core.out_names, rows }))
+    None => Ok(None)
+  }
+}
+
+///| Validates a top-level `SELECT` statement and pre-computes static column bindings
+///| that remain valid until the caller's schema or extension version changes.
+pub fn prepare_select_plan[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  ext : CatalogExtHooks,
+  prebuild : Bool = true,
+) -> Result[PreparedSelectPlan, SqlError] {
+  let ctx = EvalCtx::empty().with_ext(ext)
+  let refs = TableReferences::new(prune_short_circuits=true)
+  collect_select_tables(stmt, refs, None)
+  let has_read_source = refs.database_source || refs.names.length() > 0
+  if stmt.with_clause is None && stmt.compound_terms.length() == 0 && stmt.values_rows is None &&
+  !(stmt.from is Some(s) && table_ref_has_query(s)) && !select_core_has_subquery(stmt) &&
+  !(stmt.limit is Some(e) && expr_has_subquery(e)) && !(stmt.offset is Some(e) && expr_has_subquery(e)) {
+    note_plan_build(ext)
+    validate_select_ctx(catalog, stmt, [], [], [], ext)?
+    note_plan_inline_cte(ext)
+    let (cols, flags) = bind_from_schema_ctx(catalog, stmt.from, [], [], [], ext)?
+    let core_ctx = if stmt.from is Some(_) { ctx.with_table_aliases(collect_from_table_aliases(stmt.from)) } else { ctx }
+    let core = build_select_core(catalog, stmt, stmt, core_ctx, cols, flags, false, [], with_fast=true)?
+    let cores = [core]
+    if prebuild { prebuild_core_plans(catalog, stmt, core, core_ctx, cores, []) }
+    return Ok(PreparedSelectPlan::{
+      stmt,
+      cores,
+      once_slots: 0,
+      has_subquery: false,
+      has_read_source,
+      compound_merge: None,
+      persisted_cache: [],
+      persisted_cache_epoch: -1L,
+      in_use: false,
+    })
+  }
+  let plan = build_select_plan(catalog, stmt, ctx, [], prebuild=prebuild)?
+  if stmt.with_clause is None && stmt.compound_terms.length() == 0 && plan.stmt.plan_slot is Some(top) {
+    plan.cores[top] = with_fast_path(catalog, plan.stmt, plan.cores[top], ext)
+    let top_core = plan.cores[top]
+    if prebuild && top_core.table_access_state == 0 {
+      prebuild_core_plans(catalog, plan.stmt, top_core, ctx.with_table_aliases(top_core.table_aliases), plan.cores, [])
+    }
+  }
+  let compound_merge = if stmt.values_rows is None && stmt.with_clause is None &&
+  (stmt.compound_terms.length() > 0 || stmt.from is Some(RefSubquery(_, _))) {
+    build_prepared_compound_merge(catalog, stmt, ext)?
+  } else {
+    None
+  }
+  Ok(PreparedSelectPlan::{ ..plan, has_read_source, compound_merge })
+}
+
+///| Validates `stmt` in the scopes of `ctx`, then rewrites and binds every
+///| SELECT nested in it.
+fn build_select_plan[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, ctx : EvalCtx, visited_views : Array[String], exists_probe : Bool = false, prebuild : Bool = true,
+) -> Result[PreparedSelectPlan, SqlError] {
+  note_plan_build(ctx.ext)
+  validate_select_ctx(catalog, stmt, execution_outer_meta(ctx), ctx.ctes, visited_views, ctx.ext)?
+  note_plan_inline_cte(ctx.ext)
+  let enclosing_slots = match ctx.update_cache { Some(cache) => cache.length(); None => 0 }
+  let fixed_scopes = if ctx.update_cache is None { Some(ctx.outer_scopes.length()) } else { None }
+  let b = SelectPlanBuild::{ cores: [], slots: enclosing_slots, fixed_scopes, cache_volatile: false, visited_views, prebuild, error: None }
+  let metadata = EvalCtx::{ ..ctx, update_cache: None, prepared_plan: None }
+  let site = SelectPlanScope::{ ctx: metadata, changing: [], fresh: None, has_subquery: [false] }
+  let planned = plan_select_node(catalog, stmt, site, b, exists_probe=exists_probe, is_top=true)?
+  if b.slots > 0 && b.cores.length() > 0 {
+    let mut any_const = false
+    for c in b.cores { if c.const_once_slot >= 0 && c.const_once_slot < b.slots { any_const = true; break } }
+    if any_const {
+      let mask = Array::make(b.slots, false)
+      for c in b.cores { if c.const_once_slot >= 0 && c.const_once_slot < b.slots { mask[c.const_once_slot] = true } }
+      b.cores[0].const_once_slots = mask
+    }
+  }
+  let mut has_subquery = false
+  for c in b.cores { if c.has_subquery { has_subquery = true; break } }
+  Ok(PreparedSelectPlan::{
+    stmt: planned, cores: b.cores, once_slots: b.slots, has_subquery, has_read_source: false, compound_merge: None,
+    persisted_cache: Array::make(b.slots, None), persisted_cache_epoch: -1L, in_use: false,
+  })
+}
+
+///| Returns the planned form of `stmt` and a context that holds its plan. A
+///| statement that is not part of the plan in `ctx` is planned here.
+fn with_select_plan[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+  exists_probe : Bool = false,
+) -> Result[(SelectStmt, EvalCtx), SqlError] {
+  if ctx.prepared_plan is Some(plan) &&
+  (stmt.plan_slot is Some(_) || (plan.cores.length() == 1 && physical_equal(stmt, plan.stmt)) || stmt.values_rows is Some(_)) {
+    return Ok((stmt, ctx))
+  }
+  let plan = build_select_plan(catalog, stmt, ctx, visited_views, exists_probe=exists_probe, prebuild=false)?
+  if ctx.update_cache is Some(cache) {
+    for _ in cache.length()..<plan.once_slots { cache.push(None) }
+  } else if plan.once_slots > 0 {
+    let ctx = EvalCtx::{ ..ctx, update_cache: Some(Array::make(plan.once_slots, None)) }
+    return Ok((plan.stmt, ctx.with_prepared_plan(plan)))
+  }
+  Ok((plan.stmt, ctx.with_prepared_plan(plan)))
+}
+
+fn execute_select_with_plan_inner[C : ReadCatalog](
+  catalog : C,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+  plan : PreparedSelectPlan,
+  update_cache : Option[Array[Option[CachedUpdateQuery]]],
+) -> Result[QueryResult, SqlError] {
+  if plan.compound_merge is Some(cm) {
+    if try_execute_prepared_compound_merge(catalog, params, ext, cm)? is Some(res) {
+      return Ok(res)
+    }
+  }
+  let stmt = plan.stmt
+  if planned_core_for(stmt, plan) is Some(core) {
+    if core.fast_nofrom is Some(nf) {
+      return try_execute_fast_nofrom_select(catalog, params, ext, plan, nf, update_cache)
+    }
+    if core.fast_index is Some(fi) {
+      if try_execute_fast_select(catalog, stmt, params, ext, core, fi, plan_opt=Some(plan), update_cache=update_cache)? is Some(res) {
+        return Ok(res)
+      }
+    } else {
+      if core.derived_stream_state < 2 || core.derived_stream_plan is Some(_) {
+        if try_execute_derived_stream(catalog, stmt, params, ext, plan, core, update_cache)? is Some(res) {
+          return Ok(res)
+        }
+      }
+      if stmt.with_clause is None && stmt.compound_terms.length() == 0 && !core.has_subquery &&
+      (core.table_access_state == 1 || core.table_access is Some(_)) {
+        if try_execute_prepared_table_top(catalog, stmt, params, ext, plan, core)? is Some(res) {
+          return Ok(res)
+        }
+      }
+      if core.fast_scan is Some(fs) {
+        if core.table_access_state == 0 { core.table_access_state = 1 }
+        if try_execute_fast_table_scan(catalog, stmt, params, ext, core, fs)? is Some(res) {
+          return Ok(res)
+        }
+      }
+    }
+  }
+  let mut ctx = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan)
+  if update_cache is Some(c) { ctx = EvalCtx::{ ..ctx, update_cache: Some(c) } }
+  let (res, _, _) = execute_select_full(catalog, stmt, params, ctx, [])?
+  Ok(res)
+}
+
+///| Executes a top-level `SELECT` using a previously validated `PreparedSelectPlan`,
+///| skipping redundant AST validation and static binding when schema is unchanged.
+pub fn execute_select_with_plan[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+  plan : PreparedSelectPlan,
+) -> Result[QueryResult, SqlError] {
+  let _ = stmt
+  if ext.read_started is Some(started) && plan.has_read_source { started() }
+  let (cache_opt, borrowed) = if plan.once_slots > 0 || plan.has_subquery {
+    let (c, b) = plan.acquire_update_cache(catalog)
+    (Some(c), b)
+  } else { (None, false) }
+  let res = execute_select_with_plan_inner(catalog, params, ext, plan, cache_opt)
+  plan.release_update_cache(borrowed)
+  res
+}
+
+fn prepare_select_core_setup[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  ctx_in : EvalCtx,
+  visited_views : Array[String],
+) -> Result[SelectCoreSetup, SqlError] {
+  let (stmt, ctx) = with_select_plan(catalog, stmt, ctx_in, visited_views)?
+  guard ctx.prepared_plan is Some(plan) && planned_core_for(stmt, plan) is Some(core) else {
+    return Err(Runtime("SELECT core has no plan"))
+  }
+  let ctx = ctx.with_table_aliases(core.table_aliases)
+  let ctx = if core.has_subquery {
+    let cache = match ctx.update_cache { Some(cache) => cache; None => Array::make(plan.once_slots, None) }
+    EvalCtx::{ ..ctx, update_cache: Some(cache) }
+  } else { ctx }
+  if ctx.update_cache is Some(cache) {
+    for slot in core.fresh_slots {
+      if !(cache[slot] is Some(CorrelatedExists(_))) { cache[slot] = None }
+    }
+  }
+  Ok(SelectCoreSetup::{
+    stmt,
+    ctx,
+    schema_cols: core.schema_cols,
+    schema_flags: core.schema_flags,
+    out_names: core.out_names,
+    proj_exprs: core.proj_exprs,
+    aliases: core.aliases,
+    out_meta: core.out_meta,
+    resolved_where_base: core.resolved_where,
+    where_has_match: core.where_has_match,
+    resolved_group_by: core.resolved_group_by,
+    resolved_having: core.resolved_having,
+    is_agg: core.is_agg,
+    has_window: core.has_window,
+    core,
+  })
+}
+
+fn cached_bound_where_opt(core : PreparedSelectCore, cols : Array[BoundCol]) -> Option[Expr] {
+  if cols.length() == core.schema_cols.length() { core.bound_where } else { None }
+}
+
+fn select_post_from_where(
+  core : PreparedSelectCore,
+  resolved_where : Option[Expr],
+  wexpr : Expr,
+  has_join_keys : Bool,
+  cols : Array[BoundCol],
+) -> Expr {
+  if has_join_keys { return wexpr }
+  if resolved_where is Some(rw) && physical_equal(wexpr, rw) {
+    if cached_bound_where_opt(core, cols) is Some(bw) { return bw }
+  }
+  prebind_expr_slots(wexpr, cols)
+}
+
+fn select_scan_where(
+  plan : IndexPlan,
+  local_where : Option[Expr],
+  bound_where : Option[Expr],
+  has_driver_cov : Bool,
+  cols : Array[BoundCol],
+  ext : CatalogExtHooks,
+) -> Option[Expr] {
+  if !has_driver_cov && bound_where is Some(bw) {
+    return index_scan_residual(plan, Some(bw), ext)
+  }
+  bind_opt_expr(index_scan_residual(plan, local_where, ext), cols)
+}
+
+fn select_bound_having(
+  core : PreparedSelectCore,
+  resolved_having : Option[Expr],
+  cols : Array[BoundCol],
+) -> Option[Expr] {
+  if cols.length() == core.schema_cols.length() { core.bound_having } else { bind_opt_expr(resolved_having, cols) }
+}
+
+fn select_bound_proj(
+  core : PreparedSelectCore,
+  has_window : Bool,
+  proj_exprs : Array[Expr],
+  eff_cols : Array[BoundCol],
+  row_count : Int,
+) -> Array[Expr] {
+  if has_window { return proj_exprs }
+  if eff_cols.length() == core.schema_cols.length() { return core.bound_proj_exprs }
+  if row_count > 0 { bind_expr_list(proj_exprs, eff_cols) } else { proj_exprs }
+}
+
+fn select_bound_order_by(
+  core : PreparedSelectCore,
+  has_window : Bool,
+  eff_order_by : Array[OrderByItem],
+  out_names : Array[String],
+  out_meta : Array[(Affinity, sqlite_verify_core::Collation)],
+  aliases : Array[(String, Expr)],
+  eff_cols : Array[BoundCol],
+  row_count : Int,
+) -> Result[Array[BoundOrderByKey], SqlError] {
+  if eff_order_by.length() == 0 || row_count == 0 { return Ok([]) }
+  if !has_window && eff_cols.length() == core.schema_cols.length() && core.bound_order_by.length() == eff_order_by.length() {
+    return Ok(core.bound_order_by)
+  }
+  bind_order_by_keys(eff_order_by, out_names, out_meta, aliases, eff_cols)
+}

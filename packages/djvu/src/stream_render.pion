@@ -1,0 +1,730 @@
+///| Strip-based streaming exact target renderer (`render_into`).
+///| Composes Bilevel, Photo, and Compound (`FG44`/`FGbz` + `BG44` + `Sjbz`) pages
+///| directly into caller-owned `dst` with exact rational box filtering, supporting
+///| all four orientations, arbitrary `SrcRect` ROIs, gamma, and cooperative cancellation,
+///| without allocating full-page RGBA, rotated RGBA, or `Int` `blit_indices` buffers.
+
+let STREAM_STRIP_MAX_PIXELS : Int = 131072
+
+///| Renders `src_rect` of `prepared` directly into `dst` at `(dst_offset, dst_stride)` with size `(dst_w, dst_h)`
+///| using default `RenderOptions` (`apply_gamma = true`) and on-demand dictionary decoding.
+pub fn render_into(
+  prepared : PreparedPage,
+  src_rect : SrcRect,
+  dst : Bytes,
+  dst_offset : Int,
+  dst_stride : Int,
+  dst_w : Int,
+  dst_h : Int,
+  is_cancelled : () -> Bool,
+) -> Result[Unit, DjvuError] {
+  render_into_with(
+    prepared,
+    None,
+    src_rect,
+    dst,
+    dst_offset,
+    dst_stride,
+    dst_w,
+    dst_h,
+    RenderOptions::default(),
+    is_cancelled,
+  )
+}
+
+///| Renders `src_rect` of `prepared` directly into `dst` with an optional pre-decoded `SharedDictionary`
+///| and explicit `RenderOptions`.
+pub fn render_into_with(
+  prepared : PreparedPage,
+  shared_dict : Option[SharedDictionary],
+  src_rect : SrcRect,
+  dst : Bytes,
+  dst_offset : Int,
+  dst_stride : Int,
+  dst_w : Int,
+  dst_h : Int,
+  options : RenderOptions,
+  is_cancelled : () -> Bool,
+) -> Result[Unit, DjvuError] {
+  render_into_core(
+    prepared,
+    shared_dict,
+    src_rect,
+    dst,
+    dst_offset,
+    dst_stride,
+    dst_w,
+    dst_h,
+    options,
+    IW44_MAX_TEMP_BYTES,
+    is_cancelled,
+  )
+}
+
+fn imm_chunks_to_array(chunks : ImmArray[ChunkSlice]) -> Array[ChunkSlice] {
+  let out : Array[ChunkSlice] = []
+  for c in chunks {
+    out.push(c)
+  }
+  out
+}
+
+fn resolve_stream_dict(
+  prepared : PreparedPage,
+  shared_dict : Option[SharedDictionary],
+  is_cancelled : () -> Bool,
+) -> Result[Option[ImmArray[Jb2Shape]], DjvuError] {
+  match prepared.djbz {
+    None => Ok(None)
+    Some(chunk) => {
+      match shared_dict {
+        Some(sd) => {
+          match prepared.shared_dict {
+            Some(expected) => if sd.id.component != expected.component ||
+            sd.id.start != expected.start ||
+            sd.id.end != expected.end {
+              return Err(DjvuError::Malformed)
+            }
+            None => return Err(DjvuError::Malformed)
+          }
+          Ok(Some(sd.shapes))
+        }
+        None => {
+          let shapes = jb2_decode_dict(chunk.data, chunk.start, chunk.end, prepared.limits, is_cancelled)?
+          Ok(Some(shapes))
+        }
+      }
+    }
+  }
+}
+
+///| Computes the stored-coordinate axis-aligned bounding box `[sx0, sx1) x [sy0, sy1)`
+///| corresponding to display rectangle `[dx0, dx1) x [dy0, dy1)`.
+fn display_rect_to_stored_bounds(
+  stored_w : Int,
+  stored_h : Int,
+  orientation : Orientation,
+  dx0 : Int,
+  dy0 : Int,
+  dx1 : Int,
+  dy1 : Int,
+) -> (Int, Int, Int, Int) {
+  match orientation {
+    Upright => (dx0, dy0, dx1, dy1)
+    UpsideDown => (stored_w - dx1, stored_h - dy1, stored_w - dx0, stored_h - dy0)
+    CounterClockwise90 => (stored_w - dy1, dx0, stored_w - dy0, dx1)
+    Clockwise90 => (dy0, stored_h - dx1, dy1, stored_h - dx0)
+  }
+}
+
+///| Rasterizes `blits` intersecting stored rectangle `[sx0, sx1) x [sy0, sy1)` into `strip_pal`
+///| (width `sx1 - sx0`, initialized to `-1`), preserving exact later-blit-wins order.
+///| When `pal_indices` is `Some(idxs)`, stores `idxs[b.blit_idx]` (palette colour index);
+///| when `None` (bilevel fallback), stores `0` for ink.
+fn rasterize_blits_into_strip(
+  stream : Jb2BlitStream,
+  pal_indices : Option[FixedArray[Int]],
+  sx0 : Int,
+  sy0 : Int,
+  sx1 : Int,
+  sy1 : Int,
+  strip_pal : FixedArray[Int],
+  is_cancelled : () -> Bool,
+) -> Result[Unit, DjvuError] {
+  let sw = sx1 - sx0
+  let sh = sy1 - sy0
+  let total = sw * sh
+  for i in 0..<total {
+    strip_pal[i] = -1
+  }
+  let mut blit_n = 0
+  for blit in stream.blits {
+    if (blit_n & 255) == 0 && is_cancelled() {
+      return Err(DjvuError::Cancelled)
+    }
+    blit_n += 1
+    let shape = if blit.shape_ref >= 0 {
+      stream.library[blit.shape_ref]
+    } else {
+      stream.ephemeral[-(blit.shape_ref + 1)]
+    }
+    let bx = blit.x
+    let by = blit.y
+    if bx + shape.w <= sx0 || bx >= sx1 || by + shape.h <= sy0 || by >= sy1 {
+      continue
+    }
+    let fill_val = match pal_indices {
+      Some(idxs) => idxs[blit.blit_idx]
+      None => 0
+    }
+    let y_start = if by > sy0 { by } else { sy0 }
+    let y_end = if by + shape.h < sy1 { by + shape.h } else { sy1 }
+    let x_start = if bx > sx0 { bx } else { sx0 }
+    let x_end = if bx + shape.w < sx1 { bx + shape.w } else { sx1 }
+    let local_x0 = x_start - bx
+    let local_x1 = x_end - bx
+    let first_sb = local_x0 >> 3
+    let last_sb = (local_x1 - 1) >> 3
+    let lead_mask = 0xFF >> (local_x0 & 7)
+    let tail_rem = local_x1 & 7
+    let tail_mask = if tail_rem != 0 { (0xFF << (8 - tail_rem)) & 0xFF } else { 0xFF }
+    for sy in y_start..<y_end {
+      let src_row = (sy - by) * shape.stride
+      let dst_row = (sy - sy0) * sw
+      for sb in first_sb..<(last_sb + 1) {
+        let mut b = shape.bits[src_row + sb].to_int()
+        if b == 0 {
+          continue
+        }
+        if sb == first_sb {
+          b = b & lead_mask
+        }
+        if sb == last_sb {
+          b = b & tail_mask
+        }
+        let base_sx = bx + (sb << 3)
+        while b != 0 {
+          let tz = b.trailing_zeros()
+          let sx = base_sx + (7 - tz)
+          strip_pal[dst_row + (sx - sx0)] = fill_val
+          b = b & (b - 1)
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+///| Evaluates exact background RGB at stored `(sx, sy)` matching `render_scaled_bg` bit-for-bit.
+fn sample_bg_pixel(bg : RgbPicture, k_bg : Int, stored_h : Int, sx : Int, sy : Int) -> (Int, Int, Int) {
+  let yb = stored_h - 1 - sy
+  if k_bg == 1 {
+    let sp = (yb * bg.width + sx) * 3
+    return (bg.rgb[sp].to_int(), bg.rgb[sp + 1].to_int(), bg.rgb[sp + 2].to_int())
+  }
+  let bw = bg.width
+  let bh = bg.height
+  let row_bytes = bw * 3
+  let vpos = bg_scale_pos(yb, k_bg, bh)
+  let i0 = vpos >> 4
+  let i1 = if i0 + 1 < bh { i0 + 1 } else { bh - 1 }
+  let fy = vpos & 15
+  let fy_inv = 16 - fy
+  let r0 = i0 * row_bytes
+  let r1 = i1 * row_bytes
+
+  let hpos = bg_scale_pos(sx, k_bg, bw)
+  let x0 = hpos >> 4
+  let x1 = if x0 + 1 < bw { x0 + 1 } else { bw - 1 }
+  let fx = hpos & 15
+  let fx_inv = 16 - fx
+
+  let p0 = x0 * 3
+  let p1 = x1 * 3
+  let v0_r = (bg.rgb[r0 + p0].to_int() * fy_inv + bg.rgb[r1 + p0].to_int() * fy + 8) >> 4
+  let v0_g = (bg.rgb[r0 + p0 + 1].to_int() * fy_inv + bg.rgb[r1 + p0 + 1].to_int() * fy + 8) >> 4
+  let v0_b = (bg.rgb[r0 + p0 + 2].to_int() * fy_inv + bg.rgb[r1 + p0 + 2].to_int() * fy + 8) >> 4
+
+  let v1_r = (bg.rgb[r0 + p1].to_int() * fy_inv + bg.rgb[r1 + p1].to_int() * fy + 8) >> 4
+  let v1_g = (bg.rgb[r0 + p1 + 1].to_int() * fy_inv + bg.rgb[r1 + p1 + 1].to_int() * fy + 8) >> 4
+  let v1_b = (bg.rgb[r0 + p1 + 2].to_int() * fy_inv + bg.rgb[r1 + p1 + 2].to_int() * fy + 8) >> 4
+
+  let r = (v0_r * fx_inv + v1_r * fx + 8) >> 4
+  let g = (v0_g * fx_inv + v1_g * fx + 8) >> 4
+  let b = (v0_b * fx_inv + v1_b * fx + 8) >> 4
+  (r, g, b)
+}
+
+///| Prepares the vertical-blended `vrow` for a fixed stored row `sy` (for `Upright` / `UpsideDown` fast path).
+fn fill_bg_vrow(bg : RgbPicture, k_bg : Int, stored_h : Int, sy : Int, vrow : FixedArray[Int]) -> Unit {
+  let bw = bg.width
+  let bh = bg.height
+  let row_bytes = bw * 3
+  let yb = stored_h - 1 - sy
+  let vpos = bg_scale_pos(yb, k_bg, bh)
+  let i0 = vpos >> 4
+  let i1 = if i0 + 1 < bh { i0 + 1 } else { bh - 1 }
+  let fy = vpos & 15
+  let fy_inv = 16 - fy
+  let r0 = i0 * row_bytes
+  let r1 = i1 * row_bytes
+  for c in 0..<row_bytes {
+    let a = bg.rgb[r0 + c].to_int()
+    let b = bg.rgb[r1 + c].to_int()
+    vrow[c] = (a * fy_inv + b * fy + 8) >> 4
+  }
+  for c in 0..<3 {
+    vrow[row_bytes + c] = vrow[row_bytes - 3 + c]
+  }
+}
+
+enum StreamSource {
+  Blank
+  BilevelMask(MaskLayer)
+  BilevelBlits(Jb2BlitStream)
+  Photo(RgbPicture, Int)
+  CompoundFg44(MaskLayer, RgbPicture, Int, RgbPicture, Int)
+  CompoundFgbz(Jb2BlitStream, FgPalette, FixedArray[Int], RgbPicture, Int)
+}
+
+fn render_into_core(
+  prepared : PreparedPage,
+  shared_dict : Option[SharedDictionary],
+  src_rect : SrcRect,
+  dst : Bytes,
+  dst_offset : Int,
+  dst_stride : Int,
+  dst_w : Int,
+  dst_h : Int,
+  options : RenderOptions,
+  budget_bytes : Int64,
+  is_cancelled : () -> Bool,
+) -> Result[Unit, DjvuError] {
+  if is_cancelled() {
+    return Err(DjvuError::Cancelled)
+  }
+  if prepared.has_unsupported_layer {
+    return Err(DjvuError::Unsupported)
+  }
+  let info = prepared.info
+  let limits = prepared.limits
+  let (disp_w, disp_h) = info.display_size()
+  if src_rect.x0 < 0 || src_rect.y0 < 0 || src_rect.x0 >= src_rect.x1 || src_rect.y0 >= src_rect.y1 ||
+  src_rect.x1 > disp_w || src_rect.y1 > disp_h {
+    return Err(DjvuError::Malformed)
+  }
+  if dst_w <= 0 || dst_h <= 0 || dst_offset < 0 {
+    return Err(DjvuError::Malformed)
+  }
+  let row_min_bytes = dst_w.to_int64() * 4L
+  if dst_stride.to_int64() < row_min_bytes {
+    return Err(DjvuError::Malformed)
+  }
+  let last_row_end = dst_offset.to_int64() + (dst_h - 1).to_int64() * dst_stride.to_int64() + row_min_bytes
+  if last_row_end < 0L || last_row_end > dst.length().to_int64() {
+    return Err(DjvuError::Malformed)
+  }
+  let stored_w = info.width
+  let stored_h = info.height
+  let page_area = stored_w.to_int64() * stored_h.to_int64()
+  let dst_area = dst_w.to_int64() * dst_h.to_int64()
+  if page_area > limits.max_page_pixels || dst_area > limits.max_page_pixels {
+    return Err(DjvuError::LimitExceeded)
+  }
+
+  let has_mask = prepared.sjbz is Some(_)
+  let has_bg = prepared.bg44.length() > 0
+  let has_fg44 = prepared.fg44.length() > 0
+  let has_fgbz = prepared.fgbz is Some(_)
+
+  if has_fg44 && has_fgbz {
+    return Err(DjvuError::Malformed)
+  }
+  if !has_mask && !has_bg && (has_fg44 || has_fgbz) {
+    return Err(DjvuError::Unsupported)
+  }
+
+  // Validate FGbz up front whenever present.
+  let parsed_pal : Option[FgPalette] = match prepared.fgbz {
+    Some(chunk) => match parse_fgbz_chunk(chunk, limits) {
+      Ok(p) => Some(p)
+      Err(e) => return Err(e)
+    }
+    None => None
+  }
+
+  let src_w = src_rect.x1 - src_rect.x0
+  let src_h = src_rect.y1 - src_rect.y0
+  let strip_rows = (STREAM_STRIP_MAX_PIXELS / src_w).max(1).min(src_h)
+  let strip_pixels = strip_rows.to_int64() * src_w.to_int64()
+  let box_bytes = dst_w.to_int64() * 3L * 8L * 2L
+  let mask_bytes_est = ((stored_w + 7) / 8).to_int64() * stored_h.to_int64()
+
+  let use_fgbz_stream = has_mask && has_bg && (match parsed_pal {
+    Some(p) => p.indices is Some(_)
+    None => false
+  })
+  let bg_chunks = imm_chunks_to_array(prepared.bg44)
+  let fg_chunks = imm_chunks_to_array(prepared.fg44)
+
+  // Pre-validate IW44 headers, reduction factors, and streaming peak memory budget before any large allocation.
+  let mut k_bg = 1
+  let mut bg_peak = 0L
+  let mut bg_rgb_bytes = 0L
+  let mut bg_w = 0
+  let mut k_fg = 1
+  let mut fg_peak = 0L
+  let mut fg_rgb_bytes = 0L
+
+  let need_bg_precheck = (!has_mask && has_bg) || (has_mask && has_bg && has_fg44)
+  if need_bg_precheck {
+    let bg_hdr = parse_iw44_header(bg_chunks)?
+    k_bg = find_layer_reduction(stored_w, stored_h, bg_hdr.width, bg_hdr.height)?
+    let (bp, br) = iw44_layer_memory_cost(bg_hdr, limits)?
+    bg_peak = bp
+    bg_rgb_bytes = br
+    bg_w = bg_hdr.width
+  }
+  if has_mask && has_bg && has_fg44 {
+    let fg_hdr = parse_iw44_header(fg_chunks)?
+    k_fg = find_layer_reduction(stored_w, stored_h, fg_hdr.width, fg_hdr.height)?
+    let (fp, fr) = iw44_layer_memory_cost(fg_hdr, limits)?
+    fg_peak = fp
+    fg_rgb_bytes = fr
+  }
+
+  let need_vrow = (info.orientation is Orientation::Upright || info.orientation is Orientation::UpsideDown) &&
+  k_bg > 1 &&
+  bg_w > 0
+  let vrow_bytes = if need_vrow { (bg_w.to_int64() * 3L + 3L) * 4L } else { 0L }
+  let strip_pal_bytes = if use_fgbz_stream { strip_pixels * 4L } else { 0L }
+  let strip_and_box_bytes = box_bytes + vrow_bytes + strip_pal_bytes + 256L
+
+  let layer_mask_bytes = if has_mask && !use_fgbz_stream { mask_bytes_est } else { 0L }
+  // Pre-check streaming peak budget (zero full-page RGBA, zero rot RGBA, zero full-page blit_indices).
+  let pre_stage_bg = layer_mask_bytes + bg_peak + strip_and_box_bytes
+  let pre_stage_fg = if fg_peak > 0L { layer_mask_bytes + bg_rgb_bytes + fg_peak + strip_and_box_bytes } else { 0L }
+  let pre_stage_stream = layer_mask_bytes + bg_rgb_bytes + fg_rgb_bytes + strip_and_box_bytes
+  if pre_stage_bg < 0L || pre_stage_bg > budget_bytes ||
+  pre_stage_fg < 0L || pre_stage_fg > budget_bytes ||
+  pre_stage_stream < 0L || pre_stage_stream > budget_bytes {
+    return Err(DjvuError::LimitExceeded)
+  }
+
+  // Decode required source layers.
+  let mut actual_vrow_bytes = vrow_bytes
+  let mut actual_strip_pal_bytes = 0L
+  let mut is_bilevel_output = false
+
+  let source : StreamSource = if !has_mask {
+    if !has_bg {
+      is_bilevel_output = true
+      StreamSource::Blank
+    } else {
+      let bg = decode_wavelet_picture(bg_chunks, limits, is_cancelled)?
+      StreamSource::Photo(bg, k_bg)
+    }
+  } else if has_bg && has_fg44 {
+    let sjbz = match prepared.sjbz {
+      Some(s) => s
+      None => return Err(DjvuError::Malformed)
+    }
+    let dict = resolve_stream_dict(prepared, shared_dict, is_cancelled)?
+    let ml = jb2_decode_mask(sjbz.data, sjbz.start, sjbz.end, stored_w, stored_h, dict, false, limits, is_cancelled)?
+    let bg = decode_wavelet_picture(bg_chunks, limits, is_cancelled)?
+    let fg = decode_wavelet_picture(fg_chunks, limits, is_cancelled)?
+    StreamSource::CompoundFg44(ml, bg, k_bg, fg, k_fg)
+  } else if use_fgbz_stream {
+    let sjbz = match prepared.sjbz {
+      Some(s) => s
+      None => return Err(DjvuError::Malformed)
+    }
+    let pal = match parsed_pal {
+      Some(p) => p
+      None => return Err(DjvuError::Malformed)
+    }
+    let idxs = match pal.indices {
+      Some(ix) => ix
+      None => return Err(DjvuError::Malformed)
+    }
+    let pal_bytes = pal.rgb.length().to_int64() + idxs.length().to_int64() * 4L
+    let fixed_overhead = pal_bytes + box_bytes + strip_pal_bytes + 256L
+    if fixed_overhead < 0L || fixed_overhead > budget_bytes {
+      return Err(DjvuError::LimitExceeded)
+    }
+    let max_collect_bytes = budget_bytes - fixed_overhead
+    let dict = resolve_stream_dict(prepared, shared_dict, is_cancelled)?
+    let stream = jb2_decode_blits(
+      sjbz.data,
+      sjbz.start,
+      sjbz.end,
+      stored_w,
+      stored_h,
+      dict,
+      max_collect_bytes,
+      limits,
+      is_cancelled,
+    )?
+    actual_strip_pal_bytes = strip_pixels * 4L
+    if idxs.length() != stream.blit_count {
+      // Section 11.2: FGbz count mismatch -> bilevel fallback, ignore BG44.
+      is_bilevel_output = true
+      actual_vrow_bytes = 0L
+      StreamSource::BilevelBlits(stream)
+    } else {
+      let bg_hdr = parse_iw44_header(bg_chunks)?
+      k_bg = find_layer_reduction(stored_w, stored_h, bg_hdr.width, bg_hdr.height)?
+      let (bp, br) = iw44_layer_memory_cost(bg_hdr, limits)?
+      bg_peak = bp
+      bg_rgb_bytes = br
+      bg_w = bg_hdr.width
+      actual_vrow_bytes = if (info.orientation is Orientation::Upright || info.orientation is Orientation::UpsideDown) &&
+      k_bg > 1 {
+        (bg_w.to_int64() * 3L + 3L) * 4L
+      } else {
+        0L
+      }
+      let fgbz_stage_bg = stream.retained_bytes + pal_bytes + bg_peak + box_bytes + actual_vrow_bytes + actual_strip_pal_bytes + 256L
+      if fgbz_stage_bg < 0L || fgbz_stage_bg > budget_bytes {
+        return Err(DjvuError::LimitExceeded)
+      }
+      let bg = decode_wavelet_picture(bg_chunks, limits, is_cancelled)?
+      StreamSource::CompoundFgbz(stream, pal, idxs, bg, k_bg)
+    }
+  } else {
+    // Bilevel or bilevel fallback (missing BG44 or FGbz without indices).
+    let sjbz = match prepared.sjbz {
+      Some(s) => s
+      None => return Err(DjvuError::Malformed)
+    }
+    let dict = resolve_stream_dict(prepared, shared_dict, is_cancelled)?
+    let ml = jb2_decode_mask(sjbz.data, sjbz.start, sjbz.end, stored_w, stored_h, dict, false, limits, is_cancelled)?
+    is_bilevel_output = true
+    actual_vrow_bytes = 0L
+    StreamSource::BilevelMask(ml)
+  }
+
+  // Fast path for Blank page: solid white directly into dst.
+  if source is StreamSource::Blank {
+    for dy in 0..<dst_h {
+      if is_cancelled() {
+        return Err(DjvuError::Cancelled)
+      }
+      let dst_row = dst_offset + dy * dst_stride
+      for dx in 0..<dst_w {
+        dst.write_u32_le(dst_row + dx * 4, 0xFFFFFFFFU)
+      }
+    }
+    return Ok(())
+  }
+
+  let gamma_lut : Option[FixedArray[Byte]] = if !is_bilevel_output &&
+  options.apply_gamma &&
+  info.gamma_x10 != 0 &&
+  info.gamma_x10 != 22 {
+    Some(build_gamma_lut(info.gamma_x10))
+  } else {
+    None
+  }
+
+  // Strip-local scratch buffers (bounded <= 2 MiB).
+  let vrow = if actual_vrow_bytes > 0L {
+    FixedArray::make(bg_w * 3 + 3, 0)
+  } else {
+    FixedArray::make(0, 0)
+  }
+  let strip_pal = if actual_strip_pal_bytes > 0L {
+    FixedArray::make(strip_pixels.to_int(), -1)
+  } else {
+    FixedArray::make(0, 0)
+  }
+  let mut cur_strip_sy0 = -1
+  let mut cur_strip_sy1 = -1
+  let mut cur_sx0 = 0
+  let mut cur_sy0 = 0
+  let mut cur_sw = 0
+
+  let cached_row_rgb = FixedArray::make(dst_w * 3, 0L)
+  let mut cached_sy = -1
+  let acc_rgb = FixedArray::make(dst_w * 3, 0L)
+
+  let src_w64 = src_w.to_int64()
+  let src_h64 = src_h.to_int64()
+  let dst_w64 = dst_w.to_int64()
+  let dst_h64 = dst_h.to_int64()
+  let total_w = src_w64 * src_h64
+  let half_w = total_w >> 1
+  let rx0 = src_rect.x0
+  let ry0 = src_rect.y0
+  let rx1 = src_rect.x1
+  let orient = info.orientation
+  let upright_or_upsidedown = orient is Orientation::Upright || orient is Orientation::UpsideDown
+
+  for dy in 0..<dst_h {
+    if is_cancelled() {
+      return Err(DjvuError::Cancelled)
+    }
+    for i in 0..<(dst_w * 3) {
+      acc_rgb[i] = 0L
+    }
+    let d_y0 = dy.to_int64() * src_h64
+    let d_y1 = (dy + 1).to_int64() * src_h64
+    let sy_start = (d_y0 / dst_h64).to_int()
+    let sy_end = ((d_y1 + dst_h64 - 1L) / dst_h64).to_int()
+
+    for sy in sy_start..<sy_end {
+      let s_y0 = sy.to_int64() * dst_h64
+      let s_y1 = (sy + 1).to_int64() * dst_h64
+      let wy = (if d_y1 < s_y1 { d_y1 } else { s_y1 }) - (if d_y0 > s_y0 { d_y0 } else { s_y0 })
+
+      if sy != cached_sy {
+        if is_cancelled() {
+          return Err(DjvuError::Cancelled)
+        }
+        let disp_y = ry0 + sy
+
+        // Refresh strip-local blit rasterization when entering a new strip.
+        match source {
+          BilevelBlits(stream) => if sy < cur_strip_sy0 || sy >= cur_strip_sy1 {
+            cur_strip_sy0 = sy
+            cur_strip_sy1 = (sy + strip_rows).min(src_h)
+            let (sx0, sy0, sx1, sy1) = display_rect_to_stored_bounds(
+              stored_w, stored_h, orient, rx0, ry0 + cur_strip_sy0, rx1, ry0 + cur_strip_sy1,
+            )
+            cur_sx0 = sx0
+            cur_sy0 = sy0
+            cur_sw = sx1 - sx0
+            rasterize_blits_into_strip(stream, None, sx0, sy0, sx1, sy1, strip_pal, is_cancelled)?
+          }
+          CompoundFgbz(stream, _, idxs, _, _) => if sy < cur_strip_sy0 || sy >= cur_strip_sy1 {
+            cur_strip_sy0 = sy
+            cur_strip_sy1 = (sy + strip_rows).min(src_h)
+            let (sx0, sy0, sx1, sy1) = display_rect_to_stored_bounds(
+              stored_w, stored_h, orient, rx0, ry0 + cur_strip_sy0, rx1, ry0 + cur_strip_sy1,
+            )
+            cur_sx0 = sx0
+            cur_sy0 = sy0
+            cur_sw = sx1 - sx0
+            rasterize_blits_into_strip(stream, Some(idxs), sx0, sy0, sx1, sy1, strip_pal, is_cancelled)?
+          }
+          _ => ()
+        }
+
+        // Refresh vertical-blended BG44 row when Upright/UpsideDown with k_bg > 1.
+        if upright_or_upsidedown && actual_vrow_bytes > 0L {
+          let stored_y = match orient {
+            Upright => disp_y
+            _ => stored_h - 1 - disp_y
+          }
+          match source {
+            Photo(bg, kb) => fill_bg_vrow(bg, kb, stored_h, stored_y, vrow)
+            CompoundFg44(_, bg, kb, _, _) => fill_bg_vrow(bg, kb, stored_h, stored_y, vrow)
+            CompoundFgbz(_, _, _, bg, kb) => fill_bg_vrow(bg, kb, stored_h, stored_y, vrow)
+            _ => ()
+          }
+        }
+
+        // Compute horizontal box-filtered sums for this display row.
+        for dx in 0..<dst_w {
+          let d_x0 = dx.to_int64() * src_w64
+          let d_x1 = (dx + 1).to_int64() * src_w64
+          let sx_start = (d_x0 / dst_w64).to_int()
+          let sx_end = ((d_x1 + dst_w64 - 1L) / dst_w64).to_int()
+          let mut sum_r = 0L
+          let mut sum_g = 0L
+          let mut sum_b = 0L
+
+          for sx_rel in sx_start..<sx_end {
+            let s_x0 = sx_rel.to_int64() * dst_w64
+            let s_x1 = (sx_rel + 1).to_int64() * dst_w64
+            let wx = (if d_x1 < s_x1 { d_x1 } else { s_x1 }) - (if d_x0 > s_x0 { d_x0 } else { s_x0 })
+            let disp_x = rx0 + sx_rel
+            let (st_x, st_y) = match orient {
+              Upright => (disp_x, disp_y)
+              CounterClockwise90 => (stored_w - 1 - disp_y, disp_x)
+              UpsideDown => (stored_w - 1 - disp_x, stored_h - 1 - disp_y)
+              Clockwise90 => (disp_y, stored_h - 1 - disp_x)
+            }
+
+            let (r0, g0, b0) = match source {
+              Blank => (255, 255, 255)
+              BilevelMask(ml) => {
+                let bit = (ml.bits[st_y * ml.stride + (st_x >> 3)].to_int() >> (7 - (st_x & 7))) & 1
+                if bit != 0 { (0, 0, 0) } else { (255, 255, 255) }
+              }
+              BilevelBlits(_) => {
+                let p = strip_pal[(st_y - cur_sy0) * cur_sw + (st_x - cur_sx0)]
+                if p >= 0 { (0, 0, 0) } else { (255, 255, 255) }
+              }
+              Photo(bg, kb) => if upright_or_upsidedown && kb > 1 {
+                let hpos = bg_scale_pos(st_x, kb, bg.width)
+                let p = (hpos >> 4) * 3
+                let fx = hpos & 15
+                let fx_inv = 16 - fx
+                (
+                  (vrow[p] * fx_inv + vrow[p + 3] * fx + 8) >> 4,
+                  (vrow[p + 1] * fx_inv + vrow[p + 4] * fx + 8) >> 4,
+                  (vrow[p + 2] * fx_inv + vrow[p + 5] * fx + 8) >> 4,
+                )
+              } else {
+                sample_bg_pixel(bg, kb, stored_h, st_x, st_y)
+              }
+              CompoundFg44(ml, bg, kb, fg, kf) => {
+                let bit = (ml.bits[st_y * ml.stride + (st_x >> 3)].to_int() >> (7 - (st_x & 7))) & 1
+                if bit != 0 {
+                  let yb = stored_h - 1 - st_y
+                  let sp = ((yb / kf) * fg.width + (st_x / kf)) * 3
+                  (fg.rgb[sp].to_int(), fg.rgb[sp + 1].to_int(), fg.rgb[sp + 2].to_int())
+                } else if upright_or_upsidedown && kb > 1 {
+                  let hpos = bg_scale_pos(st_x, kb, bg.width)
+                  let p = (hpos >> 4) * 3
+                  let fx = hpos & 15
+                  let fx_inv = 16 - fx
+                  (
+                    (vrow[p] * fx_inv + vrow[p + 3] * fx + 8) >> 4,
+                    (vrow[p + 1] * fx_inv + vrow[p + 4] * fx + 8) >> 4,
+                    (vrow[p + 2] * fx_inv + vrow[p + 5] * fx + 8) >> 4,
+                  )
+                } else {
+                  sample_bg_pixel(bg, kb, stored_h, st_x, st_y)
+                }
+              }
+              CompoundFgbz(_, pal, _, bg, kb) => {
+                let pidx = strip_pal[(st_y - cur_sy0) * cur_sw + (st_x - cur_sx0)]
+                if pidx >= 0 {
+                  let sp = pidx * 3
+                  (pal.rgb[sp].to_int(), pal.rgb[sp + 1].to_int(), pal.rgb[sp + 2].to_int())
+                } else if upright_or_upsidedown && kb > 1 {
+                  let hpos = bg_scale_pos(st_x, kb, bg.width)
+                  let p = (hpos >> 4) * 3
+                  let fx = hpos & 15
+                  let fx_inv = 16 - fx
+                  (
+                    (vrow[p] * fx_inv + vrow[p + 3] * fx + 8) >> 4,
+                    (vrow[p + 1] * fx_inv + vrow[p + 4] * fx + 8) >> 4,
+                    (vrow[p + 2] * fx_inv + vrow[p + 5] * fx + 8) >> 4,
+                  )
+                } else {
+                  sample_bg_pixel(bg, kb, stored_h, st_x, st_y)
+                }
+              }
+            }
+
+            let mut r = r0
+            let mut g = g0
+            let mut b = b0
+            if gamma_lut is Some(lut) {
+              r = lut[r].to_int()
+              g = lut[g].to_int()
+              b = lut[b].to_int()
+            }
+            sum_r += wx * r.to_int64()
+            sum_g += wx * g.to_int64()
+            sum_b += wx * b.to_int64()
+          }
+
+          let off = dx * 3
+          cached_row_rgb[off] = sum_r
+          cached_row_rgb[off + 1] = sum_g
+          cached_row_rgb[off + 2] = sum_b
+        }
+        cached_sy = sy
+      }
+
+      for i in 0..<(dst_w * 3) {
+        acc_rgb[i] += wy * cached_row_rgb[i]
+      }
+    }
+
+    let dst_row = dst_offset + dy * dst_stride
+    for dx in 0..<dst_w {
+      let off = dx * 3
+      let r = ((acc_rgb[off] + half_w) / total_w).to_int().to_uint()
+      let g = ((acc_rgb[off + 1] + half_w) / total_w).to_int().to_uint()
+      let b = ((acc_rgb[off + 2] + half_w) / total_w).to_int().to_uint()
+      dst.write_u32_le(dst_row + dx * 4, 0xFF000000U | (b << 16) | (g << 8) | r)
+    }
+  }
+
+  Ok(())
+}

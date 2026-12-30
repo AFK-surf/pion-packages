@@ -1,0 +1,638 @@
+// Interleavings of writers and collectors over one store, with fixed seeds.
+//
+// Every request is a separate step: it reaches the store at some point and its
+// answer comes back at another, in any order among the devices. A deletion is
+// acknowledged first and lands later. Devices crash with requests under way and
+// come back from their rows. Afterwards every device finishes its work, and then no
+// blob a live head refers to may be missing.
+
+import "dstate_sync"
+
+let sim_grace : Int64 = 1000L
+///| A request or a deletion lands within this time, well below the grace period.
+let sim_lag : Int64 = 200L
+
+enum SimOp {
+  Put(String, Int)
+  Remove(String)
+  CatchUp
+  ///| Start a collection round.
+  Collect
+  Sleep(Int64)
+  ///| Lose everything but the rows, at once or while a published pointer is unchecked.
+  Crash
+  CrashUnchecked
+  ///| Change the epoch, or follow a change.
+  Rotate
+  Follow
+  Signal(String)
+  Await(String)
+  ///| Upload a blob now and refer to it only after this long.
+  SlowPut(String, Int, Int64)
+}
+
+struct SimFlight {
+  device : Int
+  life : Int
+  born : Int64
+  effect : BlindEffect
+}
+
+struct SimDevice {
+  id : DeviceIdentity
+  mut roster : SignedRoster
+  mut keys : BlindKeys
+  mut replica : BlindReplica
+  mut collector : Option[BlindCollector]
+  mut disk : Map[String, Bytes]
+  mut life : Int
+  // The application's own state, and whether some of it is not published yet.
+  local : dstate_sync::SyncStore
+  mut clock : Int64
+  mut dirty : Bool
+  mut wanted : Array[Bytes]
+  mut script : Array[SimOp]
+  mut at : Int
+  mut wake : Int64
+  mut rescan : Bool
+  mut left_epoch : Bool
+}
+
+struct SimWorld {
+  domain : AppDomain
+  host : ObjectHost
+  shared : SignedRoster
+  devices : Array[SimDevice]
+  blobs : Array[(dstate_sync::PackedBlobManifest, Array[Bytes])]
+  mut seed : Int64
+  mut now : Int64
+  mut flights : Array[SimFlight]
+  mut answers : Array[(Int, Int, BlindEvent)]
+  mut late : Array[(String, Int64)]
+  signals : Map[String, Bool]
+  mut deleted : Int
+  mut reuploads : Int
+  mut crashes : Int
+  mut log : Array[String]
+}
+
+fn SimWorld::roll(self : SimWorld, bound : Int) -> Int {
+  self.seed = (self.seed * 48271L) % 2147483647L
+  ((self.seed / 7L) % bound.to_int64()).to_int()
+}
+
+fn SimWorld::note(self : SimWorld, text : String) -> Unit { self.log.push(self.now.to_string() + " " + text) }
+
+fn SimWorld::fail(self : SimWorld, text : String) -> Unit {
+  // Reads of heads and registries are left out: there are too many of them.
+  let lines : Array[String] = []
+  for line in self.log { if !line.contains(" get v4/e/") { lines.push(line) } }
+  let from = if lines.length() > 160 { lines.length() - 160 } else { 0 }
+  let out = StringBuilder::new()
+  for i in from..<lines.length() { out.write_string(lines[i] + "\n") }
+  panic(text + "\n" + out.to_string())
+}
+
+///| Blobs 0 to 2 are small. Blobs 3 and 4 share their first chunk.
+fn sim_blobs() -> Array[(dstate_sync::PackedBlobManifest, Array[Bytes])] {
+  let out : Array[(dstate_sync::PackedBlobManifest, Array[Bytes])] = []
+  for i in 0..<3 {
+    let data = sample_bytes(40, 7 * i + 1)
+    out.push((must(build_blob_manifest(data)), [data]))
+  }
+  let shared = Bytes::new(dstate_sync::fastcdc_min_size)
+  for i in 3..<5 {
+    let tail = sample_bytes(33, i)
+    out.push((fixed_chunks_manifest(shared.concat(tail), shared.length()), [shared, tail]))
+  }
+  out
+}
+
+fn sim_world(tag : Int, scripts : Array[Array[SimOp]], collectors : Array[Int], seed : Int, shared_blobs : Array[(dstate_sync::PackedBlobManifest, Array[Bytes])]) -> SimWorld {
+  let domain = test_domain()
+  let ids : Array[DeviceIdentity] = []
+  for i in 0..<scripts.length() { ids.push(test_identity(domain, tag + i)) }
+  let shared = test_roster(domain, ids)
+  let world = SimWorld::{
+    domain, host: ObjectHost::new(), shared, devices: [], blobs: shared_blobs, seed: 7919L * (seed.to_int64() + 1L) + tag.to_int64(),
+    now: 1L, flights: [], answers: [], late: [], signals: Map::new(), deleted: 0, reuploads: 0, crashes: 0, log: [],
+  }
+  for i, id in ids {
+    let roster = shared.copy()
+    let keys = must(BlindKeys::new(domain, roster.epoch_id(), must(roster.open_epoch(id))))
+    let replica = must(BlindReplica::new(keys, roster.copy(), id))
+    must(replica.set_grace(sim_grace))
+    let mut collects = false
+    for c in collectors { if c == i { collects = true } }
+    let collector = if collects { Some(must(BlindCollector::new(replica))) } else { None }
+    let device = SimDevice::{
+      id, roster, keys, replica, collector, disk: Map::new(), life: 0, local: dstate_sync::SyncStore::new(), clock: 1L, dirty: true,
+      wanted: [], script: scripts[i], at: 0, wake: 0L, rescan: false, left_epoch: false,
+    }
+    world.devices.push(device)
+    device.save()
+  }
+  world
+}
+
+fn SimDevice::save(self : SimDevice) -> Unit {
+  let changes = must(self.replica.take_changes())
+  if self.collector is Some(collector) { for change in must(collector.take_changes()) { changes.push(change) } }
+  for change in changes {
+    match change {
+      Put(row) => self.disk.set(row.key, row.value)
+      Drop(key) => self.disk.remove(key)
+    }
+  }
+}
+
+///| Store the rows, then hand the effects to the world.
+fn SimWorld::emit(self : SimWorld, index : Int, effects : Array[BlindEffect]) -> Unit {
+  let device = self.devices[index]
+  device.save()
+  for effect in effects {
+    match effect {
+      Changed => {
+        for piece in must(device.replica.verified_batches(device.local)) { let _ = must(apply_blind_batch(device.local, piece.batch)) }
+      }
+      NeedBlob(digest) => { self.note("d" + index.to_string() + " needs " + hex(digest).slice(0, 6)); device.wanted.push(digest) }
+      CaughtUp(reach) => if reach is Rotated { device.left_epoch = true }
+      Collected(count) => self.note("d" + index.to_string() + " collected " + count.to_string())
+      Fault(BlindRescanRequired) => device.rescan = true
+      Fault(error) => self.fail("device " + index.to_string() + " fault " + error.to_string())
+      _ => {
+        if effect is Delete(name) && !name.starts_with("v4/tomb/") { self.signals.set("deleting", true) }
+        if effect is Create(name, _) && name.starts_with("v4/tomb/") { self.signals.set("marking", true) }
+        if effect is Create(name, _) && name.contains("/w/") { self.signals.set("publishing", true) }
+        self.flights.push(SimFlight::{device: index, life: device.life, born: self.now, effect})
+      }
+    }
+  }
+}
+
+fn SimDevice::step(self : SimDevice, event : BlindEvent, now : Int64) -> Array[BlindEffect] {
+  match self.collector {
+    Some(collector) => collector.step(self.replica, event, now)
+    None => self.replica.step(event, now)
+  }
+}
+
+fn short(name : String) -> String { if name.length() > 24 { name.slice(0, 13) + ".." + name.slice(name.length() - 8, name.length()) } else { name } }
+
+///| Let one request reach the store.
+fn SimWorld::land(self : SimWorld, at : Int) -> Unit {
+  let flight = self.flights.remove(at)
+  let who = "d" + flight.device.to_string() + " "
+  let event = match flight.effect {
+    Get(name) => { self.note(who + "get " + short(name)); BlindEvent::Got(name, self.host.data.get(name)) }
+    Exists(name) => { self.note(who + "exists " + short(name)); BlindEvent::Existed(name, self.host.data.get(name).is_some()) }
+    Create(name, bytes) => {
+      let result = must(self.host.create(name, bytes))
+      self.note(who + "create " + short(name) + (if result is Created { "" } else { " exists" }))
+      // For schedules that need a head which is stored but not checked yet.
+      if name.contains("/w/") && result is Created { self.signals.set(who + "head " + name.slice(name.length() - 1, name.length()), true) }
+      BlindEvent::Created(name, result)
+    }
+    Delete(name) => {
+      self.note(who + "delete " + short(name))
+      self.late.push((name, self.now + sim_lag))
+      BlindEvent::Deleted(name)
+    }
+    NeedPack(job) => {
+      let device = self.devices[flight.device]
+      if device.life != flight.life { return () }
+      let mut pack : Option[BlindPack] = None
+      for blob in self.blobs { if blob.0.digest == job.digest() { pack = Some(seal_job(device.keys, job, blob.1)) } }
+      guard pack is Some(ready) else { panic("unknown blob") }
+      BlindEvent::PackReady(ready)
+    }
+    _ => panic("unexpected request")
+  }
+  self.answers.push((flight.device, flight.life, event))
+}
+
+fn SimWorld::answer(self : SimWorld, at : Int) -> Unit {
+  let (index, life, event) = self.answers.remove(at)
+  let device = self.devices[index]
+  if device.life != life { return () }
+  self.emit(index, device.step(event, self.now))
+}
+
+fn SimWorld::land_deletion(self : SimWorld, at : Int) -> Unit {
+  let (name, _) = self.late.remove(at)
+  if self.host.data.get(name).is_some() {
+    self.note("gone " + short(name))
+    self.host.data.remove(name)
+    if !name.starts_with("v4/tomb/") { self.deleted = self.deleted + 1 }
+  }
+}
+
+///| Move the clock, after everything that has to land before then.
+fn SimWorld::pass(self : SimWorld, until : Int64) -> Unit {
+  let mut i = 0
+  while i < self.flights.length() {
+    if !(self.flights[i].effect is NeedPack(_)) && until - self.flights[i].born >= sim_lag { self.land(i) } else { i = i + 1 }
+  }
+  i = 0
+  while i < self.late.length() { if self.late[i].1 <= until { self.land_deletion(i) } else { i = i + 1 } }
+  self.now = until
+}
+
+fn SimWorld::crash(self : SimWorld, index : Int) -> Unit {
+  let device = self.devices[index]
+  self.crashes = self.crashes + 1
+  self.note("d" + index.to_string() + " crash")
+  device.life = device.life + 1
+  let rows : Array[BlindRow] = []
+  for key in device.disk.keys() { if device.disk.get(key) is Some(value) { rows.push(BlindRow::{key, value}) } }
+  // A new process gets the current epoch's keys from the roster and all others from its rows.
+  device.keys = must(BlindKeys::new(self.domain, device.keys.epoch, must(device.roster.open_epoch(device.id))))
+  device.replica = must(BlindReplica::restore(device.keys, device.roster.copy(), device.id, rows))
+  must(device.replica.set_grace(sim_grace))
+  if device.collector is Some(_) { device.collector = Some(must(BlindCollector::restore(device.replica, rows))) }
+  device.wanted = []
+  device.dirty = true
+  device.rescan = false
+  // What a host does on start.
+  self.emit(index, device.step(if device.replica.enrolled { BlindEvent::Recheck } else { BlindEvent::CatchUp }, self.now))
+}
+
+fn SimWorld::follow(self : SimWorld, index : Int) -> Unit {
+  let device = self.devices[index]
+  device.left_epoch = false
+  merge(device.roster, self.shared)
+  if device.roster.epoch_id() == device.keys.epoch { return () }
+  self.note("d" + index.to_string() + " enters the next epoch")
+  let keys = must(BlindKeys::new(self.domain, device.roster.epoch_id(), must(device.roster.open_epoch(device.id))))
+  let replica = must(device.replica.rotate(keys, device.roster.copy()))
+  if device.collector is Some(collector) { device.collector = Some(must(collector.rotate(replica))) }
+  device.keys = keys
+  device.replica = replica
+  device.disk = Map::new()
+  device.dirty = true
+  device.save()
+}
+
+fn SimWorld::edit(self : SimWorld, index : Int, field : String, blob : Option[Int]) -> Unit {
+  let device = self.devices[index]
+  match blob {
+    Some(number) => example_cell(device.local, device.id, device.clock, "note", field, blob_cell(self.blobs[number].0))
+    None => { let _ = device.local.remove_local_field("note", field, dstate_sync::Dot::new(device.id.card.actor_id(), device.clock)) }
+  }
+  device.clock = device.clock + 2L
+  device.dirty = true
+}
+
+///| Let a device do the next thing it can. False if it has to wait.
+fn SimWorld::act(self : SimWorld, index : Int, finishing : Bool = false) -> Bool {
+  let device = self.devices[index]
+  let who = "d" + index.to_string()
+  let next = if device.at < device.script.length() { Some(device.script[device.at]) } else { None }
+  match next {
+    Some(Crash) => { device.at = device.at + 1; self.crash(index); return true }
+    Some(CrashUnchecked) => {
+      if device.replica.audits.length() > 0 { device.at = device.at + 1; self.crash(index); return true }
+      // Everything may already be checked without a request.
+      if device.replica.is_idle() && !device.dirty && device.wanted.length() == 0 { device.at = device.at + 1; return true }
+    }
+    _ => ()
+  }
+  if !device.replica.is_idle() { return false }
+  if device.rescan {
+    device.rescan = false
+    device.dirty = true
+    if device.replica.scan_writer(self.host, device.id.card.fingerprint) is Err(error) { self.fail(who + " rescan " + error.to_string()) }
+    self.emit(index, [BlindEffect::Changed])
+    return true
+  }
+  if device.wanted.length() > 0 {
+    let digest = device.wanted.remove(0)
+    for number, blob in self.blobs {
+      if blob.0.digest != digest || device.replica.blob_available(digest) { continue }
+      self.reuploads = self.reuploads + 1
+      self.note(who + " uploads " + number.to_string())
+      let bases = if number >= 3 { [self.blobs[7 - number].0.digest] } else { [] }
+      self.emit(index, device.replica.step(BlindEvent::BeginBlobFrom(blob.0, bases), self.now))
+      return true
+    }
+    return true
+  }
+  if device.dirty {
+    self.host.now = self.host.now + 1L
+    let tag = self.host.now.to_int()
+    let effects = device.replica.step(BlindEvent::Publish(full_batch(device.local), sample_bytes(12, tag), rnd(tag)), self.now)
+    if effects.length() == 0 { device.dirty = false } else { self.emit(index, effects) }
+    return true
+  }
+  if device.left_epoch && !finishing { self.follow(index); return true }
+  if self.now < device.wake { return false }
+  guard next is Some(op) else { return false }
+  if op is Await(signal) && self.signals.get(signal).is_none() { return false }
+  if op is CrashUnchecked { return false }
+  device.at = device.at + 1
+  match op {
+    Put(field, number) => { self.note(who + " puts " + field); self.edit(index, field, Some(number)) }
+    Remove(field) => { self.note(who + " removes " + field); self.edit(index, field, None) }
+    CatchUp => { self.note(who + " catches up"); self.emit(index, device.step(BlindEvent::CatchUp, self.now)) }
+    Collect => if device.collector is Some(collector) && device.replica.enrolled && device.replica.can_publish() {
+      self.note(who + " collects")
+      self.emit(index, collector.collect(device.replica, self.now))
+    }
+    Sleep(time) => device.wake = self.now + time
+    Rotate => {
+      self.note(who + " rotates")
+      let _ = rotate(self.shared, device.id, rnd(self.roll(1000)), self.roll(1000))
+      self.follow(index)
+    }
+    Follow => self.follow(index)
+    Signal(name) => self.signals.set(name, true)
+    Await(_) | Crash | CrashUnchecked => ()
+    SlowPut(field, number, time) => {
+      self.note(who + " uploads early " + number.to_string())
+      let rest = [SimOp::Sleep(time), SimOp::Put(field, number)]
+      for i in device.at..<device.script.length() { rest.push(device.script[i]) }
+      device.script = rest
+      device.at = 0
+      self.emit(index, device.replica.step(BlindEvent::BeginBlob(self.blobs[number].0), self.now))
+    }
+  }
+  true
+}
+
+///| Run until every script is through and nothing is under way.
+fn SimWorld::play(self : SimWorld) -> Unit {
+  let mut idle = 0
+  for _ in 0..<60000 {
+    if idle > 40 {
+      // Nothing is happening: go to the next time somebody wakes up.
+      let mut wake = -1L
+      for device in self.devices {
+        if device.wake > self.now && (wake < 0L || device.wake < wake) { wake = device.wake }
+      }
+      if self.flights.length() == 0 && self.answers.length() == 0 {
+        idle = 0
+        // The dice may just have passed over a device that can go on.
+        let mut moved = false
+        for i in 0..<self.devices.length() { if self.act(i) { moved = true } }
+        if moved { continue }
+        if wake < 0L {
+          // What a device waits for may never happen in this schedule.
+          for device in self.devices {
+            if device.at < device.script.length() && device.script[device.at] is Await(_) && device.replica.is_idle() {
+              device.at = device.at + 1
+              moved = true
+            }
+          }
+          if moved { continue }
+          for i, device in self.devices {
+            if device.at < device.script.length() { self.fail("device " + i.to_string() + " is stuck at " + device.at.to_string()) }
+          }
+          return ()
+        }
+        self.pass(wake)
+      }
+      idle = 0
+    }
+    let moved = match self.roll(20) {
+      0 | 1 | 2 | 3 | 4 | 5 | 6 => {
+        if self.flights.length() > 0 { self.land(self.roll(self.flights.length())); true } else { false }
+      }
+      7 | 8 | 9 | 10 | 11 | 12 | 13 => {
+        if self.answers.length() > 0 { self.answer(self.roll(self.answers.length())); true } else { false }
+      }
+      14 | 15 | 16 | 17 => self.act(self.roll(self.devices.length()))
+      18 => { if self.late.length() > 0 && self.roll(3) == 0 { self.land_deletion(self.roll(self.late.length())) }; false }
+      _ => { if self.roll(4) == 0 { self.pass(self.now + 1L + self.roll(30).to_int64()) }; false }
+    }
+    idle = if moved { 0 } else { idle + 1 }
+  }
+  self.fail("the schedule does not end")
+}
+
+///| Let every device finish: read the others, publish, check and repair.
+fn SimWorld::settle(self : SimWorld, follow : Bool = true) -> Unit {
+  for _ in 0..<4 {
+    for device in self.devices {
+      device.script = if follow { [SimOp::Follow, SimOp::CatchUp] } else { [SimOp::CatchUp] }
+      device.at = 0
+      device.wake = 0L
+    }
+    self.play()
+    self.pass(self.now + 1L)
+  }
+  for i, device in self.devices {
+    if !device.replica.is_settled() || device.dirty || device.wanted.length() > 0 { self.fail("device " + i.to_string() + " did not finish") }
+  }
+}
+
+///| Everything a live cell needs is readable through every pointer to it.
+fn SimWorld::check(self : SimWorld, title : String) -> Unit {
+  let merged = dstate_sync::SyncStore::new()
+  for device in self.devices { let _ = must(apply_blind_batch(merged, full_batch(device.local))) }
+  for i, device in self.devices {
+    // A device that knows only its keys and the store.
+    let keys = must(BlindKeys::new(self.domain, device.keys.epoch, device.keys.member))
+    let _ = must(keys.load_keyring(self.host, device.roster))
+    let reader = must(BlindReplica::new(keys, device.replica.roster, device.id))
+    self.host.catch_up(reader)
+    if !(self.host.reach is Some(Complete) || self.host.reach is Some(Rotated)) { self.fail(title + ": heads unreadable") }
+    let _ = must(apply_blind_batch(reader.known, full_batch(merged)))
+    for writer in reader.pointers.keys() {
+      guard reader.pointers.get(writer) is Some(table) else { continue }
+      for digest in table.keys() {
+        guard table.get(digest) is Some(entry) && reader.entry_lives(entry) else { continue }
+        if read_copy(self.host, keys, entry.digest, entry.reference) is Err(error) {
+          self.fail(title + ": device " + i.to_string() + " cannot read " + digest.slice(0, 6) + " of writer " + writer.slice(0, 6) + " at " +
+            short(must(keys.manifest_path(entry.reference))) + ": " + error.to_string())
+        }
+      }
+    }
+    if self.host.reach is Some(Rotated) { continue }
+    for live in merged.live_blob_digests() {
+      if read_blob(self.host, reader, live.to_bytes()).is_none() { self.fail(title + ": no pointer to live blob " + hex(live.to_bytes()).slice(0, 6)) }
+    }
+  }
+}
+
+struct SimTally {
+  mut deleted : Int
+  mut reuploads : Int
+  mut crashes : Int
+}
+
+///| Play one scenario under many schedules.
+fn explore(
+  title : String, tag : Int, runs : Int, scripts : (Int) -> Array[Array[SimOp]], collectors : Array[Int], unmoved : Bool = false,
+) -> SimTally {
+  let tally = SimTally::{deleted: 0, reuploads: 0, crashes: 0}
+  let blobs = sim_blobs()
+  for seed in 0..<runs {
+    let world = sim_world(tag, scripts(seed), collectors, seed, blobs)
+    world.play()
+    let name = title + ", seed " + seed.to_string()
+    if unmoved {
+      world.settle(follow=false)
+      world.check(name + ", others still in the old epoch")
+    }
+    world.settle()
+    world.check(name)
+    // Collection goes on afterwards and takes nothing that is in use.
+    for _ in 0..<3 {
+      for i in collectors {
+        world.devices[i].script = [SimOp::Collect]
+        world.devices[i].at = 0
+      }
+      world.play()
+      world.pass(world.now + sim_grace)
+    }
+    world.settle()
+    world.check(name + ", after more collection")
+    tally.deleted = tally.deleted + world.deleted
+    tally.reuploads = tally.reuploads + world.reuploads
+    tally.crashes = tally.crashes + world.crashes
+  }
+  tally
+}
+
+let collect_until_due : Array[SimOp] = [SimOp::Collect, SimOp::Sleep(1000L), SimOp::Collect]
+
+fn script(parts : Array[Array[SimOp]]) -> Array[SimOp] {
+  let out : Array[SimOp] = []
+  for part in parts { for op in part { out.push(op) } }
+  out
+}
+
+///| Which moment of a collection the other device waits for.
+fn moment(seed : Int) -> Array[SimOp] {
+  match seed % 4 {
+    0 => [SimOp::Await("deleting")]
+    1 => [SimOp::Await("marking")]
+    2 => [SimOp::Await("removed"), SimOp::Sleep(990L)]
+    _ => [SimOp::Await("removed"), SimOp::Sleep((seed * 37 % 1400).to_int64())]
+  }
+}
+
+test "interleaving 1: a writer meets a marker and takes another name while the deletion is on its way" {
+  let tally = explore("marker and late deletion", 1201, 60, fn(seed) {
+    [
+      script([[SimOp::Put("a", 0), SimOp::Collect, SimOp::Remove("a"), SimOp::Signal("removed")], collect_until_due]),
+      script([moment(seed), [SimOp::Put("b", 0)]]),
+    ]
+  }, [0])
+  if tally.deleted < 60 || tally.reuploads < 75 { panic("the race did not happen often enough") }
+}
+
+test "interleaving 2: an object is deleted and stored again while a second collector still holds its old record" {
+  let tally = explore("two collectors", 1211, 60, fn(seed) {
+    [
+      script([[SimOp::Put("a", 0), SimOp::Collect, SimOp::Remove("a"), SimOp::Signal("removed")], collect_until_due,
+        [SimOp::Sleep(1000L), SimOp::Collect, SimOp::Signal("cleared")]]),
+      [SimOp::CatchUp, SimOp::Collect, SimOp::Await("removed"), SimOp::Collect,
+        SimOp::Await(if seed % 2 == 0 { "cleared" } else { "deleting" }), SimOp::Sleep((seed * 53 % 900).to_int64()), SimOp::Collect],
+      [SimOp::Await(if seed % 3 == 0 { "deleting" } else { "cleared" }), SimOp::Put("b", 0)],
+    ]
+  }, [0, 1])
+  if tally.deleted < 60 || tally.reuploads < 75 { panic("the race did not happen often enough") }
+}
+
+test "interleaving 1, chained: a third writer relies on a reference its writer has not checked yet" {
+  let tally = explore("chained references", 1281, 120, fn(seed) {
+    [
+      script([[SimOp::Put("a", 0), SimOp::Collect, SimOp::Remove("a"), SimOp::Signal("removed")], collect_until_due]),
+      script([[SimOp::Await(if seed % 2 == 0 { "deleting" } else { "marking" }), SimOp::Put("b", 0)]]),
+      [SimOp::Await("d1 head 2"), SimOp::CatchUp, SimOp::Put("c", 0)],
+    ]
+  }, [0])
+  if tally.deleted < 60 { panic("the race did not happen often enough") }
+}
+
+test "interleaving 3: one head adds a reference and a later one drops it again" {
+  let tally = explore("short reference", 1221, 120, fn(seed) {
+    [
+      // Its second round finds both heads at once, just when the first use has been over for long enough.
+      script([[SimOp::Put("a", 0), SimOp::Collect, SimOp::Remove("a"), SimOp::Signal("removed")], collect_until_due,
+        [SimOp::Sleep(1000L), SimOp::Collect]]),
+      // The second blob only carries the news that the first reference was checked.
+      [SimOp::CatchUp, SimOp::Await("removed"), SimOp::Sleep((600 + seed * 41 % 250).to_int64()), SimOp::Put("b", 0), SimOp::Put("n", 1),
+        SimOp::Signal("added"), SimOp::Sleep((40 + seed % 60).to_int64()), SimOp::Remove("b")],
+      // Relies on what the second device published for a moment.
+      script([[SimOp::Await("added"), SimOp::CatchUp, SimOp::Sleep((200 + seed * 29 % 290).to_int64())],
+        if seed % 4 == 0 { [] } else { [SimOp::Put("c", 0)] }]),
+    ]
+  }, [0])
+  if tally.deleted == 0 { panic("nothing was collected") }
+}
+
+test "interleaving 4: a writer crashes after its head is stored and before it looked for markers" {
+  let tally = explore("crash before the check", 1231, 80, fn(seed) {
+    [
+      script([[SimOp::Put("a", 0), SimOp::Collect, SimOp::Remove("a"), SimOp::Signal("removed")], collect_until_due]),
+      script([moment(seed), [SimOp::Put("b", 0), SimOp::CrashUnchecked, SimOp::Sleep((seed * 61 % 1500).to_int64())]]),
+    ]
+  }, [0])
+  if tally.crashes < 40 || tally.deleted < 60 { panic("the crash did not happen often enough") }
+}
+
+test "interleaving 5: an upload takes longer than the grace period" {
+  let tally = explore("slow upload", 1241, 60, fn(seed) {
+    [
+      script([[SimOp::Put("a", 0), SimOp::Put("d", 3), SimOp::Collect, SimOp::Remove("a"), SimOp::Remove("d"), SimOp::Signal("removed")],
+        collect_until_due, [SimOp::Sleep(1000L), SimOp::Collect]]),
+      [SimOp::Await("removed"), SimOp::SlowPut("b", 0, 1000L + (seed * 43 % 1500).to_int64()), SimOp::SlowPut("e", 4, 1100L)],
+    ]
+  }, [0])
+  if tally.deleted < 60 { panic("nothing was collected") }
+}
+
+test "interleaving 6: after a rotation a writer picks up an old object the collector is about to delete" {
+  let tally = explore("rotation", 1251, 80, fn(seed) {
+    [
+      script([[SimOp::Put("a", 0), SimOp::Collect, SimOp::Remove("a"), SimOp::Signal("removed")], collect_until_due]),
+      script([[SimOp::CatchUp], moment(seed), [SimOp::Rotate, SimOp::Put("b", 0)]]),
+      [SimOp::Put("c", 1), SimOp::Sleep((seed * 71 % 1500).to_int64()), SimOp::CatchUp, SimOp::Put("d", 0)],
+    ]
+  }, [0])
+  if tally.deleted == 0 { panic("nothing was collected") }
+}
+
+test "interleaving 7: after a rotation nobody else moves and the collector is alone for longer than the grace period" {
+  let tally = explore("alone after a rotation", 1261, 60, fn(seed) {
+    [
+      script([[SimOp::Put("a", 0), SimOp::Put("x", 2), SimOp::Await("others"), SimOp::CatchUp, SimOp::Collect, SimOp::Remove("a"), SimOp::Rotate,
+        SimOp::Signal("rotated")], collect_until_due, [SimOp::Sleep(1000L), SimOp::Collect, SimOp::Sleep(1000L), SimOp::Collect]]),
+      [SimOp::CatchUp, SimOp::Put("b", 1), SimOp::Put("c", if seed % 2 == 0 { 2 } else { 3 }), SimOp::Signal("others"),
+        SimOp::Await("rotated"), SimOp::Put("late", 4)],
+    ]
+  }, [0], unmoved=true)
+  if tally.deleted < 60 { panic("nothing was collected") }
+}
+
+test "random schedules of edits, crashes, rotations and two collectors lose nothing" {
+  let tally = explore("random", 1271, 150, fn(seed) {
+    let mut state = 104729L * (seed.to_int64() + 3L)
+    let pick = fn(bound : Int) -> Int {
+      state = (state * 48271L) % 2147483647L
+      ((state / 11L) % bound.to_int64()).to_int()
+    }
+    let scripts : Array[Array[SimOp]] = []
+    for device in 0..<3 {
+      let ops : Array[SimOp] = []
+      for _ in 0..<14 {
+        let field = "f" + pick(4).to_string()
+        ops.push(match pick(12) {
+          0 | 1 | 2 => SimOp::Put(field, pick(5))
+          3 | 4 => SimOp::Remove(field)
+          5 | 6 => if device < 2 { SimOp::Collect } else { SimOp::CatchUp }
+          7 => SimOp::CatchUp
+          8 => SimOp::Sleep((pick(1300) + 1).to_int64())
+          9 => if pick(2) == 0 { SimOp::Crash } else { SimOp::CrashUnchecked }
+          10 => if pick(4) == 0 { SimOp::Rotate } else { SimOp::Follow }
+          _ => SimOp::Sleep(1000L)
+        })
+      }
+      scripts.push(ops)
+    }
+    scripts
+  }, [0, 1])
+  if tally.deleted < 100 || tally.crashes < 150 { panic("too little happened") }
+}

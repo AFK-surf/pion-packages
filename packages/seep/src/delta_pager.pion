@@ -1,0 +1,302 @@
+import "dstate_sync"
+
+/// Leave room for the signed log and the largest stream header.
+let delta_payload_budget : Int = state_piece_budget - 8192
+
+fn delta_fits_with(batch : dstate_sync::DeltaBatch, budget : Int) -> Result[Bool, SeepError] {
+  let out = Writer::meter(budget)
+  encode_delta(out, batch)?
+  Ok(!out.overflow)
+}
+
+fn delta_fits(batch : dstate_sync::DeltaBatch) -> Result[Bool, SeepError] {
+  delta_fits_with(batch, delta_payload_budget)
+}
+
+///| Sound lower bound on `encode_delta` size for a full store snapshot.
+///| When true, `encode_delta` is guaranteed to overflow `budget`.
+fn store_exceeds_budget(store : dstate_sync::SyncStore, budget : Int) -> Bool {
+  // Each entity encodes at least 38 bytes and each cell at least 75 bytes.
+  let min_bytes = 8L + store.live_entity_count().to_int64() * 38L + store.total_cell_count().to_int64() * 75L
+  min_bytes > budget.to_int64()
+}
+
+///| Estimate a large prefix without serializing ciphertext-sized values.
+fn range_prefix_with(delta : dstate_sync::RangeDelta, budget : Int) -> Result[Int64, SeepError] {
+  let sizes : Map[Int64, Int] = Map::new()
+  let dots : Array[Int64] = []
+  for entry in delta.batch.entities {
+    let (name, life) = entry
+    let dot = life.birth_ver.dot()
+    if dot.actor_id == delta.actor_id && dot.seq >= delta.lo_seq && dot.seq <= delta.hi_seq {
+      sizes.set(dot.seq, name.to_bytes().length() + 72)
+      dots.push(dot.seq)
+    }
+  }
+  for cell in delta.batch.cells {
+    let out = Writer::meter(budget)
+    encode_cell_value(out, cell.value)?
+    let cost = 2 * cell.entity_key.to_bytes().length() + cell.field_key.to_bytes().length() + out.size + 128
+    sizes.set(cell.clock.dev_seq, cost)
+    dots.push(cell.clock.dev_seq)
+  }
+  dots.sort()
+  let tail = context_ranges(delta.batch.ctx)?
+  let mut required = 16L + 32L * tail.length().to_int64()
+  for dot in dots {
+    if sizes.get(dot) is Some(cost) { required = required + cost.to_int64() }
+    if required > budget.to_int64() && dot > delta.lo_seq { return Ok(dot - 1L) }
+  }
+  Ok(delta.lo_seq + (delta.hi_seq - delta.lo_seq) / 2L)
+}
+
+fn bounded_range_with(store : dstate_sync::SyncStore, range : DotRange, budget : Int) -> Result[dstate_sync::RangeDelta, SeepError] {
+  let mut high = range.hi
+  while true {
+    guard dstate_sync::extract_range_delta(store, range.actor, range.lo, high) is Ok(slice) else {
+      return Err(SeepError::InvalidFrame)
+    }
+    if delta_fits_with(slice.batch, budget)? { return Ok(slice) }
+    if high <= range.lo { return Err(SeepError::Limit) }
+    high = range_prefix_with(slice, budget)?
+  }
+  Err(SeepError::State)
+}
+
+fn bounded_range(store : dstate_sync::SyncStore, range : DotRange) -> Result[dstate_sync::RangeDelta, SeepError] {
+  bounded_range_with(store, range, delta_payload_budget)
+}
+
+///| Keeps exact causal ranges together with their live dots. Advancing a range
+///| never publishes context for a live cell that belongs to a later fragment.
+struct DeltaPager {
+  snapshot : dstate_sync::PagingSnapshot
+  ranges : Array[DotRange]
+  budget : Int
+  mut index : Int
+  mut lower : Int64
+}
+
+fn DeltaPager::from_store(store : dstate_sync::SyncStore, budget : Int) -> Result[DeltaPager, SeepError] {
+  let snapshot = store.paging_snapshot()
+  DeltaPager::from_snapshot(snapshot, snapshot.causal_context(), budget)
+}
+
+fn DeltaPager::from_snapshot(
+  snapshot : dstate_sync::PagingSnapshot, context : dstate_sync::DotContext, budget : Int,
+) -> Result[DeltaPager, SeepError] {
+  let ranges = context_ranges(context)?
+  Ok(DeltaPager::{snapshot, ranges, budget, index: 0, lower: if ranges.length() == 0 { 0L } else { ranges[0].lo }})
+}
+
+fn DeltaPager::with_budget(batch : dstate_sync::DeltaBatch, budget : Int) -> Result[DeltaPager, SeepError] {
+  let empty = dstate_sync::SyncStore::new()
+  guard empty.prepare_batch_checked(batch) is Ok(prepared) && prepared.paging_snapshot() is Ok(snapshot) else {
+    return Err(SeepError::InvalidFrame)
+  }
+  DeltaPager::from_snapshot(snapshot, batch.ctx, budget)
+}
+
+fn DeltaPager::new(batch : dstate_sync::DeltaBatch) -> Result[DeltaPager, SeepError] {
+  DeltaPager::with_budget(batch, delta_payload_budget)
+}
+
+fn DeltaPager::has_more(self : DeltaPager) -> Bool { self.index < self.ranges.length() }
+
+///| Single-pass cursor pager: packs as many pure-deletion ranges and live dots
+///| into one page as fit within `self.budget`, stopping immediately at budget
+///| without rescanning or binary-search retries.
+fn DeltaPager::take(self : DeltaPager) -> Result[dstate_sync::DeltaBatch, SeepError] {
+  if !self.has_more() { return Err(SeepError::State) }
+  let page_ranges : Array[(Bytes, Int64, Int64)] = []
+  let page_entities : Array[(String, dstate_sync::EntityLifecycle)] = []
+  let page_cells : Array[dstate_sync::Cell] = []
+  let seen_births : Map[String, Array[dstate_sync::RecordClock]] = Map::new()
+  // Header: 4B range count + 4B entity count + 4B cell count.
+  let mut used_bytes = 12
+
+  while self.index < self.ranges.length() {
+    let offered = self.ranges[self.index]
+    let lo = self.lower
+    let hi = offered.hi
+
+    // Fast path: pure-deletion range (no live dots in [lo, hi]). Reserve 40 bytes per range
+    // (a distinct actor's binary DotContext entry takes up to ~38 bytes).
+    let cursor = self.snapshot.cursor(offered.actor, lo, hi)
+    if !cursor.has_more() {
+      if used_bytes + 40 > self.budget {
+        if page_ranges.length() > 0 { break }
+        return Err(SeepError::Limit)
+      }
+      page_ranges.push((offered.actor, lo, hi))
+      used_bytes = used_bytes + 40
+      self.index = self.index + 1
+      if self.has_more() { self.lower = self.ranges[self.index].lo }
+      continue
+    }
+
+    // Live-dot range: reserve 40 bytes for the range header in ctx.
+    if used_bytes + 40 > self.budget {
+      if page_ranges.length() > 0 { break }
+      return Err(SeepError::Limit)
+    }
+
+    let mut cur_bytes = used_bytes + 40
+    let mut accepted_hi = lo - 1L
+    let mut took_all = true
+
+    while cursor.take() is Some((seq, ents, cells)) {
+      let new_ents : Array[(String, dstate_sync::EntityLifecycle)] = []
+      let mut step_bytes = 0
+      for ent in ents {
+        let (ekey, life) = ent
+        let clock = life.birth_ver
+        let births = match seen_births.get(ekey) {
+          Some(existing) => existing
+          None => { let fresh : Array[dstate_sync::RecordClock] = []; seen_births.set(ekey, fresh); fresh }
+        }
+        let mut duplicate = false
+        for previous in births {
+          if previous.dev_seq == clock.dev_seq && previous.actor_id == clock.actor_id {
+            duplicate = true
+            break
+          }
+        }
+        if !duplicate {
+          step_bytes = step_bytes + measure_entity_bytes(ekey, life, self.budget)?
+          births.push(clock)
+          new_ents.push(ent)
+        }
+      }
+      for cell in cells {
+        let cost = measure_cell_bytes(cell, self.budget)?
+        step_bytes = step_bytes + cost
+      }
+      if cur_bytes + step_bytes > self.budget {
+        if seq > lo {
+          accepted_hi = seq - 1L
+          took_all = false
+          break
+        }
+        if page_ranges.length() > 0 {
+          took_all = false
+          break
+        }
+        return Err(SeepError::Limit)
+      }
+      for ent in new_ents { page_entities.push(ent) }
+      for cell in cells {
+        page_cells.push(cell)
+      }
+      cur_bytes = cur_bytes + step_bytes
+      accepted_hi = seq
+    }
+
+    if took_all {
+      page_ranges.push((offered.actor, lo, hi))
+      used_bytes = cur_bytes
+      self.index = self.index + 1
+      if self.has_more() { self.lower = self.ranges[self.index].lo }
+    } else {
+      if accepted_hi >= lo {
+        page_ranges.push((offered.actor, lo, accepted_hi))
+        self.lower = accepted_hi + 1L
+      }
+      break
+    }
+  }
+
+  Ok(dstate_sync::DeltaBatch::{
+    entities: page_entities,
+    cells: page_cells,
+    ctx: dstate_sync::DotContext::from_ranges(page_ranges),
+  })
+}
+
+struct ManifestPull {
+  reference : dstate_sync::BlobRef
+  total : Int
+  need_hashes : Bool
+  pages : Array[Bytes]
+  mut manifest : Option[dstate_sync::PackedBlobManifest]
+  mut bits : Bytes
+  mut next : Int
+  mut checked : Bool
+}
+
+fn ManifestPull::new(reference : dstate_sync::BlobRef, need_hashes : Bool) -> Result[ManifestPull, SeepError] {
+  if reference.chunking != dstate_sync::chunking_fastcdc_256k || reference.total_bytes <= 0L || reference.chunk_count <= 0 {
+    return Err(SeepError::InvalidFrame)
+  }
+  if need_hashes && reference.chunk_count == 1 { return Err(SeepError::InvalidFrame) }
+  let mut manifest : Option[dstate_sync::PackedBlobManifest] = None
+  if reference.chunk_count == 1 {
+    if reference.manifest_root != reference.digest { return Err(SeepError::Authentication) }
+    if reference.total_bytes > dstate_sync::fastcdc_max_size.to_int64() { return Err(SeepError::InvalidFrame) }
+    let digest = reference.digest.to_bytes()
+    guard dstate_sync::PackedBlobManifest::from_chunks(digest, reference.total_bytes, reference.chunking, [(digest, reference.total_bytes.to_int())]) is Ok(m) else {
+      return Err(SeepError::InvalidFrame)
+    }
+    manifest = Some(m)
+  }
+  Ok(ManifestPull::{
+    reference, total: reference.chunk_count, need_hashes, pages: [], manifest,
+    bits: Bytes::new(0), next: 0, checked: false,
+  })
+}
+
+fn ManifestPull::query(self : ManifestPull) -> ManifestQuery {
+  let maximum = if self.need_hashes { manifest_hash_page_chunks } else { manifest_bits_page_chunks }
+  let left = self.total - self.next
+  ManifestQuery::{
+    digest: self.reference.digest.to_bytes(), manifest_root: self.reference.manifest_root.to_bytes(),
+    start_chunk: self.next, count: if left < maximum { left } else { maximum }, need_hashes: self.need_hashes,
+  }
+}
+
+fn ManifestPull::accept(self : ManifestPull, query : ManifestQuery, page : ManifestPage) -> Result[Unit, SeepError] {
+  if self.checked || page.digest != query.digest || page.manifest_root != query.manifest_root ||
+  page.digest != self.reference.digest.to_bytes() || page.manifest_root != self.reference.manifest_root.to_bytes() ||
+  page.start_chunk != query.start_chunk || page.start_chunk != self.next || page.count != query.count ||
+  page.count <= 0 || page.count > self.total - self.next || query.need_hashes != self.need_hashes {
+    return Err(SeepError::InvalidFrame)
+  }
+  if page.status is NotFound { return Ok(()) }
+  if page.entries.is_some() != self.need_hashes || page.have_all == page.availability_bits.is_some() {
+    return Err(SeepError::InvalidFrame)
+  }
+  if page.entries is Some(entries) {
+    if entries.length() != page.count * dstate_sync::manifest_entry_bytes { return Err(SeepError::InvalidFrame) }
+    self.pages.push(entries)
+  }
+  if self.bits.length() == 0 { self.bits = Bytes::new(1 + (self.total - 1) / 8) }
+  let field = if page.availability_bits is Some(bits) {
+    Some(Bitfield::new(page.digest, page.count, bits)?)
+  } else { None }
+  for i in 0..<page.count {
+    if page.have_all || field is Some(available) && available.has(i) {
+      let index = page.start_chunk + i
+      let byte = index / 8
+      self.bits[byte] = (self.bits[byte].to_int() | (1 << (index % 8))).to_byte()
+    }
+  }
+  self.next = self.next + page.count
+  if self.next == self.total {
+    if self.need_hashes {
+      guard dstate_sync::PackedBlobManifest::from_pages(
+        self.reference.digest.to_bytes(), self.reference.total_bytes, self.reference.chunk_count,
+        self.reference.chunking, self.pages,
+      ) is Ok(m) && m.blob_ref() == Ok(self.reference) else {
+        return Err(SeepError::Authentication)
+      }
+      self.manifest = Some(m)
+    }
+    self.checked = true
+  }
+  Ok(())
+}
+
+fn ManifestPull::verified(self : ManifestPull) -> Option[dstate_sync::PackedBlobManifest] {
+  if !self.checked { return None }
+  self.manifest
+}

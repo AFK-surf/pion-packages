@@ -1,0 +1,349 @@
+import "fs"
+import "sqlite_ext"
+import "sqlite_sql"
+
+fn index_cache_expect(db : Db, sql : String, expected : Int64) -> Unit {
+  let stmt = match db.prepare(sql) {
+    Ok(stmt) => stmt
+    Err(err) => panic(sql + ": " + err.message)
+  }
+  let actual = match stmt.step() {
+    Ok(Row) => must_db(stmt.column_int64(0))
+    Ok(Done) => panic(sql + ": no row")
+    Err(err) => panic(sql + ": " + err.message)
+  }
+  must_db(stmt.finalize())
+  guard actual == expected else {
+    panic(sql + ": expected " + expected.to_string() + ", got " + actual.to_string())
+  }
+}
+
+test "index catalog cache follows rollback, replacement, TEMP and rename in DELETE and WAL" (world : World) {
+  pred_safety_run_file_modes(world, fn(db, _) {
+    must_db(db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, a INT, b INT, payload INT); INSERT INTO t VALUES(1,7,9,100),(2,9,7,200); CREATE INDEX ix ON t(a);"))
+    let by_a = "SELECT payload FROM t INDEXED BY ix WHERE a=7"
+    let by_b = "SELECT payload FROM t INDEXED BY ix WHERE b=7"
+    index_cache_expect(db, by_a, 100L)
+    let listed = db.catalog.list_indexes("t")
+    guard listed.length() == 1 && listed[0].name == "ix" else { panic("initial index list") }
+    guard physical_equal(listed, db.catalog.list_indexes("T")) else { panic("index list was copied") }
+
+    must_db(db.exec("BEGIN; DROP INDEX ix; CREATE INDEX ix ON t(b);"))
+    index_cache_expect(db, by_b, 200L)
+    must_db(db.exec("ROLLBACK"))
+    index_cache_expect(db, by_a, 100L)
+    must_db(db.exec("DROP INDEX ix; CREATE INDEX ix ON t(b);"))
+    index_cache_expect(db, by_b, 200L)
+    // DDL replaces the cached list; a list taken earlier still describes the old schema.
+    guard listed.length() == 1 && listed[0].columns[0].expr is sqlite_sql::Expr::Column(_, "a") else { panic("schema change rewrote a shared list") }
+
+    must_db(db.exec("CREATE TEMP TABLE t(k INTEGER PRIMARY KEY, a INT, b INT, payload INT); INSERT INTO temp.t VALUES(3,7,9,300); CREATE INDEX temp.ix ON t(a);"))
+    index_cache_expect(db, by_a, 300L)
+    let main_indexes = db.catalog.list_indexes(main_name_prefix + "t")
+    guard main_indexes.length() == 1 && main_indexes[0].name == main_name_prefix + "ix" else {
+      panic("main index was hidden by TEMP")
+    }
+    let rows : Array[sqlite_sql::Row] = []
+    must_db(sql_result(db.catalog.seek_index(main_indexes[0].name, [sqlite_sql::Value::Integer(7L)], fn(row) {
+      rows.push(row)
+      Ok(true)
+    })))
+    guard rows.length() == 1 && rows[0].values[3] is Integer(200L) else { panic("qualified main index lookup") }
+    index_cache_expect(db, "SELECT payload FROM main.t WHERE b=7", 200L)
+    must_db(db.exec("DROP TABLE temp.t; ALTER TABLE t RENAME TO renamed;"))
+    index_cache_expect(db, "SELECT payload FROM renamed INDEXED BY ix WHERE b=7", 200L)
+    guard db.catalog.list_indexes("t").length() == 0 else { panic("old table name retained indexes") }
+  })
+}
+
+test "listing 1 or 8 indexes copies nothing, and DML leaves the shared list intact" (world : World) {
+  let letters = ["a", "b", "c", "d", "e", "f", "g", "h"]
+  for count in [1, 8] {
+    pred_safety_run_file_modes(world, fn(db, mode) {
+      let label = mode + " with " + count.to_string() + " indexes: "
+      must_db(db.exec("PRAGMA foreign_keys=ON; CREATE TABLE t(id INTEGER PRIMARY KEY, a INT UNIQUE, b INT, c INT, d INT, e INT, f INT, g INT, h INT); CREATE TABLE s(id INTEGER PRIMARY KEY, tid INT REFERENCES t(id) ON DELETE CASCADE, x INT); CREATE INDEX st ON s(tid); CREATE INDEX sx ON s(x);"))
+      for i in 0..<count { must_db(db.exec("CREATE INDEX t" + letters[i] + " ON t(" + letters[i] + ")")) }
+      must_db(db.exec("INSERT INTO t VALUES(1,1,2,3,4,5,6,7,8),(2,2,2,3,4,5,6,7,8),(3,3,9,9,9,9,9,9,9); INSERT INTO s VALUES(1,1,10),(2,1,11),(3,2,12);"))
+      let listed = db.catalog.list_indexes("t")
+      let names : Array[String] = []
+      for index in listed { names.push(index.name) }
+      guard names.contains("t" + letters[count - 1]) else { panic(label + "index not listed") }
+      let expect_shared = fn(step : String) {
+        guard physical_equal(listed, db.catalog.list_indexes("t")) else { panic(label + step + " got a copy") }
+        let now : Array[String] = []
+        for index in listed { now.push(index.name) }
+        guard now == names else { panic(label + step + " changed the list") }
+        let child = db.catalog.list_indexes("s")
+        guard child.length() == 2 && child[0].name == "st" && child[1].name == "sx" else { panic(label + step + " changed the child list") }
+      }
+      index_cache_expect(db, "SELECT sum(s.x + (SELECT count(*) FROM t t2 WHERE t2.b=t.b)) FROM t JOIN s ON s.tid=t.id WHERE t.b=2", 39L)
+      expect_shared("join with subquery")
+      must_db(db.exec("INSERT INTO t(id,a,b) VALUES(4,3,1) ON CONFLICT(a) DO UPDATE SET b=b+1; INSERT OR REPLACE INTO t(id,a,b) VALUES(5,2,7); UPDATE t SET c=c+1 WHERE b=2;"))
+      expect_shared("DML")
+      // Alone, so that a list reordered in place cannot be put back by a second cascade.
+      must_db(db.exec("DELETE FROM t WHERE a=1"))
+      index_cache_expect(db, "SELECT count(*) FROM s", 0L)
+      expect_shared("cascading DELETE")
+      must_db(db.exec("PRAGMA index_list(t)"))
+      expect_shared("PRAGMA index_list")
+      index_cache_expect(db, "SELECT count(*) FROM pragma_index_list('t')", names.length().to_int64())
+      expect_shared("pragma_index_list()")
+      // An unrelated TEMP object does not bring the copy back; a TEMP index hiding a main one does.
+      must_db(db.exec("CREATE TEMP TABLE other(x); CREATE INDEX temp.oi ON other(x);"))
+      expect_shared("TEMP schema")
+      must_db(db.exec("CREATE INDEX temp.ta ON other(x);"))
+      let hidden : Array[String] = []
+      for index in db.catalog.list_indexes("t") { hidden.push(index.name) }
+      guard hidden.length() == names.length() && hidden.contains(main_name_prefix + "ta") && !hidden.contains("ta") else {
+        panic(label + "hidden main index name")
+      }
+      must_db(db.exec("DROP TABLE temp.other;"))
+      expect_shared("TEMP drop")
+    })
+  }
+}
+
+test "index catalog cache follows peer DDL and VACUUM roots in DELETE and WAL" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-index-cache-") is Ok(dir) else { panic("temp dir") }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/" + mode + ".db"
+    let writer = must_db(Db::open(world, path))
+    must_db(writer.exec("PRAGMA journal_mode=" + mode + "; CREATE TABLE filler(x); CREATE TABLE t(k INT, a INT, b INT, payload INT, PRIMARY KEY(k DESC)) WITHOUT ROWID; INSERT INTO t VALUES(1,7,9,100),(2,9,7,200); CREATE INDEX ix ON t(a);"))
+    let reader = must_db(Db::open(world, path))
+    let root_sql = "SELECT rootpage FROM sqlite_schema WHERE name='ix'"
+    let pk_sql = "SELECT payload FROM t WHERE k=1"
+    let by_a = "SELECT payload FROM t INDEXED BY ix WHERE a>=7 AND a<9"
+    let by_b = "SELECT payload FROM t INDEXED BY ix WHERE b>=7 AND b<9"
+    index_cache_expect(reader, pk_sql, 100L)
+    index_cache_expect(reader, by_a, 100L)
+    guard reader.catalog.find_index_root("SQLITE_AUTOINDEX_T_1") is Some(_) else { panic("missing WITHOUT ROWID root") }
+
+    must_db(writer.exec("DROP INDEX ix; CREATE INDEX ix ON t(b); DROP TABLE filler;"))
+    index_cache_expect(reader, by_b, 200L)
+    let before = query_int(reader, root_sql)
+    must_db(writer.exec("VACUUM"))
+    let after = query_int(reader, root_sql)
+    guard before != after else { panic(mode + " fixture did not move index root") }
+    index_cache_expect(reader, by_b, 200L)
+    index_cache_expect(reader, pk_sql, 100L)
+    guard reader.catalog.find_index_root("IX") is Some((_, root)) && root.to_int64() == after else {
+      panic(mode + " stale secondary index root")
+    }
+
+    must_db(reader.close())
+    must_db(writer.close())
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "prepared static index plan invalidates on DDL, TEMP shadow, VACUUM, ROLLBACK and peer DDL (DELETE + WAL)" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-static-plan-") is Ok(dir) else { panic("temp dir") }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/" + mode + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec("PRAGMA journal_mode=" + mode + "; CREATE TABLE filler(x TEXT); CREATE TABLE items(pk INTEGER PRIMARY KEY, grp TEXT NOT NULL, archived INT NOT NULL, id TEXT NOT NULL, val INT, ts INT); CREATE INDEX idx_lookup ON items(grp, archived, id); CREATE INDEX idx_range ON items(grp, ts); INSERT INTO items(grp, archived, id, val, ts) VALUES('g1',0,'i1',10,100),('g1',0,'i2',20,200),('g1',1,'i3',30,300),('g2',0,'i1',40,150);"))
+
+    // Reuse prepared point SELECT, range+ORDER BY SELECT, UPDATE, and DELETE across schema mutations.
+    let sel_pt = must_db(db.prepare("SELECT val FROM items WHERE grp = ?1 AND archived = 0 AND id = ?2"))
+    let sel_rng = must_db(db.prepare("SELECT id, val FROM items WHERE grp = ?1 AND ts >= ?2 AND ts < ?3 ORDER BY ts"))
+    let upd = must_db(db.prepare("UPDATE items SET val = ?1 WHERE grp = ?2 AND archived = 0 AND id = ?3"))
+    let del = must_db(db.prepare("DELETE FROM items WHERE grp = ?1 AND archived = 0 AND id = ?2"))
+
+    // 1. Baseline hits + NULL parameter empty short-circuit
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 10L else { panic(mode + " initial point") }
+    must_db(sel_pt.reset())
+    must_db(sel_pt.bind_null(1))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Done else { panic(mode + " null eq must return empty") }
+    must_db(sel_pt.reset())
+
+    must_db(sel_rng.bind_text(1, "g1"))
+    must_db(sel_rng.bind_int64(2, 100L))
+    must_db(sel_rng.bind_int64(3, 250L))
+    let rids : Array[String] = []
+    while must_db(sel_rng.step()) is Row { rids.push(must_db(sel_rng.column_text(0))) }
+    guard rids == ["i1", "i2"] else { panic(mode + " initial range") }
+    must_db(sel_rng.reset())
+
+    // 2. Prepared UPDATE via static index
+    must_db(upd.bind_int64(1, 15L))
+    must_db(upd.bind_text(2, "g1"))
+    must_db(upd.bind_text(3, "i1"))
+    guard must_db(upd.step()) is Done else { panic(mode + " initial upd") }
+    must_db(upd.reset())
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 15L else { panic(mode + " post-upd point") }
+    must_db(sel_pt.reset())
+
+    // 3. DROP INDEX + ROLLBACK must restore index plan; permanent DROP INDEX must fall back cleanly
+    must_db(db.exec("BEGIN; DROP INDEX idx_lookup;"))
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 15L else { panic(mode + " after drop in tx") }
+    must_db(sel_pt.reset())
+    must_db(db.exec("ROLLBACK;"))
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 15L else { panic(mode + " after rollback") }
+    must_db(sel_pt.reset())
+
+    // 4. TEMP table + TEMP index shadowing main table, then DROP TEMP restores main
+    must_db(db.exec("CREATE TEMP TABLE items(pk INTEGER PRIMARY KEY, grp TEXT NOT NULL, archived INT NOT NULL, id TEXT NOT NULL, val INT, ts INT); CREATE INDEX temp.idx_lookup ON items(grp, archived, id); INSERT INTO temp.items(grp, archived, id, val, ts) VALUES('g1',0,'i1',999,120);"))
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 999L else { panic(mode + " temp shadow") }
+    must_db(sel_pt.reset())
+    must_db(db.exec("DROP TABLE temp.items;"))
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 15L else { panic(mode + " post temp drop") }
+    must_db(sel_pt.reset())
+
+    // 5. ALTER TABLE ADD COLUMN invalidates prepared plans
+    must_db(db.exec("ALTER TABLE items ADD COLUMN extra INT DEFAULT 7;"))
+    must_db(upd.bind_int64(1, 18L))
+    must_db(upd.bind_text(2, "g1"))
+    must_db(upd.bind_text(3, "i1"))
+    guard must_db(upd.step()) is Done else { panic(mode + " post alter upd") }
+    must_db(upd.reset())
+
+    // 6. Cross-connection DROP TABLE filler + VACUUM (moves index rootpage!) + DROP/CREATE INDEX
+    let peer = must_db(Db::open(world, path))
+    let root_before = query_int(peer, "SELECT rootpage FROM sqlite_schema WHERE name='idx_lookup'")
+    must_db(peer.exec("DROP TABLE filler; VACUUM;"))
+    let root_after = query_int(peer, "SELECT rootpage FROM sqlite_schema WHERE name='idx_lookup'")
+    guard root_before != root_after else { panic(mode + " vacuum did not move rootpage") }
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 18L else { panic(mode + " post peer vacuum point") }
+    must_db(sel_pt.reset())
+
+    // 7. Prepared DELETE via static index + peer DROP+CREATE table
+    must_db(del.bind_text(1, "g1"))
+    must_db(del.bind_text(2, "i2"))
+    guard must_db(del.step()) is Done else { panic(mode + " del") }
+    must_db(del.reset())
+    guard query_int(db, "SELECT count(*) FROM items WHERE grp='g1' AND archived=0") == 1L else { panic(mode + " post del count") }
+
+    must_db(peer.exec("DROP TABLE items; CREATE TABLE items(pk INTEGER PRIMARY KEY, grp TEXT NOT NULL, archived INT NOT NULL, id TEXT NOT NULL, val INT, ts INT); CREATE INDEX idx_lookup ON items(grp, archived, id); INSERT INTO items(grp, archived, id, val, ts) VALUES('g1',0,'i1',77,50);"))
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 77L else { panic(mode + " post peer drop+create") }
+    must_db(sel_pt.reset())
+
+    must_db(sel_pt.finalize())
+    must_db(sel_rng.finalize())
+    must_db(upd.finalize())
+    must_db(del.finalize())
+    must_db(peer.close())
+    must_db(db.close())
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+struct LimitTickFunc {
+  calls : Array[Int]
+}
+
+impl sqlite_ext::ScalarFunction for LimitTickFunc {
+  fn name(self : LimitTickFunc) -> String { let _ = self; "limit_tick" }
+  fn arity(self : LimitTickFunc) -> Int { let _ = self; 1 }
+  fn deterministic(self : LimitTickFunc) -> Bool { let _ = self; false }
+  fn call(self : LimitTickFunc, _args : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    self.calls[0] = self.calls[0] + 1
+    Ok(sqlite_sql::Value::Integer(if (self.calls[0] % 2) == 1 { 1L } else { 0L }))
+  }
+  fn call_subtype(self : LimitTickFunc, _args : Array[sqlite_ext::JsonArgument]) -> Result[sqlite_ext::JsonResult, sqlite_sql::SqlError] {
+    self.calls[0] = self.calls[0] + 1
+    Ok(sqlite_ext::JsonResult::{ value: sqlite_sql::Value::Integer(if (self.calls[0] % 2) == 1 { 1L } else { 0L }), json_subtype: false })
+  }
+}
+
+test "prepared static index plan preserves ORDER BY alias shadowing and single LIMIT evaluation (DELETE + WAL)" (world : World) {
+  pred_safety_run_file_modes(world, fn(db, mode) {
+    // 1. ORDER BY projection alias shadowing must not be bypassed by static index order_by_satisfied.
+    must_db(db.exec("CREATE TABLE t(k INT); CREATE INDEX ix ON t(k); INSERT INTO t VALUES(1),(2);"))
+    let asc_stmt = must_db(db.prepare("SELECT -k AS k FROM t WHERE k>=?1 ORDER BY k LIMIT 1"))
+    let desc_stmt = must_db(db.prepare("SELECT -k AS k FROM t WHERE k>=?1 ORDER BY k DESC LIMIT 1"))
+    for _ in 0..<2 {
+      must_db(asc_stmt.bind_int64(1, 1L))
+      guard must_db(asc_stmt.step()) is Row && must_db(asc_stmt.column_int64(0)) == -2L else {
+        panic(mode + " ORDER BY alias ASC must yield -2")
+      }
+      must_db(asc_stmt.reset())
+
+      must_db(desc_stmt.bind_int64(1, 1L))
+      guard must_db(desc_stmt.step()) is Row && must_db(desc_stmt.column_int64(0)) == -1L else {
+        panic(mode + " ORDER BY alias DESC must yield -1")
+      }
+      must_db(desc_stmt.reset())
+    }
+    must_db(asc_stmt.finalize())
+    must_db(desc_stmt.finalize())
+
+    // 2. Fallback on non-exact REAL/INT coercion must not evaluate LIMIT UDF twice,
+    //    and StaticEmpty (NULL bound) must still evaluate LIMIT and preserve errors.
+    let calls : Array[Int] = [0]
+    must_db(db.register_scalar(LimitTickFunc::{ calls }))
+    must_db(db.register_scalar(BoomFunc::{}))
+    must_db(db.exec("CREATE TABLE u(r REAL); CREATE INDEX ir ON u(r); INSERT INTO u VALUES(1.0);"))
+    let stmt = must_db(db.prepare("SELECT r FROM u WHERE r<?1 LIMIT limit_tick(1)"))
+
+    calls[0] = 0
+    must_db(stmt.bind_int64(1, 2L))
+    guard must_db(stmt.step()) is Row && must_db(stmt.column_double(0)) == 1.0 && calls[0] == 1 else {
+      panic(mode + " normal bound expected 1.0 and 1 tick")
+    }
+    must_db(stmt.reset())
+
+    calls[0] = 0
+    must_db(stmt.bind_int64(1, 9007199254740993L))
+    guard must_db(stmt.step()) is Row && must_db(stmt.column_double(0)) == 1.0 && calls[0] == 1 else {
+      panic(mode + " first large-int fallback expected 1.0 and 1 tick, got calls=" + calls[0].to_string())
+    }
+    must_db(stmt.reset())
+
+    calls[0] = 0
+    must_db(stmt.bind_null(1))
+    guard must_db(stmt.step()) is Done && calls[0] == 1 else {
+      panic(mode + " NULL bound expected Done and 1 tick, got calls=" + calls[0].to_string())
+    }
+    must_db(stmt.reset())
+
+    calls[0] = 0
+    must_db(stmt.bind_int64(1, 9007199254740993L))
+    guard must_db(stmt.step()) is Row && must_db(stmt.column_double(0)) == 1.0 && calls[0] == 1 else {
+      panic(mode + " second large-int fallback expected 1.0 and 1 tick, got calls=" + calls[0].to_string())
+    }
+    must_db(stmt.finalize())
+
+    // StaticEmpty must still evaluate LIMIT and propagate errors.
+    let boom_stmt = must_db(db.prepare("SELECT r FROM u WHERE r<?1 LIMIT boom(1)"))
+    must_db(boom_stmt.bind_null(1))
+    guard boom_stmt.step() is Err(_) else { panic(mode + " StaticEmpty must still raise LIMIT UDF error") }
+    let _ = boom_stmt.finalize()
+
+    // 3. Progress handler (n_ops=1) must interrupt on hit (1), 0-row miss (42), and StaticEmpty (NULL).
+    let int_stmt = must_db(db.prepare("SELECT k FROM t WHERE k=?1"))
+    db.set_progress_handler(1, Some(fn() { true }))
+    for probe in [Some(1L), Some(42L), None, Some(1L), Some(42L)] {
+      match probe {
+        Some(v) => must_db(int_stmt.bind_int64(1, v))
+        None => must_db(int_stmt.bind_null(1))
+      }
+      match int_stmt.step() {
+        Err(err) if err.code == SQLITE_INTERRUPT => ()
+        Ok(_) => panic(mode + " progress handler failed to interrupt static index select")
+        Err(err) => panic(mode + " expected SQLITE_INTERRUPT (9), got " + err.code.to_string() + ": " + err.message)
+      }
+      let _ = int_stmt.reset()
+    }
+    db.set_progress_handler(0, None)
+    let _ = int_stmt.finalize()
+  })
+}

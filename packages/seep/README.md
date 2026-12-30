@@ -1,0 +1,291 @@
+# Seep
+
+Seep synchronizes causal state and content-addressed blobs across mutually authenticated
+byte streams or through a passive object store. Use `SeepEngine::step` to drive
+synchronization and `RelayCore::step` to drive a rendezvous relay. Both accept values,
+return effects, and use a host-supplied monotonic clock.
+
+## Changes in 0.6.0
+
+Use `SeepAppProfile::new(app_id, major_version, invite_prefix)` to construct profiles; malformed invites report `InvalidInvite`.
+Note: `seep-v0.6.1` was superseded by `0.6.2+` (missing `share-2` modules) and should not be pinned.
+
+## Cryptographic suite
+
+| Use | Primitive |
+|---|---|
+| Record and blob AEAD | ChaCha20-Poly1305 (through `crypto_accel`: SIMD on native hosts, the same constant-time Pion code on Wasm32) |
+| Content hash, record hash, KDF, MAC | BLAKE3 (hash, `derive_key`, keyed mode) |
+| Key exchange and static envelopes | `X25519MLKEM768` (TLS group `0x11EC`): `ml-kem-768` key or ciphertext first, X25519 last |
+| Roster (governance) and Connect `ReleaseHead` signatures | ML-DSA-87 |
+| TLS raw public keys, blind segment headers and `SealApproval` (1-byte `sig_alg`) | Ed25519 |
+
+TLS 1.3 keeps its own RFC 8446 key schedule (`TLS_CHACHA20_POLY1305_SHA256`). The
+hybrid KEM protects recorded traffic and stored envelopes against a future quantum
+adversary; Ed25519 authenticates live sessions, blind segments and seal approvals
+only, while ML-DSA-87 keeps the roster and Connect release heads verifiable by a
+device that was offline for years. The measured AEAD choice is in `bench/aead`
+(native and Wasm32 p50/p95 for 32 B to 4 MiB).
+
+## Host contract
+
+- **Transport** — hand an authenticated outer stream (`seep_quic` with mutual Ed25519 RPK TLS 1.3 and
+  `X25519MLKEM768` on `seep_alpn`) to `SeepEngine` via `SeepEvent::OpenStream(StreamOpen)` with a unique `stream_id`,
+  `outbound = true` for locally initiated streams (which emit the initial `OfferProof`), the 32-byte `peer_tls_key`,
+  and a 32-byte `exporter_secret` exported with `AppDomain::exporter_label()` and context `Some(group_id)`. Inbound
+  streams must call `OpenStream` before `BytesReceived` (each chunk <= 65,536 B). Rejected `OpenStream` emits
+  `Fault(Some(id), err)` and `Close(id)` (duplicate active `stream_id` emits only `Fault(None, State)` without closing
+  the live stream). `Write` emits length-prefixed Seep frames directly; pairing/sharing over relays keep inner TLS.
+- **Clock and entropy** — call `step(event, now_ms)` on readiness and deadlines. `next_deadline_ms() == None`
+  allows an indefinite wait. Supply fresh CSPRNG output for identities (32-byte Ed25519, 32-byte ML-DSA-87 and
+  64-byte ML-KEM seeds), handshakes, invitations, roster signatures and recipient envelopes.
+- **Keys** — open `EpochKeys` with `SignedRoster::open_epoch` and update them with `RosterChanged`.
+  Writers hold `K_rw` and derive `K_read`. Persist `keys_epoch_id` with the keys for `new_with_epoch`.
+  A newer roster epoch syncs over the control stream. Persist its KeyShare and checkpoint before connecting for data.
+  Seal writable cloud credentials with `BlindKeys::seal_write_credential` using `EpochKeys::rw_secret`.
+  `confirms_epoch_keys` checks `K_read` for a current or retained epoch. Check current tenure and write authority separately.
+- **Blob storage** — request blobs with `WantBlob(ref)` and evict with `ForgetBlob(digest)`. `RegisterBlob` records
+  local availability (register then `WantBlob` to resume). Answer `LoadBlob(digest)` with `RegisterBlob` or
+  `BlobUnavailable(digest)`. First network receipt of an unregistered wanted manifest pauses chunk requests behind
+  `ResolveLocalChunks(token, manifest)`; reply `LocalChunksResolved(token, bitfield)` to reuse local chunks (short
+  zero-padded, excess bits and stale tokens ignored). Save `blob_manifest` and bitmap. Answer `ReadChunk(token, chunk, offset, size, expected_hash)` with `ChunkRead` after verifying `expected_hash` once (empty clears availability). Execute `BlindEffect` via `BlindStore`; `Exists`/`can_delete` serve collection.
+- **Durability** — apply `PersistDelta(token, batch, changed_keys, added_refs, removed_refs)` via `apply_batch_checked`
+  in arrival order. `added_refs`/`removed_refs` are per-cell multisets (same-ref overwrite emits both; removal does not
+  imply zero remaining refs); hosts maintain their own refcounts and act only after `DurableAck(token, true)`. Only
+  active writers with `K_rw` submit `LocalDelta`; active members submit `BlindDelta` with a batch from `BlindReplica::verified_batches`. The
+  state fence serializes state and roster writes; verified chunks emit concurrent `PersistChunk` effects. Report storage
+  failure with `DurableAck(token, false)` and discarded obsolete rosters with `RejectStaleRoster(token)`.
+
+`has_pending_work()` includes the 1s busy window after serving a manifest or chunk. `has_missing_chunks()` covers local
+missing chunks. `is_control_synchronized(stream)` checks roster tips and pulls. `is_stream_quiescent(stream)` checks
+sync, protocol work and local durability; also check missing chunks, write queue and reconnect policy before closing.
+
+Sync uses ALPN `seep/5` over authenticated outer QUIC TLS 1.3 (no inner TLS); pairing uses `seep/pair-4`.
+`set_connection_limits` caps active/pending peers (default 256/128). Bound sync streams stay open when idle; unanswered
+`Want` requests time out after 10s. Hosts must report `StreamClosed` in finite time after silent disconnect. All
+connections require mutual Ed25519 RPK TLS 1.3 with `X25519MLKEM768` and no resumption.
+
+## Wire contracts
+
+- **Application domain.** `BLAKE3-derive_key("seep/3 app domain", "seep/3" ||
+  UTF-8 application ID || big-endian major version)`. Every label, group id,
+  fingerprint and key of v3 is new: v1 and v2 identities, groups, rosters and
+  invitations are not accepted. Sync (`seep/5`) and pairing (`seep/pair-4`) share
+  the same identity domain and SNI `seep.local`. `ctrl_disc_key(group)` is a
+  group-fixed control discovery key and `ctrl_slot(group, peer_fp)` gives every
+  (historical) member its own control relay slot; neither depends on the epoch.
+- **Identity.** `DeviceCard` is `ed25519 (32) || ml-dsa-87 (2,592) || ml-kem-768
+  (1,184) || x25519 (32)` = 3,840 bytes, with no self-signature: TLS
+  `CertificateVerify` proves the Ed25519 key online, pairing carries the card inside
+  that channel, and the ML-DSA-87 signature of the admitting operation endorses the
+  whole card. The fingerprint is `BLAKE3-derive_key("seep/4 device fingerprint",
+  tls_key || governance_key || kem_key)` and the actor id its first 16 bytes.
+  `identity.bin` is 161 bytes: `0x04 || domain id || ed25519 seed || ml-dsa-87 seed
+  || kem seed`, checked against the domain before any key is derived (older version
+  bytes return `LegacyFormat`).
+- **Membership (v4 causal roster with explicit anchors).** The roster is a DAG of
+  signed operations
+  `"SRO4" || group || signer_fp || signer_grant || anchor_epoch[32] || parent_count u16 ||
+  sorted parents || kind || payload_len u32 || payload` followed by an ML-DSA-87
+  signature over `label("seep/3/sign") || domain || body` (`label` is a u32 big-endian
+  length and the ASCII bytes)
+  (`op_id = BLAKE3-derive_key("seep/3 roster op", domain || body)`). Kinds:
+  `0 Genesis` (32-byte `seed`, founder card, first-epoch envelope, `confirm32`; its id
+  is the founder grant and first epoch), `1 Admit(invite, role, card, Welcome envelope)` (the
+  device is active at once, no rotation), `2 Revoke(target_fp, target_grant[, checkpoint])`,
+  `3 Leave`, `4 EpochAdvance(count u16, role bitmap, envelopes sorted by fp,
+  confirm32)` (recipients are exactly the alive members of the anchored view, both
+  roles), `5 Promote(target_fp, target_grant, K_rw envelope)` and
+  `6 KeyShare(target_fp, target_grant, epoch_id, role, envelope)`. A tenure is
+  `(fp, grant_id)`; `grant_id` is the admitting operation id. Unknown kinds are
+  refused.
+  - **Roles.** `ReadWrite` members write state and blind segments and sign every
+    operation. `ReadOnly` members read, sync and seed chunks in both directions, and
+    sign only their own `Leave`; they never enter the revocation graph as signers.
+    Roles only grow: `Promote` (anchored on the current epoch, carrying `K_rw`)
+    opens a new read-write tenure for the same card whose grant is the Promote's
+    id and whose issuer is the promoter; while that tenure is valid it replaces the
+    read-only one, and it fails through the ordinary admission chain when its
+    promoter's operation does not stand (a void Promote grants nothing). There is
+    no demotion: revoke and invite again.
+  - **Rule V (merge).** With `w = Eval(Anc(op), pin = anchor).epoch_id()`:
+    (1) the Genesis is an anchor like every epoch; (2) `anchor_epoch` is an epoch of
+    `Anc(op)` that delivered a key to exactly `(signer_fp, signer_grant)` (as a
+    recipient, by the tenure's own Admit, a Promote or an effective KeyShare; a key
+    delivered to an earlier tenure of the same device does not count); (3) no epoch
+    after the anchor on the way to `w` delivered one to it (no stale anchors, yet a
+    device waiting for a KeyShare keeps signing); (4) operations that seal the
+    current key (`Admit`, `Promote`) need `anchor == w`; the signer must be a member
+    of that anchored view, read-write for everything but `Leave`.
+  - **Evaluation** (`eval_roster(dag, local_pinned_epoch)`, pure). Rule C: a pinned
+    epoch `E` is a checkpoint. A tenure that existed in `Anc(E)` but is not one of
+    `E`'s recipients stays out for good, and it and any tenure it admitted outside
+    `Anc(E)` are cut off: their operations outside `Anc(E)` are ignored. Stage 1
+    settles acyclic revocations source to sink: an operation of a removed device
+    stays in force only if every effective revocation of it saw the operation.
+    Stage 2 never picks a mutual-revocation winner: a cycle is a `Dispute`; a
+    party's operations before the fork stay in force, those after wait; the outcome
+    is `PendingDispute` until the device chooses a side with `pin_epoch`, and pinned
+    sides keep their own group (`MutualRevokeSplit`). Stage 3 picks the epoch:
+    causally maximal epochs whose signer's operation is in force, smallest op id;
+    with a pin only the pin or its descendants qualify, never one that seals for a
+    tenure the checkpoint excluded (`needs_epoch_for_blind_write` instead). A
+    removed, void or departed tenure that still holds the winning key sets
+    `needs_epoch_for_blind_write`; members whose key is missing or below their role
+    (a reader promoted concurrently with a rotation) appear in
+    `missing_keyshare_targets`. Concurrent leaves keep the smallest leave op id.
+    Concurrent epochs over the same members that a pin cannot follow merge: the side
+    whose latest epoch has the larger id sets `needs_epoch_for_blind_write`. Before
+    any rotation the host calls `reassert_targets` and uses `sign_reassert` for
+    the returned tenures. A reassertion can cite a checkpoint that kept the
+    base tenure but cut its promotion, so it excludes only the promotion.
+    `sign_epoch_advance` refuses while any exclusion needs reassertion. Concurrent admissions of one
+    invitation, fingerprint or actor settle in op id order. Cards are decoded and
+    signatures verified once, when an operation is ingested.
+  - **Keys.** Every rotation samples `K_rw`; `K_read = BLAKE3-derive_key(
+    "seep/3/epoch-read", group || K_rw)` and `K_rw_secret = BLAKE3-derive_key(
+    "seep/3/rw-secret", group || K_rw)`. Writers receive `K_rw`, readers `K_read`.
+    An envelope is the 1,120-byte `X25519MLKEM768` encapsulation to the card's KEM
+    key and the ChaCha20-Poly1305 wrapped key (1,168 bytes); its key and nonce are
+    derived from the 64-byte hybrid secret, the encapsulation, the recipient key and
+    the AAD `(purpose, domain, group, parents frontier digest, recipient fp, key
+    level, epoch id)`. `confirm32 = BLAKE3-keyed(derive(K_read, "epoch-confirm",
+    group), BLAKE3-derive_key("seep/4 epoch unsigned", unsigned bytes without confirm32))`
+    commits to every envelope and is checked in constant time before a key is used;
+    a writer checks the `K_read` it derives. `EpochRepair` is a local limiter: one
+    repair rotation per bad epoch and a cool-down for a signer whose epochs failed
+    twice in a row. Removal is `Revoke` followed by `EpochAdvance` in one local transaction.
+  - **Storage & checkpoints.** `encode` writes v4 (`group_id || 0x04 || count u32 || ops || pin`, Genesis first) or v5 (`group_id || 0x05 || checkpoint || post_count u32 || post_ops || pin`, checkpoint-rooted); older files return `LegacyFormat`.
+    A roster is at most 32 MiB (op <= 320,000 B; local admissions stop at 12 MiB). `truncate_to(epoch_id)` is never triggered automatically on sync:
+    the host invokes it by budget policy with a lagged cut point (`select_checkpoint_epoch` / `should_checkpoint`, keeping `min_tail_ops >= 8`).
+    Sync and Welcome carry `0x03 || cp` or chunked `0x04 || idx u16 || total u16 || slice` (<= 256 KiB); sync only verifies `f(Anc(E))` byte-for-byte without truncating locally, returning `RosterTruncated` when local history or truncated parents are missing.
+  - **Active member trust boundary:** All active writers share a common trust
+    boundary over CRDT data writes and causal context (`DotContext`). Enforcing
+    write revocation relies on `Revoke` + `EpochAdvance`, not on unsigned causal
+    context validation between active writers. State is requested from and
+    accepted from read-write peers only (readers seed chunks, never relay state),
+    and every actor a received batch names (context ranges, entity births and
+    tombstones, cell births and clocks) must belong to a tenure that validly held
+    the read-write role. A read-only member therefore neither writes nor deletes.
+    Writes are not signed per batch yet: a compromised writer can still forge
+    sequence numbers for another actor, causing the victim device's subsequent local
+    writes to fail loud with `SeepError::State`, and full recovery requires the
+    victim device to rejoin with a fresh device identity. Removal cannot recall
+    plaintext already read, keys already delivered or cloud credentials already
+    obtained.
+- **Invitation.** A short code has 20 letters, including an application-domain
+  check letter. It can be entered directly or carried in a join URI. Malformed
+  codes return `InvalidInvite`. `PairingSession` authenticates both
+  raw public keys, then the initiator commits with its card; the responder answers
+  with its commit and the Pre-SAS binding `group_id || issuer_grant`, which is mixed
+  into its commitment and the six-digit code. The invitation id binds domain,
+  group, issuer tenure and ticket. After confirmation a read-write issuer signs an
+  `Admit` with the role it chooses and streams the roster as a paged Welcome
+  (`WelcomeStart` binds the target tip and epoch, then `RosterPage` carries
+  canonical signed operations starting with Genesis). No key travels in clear:
+  the applicant opens its key from its `Admit`
+  envelope and checks `confirm32`.
+- **Synchronization.** A 16-byte keyed summary (BLAKE3 under `K_read`) covers
+  ordered live-entry commitments, the complete causal context (including holes),
+  roster tip, and epoch ID. `Offer` advertises what is durable. `Want` requests an
+  exact range, a complete-context follow-up or blob bytes. State fragments and
+  signed storage segments are capped at 4 MiB. `Data` fulfils that request. Range
+  leases are disjoint locally and never update causal state on their own. A
+  complete-context follow-up removes versions that are outside the fetched ranges.
+  Each frame is at most 65,536 bytes including its four-byte length and
+  continuation bit. A reassembled message is capped at 16 MiB. Rosters never travel
+  whole: `Want 7` (target tip, cursor, known heads) and `Data 8` (target, start,
+  next, more, operations) page the canonical topological diff in pages of at most
+  1 MiB and 64 operations. Pairing and sync share the same cursor and progress
+  checks, with cumulative limits of 32 MiB and 8,192 operations per transfer.
+  A control stream for a removed member carries only the history through its
+  removal. A control stream for a current member waiting for keys carries
+  its roster diff, including any signed KeyShare.
+- **Blobs.** Inline values are at most 16 KiB. Manifests use BLAKE3 and FastCDC 256 KiB chunks (64 KiB–1 MiB).
+  Offers omit blob entries. `ManifestQuery` (Want 12) and `ManifestPage` (Data 13, up to 4,096 `[hash32 | len_u32_be]` entries)
+  verify page hashes against `BlobRef.manifest_root` before use; continuation frames carry whole chunks.
+  `set_swarm_limits` configures a 32-64 chunk window (default 64) and 16-32 MiB credit (default 16 MiB). Both roles can seed.
+- **Rendezvous.** TCP starts with
+  `"SEEP" | 01 | l/d | flags | 00 | slot[32] | [mac[16]]`. WebSocket uses
+  `/v1/meet/<64hex>?r=l|d[&m=<32hex>]` on an endpoint such as
+  `wss://relay.example.net`. Bit 0 signals a MAC on TCP. A new listener replaces
+  the old listener. With no waiting listener, an empty slot returns TCP
+  `0x10` or HTTP 404, and an active splice returns conflict. A splice frees the
+  waiting seat. The optional access MAC is the first 16 bytes of HMAC-SHA256
+  over the ASCII label `seep/1/meet-mac`, a zero byte, and the raw 32-byte slot
+  (unchanged in v3: it is the wire contract of deployed relays, outside the
+  group's cryptography). Each splice gets two 64 KiB directions, pauses a
+  source as its destination fills, warns at 120 MiB, and drains at 128 MiB.
+  The idle limit is 60 seconds. Waiting `r=l` listeners receive a keepalive
+  action after 45 seconds and must send a 1-byte `[0x00]` (`meet_keepalive_byte`)
+  keepalive frame within every 120 seconds (recommended 45 seconds) to refresh
+  the listening idle timeout. An IP can hold eight listeners. The defaults admit
+  60 dials per rolling minute per IP and 256 streams. On
+  `RelayAction::Reply(conn, RelayReply::Matched)`, both TCP and WebSocket hosts
+  send a 1-byte binary readiness frame `[0x01]` (`meet_ready_byte`) to each
+  endpoint before switching to transparent byte forwarding. `meet/1` serves
+  pairing (`PairingSession`) and Connect share bootstrap (`ShareCapability::bootstrap_slot`)
+  only — live sync runs over outer `seep_quic` `seep/5` streams and `/v1/pkt` rather
+  than feeding `meet/1` to `SeepEngine`. Client adapters consume `[0x01]` (stripping
+  leading in-flight `[0x00]` keepalives) before forwarding to `PairingSession` or share bootstrap.
+
+## Passive storage
+
+Members can also exchange state through an object store that nobody has to trust: every
+object is sealed, and segments are signed by read-write members. `BlindReplica` publishes
+committed delta batches and reads other writers, `BlindCollector` deletes content no head
+refers to any more, and both run against a `BlindStore` (S3, WebDAV, mailbox). All names
+start with `v4/`, and content objects survive a change of epoch without another upload.
+Names, formats, durable rows, the collection handshake and its known limits are in
+[PASSIVE_STORAGE.md](PASSIVE_STORAGE.md).
+
+## Sharing
+
+The transport-independent `seep/share-2` protocol uses one frame format for
+main-group and guest peers after authenticating per-share Ed25519 pseudonyms.
+The 97-byte v2 capability (130 base64url chars; v1 rejected with `LegacyFormat`)
+holds version `2`, 32-byte share/job ID, 32-byte bearer secret, and
+`BLAKE3("seep/share-2 pubkey", mldsa87_pk)`. Writers keep the ML-DSA-87 signing
+seed in protected credentials. Each 7,336-byte `ReleaseHead` holds `SSH2`,
+1-byte flags (bit 0 = expiry, bit 1 reserved), job ID, version, `tree_root`,
+`table_root`, expiry in Unix ms, 2,592-byte ML-DSA-87 pubkey, and 4,627-byte
+signature; receivers check the pubkey hash before verifying the signature.
+`ShareSwarm` enforces monotonic `max_installed_version` anti-rollback (highest
+head digest breaks ties). The paged `ShareTable` maps validated relative paths
+to `BlobRef`/`PackedBlobManifest` records committed by `table_root`. Stateless
+`chunk_select_start` / `select_next_chunks` stagger starts per `(node_id,
+digest)` and prefer rarest-first chunks when peer bitmaps are known.
+
+`ShareSwarm` reserves incoming guest data before requesting it (8 MiB pool,
+four blocks per guest) and releases reservations after storing or discarding
+verified blocks; corruption disconnects and blacklists the pseudonym. Main-group
+peers recheck incoming guest blocks against the authenticated root. Unexpired
+heads provide local GC roots; roster operations never carry share heads or
+expiries. PEX is capped at 32 addresses per peer per 120 s, and LAN discovery
+tags rotate every five minutes.
+
+Hosts use `ShareIdentity::tls_client` / `tls_server` with `ConnectionEntropy`
+for mutual Ed25519 raw public keys on `seep/share-2`, verify capability proofs
+via `EXPORTER-seep/share-2`, and use `ShareCapability::bootstrap_slot` on meet/1.
+
+## Verification
+
+```sh
+pionc fmt --check packages/seep
+pionc check --json --include-tests packages/seep
+pionc test --json packages/seep
+pionc build --target wasm32 -o /tmp/seep.wasm packages/seep/wasm_smoke
+sh packages/seep/bench/run_bench.sh
+pionc build --release -o /tmp/seep-aead packages/seep/bench/aead && /tmp/seep-aead
+```
+
+The readiness-driven memory host runs the full TLS and synchronization paths.
+The native blocking host uses two threads and the same engine. The Node.js
+benchmark reference performs the same TCP and WebSocket request round trip
+on the same generated inputs. The runner checks the SHA-256 of every stdout
+sample before reporting timings.
+
+The upload probe can be built in release mode from `packages/seep/bench/upload`.
+It drives 64 MiB through the one-pack effect interface with a sink that
+acknowledges each write before requesting the next pack. Measure peak RSS
+for the probe executable separately from compilation.

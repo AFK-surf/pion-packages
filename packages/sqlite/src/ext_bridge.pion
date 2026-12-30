@@ -1,0 +1,413 @@
+import "fs"
+import "ioerr"
+import "rand"
+import "sqlite_ext"
+import "sqlite_sql"
+import "sqlite_storage"
+
+struct VirtualInstance {
+  module_name : String
+  schema : sqlite_sql::TableSchema
+  table : dyn sqlite_ext::VirtualTable
+  schema_rowid : Int64
+  meta_rowid : Int64
+  schema_obj : sqlite_sql::SchemaObject
+  rows_table : String
+  shadow_tables : Array[String]
+  mut loaded : Bool
+}
+
+fn StorageCatalog::has_scalar_extension(self : StorageCatalog, name : String, arity : Int) -> Bool {
+  (name == fts_aux_function && arity >= 4) || self.extensions.find_scalar(name, arity) is Some(_)
+}
+
+fn StorageCatalog::has_aggregate_extension(self : StorageCatalog, name : String, arity : Int) -> Bool {
+  sqlite_ext::is_json_aggregate(name, arity) || self.extensions.find_aggregate(name, arity) is Some(_)
+}
+
+fn StorageCatalog::eval_aggregate_extension(
+  self : StorageCatalog,
+  name : String,
+  rows : Array[Array[(sqlite_sql::Value, Int)]],
+) -> Option[Result[(sqlite_sql::Value, Int), sqlite_sql::SqlError]] {
+  let arity = if rows.length() > 0 { rows[0].length() } else { -1 }
+  if sqlite_ext::is_json_aggregate(name, if arity >= 0 { arity } else {
+    let lower = sqlite_sql::ascii_lower_string(name)
+    if lower == "json_group_object" || lower == "jsonb_group_object" { 2 } else { 1 }
+  }) {
+    let forwarded : Array[Array[sqlite_ext::JsonArgument]] = []
+    for row in rows {
+      let args : Array[sqlite_ext::JsonArgument] = []
+      for arg in row {
+        let (value, subtype) = arg
+        args.push(sqlite_ext::JsonArgument::{ value, json_subtype: subtype == 74 })
+      }
+      forwarded.push(args)
+    }
+    return match sqlite_ext::json_aggregate_subtype(name, forwarded) {
+      Some(Ok(result)) => Some(Ok((result.value, result.subtype())))
+      Some(Err(err)) => Some(Err(err))
+      None => None
+    }
+  }
+  let agg = match self.extensions.find_aggregate(name, arity) {
+    Some(a) => a
+    None => match self.extensions.find_aggregate(name, 1) {
+      Some(a) => a
+      None => match self.extensions.find_aggregate(name, 2) {
+        Some(a) => a
+        None => return None
+      }
+    }
+  }
+  let state = match agg.init() {
+    Ok(s) => s
+    Err(err) => return Some(Err(err))
+  }
+  for row in rows {
+    let values : Array[sqlite_sql::Value] = []
+    for arg in row { values.push(arg.0) }
+    if state.step(values) is Err(err) { return Some(Err(err)) }
+  }
+  Some(match state.finalize() {
+    Ok(value) => Ok((value, 0))
+    Err(err) => Err(err)
+  })
+}
+
+fn StorageCatalog::call_scalar_extension(self : StorageCatalog, name : String, args : Array[(sqlite_sql::Value, Int)]) -> Option[Result[(sqlite_sql::Value, Int), sqlite_sql::SqlError]] {
+  if name == fts_aux_function { return Some(self.call_fts_aux(args)) }
+  guard self.extensions.find_scalar(name, args.length()) is Some(function) else { return None }
+  let forwarded : Array[sqlite_ext::JsonArgument] = []
+  for arg in args {
+    let (value, subtype) = arg
+    forwarded.push(sqlite_ext::JsonArgument::{ value, json_subtype: subtype == 74 })
+  }
+  Some(match function.call_subtype(forwarded) {
+    Ok(result) => Ok((result.value, result.subtype()))
+    Err(error) => Err(error)
+  })
+}
+
+fn StorageCatalog::is_table_valued_extension(self : StorageCatalog, name : String) -> Bool {
+  let name = sqlite_sql::ascii_lower_string(name)
+  name == "json_each" || name == "json_tree" || name == temp_schema_tvf_name
+}
+
+fn filter_virtual(table : dyn sqlite_ext::VirtualTable, predicates : Array[sqlite_ext::IndexConstraint], values : Array[sqlite_sql::Value]) -> Result[dyn sqlite_ext::VirtualTableCursor, sqlite_sql::SqlError] {
+  let plan = table.best_index(predicates)?
+  let args : Array[sqlite_sql::Value] = []
+  for index in plan.constraints {
+    if index < 0 || index >= values.length() { return Err(sqlite_sql::SqlError::Runtime("invalid virtual table constraint plan")) }
+    args.push(values[index])
+  }
+  let cursor = table.open()?
+  cursor.filter(plan, predicates, args)?
+  Ok(cursor)
+}
+
+fn StorageCatalog::table_valued_columns(self : StorageCatalog, name : String) -> Array[String] {
+  if sqlite_sql::ascii_eq_ignore_case(name, temp_schema_tvf_name) {
+    return ["type", "name", "tbl_name", "rootpage", "sql"]
+  }
+  if self.is_table_valued_extension(name) && self.extensions.find_module(name) is Some(table) { table.columns() }
+  else { [] }
+}
+
+fn same_opt_fn[T](a : Option[T], b : Option[T]) -> Bool {
+  match (a, b) { (Some(x), Some(y)) => physical_equal(x, y); (None, None) => true; (Some(_), None) | (None, Some(_)) => false }
+}
+
+fn StorageCatalog::ext_hooks(self : StorageCatalog) -> sqlite_sql::CatalogExtHooks {
+  if self.cached_ext_hooks is Some(hooks) { return hooks }
+  let text_encoding = self.text_encoding()
+  self.temp_db.set_text_encoding(text_encoding)
+  let hooks = sqlite_sql::CatalogExtHooks::{
+    ..sqlite_sql::CatalogExtHooks::none(),
+    text_encoding,
+    seek_index_range: Some(fn(idx, pref, lo, hi, vis) { self.seek_index_range(idx, pref, lo, hi, vis) }),
+    seek_index_covering: Some(fn(idx, pref, lo, hi, needed, vis) { self.seek_index_covering(idx, pref, lo, hi, needed, vis) }),
+    prepare_index_probe: Some(fn(cur, idx, needed, preserve_pk, rev, reuse_row) {
+      guard self.cached_ext_hooks is Some(base) && same_opt_fn(cur.seek_index_covering, base.seek_index_covering) &&
+      same_opt_fn(cur.seek_index_range, base.seek_index_range) && same_opt_fn(cur.seek_index_range_reverse, base.seek_index_range_reverse) else {
+        return None
+      }
+      Some(self.prepare_index_probe(idx, needed, preserve_pk, rev, reuse_row))
+    }),
+    prepare_index_probe_split: Some(fn(cur, idx, first, full) {
+      guard self.cached_ext_hooks is Some(base) && same_opt_fn(cur.prepare_index_probe, base.prepare_index_probe) &&
+      same_opt_fn(cur.seek_index_covering, base.seek_index_covering) && same_opt_fn(cur.seek_index_range, base.seek_index_range) &&
+      same_opt_fn(cur.seek_index_range_reverse, base.seek_index_range_reverse) &&
+      same_opt_fn(cur.get_row_by_rowid_projected, base.get_row_by_rowid_projected) else { return None }
+      self.prepare_index_probe_split(idx, first, full)
+    }),
+    count_index_range: Some(fn(idx, pref, lo, hi, non_null_col, on_step) { self.count_index_range(idx, pref, lo, hi, non_null_col, on_step) }),
+    seek_index_range_reverse: Some(fn(idx, pref, lo, hi, needed, vis) { self.seek_index_range_reverse(idx, pref, lo, hi, needed, vis) }),
+    seek_index_tuple_range: Some(fn(idx, pref, lo, hi, rev, needed, vis) { self.seek_index_tuple_range(idx, pref, lo, hi, rev, needed, vis) }),
+    seek_index_deferred: Some(fn(idx, pref, lo, hi, rev, needed, vis) { self.seek_index_deferred(idx, pref, lo, hi, rev, needed, vis) }),
+    seek_index_deferred_staged: Some(fn(cur, idx, pref, lo, hi, rev, needed, where_needed, uncond_post, on_init, on_w, on_k) {
+      guard self.cached_ext_hooks is Some(base) && same_opt_fn(cur.seek_index_deferred, base.seek_index_deferred) else { return Ok(false) }
+      self.seek_index_deferred_staged(idx, pref, lo, hi, rev, needed, where_needed, uncond_post, on_init, on_w, on_k)
+    }),
+    scan_table_rowid_range: Some(fn(name, lo, hi, rev, needed, vis) { self.scan_table_rowid_range(name, lo, hi, rev, needed, vis) }),
+    analyze_index: Some(fn(table, index) { self.analyze_index(table, index) }),
+    create_unique_index: Some(fn(index) { self.create_checked_unique_index(index) }),
+    has_scalar_ext: Some(fn(name, arity) { self.has_scalar_extension(name, arity) }),
+    scalar_ext_deterministic: Some(fn(name, arity) {
+      match self.extensions.find_scalar(name, arity) {
+        Some(function) => function.deterministic()
+        None => false
+      }
+    }),
+    call_scalar_ext: Some(fn(name, args) { self.call_scalar_extension(name, args) }),
+    call_scalar_ext2: Some(fn(name, a0, a1) { self.extensions.call_scalar2(name, a0, a1) }),
+    prepare_scalar_ext2: Some(fn(name) { self.extensions.prepare_scalar2(name) }),
+    has_aggregate_ext: Some(fn(name, arity) { self.has_aggregate_extension(name, arity) }),
+    eval_aggregate_ext: Some(fn(name, rows) { self.eval_aggregate_extension(name, rows) }),
+    is_virtual_table: Some(fn(name) { !self.is_temp_table_name(name) && self.noted_extension(name) is Some(_) }),
+    is_table_valued_ext: Some(fn(name) { self.is_table_valued_extension(name) }),
+    json_each_input_is_safe: if self.builtin_json_each { Some(fn(value) {
+      value.is_null() || sqlite_ext::json_call("json_valid", [value, sqlite_sql::Value::Integer(10L)]) is Ok(sqlite_sql::Value::Integer(1L))
+    }) } else { None },
+    query_table_valued_ext: Some(fn(name, args) { self.query_table_valued_extension(name, args) }),
+    query_table_valued_ext_projected: Some(fn(name, args, col_mask) { self.query_table_valued_extension_projected(name, args, col_mask) }),
+    match_virtual_table: Some(fn(name, col, pattern) { self.match_virtual_extension(name, col, pattern) }),
+    create_virtual_table: Some(fn(name, if_missing, module, args) { self.create_virtual_extension(name, if_missing, module, args) }),
+    get_row_by_rowid_projected: Some(fn(name, rowid, needed) { self.get_row_by_rowid_projected(name, rowid, needed) }),
+    scan_table_projected_each: Some(fn(name, needed, visit) { self.scan_table_projected_each(name, needed, visit) }),
+    scan_table_col_length_each: Some(fn(name, col_idx, visit) { self.scan_table_col_length_each(name, col_idx, visit) }),
+    scan_rowid_col_length: Some(fn(name, lower, upper, col, needed, accept, visit) {
+      self.scan_rowid_col_length(name, lower, upper, col, needed, accept, visit)
+    }),
+    seek_index_col_length: Some(fn(plan, col, needed, accept, visit) {
+      self.seek_index_col_length(plan, col, needed, accept, visit)
+    }),
+    scan_table_filtered_projected_each: Some(fn(name, filter_cols, output_cols, accept, visit) {
+      self.scan_table_filtered_projected_each(name, filter_cols, output_cols, accept, visit)
+    }),
+    scan_table_fast_filter: Some(fn(name, preds, output_cols, on_step, visit) {
+      self.scan_table_fast_filter(name, preds, output_cols, on_step, visit)
+    }),
+    vacuum: Some(fn(target, path) {
+      match path {
+        Some(path) => self.vacuum_into(target, path)
+        None => self.vacuum(target=target)
+      }
+    }),
+    random_bytes: Some(fn(n) { self.generate_random_bytes(n) }),
+  }
+  self.cached_ext_hooks = Some(hooks)
+  hooks
+}
+
+fn StorageCatalog::allow_os_random(self : StorageCatalog, world : World) -> Unit {
+  self.random_source = Some(fn(n) {
+    match rand::random_bytes(world, n) {
+      Ok(bytes) => Ok(bytes)
+      Err(error) => Err(sqlite_sql::SqlError::Io("random entropy unavailable: " + error.to_string()))
+    }
+  })
+}
+
+fn StorageCatalog::allow_random_word(
+  self : StorageCatalog,
+  random_word : () -> Result[UInt, sqlite_storage::StorageError],
+) -> Unit {
+  self.random_source = Some(fn(n) {
+    let out = Bytes::new(n)
+    let mut i = 0
+    while i < n {
+      let word = storage_result(random_word())?
+      let mut shift = 24
+      while shift >= 0 && i < n {
+        out[i] = ((word >> shift) & 0xFFU).to_int().to_byte()
+        i = i + 1
+        shift = shift - 8
+      }
+    }
+    Ok(out)
+  })
+}
+
+fn StorageCatalog::generate_random_bytes(self : StorageCatalog, n : Int) -> Result[Bytes, sqlite_sql::SqlError] {
+  guard self.random_source is Some(gen) else {
+    return Err(sqlite_sql::SqlError::Runtime("random source not configured"))
+  }
+  gen(n)
+}
+
+fn StorageCatalog::allow_vacuum_into(self : StorageCatalog, world : World) -> Unit {
+  self.vacuum_output = Some(fn(path, page_size, rebuild) {
+    // Fast rejection also handles a destination that is the open source file.
+    if fs::stat(world, path) is Ok(info) && info.size > 0L {
+      return Err(sqlite_sql::SqlError::Runtime("output file already exists"))
+    }
+    // Claim creation explicitly so cleanup never removes a caller's empty file.
+    let created = match fs::open(world, path, fs::OpenOptions::{ ..fs::open_options(), write: true, create_new: true }) {
+      Ok(placeholder) => {
+        let info = fs::file_metadata(world, placeholder)
+        let closed = fs::close(world, placeholder)
+        if closed is Err(error) { return Err(sqlite_sql::SqlError::Io(error.to_string())) }
+        match info {
+          Ok(info) => Some(info)
+          Err(error) => return Err(sqlite_sql::SqlError::Io(error.to_string()))
+        }
+      }
+      Err(error) if ioerr::is_already_exists(error) => None
+      Err(error) => return Err(sqlite_sql::SqlError::Io(error.to_string()))
+    }
+    let cleanup_placeholder = fn() -> Unit {
+      if created is Some(entry) && fs::lstat(world, path) is Ok(current) &&
+      current.kind is File && current.size == 0L && current.dev == entry.dev && current.ino == entry.ino {
+        let _ = fs::remove_file(world, path)
+      }
+    }
+    let file = match storage_result(sqlite_storage::FileStorage::open_writable_raw(world, path)) {
+      Ok(file) => file
+      Err(error) => {
+        cleanup_placeholder()
+        return Err(error)
+      }
+    }
+    let write = fn() -> Result[Unit, sqlite_sql::SqlError] {
+      // The size test must also run under the SQLite write lock for concurrent exporters.
+      if storage_result(file.file_len())? != 0L {
+        return Err(sqlite_sql::SqlError::Runtime("output file already exists"))
+      }
+      let pages = rebuild()?
+      let writer = storage_result(sqlite_storage::WritePager::open(file as dyn sqlite_storage::WritableStorage, page_size))?
+      let tx = storage_result(writer.begin())?
+      if storage_result(tx.replace_all_pages(pages)) is Err(error) {
+        let _ = tx.rollback()
+        return Err(error)
+      }
+      storage_result(tx.commit(sqlite_storage::JournalMode::Delete))
+    }
+    let result = write()
+    // Check the original directory entry while the destination is still locked.
+    if result is Err(_) { cleanup_placeholder() }
+    let closed = storage_result(file.close())
+    result?
+    closed
+  })
+}
+
+fn StorageCatalog::vacuum_into(self : StorageCatalog, target : Option[String], path : String) -> Result[Unit, sqlite_sql::SqlError] {
+  guard self.vacuum_output is Some(output) else {
+    return Err(sqlite_sql::SqlError::Runtime("VACUUM INTO requires a filesystem"))
+  }
+  self.tick_active_step_hook(1)?
+  let temp = target is Some(name) && sqlite_sql::ascii_eq_ignore_case(name, "temp")
+  let pager = self.pager()
+  if temp || pager.page_count() == 0U {
+    let page_size = if temp { 4096 } else { self.page_size }
+    return output(path, page_size, fn() { Ok([new_empty_page_one(page_size, 0, false, 1U, 1U)]) })
+  }
+  let target_av = self.pending_auto_vacuum.unwrap_or(self.get_auto_vacuum())
+  output(path, pager.header().page_size, fn() { self.rebuild_vacuum_pages(pager, target_av, None, false) })
+}
+
+fn StorageCatalog::query_table_valued_extension_projected(
+  self : StorageCatalog, name : String, args : Array[(sqlite_sql::Value, Int)], col_mask : Int,
+) -> Option[Result[sqlite_sql::TvfColBatch, sqlite_sql::SqlError]] {
+  if sqlite_sql::ascii_eq_ignore_case(name, temp_schema_tvf_name) { return None }
+  guard self.is_table_valued_extension(name) && self.extensions.prepare_tvf_cols(name) is Some(run) else { return None }
+  if args.length() > 2 { return Some(Err(sqlite_sql::SqlError::Bind("wrong number of arguments to " + name))) }
+  if args.length() == 0 {
+    let col_names = match self.extensions.find_module(name) { Some(t) => t.columns(); None => [] }
+    return Some(Ok(sqlite_sql::TvfColBatch::{ col_names, row_count: 0, col_mask, col_vals: [], col_subs: [], rowids: None }))
+  }
+  let values = Array::with_capacity(args.length())
+  for arg in args { values.push(arg.0) }
+  Some(run(values, col_mask))
+}
+
+fn StorageCatalog::query_table_valued_extension(self : StorageCatalog, name : String, args : Array[(sqlite_sql::Value, Int)]) -> Result[(Array[String], Array[Array[(sqlite_sql::Value, Int)]]), sqlite_sql::SqlError] {
+  if sqlite_sql::ascii_eq_ignore_case(name, temp_schema_tvf_name) {
+    return Ok(self.query_temp_schema_tvf())
+  }
+  guard self.is_table_valued_extension(name) && self.extensions.find_module(name) is Some(table) else {
+    return Err(sqlite_sql::SqlError::Bind("no such table-valued function: " + name))
+  }
+  if args.length() > 2 { return Err(sqlite_sql::SqlError::Bind("wrong number of arguments to " + name)) }
+  let columns = table.columns()
+  let width = columns.length()
+  columns.push("__rowid__")
+  if args.length() == 0 { return Ok((columns, [])) }
+  let values = Array::with_capacity(args.length())
+  for arg in args { values.push(arg.0) }
+  if self.extensions.prepare_tvf_rows(name) is Some(run) { return Ok((columns, run(values)?)) }
+  let rows : Array[Array[(sqlite_sql::Value, Int)]] = []
+  let predicates : Array[sqlite_ext::IndexConstraint] = []
+  for i in 0..<args.length() {
+    predicates.push(sqlite_ext::IndexConstraint::{ column: 8 + i, op: sqlite_ext::ConstraintOp::Eq, usable: true })
+  }
+  let cursor = filter_virtual(table, predicates, values)?
+  while !cursor.eof() {
+    let row : Array[(sqlite_sql::Value, Int)] = []
+    for i in 0..<width {
+      let value = cursor.column_subtype(i)?
+      row.push((value.value, value.subtype()))
+    }
+    row.push((sqlite_sql::Value::Integer(cursor.rowid()?), 0))
+    rows.push(row)
+    cursor.next()?
+  }
+  Ok((columns, rows))
+}
+
+fn StorageCatalog::create_virtual_extension(self : StorageCatalog, name : String, if_missing : Bool, module : String, args : Array[String]) -> Result[Unit, sqlite_sql::SqlError] {
+  let key = sqlite_sql::ascii_lower_string(name)
+  if self.virtual_tables.get(key) is Some(_) || has_virtual_definition(self.disk_virtual_tables, name) || self.find_object(name) is Some(_) {
+    if if_missing { return Ok(()) }
+    return Err(sqlite_sql::SqlError::Runtime("table " + name + " already exists"))
+  }
+  guard !self.is_table_valued_extension(module) && self.extensions.find_module(module) is Some(factory) else { return Err(sqlite_sql::SqlError::Bind("no such module: " + module)) }
+  // Module callbacks can edit their argument array. Give each invocation
+  // its own copy while preserving those edits for the persisted SQL.
+  let module_args : Array[String] = []
+  for arg in args { module_args.push(arg) }
+  let table = factory.create(module_args)?
+  let module_name = sqlite_sql::ascii_lower_string(module)
+  let schema = virtual_schema(name, module_name, table.columns())?
+  self.persist_virtual_create(name, module_name, module_args, schema, table)
+}
+
+fn StorageCatalog::virtual_extension(self : StorageCatalog, name : String) -> Option[VirtualInstance] {
+  let (ns, bare) = split_qualified_name(name)
+  if ns == 1 { return None }
+  self.virtual_tables.get(sqlite_sql::ascii_lower_string(bare))
+}
+
+fn StorageCatalog::match_virtual_extension(self : StorageCatalog, name : String, column : String, pattern : sqlite_sql::Value) -> Option[Result[Array[Int64], sqlite_sql::SqlError]] {
+  let (_, bare) = split_qualified_name(name)
+  guard self.virtual_extension(name) is Some(instance) && instance.module_name == "fts5" else { return None }
+  match self.ensure_virtual_loaded(instance) {
+    Ok(_) => Some(fts_ids(instance.table, bare, column, pattern))
+    Err(error) => Some(Err(error))
+  }
+}
+
+fn fts_match_slot(table : dyn sqlite_ext::VirtualTable, name : String, column : String) -> Result[Int, sqlite_sql::SqlError] {
+  let columns = table.columns()
+  let mut slot = -1
+  if sqlite_sql::ascii_eq_ignore_case(name, column) { slot = columns.length() }
+  else { for i, cname in columns { if sqlite_sql::ascii_eq_ignore_case(cname, column) { slot = i; break } } }
+  if slot < 0 { return Err(sqlite_sql::SqlError::Bind("no such FTS5 column: " + column)) }
+  Ok(slot)
+}
+
+fn fts_cursor(table : dyn sqlite_ext::VirtualTable, name : String, column : String, pattern : sqlite_sql::Value) -> Result[dyn sqlite_ext::VirtualTableCursor, sqlite_sql::SqlError] {
+  let slot = fts_match_slot(table, name, column)?
+  filter_virtual(table, [sqlite_ext::IndexConstraint::{ column: slot, op: sqlite_ext::ConstraintOp::Match, usable: true }], [pattern])
+}
+
+fn fts_ids(table : dyn sqlite_ext::VirtualTable, name : String, column : String, pattern : sqlite_sql::Value) -> Result[Array[Int64], sqlite_sql::SqlError] {
+  let cursor = fts_cursor(table, name, column, pattern)?
+  let ids : Array[Int64] = []
+  while !cursor.eof() {
+    ids.push(cursor.rowid()?)
+    cursor.next()?
+  }
+  Ok(ids)
+}

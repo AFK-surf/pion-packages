@@ -1,0 +1,292 @@
+///| Deterministic crash-point and torn-write sweep tests for `UpdateMachine` WAL persistence.
+
+import "crypto"
+import "effect"
+import "prop"
+
+let wal_file : String = "wal.json"
+let wal_tmp : String = "wal.json.tmp"
+
+fn wal_must_encode(m : UpdateMachine) -> Bytes {
+  match machine_to_json_string(m) {
+    Ok(text) => text.to_bytes()
+    Err(e) => panic("WAL encode failed: " + e.to_string())
+  }
+}
+
+fn wal_write_atomic(fs : effect::CrashFs, m : UpdateMachine) -> Unit {
+  fs.write_file(wal_tmp, wal_must_encode(m))
+  fs.sync_file(wal_tmp)
+  fs.rename(wal_tmp, wal_file)
+  fs.sync_all()
+}
+
+fn wal_write_in_place(fs : effect::CrashFs, m : UpdateMachine) -> Unit {
+  fs.write_file(wal_file, wal_must_encode(m))
+  fs.sync_file(wal_file)
+}
+
+fn wal_must_ok[T](r : Result[T, UpdaterError], label : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(label + " failed: " + e.to_string())
+  }
+}
+
+fn wal_has_build(xs : Array[Int64], target : Int64) -> Bool {
+  for x in xs {
+    if x == target {
+      return true
+    }
+  }
+  false
+}
+
+fn wal_bytes_to_string(raw : Bytes) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<raw.length() {
+    sb.write_byte(raw[i])
+  }
+  sb.to_string()
+}
+
+fn wal_check_snapshot(
+  snap : Map[String, Bytes],
+  pt : effect::CutPoint,
+  allowed_builds : Array[Int64],
+  installed : Array[Int64],
+) -> Result[Unit, String] {
+  match snap.get(wal_file) {
+    None => Ok(())
+    Some(raw) => {
+      let text = wal_bytes_to_string(raw)
+      let m = match machine_from_json_string(text) {
+        Ok(v) => v
+        Err(e) => return Err("WAL decode failed at " + pt.to_string() + ": " + e.to_string())
+      }
+      // Exercise decide_recovery across every possible FS probe combination.
+      for target_exists in [false, true] {
+        for staged_exists in [false, true] {
+          for backup_exists in [false, true] {
+            let act = decide_recovery(m, target_exists, staged_exists, backup_exists)
+            match (m.phase, act) {
+              (UpdatePhase::Trial, RecoveryAction::CommitOrRollbackTrial) => ()
+              (UpdatePhase::Trial, _) => return Err("Trial recovery must be CommitOrRollbackTrial")
+              (UpdatePhase::Swapping, RecoveryAction::RestoreFromBackup) => ()
+              (UpdatePhase::Swapping, RecoveryAction::ClearStaleStage) => ()
+              (UpdatePhase::Swapping, _) => return Err("Swapping recovery must restore or clear")
+              _ => ()
+            }
+          }
+        }
+      }
+      let deletable = gc_deletable_builds(m, installed)
+      if is_in_flight(m.phase) && deletable.length() > 0 {
+        return Err("GC returned builds while in flight (" + m.phase.to_string() + ")")
+      }
+      for b in deletable {
+        if b == m.current_build || b == m.previous_build || b == m.pending_build || b == m.trial_build {
+          return Err("GC deleted protected build " + b.to_string())
+        }
+      }
+      let cur_ok = wal_has_build(allowed_builds, m.current_build)
+      if !cur_ok {
+        return Err("unexpected current_build " + m.current_build.to_string())
+      }
+      let act_b = active_build(m)
+      if !wal_has_build(allowed_builds, act_b) {
+        return Err("unexpected active_build " + act_b.to_string())
+      }
+      Ok(())
+    }
+  }
+}
+
+fn wal_assert_true(ok : Bool, msg : String) -> Unit {
+  if !ok {
+    panic(msg)
+  }
+}
+
+test "cut_sweep atomic WAL commit lifecycle (Idle -> Staged -> Swapping -> Trial -> Committed)" {
+  let installed = [100L, 12640L, 12646L]
+  let allowed = [12640L, 12646L]
+  let s0 = wal_must_ok(UpdateMachine::new("acme-app", "1.0.0", current_build=12640L, now_unix=1000L), "new")
+  let sha = crypto::sha256_hex("staged-12646".to_bytes())
+  let s1 = wal_must_ok(
+    mark_staged(s0, 12646L, "/opt/app/staged/12646", 1010L, staged_version="1.0.1", staged_sha256=sha),
+    "mark_staged",
+  )
+  let s2 = wal_must_ok(begin_swap(s1, "/opt/app/App", "/opt/app/backup/12640", 1020L), "begin_swap")
+  let s3 = set_trial_pid(wal_must_ok(enter_trial(s2, "nonce-commit-1", 1030L), "enter_trial"), 5150L)
+  let receipt = HealthReceipt::{ build: 12646L, pid: 5150L, nonce: "nonce-commit-1", recorded_at: 1035L }
+  let s4 = wal_must_ok(confirm_health(s3, receipt, 1035L), "confirm_health")
+
+  let initial : Map[String, Bytes] = Map::new()
+  initial.set(wal_file, wal_must_encode(s0))
+  let res = effect::cut_sweep_from(
+    initial,
+    fn(fs : effect::CrashFs) -> Unit {
+      wal_write_atomic(fs, s1)
+      wal_write_atomic(fs, s2)
+      wal_write_atomic(fs, s3)
+      wal_write_atomic(fs, s4)
+    },
+    fn(snap : Map[String, Bytes], pt : effect::CutPoint) -> Result[Unit, String] {
+      wal_check_snapshot(snap, pt, allowed, installed)
+    },
+  )
+  match res {
+    Ok(report) => {
+      wal_assert_true(report.total_ops == 16, "commit lifecycle has 16 ops")
+      wal_assert_true(report.sync_points == 8, "commit lifecycle has 8 sync points")
+      wal_assert_true(report.torn_cuts_tested == 12, "commit lifecycle has 12 torn cuts")
+      wal_assert_true(report.cuts_tested == 46, "commit lifecycle tests 46 cuts")
+    }
+    Err(f) => panic("atomic commit WAL sweep failed: " + f.to_string())
+  }
+}
+
+test "cut_sweep atomic WAL rollback and abort_swap_rollback lifecycles" {
+  let installed = [90L, 100L, 105L]
+  let allowed = [100L, 105L]
+  let s0 = wal_must_ok(UpdateMachine::new("acme-app", "2.0.0", current_build=100L, now_unix=2000L), "new")
+  let sha = crypto::sha256_hex("staged-105".to_bytes())
+  let s1 = wal_must_ok(
+    mark_staged(s0, 105L, "/opt/app/staged/105", 2010L, staged_version="2.0.1", staged_sha256=sha),
+    "mark_staged",
+  )
+  let s2 = wal_must_ok(begin_swap(s1, "/opt/app/App", "/opt/app/backup/100", 2020L), "begin_swap")
+  let s_abort = abort_swap_rollback(s2, "interrupted before launch", 2025L)
+  let s1b = wal_must_ok(
+    mark_staged(s_abort, 105L, "/opt/app/staged/105", 2030L, staged_version="2.0.1", staged_sha256=sha),
+    "re-stage after abort_swap_rollback",
+  )
+  let s2b = wal_must_ok(begin_swap(s1b, "/opt/app/App", "/opt/app/backup/100", 2040L), "begin_swap 2")
+  let s3 = wal_must_ok(enter_trial(s2b, "nonce-rb-1", 2050L), "enter_trial")
+  let s4 = begin_rollback(s3, "trial crashed", 2060L)
+  let s5 = finish_rollback(s4, "restored 100", 2070L)
+
+  let initial : Map[String, Bytes] = Map::new()
+  initial.set(wal_file, wal_must_encode(s0))
+  let res = effect::cut_sweep_from(
+    initial,
+    fn(fs : effect::CrashFs) -> Unit {
+      wal_write_atomic(fs, s1)
+      wal_write_atomic(fs, s2)
+      wal_write_atomic(fs, s_abort)
+      wal_write_atomic(fs, s1b)
+      wal_write_atomic(fs, s2b)
+      wal_write_atomic(fs, s3)
+      wal_write_atomic(fs, s4)
+      wal_write_atomic(fs, s5)
+    },
+    fn(snap : Map[String, Bytes], pt : effect::CutPoint) -> Result[Unit, String] {
+      wal_check_snapshot(snap, pt, allowed, installed)
+    },
+  )
+  match res {
+    Ok(report) => {
+      wal_assert_true(report.total_ops == 32, "rollback lifecycle has 32 ops")
+      wal_assert_true(report.sync_points == 16, "rollback lifecycle has 16 sync points")
+      wal_assert_true(report.torn_cuts_tested == 24, "rollback lifecycle has 24 torn cuts")
+      wal_assert_true(report.cuts_tested == 90, "rollback lifecycle tests 90 cuts")
+      wal_assert_true(s5.current_build == 100L && is_bad_build(s5, 105L), "rolled back and quarantined 105")
+    }
+    Err(f) => panic("atomic rollback WAL sweep failed: " + f.to_string())
+  }
+}
+
+test "cut_sweep catches non-atomic in-place WAL overwrite at TornWrite cut" {
+  let installed = [100L, 12640L, 12646L]
+  let allowed = [12640L, 12646L]
+  let s0 = wal_must_ok(UpdateMachine::new("acme-app", "1.0.0", current_build=12640L, now_unix=1000L), "new")
+  let sha = crypto::sha256_hex("staged-12646".to_bytes())
+  let s1 = wal_must_ok(
+    mark_staged(s0, 12646L, "/opt/app/staged/12646", 1010L, staged_version="1.0.1", staged_sha256=sha),
+    "mark_staged",
+  )
+  let initial : Map[String, Bytes] = Map::new()
+  initial.set(wal_file, wal_must_encode(s0))
+  let res = effect::cut_sweep_from(
+    initial,
+    fn(fs : effect::CrashFs) -> Unit {
+      wal_write_in_place(fs, s1)
+    },
+    fn(snap : Map[String, Bytes], pt : effect::CutPoint) -> Result[Unit, String] {
+      wal_check_snapshot(snap, pt, allowed, installed)
+    },
+  )
+  match res {
+    Ok(_) => panic("expected non-atomic WAL overwrite to fail cut_sweep")
+    Err(f) => {
+      wal_assert_true(f.cut_index == 1, "caught at overwrite cut 1")
+      wal_assert_true(f.op_kind == Some(effect::CrashOpKind::Write), "op_kind Write")
+      wal_assert_true(f.path == wal_file, "path matches wal.json")
+      wal_assert_true(f.mode is effect::CutMode::TornWrite(_), "caught at TornWrite cut")
+    }
+  }
+}
+
+test "cut_sweep seeded multi-cycle WAL sequences via prop::Rng" {
+  for seed in 1..=5 {
+    let rng = prop::Rng::new(seed)
+    let mut cur_build = 1000L + rng.between(0, 50).to_int64()
+    let mut high_build = cur_build
+    let s0 = wal_must_ok(UpdateMachine::new("acme-app", "3.0.0", current_build=cur_build, now_unix=3000L), "new")
+    let states : Array[UpdateMachine] = []
+    let allowed : Array[Int64] = [cur_build]
+    let installed : Array[Int64] = [cur_build - 10L, cur_build]
+    let mut cur = s0
+    let mut ts = 3000L
+    for step in 0..<2 {
+      let next_build = high_build + rng.between(1, 5).to_int64()
+      high_build = next_build
+      let ver = "3." + (step + 1).to_string() + ".0"
+      let sha = crypto::sha256_hex(("art-" + seed.to_string() + "-" + next_build.to_string()).to_bytes())
+      let stg = wal_must_ok(
+        mark_staged(cur, next_build, "/opt/app/staged/" + next_build.to_string(), ts + 10L, staged_version=ver, staged_sha256=sha),
+        "mark_staged",
+      )
+      let swp = wal_must_ok(begin_swap(stg, "/opt/app/App", "/opt/app/backup/" + cur_build.to_string(), ts + 20L), "begin_swap")
+      let nonce = "n-" + seed.to_string() + "-" + rng.between(100, 99999).to_string()
+      let tri = set_trial_pid(wal_must_ok(enter_trial(swp, nonce, ts + 30L), "enter_trial"), 7000L + step.to_int64())
+      states.push(stg)
+      states.push(swp)
+      states.push(tri)
+      installed.push(next_build)
+      allowed.push(next_build)
+      if rng.chance(0.5) {
+        let receipt = HealthReceipt::{ build: next_build, pid: 7000L + step.to_int64(), nonce, recorded_at: ts + 40L }
+        let ok = wal_must_ok(confirm_health(tri, receipt, ts + 40L), "confirm_health")
+        states.push(ok)
+        cur = ok
+        cur_build = next_build
+      } else {
+        let rb = begin_rollback(tri, "health timeout", ts + 40L)
+        let done = finish_rollback(rb, "rollback ok", ts + 50L)
+        states.push(rb)
+        states.push(done)
+        cur = done
+      }
+      ts = ts + 100L
+    }
+    let initial : Map[String, Bytes] = Map::new()
+    initial.set(wal_file, wal_must_encode(s0))
+    let res = effect::cut_sweep_from(
+      initial,
+      fn(fs : effect::CrashFs) -> Unit {
+        for st in states {
+          wal_write_atomic(fs, st)
+        }
+      },
+      fn(snap : Map[String, Bytes], pt : effect::CutPoint) -> Result[Unit, String] {
+        wal_check_snapshot(snap, pt, allowed, installed)
+      },
+    )
+    match res {
+      Ok(r) => wal_assert_true(r.cuts_tested > 0 && r.torn_cuts_tested > 0, "seeded sweep executed cuts")
+      Err(f) => panic("seeded WAL sweep failed (seed " + seed.to_string() + "): " + f.to_string())
+    }
+  }
+}

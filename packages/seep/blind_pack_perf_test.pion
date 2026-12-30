@@ -1,0 +1,228 @@
+///| Pack sealing and the paged manifest: every step handles one pack or one page,
+///| whatever the size of the blob.
+
+import "crypto"
+import "dstate_sync"
+
+///| A manifest of `count` equally long chunks. The hash of chunk `i` comes from
+///| `chunk_at` where that chunk is needed, and is made up elsewhere.
+fn wide_manifest(count : Int, real : (Int) -> Option[Bytes], salt : Int) -> dstate_sync::PackedBlobManifest {
+  let entries : Array[(Bytes, Int)] = []
+  for i in 0..<count {
+    let hash = match real(i) {
+      Some(chunk) => crypto::blake3(chunk)
+      None => crypto::blake3(u32_be(i).concat(u32_be(if i == count / 2 { salt } else { 0 })))
+    }
+    entries.push((hash, chunk_size))
+  }
+  match dstate_sync::PackedBlobManifest::from_chunks(
+    crypto::blake3(u32_be(count).concat(u32_be(salt))), count.to_int64() * chunk_size.to_int64(), dstate_sync::chunking_fastcdc_256k, entries,
+  ) {
+    Ok(m) => m
+    Err(_) => panic("wide manifest")
+  }
+}
+
+fn numbered_chunk(i : Int) -> Bytes {
+  let chunk = Bytes::new(chunk_size)
+  chunk.write_u32_be(0, i.to_uint())
+  chunk
+}
+
+///| The job of the pack at `index`, without sealing the ones before it.
+fn job_at(writer : BlindReplica, index : Int) -> BlindPackJob {
+  guard writer.uploading is Some(upload) && upload.stage is Packs else { panic("upload in its pack stage") }
+  upload.index = index
+  let effects : Array[BlindEffect] = []
+  must(writer.next_upload(upload, effects))
+  guard effects.length() == 1 && effects[0] is NeedPack(job) else { panic("pack request") }
+  job
+}
+
+test "blind_pack: both sealing forms agree and a three-pack blob uploads and verifies" {
+  let domain = test_domain()
+  let device = test_identity(domain, 281)
+  let roster = test_roster(domain, [device])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), EpochKeys::from_rw(roster.group_id(), sample_bytes(32, 282))))
+  let writer = must(BlindReplica::new(keys, roster, device))
+  let reader = must(BlindReplica::new(keys, roster, device))
+  // 35 chunks = 2 full packs (16 + 16) + 1 tail pack (3 chunks, the last one shorter).
+  let mut whole = Bytes::new(0)
+  let chunks : Array[Bytes] = []
+  for i in 0..<35 {
+    let chunk = Bytes::new(if i < 34 { chunk_size } else { 137 })
+    chunk[0] = i.to_byte()
+    chunk[chunk.length() - 1] = ((i * 7 + 3) & 0xFF).to_byte()
+    chunks.push(chunk)
+    whole = whole.concat(chunk)
+  }
+  let manifest = fixed_chunks_manifest(whole, chunk_size)
+  let host = ObjectHost::new()
+  let mut pending = writer.step(BlindEvent::BeginBlob(manifest), 0L)
+  let counts : Array[Int] = []
+  while pending.length() > 0 {
+    guard pending.length() == 1 else { panic("one request at a time") }
+    pending = match pending[0] {
+      NeedPack(job) => {
+        let slices : Array[Bytes] = []
+        for i in 0..<job.chunk_count() { slices.push(chunks[job.chunk_index(i)]) }
+        counts.push(slices.length())
+        let pack = must(keys.seal_pack(job, slices))
+        let buffered = seal_job(keys, job, chunks)
+        if pack.payload != buffered.payload || pack.name != buffered.name || pack.length() != job.sealed_length() { panic("sealed pack diverged") }
+        writer.step(BlindEvent::PackReady(pack), 0L)
+      }
+      Create(name, bytes) => writer.step(BlindEvent::Created(name, must(host.create(name, bytes))), 0L)
+      _ => panic("unexpected effect during upload")
+    }
+  }
+  debug_assert(counts == [16, 16, 3] && host.creates == 4 && writer.blob_available(manifest.digest), "three packs and one manifest object")
+  let pointer = writer.blob_pointers(manifest.digest)[0]
+  let listing = must(keys.begin_manifest_read(manifest.digest, pointer))
+  while must(listing.next_object()) is Some(name) {
+    guard host.data.get(name) is Some(bytes) else { panic("manifest object") }
+    let _ = must(listing.accept(bytes))
+  }
+  debug_assert(must(listing.finish_manifest()) == manifest, "the chunk table survives the round trip")
+  let verifier = must(keys.begin_blob_verify(manifest.digest, pointer))
+  let mut size = 0
+  while must(verifier.next_object()) is Some(name) {
+    guard host.data.get(name) is Some(bytes) else { panic("object") }
+    for part in must(verifier.accept(bytes)) { size = size + part.length() }
+  }
+  must(reader.confirm_verified_blob(must(verifier.finish())))
+  debug_assert(size == whole.length() && reader.blob_available(manifest.digest), "reader marks the verified blob available")
+}
+
+test "blind_pack: sealing one pack of a large blob touches only that pack and rejects tampering" {
+  let domain = test_domain()
+  let device = test_identity(domain, 285)
+  let roster = test_roster(domain, [device])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), must(roster.open_epoch(device))))
+  // 4096 chunks, 1 GiB, 256 packs. Only the first two packs and the last have content.
+  let real = fn(i : Int) -> Option[Bytes] { if i < 32 || i >= 4080 { Some(numbered_chunk(i)) } else { None } }
+  let manifest = wide_manifest(4096, real, 0)
+  let writer = must(BlindReplica::new(keys, roster, device))
+  let _ = writer.step(BlindEvent::BeginBlob(manifest), 0L)
+  guard writer.uploading is Some(upload) else { panic("upload") }
+  debug_assert(upload.packs.length() == 256, "256 packs")
+  let first = job_at(writer, 0)
+  let second = job_at(writer, 1)
+  let last = job_at(writer, 255)
+  let fill = fn(job : BlindPackJob) -> Bytes {
+    let buffer = Bytes::new(job.sealed_length())
+    for i in 0..<job.chunk_count() { numbered_chunk(job.chunk_index(i)).blit_to(buffer, 0, job.chunk_offset(i), chunk_size) }
+    buffer
+  }
+  let mut buf0 = fill(first)
+  let plain0 = owned(buf0)
+  let pack0 = must(keys.seal_pack_buffer(first, mut buf0))
+  let mut buf255 = fill(last)
+  let pack255 = must(keys.seal_pack_buffer(last, mut buf255))
+  if pack0.name == pack255.name || pack0.payload == pack255.payload || pack0.payload == plain0 { panic("distinct packs, distinct ciphertexts") }
+
+  // A changed payload byte, a short buffer or another pack's content is refused.
+  let mut tampered = fill(second)
+  tampered[123] = b'\x01'
+  if !(keys.seal_pack_buffer(second, mut tampered) is Err(SeepError::Authentication)) { panic("tampered payload must fail authentication") }
+  let mut short = Bytes::new(chunk_size)
+  if !(keys.seal_pack_buffer(second, mut short) is Err(SeepError::InvalidFrame)) { panic("short pack buffer must fail") }
+  let mut foreign = fill(first)
+  if !(keys.seal_pack_buffer(second, mut foreign) is Err(SeepError::Authentication)) { panic("another pack's content must fail") }
+  let _ = job_at(writer, 0)
+  let wrong = writer.step(BlindEvent::PackReady(pack255), 0L)
+  if wrong.length() != 1 || !(wrong[0] is Fault(SeepError::Authentication)) { panic("the pack must be the requested one") }
+
+  // Content objects belong to no storage generation, but to one epoch.
+  let mut again = fill(first)
+  let other_generation = must(must(keys.at_generation(2L)).seal_pack_buffer(first, mut again))
+  if other_generation.name != pack0.name || other_generation.payload != pack0.payload { panic("generation must not matter") }
+  let rotated = roster.copy()
+  let _ = rotate(rotated, device, sample_bytes(32, 287), 1)
+  let next_keys = must(BlindKeys::new(domain, rotated.epoch_id(), must(rotated.open_epoch(device))))
+  let mut unknown = fill(first)
+  if !(next_keys.seal_pack_buffer(first, mut unknown) is Err(SeepError::Authentication)) { panic("an epoch without its key cannot seal") }
+  let next_writer = must(BlindReplica::new(next_keys, rotated, device))
+  let _ = next_writer.step(BlindEvent::BeginBlob(manifest), 0L)
+  let mut other = fill(first)
+  let next_pack = must(next_keys.seal_pack_buffer(job_at(next_writer, 0), mut other))
+  if next_pack.name == pack0.name || next_pack.payload == pack0.payload { panic("names and keys are per epoch") }
+  let rejected = writer.step(BlindEvent::PackReady(next_pack), 0L)
+  if rejected.length() != 1 || !(rejected[0] is Fault(SeepError::Authentication)) { panic("cross-epoch pack must be rejected") }
+}
+
+test "blind_pack: a refused upload leaves the replica usable" {
+  let domain = test_domain()
+  let device = test_identity(domain, 288)
+  let roster = test_roster(domain, [device])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), EpochKeys::from_rw(roster.group_id(), sample_bytes(32, 289))))
+  let writer = must(BlindReplica::new(keys, roster, device))
+  if !(check_blind_manifest_chunk_limit(blind_manifest_max_chunks + 1) is Err(SeepError::Limit)) ||
+  check_blind_manifest_chunk_limit(blind_manifest_max_chunks).is_err() { panic("chunk limit") }
+  let small = "recover-after-rejection".to_bytes()
+  let manifest = must(build_blob_manifest(small))
+  let begun = writer.step(BlindEvent::BeginBlob(manifest), 0L)
+  guard begun.length() == 1 && begun[0] is NeedPack(job) else { panic("upload begins") }
+  let refused = writer.step(BlindEvent::BeginBlob(must(build_blob_manifest("other".to_bytes()))), 0L)
+  if refused.length() != 1 || !(refused[0] is Fault(SeepError::State)) || writer.uploading.is_none() { panic("one upload at a time") }
+  let host = ObjectHost::new()
+  host.pump(writer, writer.step(BlindEvent::PackReady(seal_job(keys, job, [small])), 0L))
+  if !writer.blob_available(manifest.digest) || writer.uploading.is_some() { panic("the running upload completes") }
+}
+
+test "a 100 GiB manifest is stored and read one page at a time and one changed chunk rewrites one page" {
+  let domain = test_domain()
+  let device = test_identity(domain, 291)
+  let roster = test_roster(domain, [device])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), must(roster.open_epoch(device))))
+  let count = 409600
+  let manifest = wide_manifest(count, fn(_) { None }, 0)
+  debug_assert(manifest.total_bytes == 107374182400L, "100 GiB")
+  let host = ObjectHost::new()
+  let writer = must(BlindReplica::new(keys, roster, device))
+  // Only the manifest is under test: treat every pack as stored.
+  let store_manifest = fn(manifest : dstate_sync::PackedBlobManifest, bases : Array[Bytes]) -> (Int, Int) {
+    let mut pending = writer.step(BlindEvent::BeginBlobFrom(manifest, bases), 0L)
+    let mut packs = 0
+    let mut largest = 0
+    while pending.length() > 0 {
+      guard pending.length() == 1 else { panic("one request at a time") }
+      pending = match pending[0] {
+        NeedPack(_) => {
+          guard writer.uploading is Some(upload) else { panic("upload") }
+          packs = packs + 1
+          upload.index = upload.index + 1
+          let effects : Array[BlindEffect] = []
+          must(writer.next_upload(upload, effects))
+          effects
+        }
+        Get(name) => writer.step(BlindEvent::Got(name, must(host.get(name))), 0L)
+        Create(name, bytes) => {
+          if bytes.length() > largest { largest = bytes.length() }
+          writer.step(BlindEvent::Created(name, must(host.create(name, bytes))), 0L)
+        }
+        _ => panic("unexpected effect")
+      }
+    }
+    (packs, largest)
+  }
+  let (packs, largest) = store_manifest(manifest, [])
+  debug_assert(packs == 25600 && host.creates == 101, "100 pages and the root")
+  debug_assert(largest < 200000, "a page holds 4096 entries and its packs")
+
+  let pointer = writer.blob_pointers(manifest.digest)[0]
+  let reader = must(keys.begin_manifest_read(manifest.digest, pointer))
+  let mut objects = 0
+  while must(reader.next_object()) is Some(name) {
+    guard host.data.get(name) is Some(bytes) else { panic("page is stored") }
+    let _ = must(reader.accept(bytes))
+    objects = objects + 1
+  }
+  let read = must(reader.finish_manifest())
+  debug_assert(objects == 101 && read == manifest && read.blob_ref().is_ok(), "the whole chunk table came back")
+
+  let changed = wide_manifest(count, fn(_) { None }, 1)
+  host.creates = 0
+  let (new_packs, _) = store_manifest(changed, [manifest.digest])
+  debug_assert(new_packs == 1 && host.creates == 2, "one pack, its page and the root")
+}

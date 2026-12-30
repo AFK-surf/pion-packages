@@ -1,0 +1,260 @@
+///| Ordered ACKs, gaps, wraparound and slot reuse.
+
+fn queue_numbers(space : PacketSpace) -> Array[UInt64] {
+  let out : Array[UInt64] = []
+  for p in space.live_sent() { out.push(p.number) }
+  out
+}
+
+fn ack_ranges(largest : UInt64, first : UInt64, ranges : Array[AckRange]) -> AckFrame {
+  AckFrame::{ largest_acked: largest, ack_delay: 0UL, first_ack_range: first, ranges: ranges, ecn: None }
+}
+
+test "in-flight queue: holes, delayed early packets and head advancement past 32 entries" {
+  let c = lossy_client()
+  let space = c.conn.spaces[2]
+  space.clear_sent()
+  c.conn.now = 10000000L
+  for i in 0..<100 { space.sent.push(lost_candidate(i.to_int64().to_uint64(), c.conn.now)) }
+  space.next_pn = 100UL
+  // ACK 0..39 except 10, 20 (three or more below the largest: lost) and 37 (two below: kept).
+  // Ranges descend: 38..39, gap at 37, 21..36, gap at 20, 11..19, gap at 10, 0..9.
+  let ack1 = ack_ranges(39UL, 1UL, [
+    AckRange::{ gap: 0UL, ack_range_len: 15UL },
+    AckRange::{ gap: 0UL, ack_range_len: 8UL },
+    AckRange::{ gap: 0UL, ack_range_len: 9UL },
+  ])
+  if !(ack_covers(ack1, 38UL) && !ack_covers(ack1, 37UL) && ack_covers(ack1, 36UL)) { panic("ack1 layout around 37") }
+  if !(!ack_covers(ack1, 20UL) && ack_covers(ack1, 21UL) && !ack_covers(ack1, 10UL) && ack_covers(ack1, 0UL)) { panic("ack1 layout") }
+  space.largest_acked = Some(39UL)
+  let lost_before = c.conn.stat_packets_lost
+  c.conn.detect_loss(2, Some(ack1), [])
+  if !(c.conn.stat_packets_lost - lost_before == 2UL) { panic("10 and 20 declared lost") }
+  if !(space.in_flight_count() == 61) { panic("37 and 40..99 stay in flight") }
+  let after1 = queue_numbers(space)
+  if !(after1[0] == 37UL && after1[1] == 40UL && after1[60] == 99UL) { panic("order kept: 37, then 40..99") }
+  if !(space.sent.head == 39 && space.sent.len == 61) { panic("head skips released slots") }
+  if !(space.loss_time is Some(_)) { panic("37 arms the time threshold") }
+  // ACK 37 (late) and 40..79: advance without copying the suffix.
+  let ack2 = ack_ranges(79UL, 39UL, [AckRange::{ gap: 1UL, ack_range_len: 0UL }])
+  if !(ack_covers(ack2, 37UL) && !ack_covers(ack2, 38UL) && !ack_covers(ack2, 39UL)) { panic("ack2 layout") }
+  space.largest_acked = Some(79UL)
+  c.conn.detect_loss(2, Some(ack2), [])
+  if !(c.conn.stat_packets_lost - lost_before == 2UL) { panic("nothing else lost") }
+  if !(space.sent.head == 80 && space.sent.len == 20) { panic("20 live packets stay in place") }
+  if !(queue_numbers(space)[0] == 80UL && queue_numbers(space)[19] == 99UL) { panic("80..99 remain in order") }
+  if !(space.loss_time is None) { panic("nothing outstanding below the largest acknowledged") }
+  // More packets, then an ACK of 80..109 except 108 (one below the largest: kept).
+  for i in 100..<110 { space.sent.push(lost_candidate(i.to_int64().to_uint64(), c.conn.now)) }
+  space.next_pn = 110UL
+  let ack3 = ack_ranges(109UL, 0UL, [AckRange::{ gap: 0UL, ack_range_len: 27UL }])
+  if !(!ack_covers(ack3, 108UL) && ack_covers(ack3, 107UL) && ack_covers(ack3, 80UL) && !ack_covers(ack3, 79UL)) { panic("ack3 layout") }
+  space.largest_acked = Some(109UL)
+  c.conn.detect_loss(2, Some(ack3), [])
+  if !(queue_numbers(space) == [108UL]) { panic("only 108 in flight") }
+  if !(space.in_flight_count() == 1 && packet_in_flight(space)) { panic("one eliciting packet in flight") }
+  // The time threshold later declares 108 lost; the queue empties and resets.
+  c.conn.now = c.conn.now + 10000000L
+  c.conn.detect_loss(2, None, [])
+  if !(c.conn.stat_packets_lost - lost_before == 3UL) { panic("108 lost by time") }
+  if !(space.in_flight_count() == 0 && space.sent.len == 0 && space.sent.slots.length() == 128) { panic("empty queue resets") }
+}
+
+test "pending queue: the taken prefix is released once it outweighs the rest, order kept" {
+  let space = PacketSpace::new()
+  for i in 0..<300 { space.enqueue(Frame::MaxData(i.to_int64().to_uint64()), true, 0) }
+  for _ in 0..<149 { space.take() }
+  if !(space.pending_head == 149 && space.pending.length() == 300) { panic("below half: nothing moved") }
+  space.take()
+  if !(space.pending_head == 0 && space.pending.length() == 150) { panic("150 taken of 300: the rest moved once") }
+  for i in 150..<300 {
+    if !(space.peek() is Some(t) && t.frame is Frame::MaxData(v) && v == i.to_int64().to_uint64()) { panic("order kept") }
+    space.take()
+  }
+  if !(space.peek() is None && space.pending.length() == 0 && space.pending_head == 0) { panic("drained") }
+}
+
+test "delivery releases every chunk but signals writable once per ACK batch" {
+  let conn = lossy_client().conn
+  let space = conn.spaces[2]
+  conn.streams.buffered = 3
+  for i in 0..<3 {
+    space.enqueue(test_stream(0UL, i.to_int64().to_uint64(), false, [1]), true, 1)
+    let item = require_some(space.peek())
+    space.take()
+    space.sent.push(SentPacket::{ ..lost_candidate(i.to_int64().to_uint64(), 0L), item: Some(item) })
+  }
+  space.next_pn = 3UL
+  let out : Array[QuicEvent] = []
+  require_ok(conn.acknowledge(2, ack_ranges(1UL, 1UL, []), out))
+  if !(conn.streams.buffered == 1 && out.length() == 1 && out[0] is QuicEvent::Writable) { panic("batch credit") }
+  require_ok(conn.acknowledge(2, ack_ranges(1UL, 1UL, []), out))
+  if !(out.length() == 1) { panic("duplicate ACK") }
+  require_ok(conn.acknowledge(2, ack_ranges(2UL, 0UL, []), out))
+  if !(conn.streams.buffered == 0 && out.length() == 2) { panic("fresh notification") }
+}
+
+// Test fixtures supply complete sent records.
+fn SentRing::push(self : SentRing, packet : SentPacket) -> Unit {
+  let _ = self.reserve()
+  self.slots[(self.head + self.len - 1) & (self.slots.length() - 1)] = packet
+}
+
+test "sent ring: grow a wrapped full queue and acknowledge across the boundary without retaining chunks" {
+  let c = lossy_client().conn
+  let space = c.spaces[2]
+  space.sent.advance(0)
+  if !(space.sent.head == 0 && space.sent.len == 0 && space.sent.slots.length() == 0) { panic("empty advance keeps the ring unallocated") }
+  c.keys[2].tx.acked = true
+  c.ecn.phase = EcnPhase::Disabled
+  c.now = 100000L
+  space.next_pn = 26UL
+  for i in 0..<26 {
+    if i == 8 || i == 14 {
+      let high = if i == 8 { 5UL } else { 11UL }
+      require_ok(c.acknowledge(2, ack_ranges(high, 5UL, []), []))
+      if !(space.sent.len == 2 && space.sent.slots.length() == 8) { panic("two remain") }
+      for j in 2..<8 { if !(space.sent.get(j).item is None) { panic("released payload") } }
+    }
+    space.enqueue(Frame::Ping, true, 0)
+    let t = require_some(space.peek())
+    space.take()
+    space.sent.push(SentPacket::{ ..lost_candidate(i.to_int64().to_uint64(), 99990L), item: Some(t) })
+  }
+  if !(space.sent.slots.length() == 16 && space.sent.len == 14) { panic("wrapped ring doubled") }
+  for i in 0..<14 { if !(space.sent_at(i).number == (i + 12).to_int64().to_uint64()) { panic("order after growth") } }
+  let a = c.new_slot(0UL, c.active)
+  let b = c.new_slot(1UL, c.active)
+  c.store_slot(a)
+  c.load_slot(b)
+  if !(space.sent.len == 0) { panic("path one starts empty") }
+  space.sent.push(lost_candidate(0UL, c.now))
+  c.store_slot(b)
+  c.load_slot(a)
+  if !(space.sent.len == 14 && space.sent_at(0).number == 12UL) { panic("path zero restored") }
+  space.discard(c.cc, c.path_generation)
+  for slot in space.sent.slots { if !(slot.item is None) { panic("discard released all") } }
+  c.load_slot(b)
+  if !(queue_numbers(space) == [0UL]) { panic("discard isolated") }
+}
+
+test "sent ring: wrapped loss retries once, keeps a hole and delivers the right chunks" {
+  let c = lossy_client().conn
+  let space = c.spaces[2]
+  c.now = 100000L
+  space.next_pn = 12UL
+  let items : Array[Transmission] = []
+  for i in 0..<12 {
+    if i == 8 { require_ok(c.acknowledge(2, ack_ranges(5UL, 5UL, []), [])) }
+    space.enqueue(Frame::Ping, true, 0)
+    let t = require_some(space.peek())
+    items.push(t)
+    space.take()
+    space.sent.push(SentPacket::{ ..lost_candidate(i.to_int64().to_uint64(), c.now), item: Some(t) })
+  }
+  // 6..11 wrap at 8. ACK 8 and 10, lose 6 and 7, retain 9 and 11.
+  require_ok(c.acknowledge(2, ack_ranges(10UL, 0UL, [AckRange::{ gap: 0UL, ack_range_len: 0UL }]), []))
+  if !(queue_numbers(space) == [9UL, 11UL]) { panic("kept in order") }
+  if !(items[8].delivered && items[10].delivered && !items[9].delivered) { panic("ACK identity") }
+  if !(items[6].queued && items[7].queued && !items[6].delivered) { panic("lost and queued") }
+  for i in 2..<8 { if !(space.sent.get(i).item is None) { panic("no stale references") } }
+  let retry = require_some(space.peek())
+  space.take()
+  space.sent.push(SentPacket::{ ..lost_candidate(12UL, c.now), item: Some(retry) })
+  space.next_pn = 13UL
+  require_ok(c.acknowledge(2, ack_ranges(12UL, 3UL, []), []))
+  if !(items[6].delivered && !items[7].delivered && items[9].delivered) { panic("retry shares identity") }
+}
+
+test "lazy split: an old ACK cannot free replacement chunks and reset finds both paths" {
+  let tp = TransportParams::{
+    ..TransportParams::default(), initial_max_data: 100UL,
+    initial_max_streams_bidi: 2UL, initial_max_stream_data_bidi_remote: 100UL,
+  }
+  let c = fixture_app(tp, tp).conn
+  let space = c.spaces[2]
+  let id = require_ok(c.open_stream(true))
+  let data = Bytes::new(9)
+  for i in 0..<9 { data[i] = i.to_byte() }
+  if !(require_ok(c.write_stream_slice(id, data, 1, 7, true)) == 7) { panic("queue a slice") }
+  let old = require_some(space.peek())
+  space.sent.push(SentPacket::{ ..lost_candidate(0UL, c.now), item: Some(old) })
+  space.next_pn = 1UL
+  if !(space.split_head() && old.delivered && !old.queued) { panic("supersede original") }
+  require_ok(c.acknowledge(2, ack_ranges(0UL, 0UL, []), []))
+  if !(c.streams.buffered == 7) { panic("late ACK ignored") }
+  let first = require_some(space.peek())
+  space.take()
+  let last = require_some(space.peek())
+  if !(first.lazy && last.lazy && !first.stream_fin && last.stream_fin) { panic("only suffix carries FIN") }
+  if !(first.stream_offset == 0UL && last.stream_offset == 3UL) { panic("offsets") }
+  if !(bytes_equal(first.stream_data().concat(last.stream_data()), data.slice(1, 8))) { panic("split contents") }
+  space.sent.push(SentPacket::{ ..lost_candidate(1UL, c.now), item: Some(first) })
+  // Only `last` remains queued; `first` is only reachable from the inactive path.
+  if !(space.pending_snapshot().length() == 1) { panic("only suffix remains queued") }
+  c.mp.slots.push(c.new_slot(0UL, c.active))
+  c.mp.slots.push(c.new_slot(1UL, c.active))
+  c.use_slot(1)
+  let other = require_ok(c.open_stream(true))
+  if !(require_ok(c.write_stream(other, data, false)) == 9) { panic("independent stream") }
+  require_ok(c.reset_stream(id, 0UL))
+  if !(first.delivered && last.delivered && c.streams.buffered == 9) { panic("release only reset stream") }
+  if !(!c.should_retry(first) && !c.should_retry(last)) { panic("no retry after reset") }
+  c.use_slot(0)
+  space.next_pn = 2UL
+  require_ok(c.acknowledge(2, ack_ranges(1UL, 0UL, []), []))
+  if !(c.streams.buffered == 9) { panic("no double release") }
+}
+
+test "QUIC chooses STREAM packet size at send time after MTU grows" {
+  let tp = TransportParams::{
+    ..TransportParams::default(), initial_max_data: 5000UL,
+    initial_max_streams_bidi: 2UL, initial_max_stream_data_bidi_remote: 5000UL,
+  }
+  let conn = fixture_app(tp, tp).conn
+  let space = conn.spaces[2]
+  let id = require_ok(conn.open_stream(true))
+  let data = Bytes::new(2500)
+  for i in 0..<2500 {
+    data[i] = (i & 255).to_byte()
+  }
+  expect(require_ok(conn.write_stream(id, data, true)) == 2500, "write is accepted")
+  expect(require_some(space.peek()).stream_bytes == 2500, "queue the write without freezing its MTU")
+  let packet = conn.make_packet_raw(2, 1452)
+  expect(packet.length() == 1452, "fill the newly available path MTU")
+  let delivered = require_some(space.sent.get(space.sent.len - 1).item)
+  let suffix = require_some(space.peek())
+  expect(!delivered.stream_fin && suffix.stream_fin, "only the suffix retains FIN")
+  expect(suffix.stream_offset == delivered.stream_bytes.to_int64().to_uint64(), "offset follows sent bytes")
+  expect(bytes_equal(delivered.stream_data().concat(suffix.stream_data()), data), "split retains the exact write")
+}
+
+test "QUIC reuses a consumed STREAM queue slot when splitting the next packet" {
+  let tp = TransportParams::{
+    ..TransportParams::default(), initial_max_data: 5000UL,
+    initial_max_streams_bidi: 2UL, initial_max_stream_data_bidi_remote: 5000UL,
+  }
+  let conn = fixture_app(tp, tp).conn
+  let space = conn.spaces[2]
+  let id = require_ok(conn.open_stream(true))
+  let data = Bytes::new(2500)
+  for i in 0..<2500 { data[i] = (i & 255).to_byte() }
+  expect(require_ok(conn.write_stream(id, data, true)) == data.length(), "write is accepted")
+  expect(conn.make_packet_raw(2, 1200).length() == 1200, "first packet fills the MTU")
+  expect(space.pending_snapshot().length() == 1, "the first packet leaves only the suffix queued")
+
+  conn.now = conn.pace_at
+  expect(conn.make_packet_raw(2, 1200).length() == 1200, "second packet fills the MTU")
+  expect(space.pending_snapshot().length() == 1, "the second split keeps O(1) suffix without growing the queue")
+
+  let first = require_some(space.sent.get(space.sent.len - 2).item)
+  let second = require_some(space.sent.get(space.sent.len - 1).item)
+  let suffix = require_some(space.peek())
+  expect(first.stream_offset == 0UL && second.stream_offset == first.stream_bytes.to_int64().to_uint64(), "sent chunks are adjacent")
+  expect(suffix.stream_offset == (first.stream_bytes + second.stream_bytes).to_int64().to_uint64(), "queued data follows the sent chunks")
+  expect(!first.stream_fin && !second.stream_fin && suffix.stream_fin, "only the queued suffix carries FIN")
+  expect(bytes_equal(first.stream_data().concat(second.stream_data()).concat(suffix.stream_data()), data), "the chunks preserve the write")
+  expect(conn.streams.buffered == data.length(), "all data still counts before ACK or reset")
+  require_ok(conn.reset_stream(id, 0UL))
+  expect(conn.streams.buffered == 0, "reset releases sent and queued bytes")
+}

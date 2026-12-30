@@ -1,0 +1,379 @@
+///| Stream multiplexer: many client sessions (each speaking ADB as if to the device) share one
+///| held device connection. Stream ids are rewritten both ways so that every client's streams
+///| get ids unique on the device connection; a client going away closes only its own streams.
+///| Routing rewrites packets in place: steady-state routing allocates nothing.
+
+///| `route_device`: the packet now belongs to session `routed_session()`.
+pub let MUX_TO_SESSION : Int = 0
+
+///| `route_device`: the packet was turned into the CLSE the device is to get back.
+pub let MUX_REPLY : Int = 1
+
+///| `route_device`: nothing to do.
+pub let MUX_DROP : Int = 2
+
+///| Where a device packet goes.
+pub enum MuxRoute {
+  ///| To this client session, ids rewritten to the client's.
+  ToSession(UInt64, AdbPacket)
+  ///| Back to the device (a stream no client has now).
+  Reply(AdbPacket)
+  ///| Nowhere.
+  Drop
+}
+
+///| Routing state (Sans-IO: no IO, no threads; the caller owns the sockets). Streams live in a
+///| slab indexed by two open-addressing id tables: our id -> stream, and (session slot, client
+///| id) -> stream; sessions get dense slots. Lookups and in-place rewrites allocate nothing.
+pub struct StreamMux {
+  mut next : UInt
+  ours : IdTable
+  theirs : IdTable
+  sessions : IdTable
+  ///| Streams the device opened towards the reverse session, not taken up or turned down yet:
+  ///| device id -> session slot.
+  pending : IdTable
+  // Session slots.
+  mut sess_id : Array[UInt64]
+  mut sess_receiving : Array[Bool]
+  mut sess_free : Array[Int]
+  // Stream slab (`st_sess == -1`: free).
+  mut st_sess : Array[Int]
+  mut st_theirs : Array[UInt]
+  mut st_ours : Array[UInt]
+  mut st_device : Array[UInt]
+  mut st_free : Array[Int]
+  ///| The session that last asked for `reverse:`; streams the device opens go there.
+  mut has_reverse : Bool
+  mut reverse_id : UInt64
+  mut last_session : UInt64
+  empty : Bytes
+}
+
+///|
+pub fn StreamMux::new() -> StreamMux {
+  StreamMux::{
+    next: 0U,
+    ours: IdTable::new(),
+    theirs: IdTable::new(),
+    sessions: IdTable::new(),
+    pending: IdTable::new(),
+    sess_id: [],
+    sess_receiving: [],
+    sess_free: [],
+    st_sess: [],
+    st_theirs: [],
+    st_ours: [],
+    st_device: [],
+    st_free: [],
+    has_reverse: false,
+    reverse_id: 0UL,
+    last_session: 0UL,
+    empty: Bytes::new(0),
+  }
+}
+
+///| The slot of `session`, created (not receiving) when absent.
+fn StreamMux::session_slot(self : StreamMux, session : UInt64) -> Int {
+  let s = self.sessions.get(session)
+  if s >= 0 {
+    return s
+  }
+  let slot = match self.sess_free.pop() {
+    Some(i) => {
+      self.sess_id[i] = session
+      self.sess_receiving[i] = false
+      i
+    }
+    None => {
+      self.sess_id.push(session)
+      self.sess_receiving.push(false)
+      self.sess_id.length() - 1
+    }
+  }
+  self.sessions.set(session, slot)
+  slot
+}
+
+///| Register a client session as able to receive.
+pub fn StreamMux::add_session(self : StreamMux, session : UInt64) -> Unit {
+  let s = self.session_slot(session)
+  self.sess_receiving[s] = true
+}
+
+///| Whether `session` is registered.
+pub fn StreamMux::has_session(self : StreamMux, session : UInt64) -> Bool {
+  let s = self.sessions.get(session)
+  s >= 0 && self.sess_receiving[s]
+}
+
+///| Streams currently routed.
+pub fn StreamMux::stream_count(self : StreamMux) -> Int {
+  self.ours.length()
+}
+
+///| The session that receives device-opened streams.
+pub fn StreamMux::reverse_session(self : StreamMux) -> Option[UInt64] {
+  if self.has_reverse {
+    Some(self.reverse_id)
+  } else {
+    None
+  }
+}
+
+///| The session of the last `MUX_TO_SESSION` verdict of `route_device`.
+pub fn StreamMux::routed_session(self : StreamMux) -> UInt64 {
+  self.last_session
+}
+
+///|
+fn theirs_key(slot : Int, theirs : UInt) -> UInt64 {
+  (slot.to_int64().to_uint64() << 32) | theirs.to_uint64()
+}
+
+///| The stream for `(slot, theirs)`, allocated on first use with an id that is never 0 and
+///| never one in use (the counter wraps and skips taken ids).
+fn StreamMux::stream_for(self : StreamMux, slot : Int, theirs : UInt) -> Int {
+  let tk = theirs_key(slot, theirs)
+  let found = self.theirs.get(tk)
+  if found >= 0 {
+    return found
+  }
+  while true {
+    self.next = self.next + 1U
+    if self.next != 0U && self.ours.get(self.next.to_uint64()) < 0 {
+      break
+    }
+  }
+  let idx = match self.st_free.pop() {
+    Some(i) => {
+      self.st_sess[i] = slot
+      self.st_theirs[i] = theirs
+      self.st_ours[i] = self.next
+      self.st_device[i] = 0U
+      i
+    }
+    None => {
+      self.st_sess.push(slot)
+      self.st_theirs.push(theirs)
+      self.st_ours.push(self.next)
+      self.st_device.push(0U)
+      self.st_sess.length() - 1
+    }
+  }
+  self.ours.set(self.next.to_uint64(), idx)
+  self.theirs.set(tk, idx)
+  idx
+}
+
+///|
+fn StreamMux::forget(self : StreamMux, idx : Int) -> Unit {
+  self.ours.remove(self.st_ours[idx].to_uint64())
+  self.theirs.remove(theirs_key(self.st_sess[idx], self.st_theirs[idx]))
+  self.st_sess[idx] = -1
+  self.st_free.push(idx)
+}
+
+///|
+fn starts_with_bytes(data : Bytes, prefix : String) -> Bool {
+  let p = prefix.to_bytes()
+  if data.length() < p.length() {
+    return false
+  }
+  let mut i = 0
+  while i < p.length() {
+    if data[i] != p[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| Whether a client packet is part of its own handshake (CNXN / AUTH / STLS), which the
+///| multiplexer answers itself and never forwards.
+pub fn is_session_handshake(p : AdbPacket) -> Bool {
+  match p.command {
+    Command::Connect | Command::Auth | Command::StartTls => true
+    _ => false
+  }
+}
+
+///| The CNXN a client gets in answer to its own: the device's banner, the lower of both
+///| versions and payload limits. No AUTH and no STLS: the client was let in before its bytes
+///| reach the multiplexer.
+pub fn session_hello(hello : AdbPacket, device_version : UInt, device_max : UInt, banner : Bytes) -> AdbPacket {
+  let v = if hello.arg0 < device_version { hello.arg0 } else { device_version }
+  let m = if hello.arg1 < device_max { hello.arg1 } else { device_max }
+  AdbPacket::new(Command::Connect, v, m, banner)
+}
+
+///| A client's packet as the device is to have it, rewritten in place (`None`: nothing goes to
+///| the device). A client can only name its own streams: by its own ids, with the device id the
+///| stream has (once known), and a device-opened stream only if it was offered to this client
+///| and is still waiting (taken up with OKAY, turned down with `CLSE(0, id)`).
+pub fn StreamMux::of_session(self : StreamMux, session : UInt64, p : AdbPacket) -> Option[AdbPacket] {
+  match p.command {
+    Command::Open => {
+      if p.arg0 == 0U {
+        return None
+      }
+      if starts_with_bytes(p.data, "reverse:forward:") && self.has_session(session) {
+        self.has_reverse = true
+        self.reverse_id = session
+      }
+      let idx = self.stream_for(self.session_slot(session), p.arg0)
+      p.arg0 = self.st_ours[idx]
+      Some(p)
+    }
+    Command::Ready | Command::Write | Command::Close => {
+      let slot = self.sessions.get(session)
+      if slot < 0 {
+        return None
+      }
+      if p.arg0 == 0U {
+        // Only turning down a device-opened stream offered to this client.
+        if p.command == Command::Close && p.arg1 != 0U && self.pending.get(p.arg1.to_uint64()) == slot {
+          self.pending.remove(p.arg1.to_uint64())
+          return Some(p)
+        }
+        return None
+      }
+      let mut idx = self.theirs.get(theirs_key(slot, p.arg0))
+      if idx < 0 {
+        // Taking up a device-opened stream offered to this client.
+        if p.command != Command::Ready ||
+        p.arg1 == 0U ||
+        self.pending.get(p.arg1.to_uint64()) != slot {
+          return None
+        }
+        self.pending.remove(p.arg1.to_uint64())
+        idx = self.stream_for(slot, p.arg0)
+        self.st_device[idx] = p.arg1
+      } else if p.arg1 != self.st_device[idx] {
+        // Not the device end this stream has.
+        return None
+      }
+      p.arg0 = self.st_ours[idx]
+      if p.command == Command::Close {
+        self.forget(idx)
+      }
+      Some(p)
+    }
+    _ => None
+  }
+}
+
+///| Route a device packet in place: `MUX_TO_SESSION` (ids rewritten to the client's; see
+///| `routed_session`), `MUX_REPLY` (the packet became the CLSE the device is to get back), or
+///| `MUX_DROP`.
+pub fn StreamMux::route_device(self : StreamMux, p : AdbPacket) -> Int {
+  match p.command {
+    Command::Open => {
+      if p.arg0 != 0U && self.has_reverse && self.has_session(self.reverse_id) {
+        self.pending.set(p.arg0.to_uint64(), self.sessions.get(self.reverse_id))
+        self.last_session = self.reverse_id
+        return MUX_TO_SESSION
+      }
+      let remote = p.arg0
+      p.command = Command::Close
+      p.arg0 = 0U
+      p.arg1 = remote
+      p.data = self.empty
+      MUX_REPLY
+    }
+    Command::Ready | Command::Write | Command::Close => {
+      if p.command == Command::Close && p.arg1 == 0U {
+        // The device withdrawing a stream it opened: to the client it was offered to.
+        let slot = self.pending.get(p.arg0.to_uint64())
+        if p.arg0 != 0U && slot >= 0 {
+          self.pending.remove(p.arg0.to_uint64())
+          self.last_session = self.sess_id[slot]
+          return MUX_TO_SESSION
+        }
+        return MUX_DROP
+      }
+      let idx = self.ours.get(p.arg1.to_uint64())
+      if idx >= 0 {
+        let dev = self.st_device[idx]
+        if dev == 0U {
+          if p.command == Command::Ready {
+            self.st_device[idx] = p.arg0
+          }
+        } else if p.arg0 != dev {
+          // Another device id for an established stream: not this stream's.
+          return MUX_DROP
+        }
+        self.last_session = self.sess_id[self.st_sess[idx]]
+        let theirs = self.st_theirs[idx]
+        if p.command == Command::Close {
+          self.forget(idx)
+        }
+        p.arg1 = theirs
+        return MUX_TO_SESSION
+      }
+      if p.command != Command::Close && p.arg1 != 0U {
+        // Its client gone: closed on the device too.
+        let a0 = p.arg0
+        p.command = Command::Close
+        p.arg0 = p.arg1
+        p.arg1 = a0
+        p.data = self.empty
+        return MUX_REPLY
+      }
+      MUX_DROP
+    }
+    _ => MUX_DROP
+  }
+}
+
+///| Where a device packet goes: a session and the packet as that client is to have it; or, for
+///| one of a stream no client has now, what the device is told back. (The packet is rewritten
+///| in place; `route_device` is the allocation-free form.)
+pub fn StreamMux::of_device(self : StreamMux, p : AdbPacket) -> MuxRoute {
+  let v = self.route_device(p)
+  if v == MUX_TO_SESSION {
+    MuxRoute::ToSession(self.last_session, p)
+  } else if v == MUX_REPLY {
+    MuxRoute::Reply(p)
+  } else {
+    MuxRoute::Drop
+  }
+}
+
+///| A client session ended: the CLSEs the device is to get for its streams (ascending by our
+///| id), then `CLSE(0, id)` for device-opened streams offered to it and still waiting. Other sessions' streams and the device connection are untouched.
+pub fn StreamMux::end(self : StreamMux, session : UInt64) -> Array[AdbPacket] {
+  if self.has_reverse && self.reverse_id == session {
+    self.has_reverse = false
+  }
+  let out : Array[AdbPacket] = []
+  let slot = self.sessions.get(session)
+  if slot < 0 {
+    return out
+  }
+  let mine : Array[Int64] = []
+  let mut i = 0
+  while i < self.st_sess.length() {
+    if self.st_sess[i] == slot {
+      mine.push((self.st_ours[i].to_int64() << 24) | i.to_int64())
+    }
+    i = i + 1
+  }
+  mine.sort()
+  for m in mine {
+    let idx = (m & 0xFFFFFFL).to_int()
+    out.push(AdbPacket::close(self.st_ours[idx], self.st_device[idx]))
+    self.forget(idx)
+  }
+  // Device-opened streams it never took up are turned down.
+  for r in self.pending.keys_with(slot) {
+    let remote = r.to_uint64()
+    self.pending.remove(remote)
+    out.push(AdbPacket::close(0U, remote.to_uint()))
+  }
+  self.sessions.remove(session)
+  self.sess_receiving[slot] = false
+  self.sess_free.push(slot)
+  out
+}

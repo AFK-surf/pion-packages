@@ -1,0 +1,348 @@
+import "fs"
+
+fn shm_read_make_hdr(mx_frame : UInt, n_page : UInt, i_change : UInt, page_size : Int = 4096) -> WalIndexHdr {
+  WalIndexHdr::{
+    i_version: WALINDEX_MAX_VERSION, unused: 0U, i_change, is_init: 1.to_byte(), big_end_cksum: 0.to_byte(),
+    sz_page: wal_index_encode_page_size(page_size), mx_frame, n_page,
+    a_frame_cksum: (11U, 22U), a_salt: (33U, 44U), a_cksum: (0U, 0U),
+  }
+}
+
+test "wal_try_begin_read fast path Read 0 busy falls through to slow path without retry" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = write_fixture_dir(world)
+  let db = fs::join(dir, "fast-busy.db")
+  let s1 = shm_test_ok(FileStorage::open_shared(world, db, true, true), "open s1")
+  let s2 = shm_test_ok(FileStorage::open_shared(world, db, true, false), "open s2")
+  guard shm_test_ok(ShmConn::attach(s1, true), "attach c1") is Some(c1) else { panic("c1") }
+  guard shm_test_ok(ShmConn::attach(s2, false), "attach c2") is Some(c2) else { panic("c2") }
+  guard shm_test_ok(c1.map_region(0, true), "map seg0") is Some(seg0) else { panic("seg0") }
+  shm_test_ok(wal_index_write_hdr(c1, shm_read_make_hdr(5U, 2U, 1U)), "write hdr")
+  // nBackfill == mxFrame == 5 -> fast path tries Read 0.
+  fs::map_store_u32(world, seg0, WALINDEX_NBACKFILL_OFF, 5U)
+  fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + 4, 5U)
+  // Hold Read 0 exclusive on c2 so fast path Read 0 is busy!
+  require_write(shm_test_ok(c2.shm_lock(SHM_READ_LOCK_0, 1, true, true), "c2 excl read0"), "c2 excl read0")
+  let mut pauses = 0
+  c1.set_pause_hook(Some(fn(pt) { if pt == SHM_PAUSE_BETWEEN_HDRS { pauses = pauses + 1 } }))
+  match shm_test_ok(wal_try_begin_read(c1, 4096), "begin read") {
+    ReadReady(snap) => {
+      require_write(snap.read_slot >= 1 && snap.read_slot <= 4, "fell through to slow path read slot 1..4")
+      require_write(pauses == 1, "fast path Read 0 busy must NOT count as a retry")
+      shm_test_ok(snap.release(), "release snap")
+    }
+    _ => panic("expected ReadReady via slow path")
+  }
+  c1.set_pause_hook(None)
+  shm_test_ok(c2.detach(), "c2 detach")
+  shm_test_ok(c1.detach(), "c1 detach")
+  shm_test_ok(s2.close(), "s2 close")
+  shm_test_ok(s1.close(), "s1 close")
+  let _ = fs::remove_all(world, dir)
+}
+
+test "wal_try_begin_read pause points, restart nBackfill > mxFrame window, and BUSY_RECOVERY" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = write_fixture_dir(world)
+  let db = fs::join(dir, "interleave.db")
+  let s1 = shm_test_ok(FileStorage::open_shared(world, db, true, true), "open s1")
+  let s2 = shm_test_ok(FileStorage::open_shared(world, db, true, false), "open s2")
+  guard shm_test_ok(ShmConn::attach(s1, true), "attach c1") is Some(c1) else { panic("c1") }
+  guard shm_test_ok(ShmConn::attach(s2, false), "attach c2") is Some(c2) else { panic("c2") }
+  guard shm_test_ok(c1.map_region(0, true), "map seg0") is Some(seg0) else { panic("seg0") }
+
+  // 1. Artificial restart window: header published with mxFrame=0 while nBackfill=10 still non-zero.
+  // Before recheck completes, peer finishes clearing nBackfill=0 -> must succeed, never Corrupt!
+  shm_test_ok(wal_index_write_hdr(c1, shm_read_make_hdr(0U, 2U, 2U)), "write mx=0 hdr")
+  fs::map_store_u32(world, seg0, WALINDEX_NBACKFILL_OFF, 10U)
+  for i in 1..<5 { fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + i * 4, READMARK_NOT_USED) }
+  let mut cleared = false
+  c1.set_pause_hook(Some(fn(pt) {
+    if pt == SHM_PAUSE_BEFORE_RECHECK && !cleared {
+      cleared = true
+      // Simulate restart finishing: clear nBackfill and publish new hdr so recheck retries cleanly.
+      fs::map_store_u32(world, seg0, WALINDEX_NBACKFILL_OFF, 0U)
+      let _ = wal_index_write_hdr(c2, shm_read_make_hdr(0U, 2U, 3U))
+    }
+  }))
+  match shm_test_ok(wal_try_begin_read(c1, 4096), "restart window read") {
+    ReadReady(snap) => {
+      require_write(cleared && snap.hdr.i_change == 3U && snap.mx_frame == 0L, "recovered cleanly across restart window")
+      shm_test_ok(snap.release(), "release restart snap")
+    }
+    _ => panic("expected ReadReady after restart window")
+  }
+  c1.set_pause_hook(None)
+
+  // 2. Persistent nBackfill > mxFrame AFTER holding read lock and passing header recheck -> Corrupt!
+  shm_test_ok(wal_index_write_hdr(c1, shm_read_make_hdr(3U, 2U, 4U)), "write mx=3")
+  fs::map_store_u32(world, seg0, WALINDEX_NBACKFILL_OFF, 10U)
+  require_write(wal_try_begin_read(c1, 4096) is Err(Corrupt), "persistent nBackfill > mxFrame after recheck must be Corrupt")
+  fs::map_store_u32(world, seg0, WALINDEX_NBACKFILL_OFF, 0U)
+
+  // 3. Pause #1 (between hdr1 and hdr2) + Pause #2 (before read lock): retry succeeds cleanly.
+  let mut p1_fired = false
+  let mut p2_fired = false
+  c1.set_pause_hook(Some(fn(pt) {
+    if pt == SHM_PAUSE_BETWEEN_HDRS && !p1_fired {
+      p1_fired = true
+      let _ = wal_index_write_hdr(c2, shm_read_make_hdr(3U, 2U, 5U))
+    } else if pt == SHM_PAUSE_BEFORE_READ_LOCK && !p2_fired {
+      p2_fired = true
+      let _ = wal_index_write_hdr(c2, shm_read_make_hdr(3U, 2U, 6U))
+    }
+  }))
+  match shm_test_ok(wal_try_begin_read(c1, 4096), "pause 1+2 read") {
+    ReadReady(snap) => {
+      require_write(p1_fired && p2_fired && snap.hdr.i_change == 6U, "both pause points triggered retries")
+      shm_test_ok(snap.release(), "release p1+2 snap")
+    }
+    _ => panic("expected ReadReady after pauses")
+  }
+  c1.set_pause_hook(None)
+
+  // 3b. Read-0 header recheck + Read-k read-mark recheck (without header change).
+  shm_test_ok(wal_index_write_hdr(c1, shm_read_make_hdr(5U, 2U, 7U)), "write hdr 7")
+  fs::map_store_u32(world, seg0, WALINDEX_NBACKFILL_OFF, 5U)
+  let mut r0_bumped = false
+  c1.set_pause_hook(Some(fn(pt) {
+    if pt == SHM_PAUSE_BEFORE_RECHECK && !r0_bumped {
+      r0_bumped = true
+      let _ = wal_index_write_hdr(c2, shm_read_make_hdr(5U, 2U, 8U))
+    }
+  }))
+  guard shm_test_ok(wal_try_begin_read(c1, 4096), "r0 recheck") is ReadReady(r0_snap) else { panic("r0 recheck") }
+  require_write(r0_bumped && r0_snap.hdr.i_change == 8U, "Read 0 recheck caught header change")
+  shm_test_ok(r0_snap.release(), "rel r0_snap")
+  // Now test read-mark recheck alone (header unchanged, read-mark mutated to READMARK_NOT_USED).
+  fs::map_store_u32(world, seg0, WALINDEX_NBACKFILL_OFF, 0U)
+  let mut rm_bumped = false
+  let mut rm_tries = 0
+  c1.set_pause_hook(Some(fn(pt) {
+    if pt == SHM_PAUSE_BETWEEN_HDRS { rm_tries = rm_tries + 1 }
+    if pt == SHM_PAUSE_BEFORE_RECHECK && !rm_bumped {
+      rm_bumped = true
+      for i in 1..<5 { fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + i * 4, READMARK_NOT_USED) }
+    }
+  }))
+  guard shm_test_ok(wal_try_begin_read(c1, 4096), "rm recheck") is ReadReady(rm_snap) else { panic("rm recheck") }
+  require_write(rm_bumped && rm_tries >= 2, "read-mark recheck caught mutated read mark")
+  shm_test_ok(rm_snap.release(), "rel rm_snap")
+  c1.set_pause_hook(None)
+
+  // 4. Unreadable header + WRITE_LOCK + RECOVER_LOCK held -> immediate ReadBusyRecovery (261).
+  let bad = Bytes::new(WALINDEX_HDR_SIZE)
+  fs::map_write(world, seg0, WALINDEX_HDR1_OFF, bad, 0, WALINDEX_HDR_SIZE)
+  fs::map_write(world, seg0, WALINDEX_HDR2_OFF, bad, 0, WALINDEX_HDR_SIZE)
+  require_write(shm_test_ok(c2.shm_lock(SHM_WRITE_LOCK, 1, true, true), "c2 write"), "c2 write")
+  require_write(shm_test_ok(c2.shm_lock(SHM_RECOVER_LOCK, 1, true, true), "c2 recover"), "c2 recover")
+  require_write(shm_test_ok(wal_try_begin_read(c1, 4096), "busy recovery") is ReadBusyRecovery, "must return ReadBusyRecovery immediately")
+
+  shm_test_ok(c2.detach(), "c2 detach")
+  shm_test_ok(c1.detach(), "c1 detach")
+  shm_test_ok(s2.close(), "s2 close")
+  shm_test_ok(s1.close(), "s1 close")
+  let _ = fs::remove_all(world, dir)
+}
+
+test "multi-snapshot dual refcount preserves older snapshot lock on failed recheck" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = write_fixture_dir(world)
+  let db = fs::join(dir, "multisnap.db")
+  let shm = db + "-shm"
+  let s1 = shm_test_ok(FileStorage::open_shared(world, db, true, true), "open s1")
+  let s2 = shm_test_ok(FileStorage::open_shared(world, db, true, false), "open s2")
+  guard shm_test_ok(ShmConn::attach(s1, true), "attach c1") is Some(c1) else { panic("c1") }
+  guard shm_test_ok(ShmConn::attach(s2, false), "attach c2") is Some(c2) else { panic("c2") }
+  guard shm_test_ok(c1.map_region(0, true), "map seg0") is Some(seg0) else { panic("seg0") }
+
+  shm_test_ok(wal_index_write_hdr(c1, shm_read_make_hdr(4U, 2U, 10U)), "write hdr 10")
+  fs::map_store_u32(world, seg0, WALINDEX_NBACKFILL_OFF, 0U)
+  for i in 1..<5 { fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + i * 4, READMARK_NOT_USED) }
+
+  // Snapshot S1 acquires Read slot k (1..4).
+  guard shm_test_ok(wal_try_begin_read(c1, 4096), "S1") is ReadReady(s1_snap) else { panic("S1") }
+  let slot_k = s1_snap.read_slot
+  require_write(slot_k >= 1 && slot_k <= 4 && c1.readk_refs == 1, "S1 holds readk")
+
+  // Snapshot S2 fails recheck ONCE because c2 publishes hdr 11 at Pause #3:
+  // S2's failed recheck MUST only decrement readk_refs (2 -> 1) and NEVER unlock S1's read slot!
+  let mut bumped = false
+  let mut s1_lock_intact_on_retry = false
+  c1.set_pause_hook(Some(fn(pt) {
+    if pt == SHM_PAUSE_BEFORE_RECHECK && !bumped {
+      bumped = true
+      let _ = wal_index_write_hdr(c2, shm_read_make_hdr(5U, 2U, 11U))
+    } else if pt == SHM_PAUSE_BETWEEN_HDRS && bumped {
+      // After the failed recheck, S1's OS shared lock on SHM_READ_LOCK_0 + slot_k MUST still be held!
+      let probe = proc_exec(world, ["python3", "-c", shm_dms_peer_script(), "probe-slot-excl", shm, (SHM_READ_LOCK_0 + slot_k).to_string(), ""])
+      s1_lock_intact_on_retry = probe != 0 && c1.readk_refs == 1
+    }
+  }))
+  guard shm_test_ok(wal_try_begin_read(c1, 4096), "S2") is ReadReady(s2_snap) else { panic("S2") }
+  c1.set_pause_hook(None)
+  require_write(bumped && s1_lock_intact_on_retry, "failed recheck must keep S1 OS shared lock intact")
+  require_write(s2_snap.read_slot == slot_k && c1.readk_refs == 2, "both snapshots share readk refcount=2")
+
+  // Releasing S2 drops refcount 2 -> 1; OS lock still held for S1.
+  shm_test_ok(s2_snap.release(), "release S2")
+  require_write(c1.readk_refs == 1, "refcount == 1 after S2 release")
+  require_write(proc_exec(world, ["python3", "-c", shm_dms_peer_script(), "probe-slot-excl", shm, (SHM_READ_LOCK_0 + slot_k).to_string(), ""]) != 0, "S1 still holds OS lock")
+
+  // Releasing S1 drops refcount 1 -> 0; OS lock released.
+  shm_test_ok(s1_snap.release(), "release S1")
+  require_write(c1.readk_refs == 0, "refcount == 0 after S1 release")
+  require_write(proc_exec(world, ["python3", "-c", shm_dms_peer_script(), "probe-slot-excl", shm, (SHM_READ_LOCK_0 + slot_k).to_string(), ""]) == 0, "OS lock released when last snapshot ends")
+
+  shm_test_ok(c2.detach(), "c2 detach")
+  shm_test_ok(c1.detach(), "c1 detach")
+  shm_test_ok(s2.close(), "s2 close")
+  shm_test_ok(s1.close(), "s1 close")
+  let _ = fs::remove_all(world, dir)
+}
+
+test "shared page cache 48B header tag isolates older live snapshots from newer headers" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = write_fixture_dir(world)
+  let db = fs::join(dir, "cache-tag.db")
+  // Create a 2-page WAL database (page 1 = header, page 2 = data page).
+  let p1 = Bytes::new(4096)
+  let magic = "SQLite format 3"
+  for i in 0..<15 { p1[i] = magic.code_unit_at(i).to_byte() }
+  p1[15] = 0.to_byte()
+  put16(p1, 16, 4096)
+  p1[18] = 2.to_byte()
+  p1[19] = 2.to_byte()
+  p1[21] = 64.to_byte()
+  p1[22] = 32.to_byte()
+  p1[23] = 32.to_byte()
+  put32(p1, 28, 2U)
+  put32(p1, 44, 4U)
+  put32(p1, 56, 1U)
+  // Build two valid 1-cell table-leaf B-tree pages (type 13, 1 cell, content at 4088) with distinct payloads.
+  let p2_old = Bytes::new(4096)
+  p2_old[0] = 13.to_byte()
+  put16(p2_old, 3, 1)
+  put16(p2_old, 5, 4088)
+  put16(p2_old, 8, 4088)
+  p2_old[4088] = 0x11.to_byte()
+  let p2_new = Bytes::new(4096)
+  p2_new[0] = 13.to_byte()
+  put16(p2_new, 3, 1)
+  put16(p2_new, 5, 4088)
+  put16(p2_new, 8, 4088)
+  p2_new[4088] = 0x22.to_byte()
+  let main_img = Bytes::new(8192)
+  for i in 0..<4096 { main_img[i] = p1[i]; main_img[4096 + i] = p2_old[i] }
+  require_write(fs::write_file(world, db, main_img) is Ok(_), "write main")
+  // Build a -wal with frame 1 = p2_old, frame 2 = p2_new.
+  let wal_img = Bytes::new(32 + 2 * (24 + 4096))
+  for i in 0..<4096 {
+    wal_img[32 + 24 + i] = p2_old[i]
+    wal_img[32 + (24 + 4096) + 24 + i] = p2_new[i]
+  }
+  require_write(fs::write_file(world, db + "-wal", wal_img) is Ok(_), "write wal")
+  let s = shm_test_ok(FileStorage::open_shared(world, db, true, false, wal_shm=true), "open shared")
+  guard shm_test_ok(ShmConn::attach(s, true), "attach") is Some(conn) else { panic("attach") }
+  shm_test_ok(s.refresh_wal_fd(), "refresh wal")
+  guard shm_test_ok(conn.map_region(0, true), "map seg0") is Some(seg0) else { panic("seg0") }
+  shm_insert_hash_entry(world, seg0, 0L, 1, 2U)
+  shm_test_ok(wal_index_write_hdr(conn, shm_read_make_hdr(1U, 2U, 1U)), "hdr1")
+  fs::map_store_u32(world, seg0, WALINDEX_NBACKFILL_OFF, 0U)
+  for i in 1..<5 { fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + i * 4, READMARK_NOT_USED) }
+  guard shm_test_ok(wal_try_begin_read(conn, 4096), "snap1") is ReadReady(snap1) else { panic("snap1") }
+  let pager1 = shm_test_ok(Pager::open_shm_snapshot(s as dyn Storage, snap1), "pager1")
+  let n1 = shm_test_ok(read_node(pager1, 2U, true, true), "p1 read_node 2")
+  require_write(n1.bytes[4088].to_int() == 0x11, "pager1 read_node sees old page 2")
+
+  // Advance -shm to frame 2 (p2_new) and open pager2 reusing pager1's cache (populates clean_pages.nodes).
+  shm_insert_hash_entry(world, seg0, 0L, 2, 2U)
+  shm_test_ok(wal_index_write_hdr(conn, shm_read_make_hdr(2U, 2U, 2U)), "hdr2")
+  guard shm_test_ok(wal_try_begin_read(conn, 4096), "snap2") is ReadReady(snap2) else { panic("snap2") }
+  let pager2 = shm_test_ok(Pager::open_shm_snapshot(s as dyn Storage, snap2, reuse_cache=Some(pager1)), "pager2")
+  let n2 = shm_test_ok(read_node(pager2, 2U, true, true), "p2 read_node 2")
+  require_write(n2.bytes[4088].to_int() == 0x22, "pager2 read_node sees new page 2")
+  // Older live pager1's read_node MUST NOT hit pager2's cached clean_pages.nodes slot!
+  let n1_again = shm_test_ok(read_node(pager1, 2U, true, true), "p1 read_node 2 again")
+  let n2_again = shm_test_ok(read_node(pager2, 2U, true, true), "p2 read_node 2 again")
+  require_write(n1_again.bytes[4088].to_int() == 0x11, "older snapshot read_node still sees 0x11")
+  require_write(n2_again.bytes[4088].to_int() == 0x22, "newer snapshot read_node cache unpolluted (0x22)")
+
+  shm_test_ok(snap2.release(), "rel snap2")
+  shm_test_ok(snap1.release(), "rel snap1")
+  shm_test_ok(conn.detach(), "detach")
+  shm_test_ok(s.close(), "close")
+  let _ = fs::remove_all(world, dir)
+}
+
+test "wal_try_begin_read mx_frame 4063 boundary, BEFORE_READ_LOCK contention, and strict first-grab mark recheck" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = write_fixture_dir(world)
+  let db = fs::join(dir, "edge.db")
+  let s1 = shm_test_ok(FileStorage::open_shared(world, db, true, true), "open s1")
+  let s2 = shm_test_ok(FileStorage::open_shared(world, db, true, false), "open s2")
+  guard shm_test_ok(ShmConn::attach(s1, true), "attach c1") is Some(c1) else { panic("c1") }
+  guard shm_test_ok(ShmConn::attach(s2, false), "attach c2") is Some(c2) else { panic("c2") }
+  guard shm_test_ok(c1.map_region(0, true), "map seg0") is Some(seg0) else { panic("seg0") }
+
+  // 1. Region boundaries: 4062/4063 (region 0->1) and 8158/8159 (region 1->2).
+  //    extend_shm_file extends in 64 KiB (2-region) chunks, so region 2 does not exist yet:
+  //    mx_frame = 8159 (8159 + 33 == 8192 -> region 2, whereas 8159 >> 12 == 1) must not succeed.
+  require_write(wal_frame_region(4062L) == 0L && wal_frame_region(4063L) == 1L, "region 0/1 split at 4062/4063")
+  require_write(wal_frame_region(8158L) == 1L && wal_frame_region(8159L) == 2L, "region 1/2 split at 8158/8159")
+  shm_test_ok(wal_index_write_hdr(c1, shm_read_make_hdr(8159U, 10U, 19U)), "hdr 8159")
+  fs::map_store_u32(world, seg0, WALINDEX_NBACKFILL_OFF, 0U)
+  for i in 1..<5 { fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + i * 4, READMARK_NOT_USED) }
+  require_write(shm_test_ok(wal_try_begin_read(c1, 4096), "unmapped reg2") is ReadProtocolError, "unmapped region 2 at mx_frame=8159 must not succeed")
+  // Now test mx_frame = 4063: region 1 slot 1 indexed for page 7; c2 maps region 1 via wal_frame_region(4063).
+  shm_test_ok(wal_index_write_hdr(c1, shm_read_make_hdr(4063U, 10U, 20U)), "hdr 4063")
+  guard shm_test_ok(c1.map_region(1, true), "map seg1") is Some(seg1) else { panic("seg1") }
+  shm_insert_hash_entry(world, seg1, 1L, 1, 7U)
+  guard shm_test_ok(wal_try_begin_read(c2, 4096), "mapped reg1") is ReadReady(r4063) else { panic("mapped reg1") }
+  require_write(shm_test_ok(r4063.find_frame(7U), "find 7") == Some(4063L), "mx_frame=4063 lookup in region 1")
+  shm_test_ok(r4063.release(), "rel r4063")
+
+  // 2. BEFORE_READ_LOCK shared lock failure retries cleanly (kills M18).
+  shm_test_ok(wal_index_write_hdr(c1, shm_read_make_hdr(5U, 10U, 21U)), "hdr 21")
+  fs::map_store_u32(world, seg0, WALINDEX_NBACKFILL_OFF, 0U)
+  for i in 1..<5 { fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + i * 4, READMARK_NOT_USED) }
+  let mut locked_all = false
+  let mut retry_seen = false
+  c1.set_pause_hook(Some(fn(pt) {
+    if pt == SHM_PAUSE_BEFORE_READ_LOCK && !locked_all {
+      locked_all = true
+      for i in 1..<5 { let _ = c2.shm_lock(SHM_READ_LOCK_0 + i, 1, true, true) }
+    } else if pt == SHM_PAUSE_BETWEEN_HDRS && locked_all && !retry_seen {
+      retry_seen = true
+      for i in 1..<5 { let _ = c2.shm_lock(SHM_READ_LOCK_0 + i, 1, true, false) }
+    }
+  }))
+  guard shm_test_ok(wal_try_begin_read(c1, 4096), "M18 lock retry") is ReadReady(m18_snap) else { panic("M18 lock retry") }
+  c1.set_pause_hook(None)
+  require_write(locked_all && retry_seen && m18_snap.read_slot >= 1 && m18_snap.read_slot <= 4, "BEFORE_READ_LOCK contention retried")
+  shm_test_ok(m18_snap.release(), "rel m18_snap")
+
+  // 3. First-grab strict read-mark recheck: lowered mark (1 < chosen_rm=5) must retry, not pin stale mark.
+  for i in 1..<5 { fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + i * 4, READMARK_NOT_USED) }
+  let mut lowered = false
+  let mut tries = 0
+  c1.set_pause_hook(Some(fn(pt) {
+    if pt == SHM_PAUSE_BETWEEN_HDRS { tries = tries + 1 }
+    if pt == SHM_PAUSE_BEFORE_RECHECK && !lowered {
+      lowered = true
+      for i in 1..<5 { fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + i * 4, 1U) }
+    }
+  }))
+  guard shm_test_ok(wal_try_begin_read(c1, 4096), "lowered mark retry") is ReadReady(lm_snap) else { panic("lowered mark retry") }
+  c1.set_pause_hook(None)
+  require_write(lowered && tries >= 2, "first-grab lowered read-mark triggered retry")
+  let pinned_rm = fs::map_load_u32(world, seg0, WALINDEX_READMARK_OFF + lm_snap.read_slot * 4)
+  require_write(pinned_rm == 5U, "retried snapshot pinned mxFrame=5, not stale 1")
+  shm_test_ok(lm_snap.release(), "rel lm_snap")
+
+  shm_test_ok(c2.detach(), "c2 detach")
+  shm_test_ok(c1.detach(), "c1 detach")
+  shm_test_ok(s2.close(), "s2 close")
+  shm_test_ok(s1.close(), "s1 close")
+  let _ = fs::remove_all(world, dir)
+}

@@ -1,0 +1,714 @@
+import "sqlite_crypto"
+import "sqlite_sql"
+import "sqlite_storage"
+
+struct FaultHandle {
+  file : sqlite_storage::MemorySyncAccessHandle
+  name : String
+  sync_trace : Array[String]
+  mut read_fault : Option[(Int64, Int)]
+  mut fail_read_after_flush : Bool
+  mut tear_page_one : Bool
+  mut fail_write : Bool
+}
+
+fn FaultHandle::new(name : String, sync_trace : Array[String]) -> FaultHandle {
+  FaultHandle::{
+    file: sqlite_storage::MemorySyncAccessHandle::new(ImmBytes::from_string("")),
+    name, sync_trace, read_fault: None, fail_read_after_flush: false, tear_page_one: false, fail_write: false,
+  }
+}
+
+impl sqlite_storage::SyncAccessHandle for FaultHandle {
+  fn get_size(self : FaultHandle) -> Result[Int64, sqlite_storage::StorageError] { self.file.get_size() }
+  fn read(self : FaultHandle, offset : Int64, buffer : Bytes) -> Result[Int, sqlite_storage::StorageError] {
+    if self.read_fault is Some((wanted, skip)) && offset == wanted {
+      if skip == 0 {
+        self.read_fault = None
+        return Err(sqlite_storage::StorageError::Io("injected read failure"))
+      }
+      self.read_fault = Some((wanted, skip - 1))
+    }
+    self.file.read(offset, buffer)
+  }
+  fn write(self : FaultHandle, offset : Int64, bytes : Bytes) -> Result[Int, sqlite_storage::StorageError] {
+    if self.fail_write { return Err(sqlite_storage::StorageError::Io("injected write failure")) }
+    if self.tear_page_one && offset == 0L && bytes.length() == 4096 {
+      self.tear_page_one = false
+      let _ = self.file.write(offset, bytes.slice(0, 2048))?
+      return Err(sqlite_storage::StorageError::Io("injected torn main page"))
+    }
+    self.file.write(offset, bytes)
+  }
+  fn truncate(self : FaultHandle, length : Int64) -> Result[Unit, sqlite_storage::StorageError] { self.file.truncate(length) }
+  fn flush(self : FaultHandle) -> Result[Unit, sqlite_storage::StorageError] {
+    self.sync_trace.push(self.name)
+    if self.fail_read_after_flush {
+      self.fail_read_after_flush = false
+      self.read_fault = Some((0L, 0))
+    }
+    self.file.flush()
+  }
+}
+
+struct TestImage {
+  main : FaultHandle
+  wal : FaultHandle
+  journal : FaultHandle
+  sync_trace : Array[String]
+  mut entropy_fails : Bool
+  mut counter : UInt
+}
+
+fn TestImage::new() -> TestImage {
+  let sync_trace : Array[String] = []
+  TestImage::{
+    main: FaultHandle::new("main", sync_trace), wal: FaultHandle::new("wal", sync_trace),
+    journal: FaultHandle::new("journal", sync_trace), sync_trace, entropy_fails: false, counter: 0U,
+  }
+}
+
+fn TestImage::storage(self : TestImage) -> dyn sqlite_storage::WalStorage {
+  sqlite_storage::OpfsStorage::new(
+    self.main as dyn sqlite_storage::SyncAccessHandle,
+    self.wal as dyn sqlite_storage::SyncAccessHandle,
+    self.journal as dyn sqlite_storage::SyncAccessHandle,
+    fn() {
+      if self.entropy_fails { Err(sqlite_storage::StorageError::Io("injected entropy failure")) }
+      else { self.counter = self.counter + 1U; Ok(self.counter) }
+    },
+  ) as dyn sqlite_storage::WalStorage
+}
+
+fn TestImage::open(self : TestImage) -> Db {
+  must_db(Db::from_storage(self.storage(), None, None, false, 0))
+}
+
+fn query_int(db : Db, sql : String) -> Int64 {
+  let stmt = must_db(db.prepare(sql))
+  guard must_db(stmt.step()) is Row else { panic("query returned no row") }
+  let value = must_db(stmt.column_int64(0))
+  must_db(stmt.finalize())
+  value
+}
+
+test "DROP TRIGGER IF EXISTS preserves a table and a same-name trigger is independent" {
+  let image = TestImage::new()
+  let db = image.open()
+  must_db(db.exec_all("CREATE TABLE t(x); INSERT INTO t VALUES(5); DROP TRIGGER IF EXISTS t;"))
+  must_db(db.close())
+  let db = image.open()
+  debug_assert(query_int(db, "SELECT sum(x) FROM t") == 5L, "the table survives DROP TRIGGER")
+  must_db(db.exec_all("CREATE TABLE audit(x); CREATE TRIGGER t AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(new.x); END; INSERT INTO t VALUES(2);"))
+  must_db(db.close())
+  let db = image.open()
+  must_db(db.exec_all("INSERT INTO t VALUES(3); DROP TRIGGER t; INSERT INTO t VALUES(7);"))
+  must_db(db.close())
+  let db = image.open()
+  debug_assert(query_int(db, "SELECT sum(x) FROM t") == 17L, "table data survives")
+  debug_assert(query_int(db, "SELECT sum(x) FROM audit") == 5L, "reopened trigger ran before it was dropped")
+  must_db(db.close())
+}
+
+test "equivalent automatic keys share numbering and preserve original directions and collation" {
+  let image = TestImage::new()
+  let db = image.open()
+  must_db(db.exec_all(
+    "CREATE TABLE t(a TEXT, b INT, UNIQUE(a COLLATE NOCASE DESC, b), PRIMARY KEY(a COLLATE NOCASE,b DESC), UNIQUE(b));" +
+    "INSERT INTO t VALUES('a',1),('B',2),('c',3);",
+  ))
+  let dup = db.exec("INSERT INTO t VALUES('A',1)")
+  guard matches_constraint(dup) else { panic("preserved NOCASE key") }
+  let indexes = db.catalog.list_indexes("t")
+  debug_assert(indexes.length() == 2 && indexes[0].origin == "pk", "coalesced autoindex and primary origin")
+  debug_assert(indexes[0].columns[0].desc && !indexes[0].columns[1].desc, "the first index orders its keys")
+  must_db(db.close())
+  let reopened = image.open()
+  must_db(reopened.exec("UPDATE t SET b=7 WHERE a='B'"))
+  debug_assert(query_int(reopened, "SELECT b FROM t WHERE a='B'") == 7L, "reopened index update")
+  debug_assert(must_db(reopened.pragma_text("integrity_check")) == "ok", "indexes survived the update")
+  must_db(reopened.close())
+}
+
+fn matches_constraint(result : Result[Unit, SqliteError]) -> Bool {
+  result is Err(error) && error.code == SQLITE_CONSTRAINT
+}
+
+fn test_codec(test_image : TestImage) -> EncryptedStorage {
+  let salt = Bytes::new(16)
+  let key = Bytes::new(32)
+  guard sqlite_crypto::PionSqliteAEAD::from_raw_key(key, salt, sqlite_crypto::PageMode::Standard) is Ok(codec) else { panic("fixture codec") }
+  EncryptedStorage::new(4096, codec, fn() {
+    test_image.counter = test_image.counter + 1U
+    let bytes = Bytes::new(24)
+    bytes.write_i32_le(0, test_image.counter.to_int())
+    Ok(bytes)
+  })
+}
+
+test "a committed encrypted WAL recovers an interrupted main page one checkpoint" {
+  let image = TestImage::new()
+  let storage = image.storage()
+  let db = must_db(Db::from_storage(storage, None, Some(test_codec(image)), false, 0))
+  must_db(db.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(42);"))
+  image.main.tear_page_one = true
+  guard db.wal_checkpoint(mode=CKPT_TRUNCATE) is Err(error) && error.code == SQLITE_IOERR else { panic("expected a torn checkpoint") }
+  must_db(db.close())
+  let without_wal = TestImage::new()
+  let torn_page = Bytes::new(4096)
+  let _ = must_db(sql_result(storage_result(image.main.file.read(0L, torn_page))))
+  let _ = must_db(sql_result(storage_result(without_wal.main.file.write(0L, torn_page))))
+  guard Db::from_storage(without_wal.storage(), None, Some(test_codec(without_wal)), false, 0) is Err(error) &&
+  error.code == SQLITE_CORRUPT else { panic("uncovered torn page was accepted") }
+  let after = Bytes::new(4096)
+  let _ = must_db(sql_result(storage_result(without_wal.main.file.read(0L, after))))
+  debug_assert(after.to_imm() == torn_page.to_imm(), "failed reopen changed the main file")
+  let reopened = must_db(Db::from_storage(storage, None, Some(test_codec(image)), false, 0))
+  debug_assert(query_int(reopened, "SELECT x FROM t") == 42L, "authoritative page one from authenticated WAL")
+  must_db(reopened.exec("INSERT INTO t VALUES(24)"))
+  let _ = must_db(reopened.wal_checkpoint(mode=CKPT_TRUNCATE))
+  must_db(reopened.close())
+  let durable = must_db(Db::from_storage(storage, None, Some(test_codec(image)), false, 0))
+  debug_assert(query_int(durable, "SELECT sum(x) FROM t") == 66L, "new writes after recovery survive checkpoint")
+  must_db(durable.close())
+}
+
+test "a sequence IO error rolls back only its statement before COMMIT" {
+  let image = TestImage::new()
+  let db = image.open()
+  must_db(db.exec_all("CREATE TABLE a(id INTEGER PRIMARY KEY AUTOINCREMENT, v); CREATE TABLE keep(v UNIQUE); BEGIN; INSERT INTO keep VALUES(4);"))
+  let sequence = must_db(sql_result(db.catalog.require_object("sqlite_sequence")))
+  image.main.read_fault = Some(((sequence.root.to_int64() - 1L) * 4096L, 1))
+  guard db.exec("INSERT INTO a VALUES(9,'lost')") is Err(error) && error.code == SQLITE_IOERR else { panic("expected sequence IO error") }
+  let or_fail = db.exec("INSERT OR FAIL INTO keep VALUES(5),(4),(6)")
+  guard matches_constraint(or_fail) else { panic("OR FAIL preserves the first row") }
+  must_db(db.exec("COMMIT"))
+  must_db(db.close())
+  let db = image.open()
+  debug_assert(query_int(db, "SELECT count(*) FROM a") == 0L, "failed statement left no dirty row")
+  debug_assert(query_int(db, "SELECT sum(v) FROM keep") == 9L, "prior and OR FAIL rows were kept")
+  must_db(db.close())
+}
+
+test "cached B-tree pages survive a failed main-file write and rollback recovery" {
+  let image = TestImage::new()
+  let db = must_db(Db::from_storage(image.storage(), None, None, false, 0, cache_clean_pages=true))
+  must_db(db.exec_all("CREATE TABLE t(k INTEGER PRIMARY KEY, value INTEGER UNIQUE); INSERT INTO t VALUES(1,10),(2,20);"))
+  guard query_int(db, "SELECT k FROM t WHERE value=10") == 1L else { panic("warm committed cache") }
+  must_db(db.exec_all("BEGIN; UPDATE t SET value=100 WHERE k=1; SAVEPOINT edit; UPDATE t SET value=200 WHERE k=2;"))
+  guard query_int(db, "SELECT k FROM t WHERE value=200") == 2L else { panic("warm staged cache") }
+  must_db(db.exec_all("ROLLBACK TO edit; RELEASE edit;"))
+  guard query_int(db, "SELECT k FROM t WHERE value=20") == 2L else { panic("savepoint restored the staged page") }
+  image.main.tear_page_one = true
+  guard db.exec("COMMIT") is Err(error) && error.code == SQLITE_IOERR else { panic("expected the injected write failure") }
+  must_db(db.close())
+  let reopened = must_db(Db::from_storage(image.storage(), None, None, false, 0, cache_clean_pages=true))
+  guard query_int(reopened, "SELECT sum(value) FROM t") == 30L else { panic("failed commit leaked cached writes") }
+  guard query_int(reopened, "SELECT k FROM t WHERE value=10") == 1L else { panic("failed commit damaged the index") }
+  guard must_db(reopened.pragma_text("integrity_check")) == "ok" else { panic("recovered database failed integrity check") }
+  must_db(reopened.close())
+}
+
+test "entropy is obtained before a WAL mode conversion changes disk" {
+  let image = TestImage::new()
+  let db = image.open()
+  must_db(db.exec("CREATE TABLE t(x)"))
+  image.entropy_fails = true
+  guard db.exec("PRAGMA journal_mode=WAL") is Err(error) && error.code == SQLITE_IOERR else { panic("expected entropy IO error") }
+  let storage = image.storage().writable().reader()
+  let header = must_db(sql_result(storage_result(storage.read_main(0L, 100))))
+  debug_assert(header[18].to_int() == 1 && header[19].to_int() == 1 && storage.wal_len() == 0L, "disk remains in rollback mode")
+  must_db(db.close())
+}
+
+test "commit and checkpoint refresh failures require reopening the connection" {
+  for wal in [false, true] {
+    let image = TestImage::new()
+    let db = image.open()
+    if wal { must_db(db.exec("PRAGMA journal_mode=WAL")) }
+    must_db(db.exec_all("CREATE TABLE t(x); INSERT INTO t VALUES(9);"))
+    image.main.fail_read_after_flush = true
+    if wal {
+      guard db.wal_checkpoint(mode=CKPT_TRUNCATE) is Err(error) && error.code == SQLITE_IOERR else { panic("checkpoint refresh failure") }
+    } else {
+      guard db.exec("INSERT INTO t VALUES(5)") is Err(error) && error.code == SQLITE_IOERR else { panic("commit refresh failure") }
+    }
+    guard db.prepare("SELECT x FROM t") is Err(error) && error.code == SQLITE_IOERR else { panic("connection still accepted a statement") }
+    must_db(db.close())
+    let reopened = image.open()
+    debug_assert(query_int(reopened, "SELECT sum(x) FROM t") == (if wal { 9L } else { 14L }), "durable commit survives reopening")
+    must_db(reopened.close())
+  }
+}
+
+test "integrity_check recomputes missing partial-index keys and rejects extra ones" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all("CREATE TABLE t(id INTEGER PRIMARY KEY,v); INSERT INTO t VALUES(1,'yes'),(2,'no'); CREATE INDEX ix ON t(v) WHERE id=1; BEGIN;"))
+  let entry = must_db(sql_result(db.catalog.require_object("ix")))
+  guard entry.object is Index(index) else { panic("expected index metadata") }
+  let (table, _) = must_db(sql_result(db.catalog.get_table_entry("t")))
+  guard must_db(sql_result(db.catalog.get_row_by_rowid("t", 1L))) is Some(row) else { panic("row") }
+  guard must_db(sql_result(db.catalog.secondary_key(table, index, row))) is Some((key, terms)) else { panic("key") }
+  let txn = must_db(sql_result(db.catalog.ensure_txn()))
+  let removed = must_db(sql_result(storage_result(txn.delete_entry(entry.root, key, terms))))
+  guard removed else { panic("removed actual key") }
+  guard must_db(db.pragma_text("integrity_check")) != "ok" else { panic("missed empty partial index") }
+  must_db(sql_result(storage_result(txn.insert_entry(entry.root, [sqlite_storage::SqlValue::Null, sqlite_storage::SqlValue::Int(1L)], terms))))
+  guard must_db(db.pragma_text("integrity_check")) != "ok" else { panic("missed same-cardinality wrong key") }
+  must_db(sql_result(storage_result(txn.insert_entry(entry.root, key, terms))))
+  guard must_db(db.pragma_text("integrity_check")) != "ok" else { panic("missed extra key") }
+  must_db(db.exec("ROLLBACK"))
+  guard must_db(db.pragma_text("integrity_check")) == "ok" else { panic("valid partial index after rollback") }
+  must_db(db.close())
+}
+
+test "prepared PRAGMAs expose their columns and same-width reprepare refreshes names" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all("CREATE TABLE t(before); INSERT INTO t VALUES(1);"))
+  for item in [("PRAGMA table_info(t)", 6), ("PRAGMA wal_checkpoint(TRUNCATE)", 3), ("PRAGMA journal_mode=WAL", 1)] {
+    let (sql, expected) = item
+    let stmt = must_db(db.prepare(sql))
+    debug_assert(must_db(stmt.column_count()) == expected, sql)
+    must_db(stmt.finalize())
+  }
+  let stmt = must_db(db.prepare("SELECT * FROM t"))
+  debug_assert(must_db(stmt.column_name(0)) == "before", "original metadata")
+  guard must_db(stmt.step()) is Row else { panic("original result") }
+  must_db(stmt.reset())
+  must_db(db.exec_all("DROP TABLE t; CREATE TABLE t(after); INSERT INTO t VALUES(2);"))
+  guard must_db(stmt.step()) is Row else { panic("replacement result") }
+  debug_assert(must_db(stmt.column_name(0)) == "after", "updated metadata with same column count")
+  must_db(stmt.finalize())
+  must_db(db.close())
+}
+
+test "wal_autocheckpoint defaults to 1000 frames and supports a lower threshold" {
+  let image = TestImage::new()
+  let db = image.open()
+  debug_assert(must_db(db.pragma_int("wal_autocheckpoint")) == 1000L, "SQLite default")
+  must_db(db.exec_all("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(x);"))
+  let size = must_db(sql_result(storage_result(image.main.get_size())))
+  debug_assert(size == 4096L, "automatic checkpoint is disabled")
+  must_db(db.exec_all("PRAGMA wal_autocheckpoint=2; INSERT INTO t VALUES(7);"))
+  let size = must_db(sql_result(storage_result(image.main.get_size())))
+  debug_assert(size >= 8192L && must_db(db.pragma_int("wal_autocheckpoint")) == 2L, "automatic checkpoint backfilled the main image")
+  let before = must_db(sql_result(storage_result(image.wal.get_size())))
+  must_db(db.exec("INSERT INTO t VALUES(8)"))
+  let after = must_db(sql_result(storage_result(image.wal.get_size())))
+  debug_assert(before == after, "the next writer reuses the checkpointed WAL")
+  must_db(db.close())
+}
+
+fn expect_wal_syncs(image : TestImage, wal : Int, main : Int, operation : String) -> Unit {
+  let mut wal_syncs = 0
+  let mut main_syncs = 0
+  for file in image.sync_trace {
+    if file == "wal" { wal_syncs = wal_syncs + 1 }
+    if file == "main" { main_syncs = main_syncs + 1 }
+  }
+  guard wal_syncs == wal && main_syncs == main else {
+    panic(operation + ": saw " + wal_syncs.to_string() + " WAL and " + main_syncs.to_string() + " main syncs")
+  }
+  image.sync_trace.truncate(0)
+}
+
+test "WAL synchronous accepts named, quoted numeric and integer levels" {
+  let db = TestImage::new().open()
+  must_db(db.exec("PRAGMA journal_mode=WAL"))
+  debug_assert(must_db(db.pragma_int("synchronous")) == 2L, "default FULL")
+  for values in [["off", "Normal", "FULL", "EXTRA"], ["'0'", "'1'", "'2'", "'3'"], ["0", "1", "2", "3"]] {
+    for level, value in values {
+      must_db(db.exec("PRAGMA synchronous=" + value))
+      debug_assert(must_db(db.pragma_int("synchronous")) == level.to_int64(), "synchronous=" + value)
+    }
+  }
+  must_db(db.close())
+}
+
+test "WAL synchronous controls commits and every checkpoint mode" {
+  for row in [("OFF", 0, 0, 0), ("NORMAL", 1, 0, 1), ("FULL", 1, 1, 1), ("EXTRA", 1, 1, 1)] {
+    let (level, header, commit, checkpoint) = row
+    let image = TestImage::new()
+    let db = image.open()
+    must_db(db.exec_all("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=" + level))
+    image.sync_trace.truncate(0)
+    must_db(db.exec("CREATE TABLE t(x)"))
+    expect_wal_syncs(image, header + commit, 0, level + " first commit")
+    for i in 1..=3 {
+      must_db(db.exec("INSERT INTO t VALUES(" + i.to_string() + ")"))
+      expect_wal_syncs(image, commit, 0, level + " ordinary commit")
+    }
+    for mode in ["PASSIVE", "FULL", "RESTART", "TRUNCATE"] {
+      // PASSIVE and FULL leave frames eligible for reuse by the next commit.
+      let recycle = if mode == "FULL" || mode == "RESTART" { header } else { 0 }
+      must_db(db.exec("INSERT INTO t VALUES(4)"))
+      expect_wal_syncs(image, recycle + commit, 0, level + " commit before " + mode)
+      must_db(db.exec("PRAGMA wal_checkpoint(" + mode + ")"))
+      let reset = if mode == "RESTART" { header } else { 0 }
+      expect_wal_syncs(image, checkpoint + reset, checkpoint, level + " " + mode + " checkpoint")
+    }
+    must_db(db.exec("INSERT INTO t VALUES(5)"))
+    expect_wal_syncs(image, header + commit, 0, level + " commit after truncate")
+    must_db(db.close())
+    expect_wal_syncs(image, checkpoint, checkpoint, level + " close checkpoint")
+    let reopened = image.open()
+    debug_assert(query_int(reopened, "SELECT sum(x) FROM t") == 27L, level + " rows survive reopen")
+    must_db(reopened.close())
+  }
+}
+
+test "fully backfilled WAL truncates without syncing and the next commit syncs its header" {
+  for setting in [("NORMAL", 1), ("FULL", 2), ("EXTRA", 2)] {
+    let (level, next_syncs) = setting
+    let image = TestImage::new()
+    let db = image.open()
+    must_db(db.exec_all("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=OFF; CREATE TABLE t(x); INSERT INTO t VALUES(1);"))
+    must_db(db.exec("PRAGMA synchronous=" + level))
+    image.sync_trace.truncate(0)
+    must_db(db.exec("PRAGMA wal_checkpoint(PASSIVE)"))
+    expect_wal_syncs(image, 1, 1, level + " passive backfill")
+    must_db(db.exec("PRAGMA wal_checkpoint(TRUNCATE)"))
+    expect_wal_syncs(image, 0, 0, level + " fully backfilled truncate")
+    guard must_db(sql_result(storage_result(image.wal.get_size()))) == 0L else { panic(level + " WAL was not truncated") }
+    must_db(db.exec("INSERT INTO t VALUES(2)"))
+    expect_wal_syncs(image, next_syncs, 0, level + " first commit after backfilled truncate")
+    must_db(db.close())
+  }
+}
+
+test "WAL synchronous controls automatic checkpoints" {
+  for row in [("OFF", 0), ("NORMAL", 1)] {
+    let (level, sync) = row
+    let image = TestImage::new()
+    let db = image.open()
+    must_db(db.exec_all("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=1; PRAGMA synchronous=" + level))
+    image.sync_trace.truncate(0)
+    must_db(db.exec("CREATE TABLE t(x)"))
+    expect_wal_syncs(image, 2 * sync, sync, level + " first automatic checkpoint")
+    debug_assert(must_db(sql_result(storage_result(image.main.get_size()))) >= 8192L, "automatic checkpoint wrote main")
+    must_db(db.close())
+  }
+}
+
+test "PRAGMA synchronous keeps WAL transactions active when assignment fails" {
+  let db = TestImage::new().open()
+  must_db(db.exec_all("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE t(x);"))
+  for statements in [("BEGIN", "COMMIT"), ("SAVEPOINT s", "RELEASE s")] {
+    let (begin, end) = statements
+    must_db(db.exec(begin))
+    must_db(db.exec("INSERT INTO t VALUES(1)"))
+    guard db.exec("PRAGMA synchronous=OFF") is Err(error) && error.code == SQLITE_ERROR &&
+    error.message == "Safety level may not be changed inside a transaction" else { panic("expected transaction safety level error") }
+    debug_assert(!must_db(db.autocommit()), "the transaction remains active")
+    debug_assert(must_db(db.pragma_int("synchronous")) == 1L, "query still reports NORMAL")
+    must_db(db.exec(end))
+  }
+  debug_assert(query_int(db, "SELECT sum(x) FROM t") == 2L, "both transactions committed their writes")
+  must_db(db.close())
+}
+
+test "PRAGMA synchronous ON after OFF uses NORMAL WAL sync ordering" {
+  let image = TestImage::new()
+  let db = image.open()
+  must_db(db.exec_all("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=OFF; PRAGMA synchronous=ON;"))
+  debug_assert(must_db(db.pragma_int("synchronous")) == 1L, "ON selects NORMAL after OFF")
+  image.sync_trace.truncate(0)
+  must_db(db.exec("CREATE TABLE t(x)"))
+  expect_wal_syncs(image, 1, 0, "ON first commit")
+  must_db(db.exec_all("INSERT INTO t VALUES(1); INSERT INTO t VALUES(2);"))
+  expect_wal_syncs(image, 0, 0, "ON ordinary commits")
+  must_db(db.exec("PRAGMA wal_checkpoint(TRUNCATE)"))
+  let trace = image.sync_trace
+  debug_assert(trace.length() == 2 && trace[0] == "wal" && trace[1] == "main",
+    "sync WAL before backfill, main before truncating WAL")
+  expect_wal_syncs(image, 1, 1, "ON truncate checkpoint")
+  must_db(db.close())
+}
+
+test "PRAGMA synchronous numeric and fallback levels reach WAL commits" {
+  for setting in [("'02'", 2L, 1), ("'bogus'", 1L, 0), ("-1", 1L, 0), ("4", 4L, 1)] {
+    let (arg, level, commit_sync) = setting
+    let image = TestImage::new()
+    let db = image.open()
+    must_db(db.exec_all("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=OFF; PRAGMA synchronous=" + arg))
+    debug_assert(must_db(db.pragma_int("synchronous")) == level, "read synchronous=" + arg)
+    image.sync_trace.truncate(0)
+    must_db(db.exec("CREATE TABLE t(x)"))
+    expect_wal_syncs(image, 1 + commit_sync, 0, arg + " first commit")
+    must_db(db.exec("INSERT INTO t VALUES(1)"))
+    expect_wal_syncs(image, commit_sync, 0, arg + " ordinary commit")
+    must_db(db.close())
+  }
+}
+
+test "a mode conversion with a failed post-commit read invalidates the old pager" {
+  let image = TestImage::new()
+  let db = image.open()
+  must_db(db.exec_all("CREATE TABLE t(x); INSERT INTO t VALUES(7);"))
+  image.main.fail_read_after_flush = true
+  guard db.exec("PRAGMA journal_mode=WAL") is Err(error) && error.code == SQLITE_IOERR else { panic("conversion refresh failure") }
+  guard db.prepare("SELECT x FROM t") is Err(error) && error.code == SQLITE_IOERR else { panic("old pager accepted a statement") }
+  must_db(db.close())
+  let reopened = image.open()
+  debug_assert(must_db(reopened.pragma_text("journal_mode")) == "wal", "the disk conversion committed")
+  debug_assert(query_int(reopened, "SELECT x FROM t") == 7L, "recovered converted file")
+  must_db(reopened.close())
+}
+
+test "sqlite_schema stores SQLite's canonical names and CREATE prefixes" {
+  let image = TestImage::new()
+  let db = image.open()
+  must_db(db.exec_all(
+    "/* leading */ create   table /* before name */ if not exists main.[t] (a,b);" +
+    "create /* before keyword */ unique index if not exists main.i on [t](a);" +
+    "create view if not exists main.v AS SELECT a FROM [t];" +
+    "create trigger if not exists main.g AFTER INSERT ON [t] BEGIN UPDATE [t] SET b=9; END;" +
+    "INSERT INTO [t] VALUES(1,2);",
+  ))
+  must_db(db.close())
+  let db = image.open()
+  let expected = [
+    "CREATE TRIGGER g AFTER INSERT ON [t] BEGIN UPDATE [t] SET b=9; END",
+    "CREATE UNIQUE INDEX i on [t](a)",
+    "CREATE TABLE [t] (a,b)",
+    "CREATE VIEW v AS SELECT a FROM [t]",
+  ]
+  let stmt = must_db(db.prepare("SELECT sql FROM sqlite_schema ORDER BY name"))
+  for sql in expected {
+    guard must_db(stmt.step()) is Row else { panic("missing schema entry") }
+    debug_assert(must_db(stmt.column_text(0)) == sql, "CREATE prefix, name or body changed")
+  }
+  guard must_db(stmt.step()) is Done else { panic("unexpected schema entry") }
+  must_db(stmt.finalize())
+  debug_assert(query_int(db, "SELECT b FROM t") == 9L, "canonical trigger remains executable")
+  must_db(db.close())
+}
+
+test "write constraint seeks preserve collations partial keys and NULLs" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE t(id INTEGER PRIMARY KEY,a TEXT,b TEXT,live INT,
+    #|  UNIQUE(a COLLATE NOCASE,b COLLATE RTRIM));
+    #|CREATE UNIQUE INDEX live_key ON t(lower(b) COLLATE RTRIM) WHERE live=1;
+    #|INSERT INTO t VALUES (1,'Alpha','Beta ',1),(2,'Alpha',NULL,0),(3,'ALPHA',NULL,0);
+  ))
+  let c1 = db.exec("INSERT INTO t VALUES(4,'ALPHA','Beta',0)")
+  guard matches_constraint(c1) else { panic("composite automatic constraint") }
+  let c2 = db.exec("INSERT INTO t VALUES(4,'other','BETA',1)")
+  guard matches_constraint(c2) else { panic("partial expression constraint") }
+  must_db(db.exec_all("INSERT INTO t VALUES(4,'other','BETA',0); UPDATE t SET a='ALPHA' WHERE id=1;"))
+  let c3 = db.exec("UPDATE t SET live=1 WHERE id=4")
+  guard matches_constraint(c3) else { panic("update enters partial index") }
+  must_db(db.exec_all(
+    #|CREATE TABLE wr(a TEXT COLLATE NOCASE,b TEXT COLLATE RTRIM, v INT, PRIMARY KEY(a,b)) WITHOUT ROWID;
+    #|INSERT INTO wr VALUES('a','b ',0);
+    #|INSERT INTO wr VALUES('A','b',7) ON CONFLICT(a,b) DO UPDATE SET v=excluded.v;
+  ))
+  debug_assert(query_int(db, "SELECT v FROM wr") == 7L, "WITHOUT ROWID primary seek")
+  must_db(db.close())
+}
+
+test "foreign key seeks preserve parent affinity collation and composite column order" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|PRAGMA foreign_keys=ON;
+    #|CREATE TABLE p(a TEXT COLLATE NOCASE,b TEXT COLLATE RTRIM, PRIMARY KEY(a,b)) WITHOUT ROWID;
+    #|CREATE TABLE c(id INTEGER PRIMARY KEY,x TEXT COLLATE RTRIM,y TEXT COLLATE NOCASE,
+    #|  FOREIGN KEY(x,y) REFERENCES p(b,a) ON UPDATE CASCADE ON DELETE CASCADE);
+    #|CREATE INDEX c_key ON c(y DESC,x,id);
+    #|INSERT INTO p VALUES('Parent','suffix ');
+    #|INSERT INTO c VALUES (1,'suffix','PARENT'),(2,NULL,'parent'),(3,'suffix  ','parent');
+    #|UPDATE p SET a='Renamed' WHERE a='parent';
+  ))
+  debug_assert(query_int(db, "SELECT count(*) FROM c WHERE y='renamed'") == 2L, "indexed cascade update")
+  must_db(db.exec("DELETE FROM p"))
+  debug_assert(query_int(db, "SELECT id FROM c") == 2L, "indexed cascade delete skips NULL")
+
+  must_db(db.exec_all(
+    #|CREATE TABLE cascade_parent(id INTEGER PRIMARY KEY);
+    #|CREATE TABLE cascade_child(id INTEGER PRIMARY KEY,pid INT REFERENCES cascade_parent ON DELETE CASCADE,weight INT);
+    #|CREATE INDEX cascade_key ON cascade_child(pid,weight DESC);
+    #|CREATE TABLE cascade_audit(id INT);
+    #|CREATE TRIGGER cascade_log AFTER DELETE ON cascade_child BEGIN INSERT INTO cascade_audit VALUES(OLD.id); END;
+    #|INSERT INTO cascade_parent VALUES(1);
+    #|INSERT INTO cascade_child VALUES(1,1,10),(2,1,20),(3,1,30);
+    #|DELETE FROM cascade_parent;
+  ))
+  debug_assert(query_int(db, "SELECT CAST(group_concat(id,'') AS INT) FROM (SELECT id FROM cascade_audit ORDER BY rowid)") == 123L, "cascade follows table order")
+
+  must_db(db.exec_all(
+    #|CREATE TABLE n(id INTEGER PRIMARY KEY);
+    #|CREATE TABLE cf(id INTEGER PRIMARY KEY,pid TEXT REFERENCES n ON DELETE CASCADE);
+    #|CREATE INDEX cf_pid ON cf(pid);
+    #|INSERT INTO n VALUES(1);
+    #|INSERT INTO cf VALUES(1,'01'),(2,'1.0'),(3,NULL);
+    #|DELETE FROM n;
+  ))
+  debug_assert(query_int(db, "SELECT id FROM cf") == 3L, "numeric parent must match every spelling of its key")
+  must_db(db.close())
+}
+
+test "foreign key cascade updates an INTEGER PRIMARY KEY and its physical rowid" {
+  let image = TestImage::new()
+  let db = image.open()
+  must_db(db.exec_all(
+    #|PRAGMA foreign_keys=ON;
+    #|CREATE TABLE p(id INTEGER PRIMARY KEY);
+    #|CREATE TABLE c(id INTEGER PRIMARY KEY REFERENCES p ON UPDATE CASCADE);
+    #|INSERT INTO p VALUES(1);
+    #|INSERT INTO c VALUES(1);
+    #|UPDATE p SET id=2 WHERE id=1;
+  ))
+  debug_assert(query_int(db, "SELECT rowid * 10 + id FROM c") == 22L, "rowid follows the FK update")
+  let fk_check = must_db(db.prepare("PRAGMA foreign_key_check"))
+  let fk_step = must_db(fk_check.step())
+  guard fk_step is Done else { panic("no FK violation") }
+  must_db(fk_check.finalize())
+  must_db(db.close())
+  let db = image.open()
+  debug_assert(query_int(db, "SELECT rowid * 10 + id FROM c") == 22L, "rowid change survives reopen")
+  must_db(db.close())
+}
+
+test "WAL single-row UPDATE skips unchanged secondary indexes and bounds dirty frames" {
+  let image = TestImage::new()
+  let db = image.open()
+  must_db(db.exec_all(
+    #|PRAGMA journal_mode=WAL;
+    #|PRAGMA wal_autocheckpoint=0;
+    #|CREATE TABLE records (
+    #|  id INTEGER PRIMARY KEY,
+    #|  group_id TEXT NOT NULL,
+    #|  kind TEXT NOT NULL,
+    #|  status INTEGER NOT NULL,
+    #|  priority INTEGER NOT NULL,
+    #|  score REAL NOT NULL,
+    #|  code TEXT NOT NULL,
+    #|  tag TEXT,
+    #|  flag INTEGER NOT NULL DEFAULT 0,
+    #|  created_at INTEGER NOT NULL,
+    #|  updated_at INTEGER NOT NULL
+    #|);
+    #|CREATE INDEX idx_r_group_status ON records(group_id, status);
+    #|CREATE INDEX idx_r_kind_created ON records(kind, created_at DESC);
+    #|CREATE INDEX idx_r_prio_score ON records(priority, score);
+    #|CREATE UNIQUE INDEX idx_r_code ON records(code);
+    #|CREATE INDEX idx_r_code_nocase ON records(code COLLATE NOCASE);
+    #|CREATE INDEX idx_r_updated ON records(updated_at);
+    #|CREATE INDEX idx_r_tag_partial ON records(tag) WHERE tag IS NOT NULL;
+    #|CREATE INDEX idx_r_active_partial ON records(group_id, created_at) WHERE status = 1;
+    #|CREATE INDEX idx_r_high_partial ON records(score DESC) WHERE priority >= 3;
+    #|WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM seq WHERE i < 199)
+    #|INSERT INTO records(id, group_id, kind, status, priority, score, code, tag, flag, created_at, updated_at)
+    #|SELECT i + 1, 'g' || (i % 5), 'k' || (i % 4), i % 3, i % 5, (i % 50) * 1.5,
+    #|  printf('c-%05d', i), CASE WHEN i % 3 = 0 THEN 't' || (i % 7) ELSE NULL END, 0, 1000 + i, 1000 + i
+    #|FROM seq;
+  ))
+  let _ = must_db(db.wal_checkpoint(mode=CKPT_TRUNCATE))
+
+  let mut i = 1
+  while i <= 20 {
+    must_db(db.exec("UPDATE records SET flag = flag + 1 WHERE id = " + (i * 5).to_string()))
+    i = i + 1
+  }
+  let unindexed_ckpt = must_db(db.wal_checkpoint(mode=CKPT_PASSIVE))
+  // 1 data page/commit + 1 page-1 header frame on the first commit of the WAL epoch (21 total).
+  debug_assert(unindexed_ckpt.log <= 25, "20 unindexed-column WAL updates should dirty <= 1 frame/commit + 1 epoch header")
+
+  let _ = must_db(db.wal_checkpoint(mode=CKPT_TRUNCATE))
+  i = 1
+  while i <= 20 {
+    must_db(db.exec("UPDATE records SET updated_at = updated_at + 1000 WHERE id = " + (i * 5).to_string()))
+    i = i + 1
+  }
+  let indexed_ckpt = must_db(db.wal_checkpoint(mode=CKPT_PASSIVE))
+  // 1 table page + 1 index page = 2 frames/commit + 1 page-1 epoch header (41 total).
+  debug_assert(indexed_ckpt.log <= 45, "20 1-index-column WAL updates should dirty <= 2 frames/commit + 1 epoch header")
+
+  let ic = must_db(db.prepare("PRAGMA integrity_check"))
+  guard must_db(ic.step()) is Row else { panic("integrity_check returns row") }
+  guard must_db(ic.column_text(0)) == "ok" else { panic("integrity_check must be ok") }
+  must_db(ic.finalize())
+  debug_assert(query_int(db, "SELECT sum(flag) FROM records") == 20L, "unindexed updates persisted")
+  debug_assert(query_int(db, "SELECT count(*) FROM records WHERE updated_at >= 2000") == 20L, "indexed updates persisted")
+  must_db(db.close())
+
+  let reopened = image.open()
+  debug_assert(query_int(reopened, "SELECT sum(flag) FROM records") == 20L, "unindexed updates survive reopen")
+  debug_assert(query_int(reopened, "SELECT count(*) FROM records WHERE updated_at >= 2000") == 20L, "indexed updates survive reopen")
+  must_db(reopened.close())
+}
+
+test "PRAGMA cache_size shrink_memory and partial index fast predicates stay consistent" {
+  let image = TestImage::new()
+  let db = image.open()
+  must_db(db.exec_all(
+    #|PRAGMA journal_mode=WAL;
+    #|PRAGMA cache_size=16;
+    #|CREATE TABLE items (
+    #|  id INTEGER PRIMARY KEY,
+    #|  status INTEGER NOT NULL,
+    #|  priority INTEGER NOT NULL,
+    #|  tag TEXT,
+    #|  code TEXT NOT NULL
+    #|);
+    #|CREATE INDEX idx_tag ON items(tag) WHERE tag IS NOT NULL;
+    #|CREATE INDEX idx_active_tag ON items(code COLLATE NOCASE) WHERE status = 1 AND tag IS NOT NULL;
+    #|CREATE INDEX idx_high_prio ON items(priority) WHERE priority >= 3;
+    #|INSERT INTO items VALUES
+    #|  (1, 0, 1, NULL, 'Alpha'),
+    #|  (2, 1, 3, 'red', 'Beta'),
+    #|  (3, 1, 4, 'blue', 'Gamma');
+  ))
+  must_db(db.exec("PRAGMA shrink_memory"))
+  must_db(db.exec("PRAGMA cache_size=0"))
+  must_db(db.exec("UPDATE items SET status = 1, tag = 'green', priority = 5 WHERE id = 1"))
+  must_db(db.exec("UPDATE items SET tag = NULL WHERE id = 2"))
+  must_db(db.exec("UPDATE items SET code = 'GAMMA' WHERE id = 3"))
+  must_db(db.exec("PRAGMA cache_size=-64"))
+  debug_assert(query_int(db, "SELECT count(*) FROM items WHERE tag IS NOT NULL") == 2L, "partial tag count")
+  debug_assert(query_int(db, "SELECT count(*) FROM items WHERE status = 1 AND tag IS NOT NULL") == 2L, "compound partial count")
+  debug_assert(query_int(db, "SELECT count(*) FROM items WHERE priority >= 3") == 3L, "ge partial count")
+  debug_assert(query_int(db, "SELECT count(*) FROM items WHERE code = 'gamma' COLLATE NOCASE") == 1L, "nocase index lookup")
+  let ic = must_db(db.prepare("PRAGMA integrity_check"))
+  guard must_db(ic.step()) is Row && must_db(ic.column_text(0)) == "ok" else { panic("integrity_check ok") }
+  must_db(ic.finalize())
+  must_db(db.close())
+}
+
+test "partial index fast predicate preserves exact REAL vs 64-bit integer comparison" {
+  for mode in ["DELETE", "WAL"] {
+    let image = TestImage::new()
+    let db = image.open()
+    must_db(db.exec("PRAGMA journal_mode=" + mode))
+    must_db(db.exec_all(
+      #|CREATE TABLE t(id INTEGER PRIMARY KEY, a REAL, b TEXT, c INT);
+      #|CREATE INDEX ip ON t(b) WHERE a < 9007199254740993;
+      #|INSERT INTO t VALUES (1, 0, 'q', 0);
+      #|UPDATE t SET a = 9007199254740992 WHERE id = 1;
+    ))
+    debug_assert(query_int(db, "SELECT count(*) FROM t WHERE b = 'q' AND a < 9007199254740993") == 1L, "9007199254740992.0 < 9007199254740993 must stay indexed")
+    let ic1 = must_db(db.prepare("PRAGMA integrity_check"))
+    guard must_db(ic1.step()) is Row && must_db(ic1.column_text(0)) == "ok" else {
+      panic("integrity_check ok after large int update")
+    }
+    must_db(ic1.finalize())
+    must_db(db.close())
+
+    let reopened = image.open()
+    debug_assert(query_int(reopened, "SELECT count(*) FROM t WHERE b = 'q' AND a < 9007199254740993") == 1L, "indexed row survives reopen")
+    let ic2 = must_db(reopened.prepare("PRAGMA integrity_check"))
+    guard must_db(ic2.step()) is Row && must_db(ic2.column_text(0)) == "ok" else {
+      panic("integrity_check ok after reopen")
+    }
+    must_db(ic2.finalize())
+    must_db(reopened.exec("UPDATE t SET a = 9007199254740994 WHERE id = 1"))
+    debug_assert(query_int(reopened, "SELECT count(*) FROM t WHERE b = 'q' AND a < 9007199254740993") == 0L, "9007199254740994.0 must leave partial index")
+    let ic3 = must_db(reopened.prepare("PRAGMA integrity_check"))
+    guard must_db(ic3.step()) is Row && must_db(ic3.column_text(0)) == "ok" else {
+      panic("integrity_check ok after leaving partial index")
+    }
+    must_db(ic3.finalize())
+    must_db(reopened.close())
+  }
+}

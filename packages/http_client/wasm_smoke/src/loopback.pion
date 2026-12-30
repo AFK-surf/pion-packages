@@ -1,0 +1,295 @@
+///| In-memory loopback: drives `HttpClient` against HTTP/1.1 and HTTP/2 servers built
+///| on the `http1` / `http2` codecs. `http:` origins speak HTTP/1.1, `https:` origins
+///| negotiate `h2`. Every response body is `ok:<path>`.
+
+import "http1"
+import "http2"
+import "http_client"
+
+///|
+struct H1Srv {
+  mut buf : Bytes
+}
+
+///|
+struct H2Srv {
+  conn : http2::Connection
+  enc : http2::HpackEncoder
+  mut buf : Bytes
+  mut preface : Bool
+  paths : Map[Int, String]
+}
+
+///|
+struct Wire {
+  conn : Int
+  data : Bytes
+}
+
+///|
+pub struct Tally {
+  mut ok : Int
+  mut errors : Int
+  mut bytes : Int64
+  mut digest : Int64
+}
+
+///|
+fn fold(h : Int64, v : Int64) -> Int64 {
+  (h * 1099511628211L + v) & 0x0FFFFFFFFFFFFFFFL
+}
+
+///|
+fn h1_serve(s : H1Srv, data : Bytes) -> Bytes {
+  let buf = if s.buf.length() > 0 { s.buf.concat(data) } else { data }
+  let out = StringBuilder::new()
+  let n = buf.length()
+  let mut pos = 0
+  while pos < n {
+    match http1::parse_request_at(buf, pos, n, http1::Limits::default()) {
+      Ok(http1::ParseStatus::Complete(r, used)) => {
+        let blen = match r.content_length() {
+          Some(cl) => cl.to_int()
+          None => 0
+        }
+        if pos + used + blen > n {
+          break
+        }
+        pos = pos + used + blen
+        let body = "ok:" + r.path
+        out.write_string("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: ")
+        out.write_string(body.length().to_string())
+        out.write_string("\r\n\r\n")
+        out.write_string(body)
+      }
+      _ => break
+    }
+  }
+  s.buf = buf.slice(pos, n)
+  out.to_bytes()
+}
+
+///|
+fn frame(f : http2::Frame) -> Bytes {
+  match http2::encode_frame(f) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+///|
+fn h2_respond(s : H2Srv, out : StringBuilder, sid : Int) -> Unit {
+  let path = match s.paths.get(sid) {
+    Some(p) => p
+    None => ""
+  }
+  s.paths.remove(sid)
+  let body = ("ok:" + path).to_bytes()
+  let block = s.enc.encode([
+    http2::HeaderField::new(":status", "200"),
+    http2::HeaderField::new("content-type", "text/plain"),
+    http2::HeaderField::new("content-length", body.length().to_string()),
+  ])
+  let _ = s.conn.open_stream(sid, false)
+  out.write_bytes(frame(http2::Frame::Headers(sid, block, false, true, None)))
+  let _ = s.conn.send_data(sid, body.length(), true)
+  out.write_bytes(frame(http2::Frame::Data(sid, body, true)))
+}
+
+///|
+fn h2_serve(s : H2Srv, data : Bytes) -> Bytes {
+  let out = StringBuilder::new()
+  let mut buf = if s.buf.length() > 0 { s.buf.concat(data) } else { data }
+  if !s.preface {
+    if buf.length() < 24 {
+      s.buf = buf
+      return out.to_bytes()
+    }
+    buf = buf.slice(24, buf.length())
+    s.preface = true
+    out.write_bytes(frame(http2::Frame::Settings([http2::Setting::new(http2::setting_max_concurrent_streams, 100L)], false)))
+  }
+  match s.conn.feed(buf) {
+    Ok((evs, used)) => {
+      s.buf = buf.slice(used, buf.length())
+      let mut credit = 0
+      for ev in evs {
+        match ev {
+          http2::ConnectionEvent::Settings(_, ack) =>
+          if !ack {
+            out.write_bytes(frame(http2::Frame::Settings([], true)))
+          }
+          http2::ConnectionEvent::Headers(sid, hs, end) => {
+            for h in hs {
+              if h.name == ":path" {
+                s.paths.set(sid, h.value)
+              }
+            }
+            if end {
+              h2_respond(s, out, sid)
+            }
+          }
+          http2::ConnectionEvent::Data(sid, d, end) => {
+            credit = credit + d.length()
+            if end {
+              h2_respond(s, out, sid)
+            } else if d.length() > 0 {
+              match s.conn.send_window_update(sid, d.length()) {
+                Ok(b) => out.write_bytes(b)
+                Err(_) => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+      if credit > 0 {
+        match s.conn.send_window_update(0, credit) {
+          Ok(b) => out.write_bytes(b)
+          Err(_) => ()
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  out.to_bytes()
+}
+
+///| Run `reqs` through a fresh client; `window` caps requests submitted ahead of completions.
+pub fn run(
+  cfg : http_client::PoolConfig,
+  reqs : Array[http_client::ClientRequest],
+  window : Int,
+) -> Tally {
+  run_with(cfg, reqs, "", reqs.length(), window)
+}
+
+///| `run` over `reqs`, or, when `reqs` is empty, over `n` GETs of `base/item/<i>` built as
+///| they are submitted (so memory does not grow with `n`).
+pub fn run_with(
+  cfg : http_client::PoolConfig,
+  reqs : Array[http_client::ClientRequest],
+  base : String,
+  n : Int,
+  window : Int,
+) -> Tally {
+  let c = http_client::HttpClient::new(cfg)
+  let t = Tally::{ ok: 0, errors: 0, bytes: 0L, digest: 0L }
+  let h1 : Map[Int, H1Srv] = Map::new()
+  let h2 : Map[Int, H2Srv] = Map::new()
+  let inbound : Array[Wire] = []
+  let ids : Map[Int, Int] = Map::new()
+  let mut next = 0
+  let mut done = 0
+  let mut now = 0L
+  let total = n
+  while done < total {
+    while next < total && next - done < window {
+      let rq = if reqs.length() > 0 {
+        reqs[next]
+      } else {
+        http_client::ClientRequest::get(base + "/item/" + next.to_string())
+      }
+      match c.request(rq, now) {
+        Ok(id) => ids.set(id, next)
+        Err(_) => {
+          t.errors = t.errors + 1
+          done = done + 1
+        }
+      }
+      next = next + 1
+    }
+    let mut progressed = false
+    while true {
+      match c.poll_action() {
+        Some(a) => {
+          progressed = true
+          match a {
+            http_client::Action::Connect(id, o) =>
+            if o.is_tls() {
+              h2.set(
+                id,
+                H2Srv::{
+                  conn: http2::Connection::server(),
+                  enc: http2::HpackEncoder::new(4096),
+                  buf: Bytes::new(0),
+                  preface: false,
+                  paths: Map::new(),
+                },
+              )
+              c.on_connected(id, "h2", now)
+            } else {
+              h1.set(id, H1Srv::{ buf: Bytes::new(0) })
+              c.on_connected(id, "http/1.1", now)
+            }
+            http_client::Action::Send(id, b) => {
+              let resp = match h1.get(id) {
+                Some(s) => h1_serve(s, b)
+                None =>
+                match h2.get(id) {
+                  Some(s) => h2_serve(s, b)
+                  None => Bytes::new(0)
+                }
+              }
+              if resp.length() > 0 {
+                inbound.push(Wire::{ conn: id, data: resp })
+              }
+            }
+            http_client::Action::Close(id) => {
+              h1.remove(id)
+              h2.remove(id)
+            }
+            http_client::Action::Response(id, r) => {
+              let idx = match ids.get(id) {
+                Some(i) => i
+                None => -1
+              }
+              ids.remove(id)
+              t.ok = t.ok + 1
+              t.bytes = t.bytes + r.body.length().to_int64()
+              // Order-independent: per-response hash, summed (HTTP/2 completes out of order).
+              let mut h = fold(0L, idx.to_int64())
+              h = fold(h, r.status.to_int64())
+              let b = r.body
+              for i in 0..<b.length() {
+                h = fold(h, b[i].to_int().to_int64())
+              }
+              t.digest = (t.digest + h) & 0x0FFFFFFFFFFFFFFFL
+              done = done + 1
+            }
+            http_client::Action::Error(_, _) => {
+              t.errors = t.errors + 1
+              done = done + 1
+            }
+          }
+        }
+        None => break
+      }
+    }
+    if inbound.length() > 0 {
+      progressed = true
+      let batch : Array[Wire] = []
+      for w in inbound {
+        batch.push(w)
+      }
+      inbound.clear()
+      for w in batch {
+        c.on_recv(w.conn, w.data, now)
+      }
+    }
+    now = now + 1L
+    if !progressed && next >= total {
+      break
+    }
+  }
+  t
+}
+
+///| `n` GET requests to `base` + `/item/<i>`.
+pub fn gets(base : String, n : Int) -> Array[http_client::ClientRequest] {
+  let out : Array[http_client::ClientRequest] = []
+  for i in 0..<n {
+    out.push(http_client::ClientRequest::get(base + "/item/" + i.to_string()))
+  }
+  out
+}

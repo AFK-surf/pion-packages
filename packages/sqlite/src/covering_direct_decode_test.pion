@@ -1,0 +1,376 @@
+///| Unit tests for direct `sqlite_sql::Value` covering/projected decode,
+///| `PreparedStmt` schema-change invalidation, `OFFSET` / pure `ORDER BY`
+///| fast-index execution, and `seek_index_deferred` direct decoding.
+
+import "sqlite_storage"
+
+test "covering direct decode: ASC/DESC, COLLATE NOCASE/RTRIM, NULL, REAL affinity, duplicate cols, overflow, WITHOUT ROWID" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE books(" +
+      "  id INTEGER PRIMARY KEY," +
+      "  cat TEXT COLLATE NOCASE," +
+      "  title TEXT COLLATE NOCASE," +
+      "  tag TEXT COLLATE RTRIM," +
+      "  score REAL," +
+      "  updated_at INT," +
+      "  body TEXT" +
+      ");" +
+      "CREATE INDEX idx_cat_title ON books(cat COLLATE NOCASE, title COLLATE NOCASE, score, updated_at);" +
+      "CREATE INDEX idx_tag_desc ON books(tag COLLATE RTRIM DESC, updated_at DESC);",
+    ),
+  )
+  let big_title = repeat_text("overflow-title-segment-", 220)
+  must_db(
+    db.exec_all(
+      "INSERT INTO books VALUES(1, 'SciFi', 'Alpha', 'hot  ', 10, 100, 'b1');" +
+      "INSERT INTO books VALUES(2, 'scifi', 'beta', 'hot', 20, 200, 'b2');" +
+      "INSERT INTO books VALUES(3, 'SCIFI', 'Gamma', 'warm ', 30, 300, 'b3');" +
+      "INSERT INTO books VALUES(4, 'scifi', NULL, 'hot', 40, 400, 'b4');" +
+      "INSERT INTO books VALUES(5, 'Drama', '" + big_title + "', 'cold', 50, 500, 'b5');" +
+      "INSERT INTO books VALUES(6, 'scifi', 'delta', 'hot', 60, 600, 'b6');",
+    ),
+  )
+
+  // 1. Covering prefix + range + COLLATE NOCASE + REAL affinity + duplicate column + OFFSET/LIMIT.
+  let st1 = must_db(
+    db.prepare(
+      "SELECT id, title, title, typeof(score), score FROM books " +
+      "WHERE cat = ?1 AND title >= ?2 AND title <= ?3 ORDER BY title ASC LIMIT ?4 OFFSET ?5",
+    ),
+  )
+  must_db(st1.bind_text(1, "SCIFI"))
+  must_db(st1.bind_text(2, "alpha"))
+  must_db(st1.bind_text(3, "GAMMA"))
+  must_db(st1.bind_int64(4, 2L))
+  must_db(st1.bind_int64(5, 1L))
+  let mut rows1 : Array[(Int64, String, String, String, Double)] = []
+  while true {
+    match must_db(st1.step()) {
+      Row => rows1.push((must_db(st1.column_int64(0)), must_db(st1.column_text(1)), must_db(st1.column_text(2)), must_db(st1.column_text(3)), must_db(st1.column_double(4))))
+      Done => break
+    }
+  }
+  guard rows1.length() == 2 else { panic("expected 2 covering rows, got " + rows1.length().to_string()) }
+  guard rows1[0].0 == 2L && rows1[0].1 == "beta" && rows1[0].2 == "beta" && rows1[0].3 == "real" && rows1[0].4 == 20.0 else {
+    panic("covering row 0 mismatch")
+  }
+  guard rows1[1].0 == 6L && rows1[1].1 == "delta" && rows1[1].3 == "real" && rows1[1].4 == 60.0 else {
+    panic("covering row 1 mismatch")
+  }
+
+  // Re-execute prepared stmt with LIMIT 0 and negative OFFSET -> 0 rows.
+  must_db(st1.reset())
+  must_db(st1.bind_int64(4, 0L))
+  must_db(st1.bind_int64(5, -5L))
+  guard must_db(st1.step()) is Done else { panic("expected 0 rows for LIMIT 0") }
+
+  // Re-execute with LIMIT -1 and OFFSET 2 -> remaining matching rows (delta, Gamma).
+  must_db(st1.reset())
+  must_db(st1.bind_int64(4, -1L))
+  must_db(st1.bind_int64(5, 2L))
+  let mut ids : Array[Int64] = []
+  while must_db(st1.step()) is Row { ids.push(must_db(st1.column_int64(0))) }
+  guard ids.length() == 2 && ids[0] == 6L && ids[1] == 3L else { panic("LIMIT -1 OFFSET 2 mismatch") }
+  must_db(st1.finalize())
+
+  // 2. Pure ORDER BY DESC covering scan (reverse cursor direct decode) + RTRIM + LIMIT/OFFSET.
+  let r_desc = must_db(
+    proj_query_rows(db, "SELECT id, updated_at FROM books WHERE tag = 'hot' ORDER BY updated_at DESC LIMIT 2 OFFSET 1"),
+  )
+  guard r_desc.length() == 2 && r_desc[0][0] is Integer(4L) && r_desc[1][0] is Integer(2L) else {
+    panic("DESC RTRIM covering mismatch")
+  }
+
+  // 3. Overflow key in covering index (title > 4KB).
+  let r_ovf = must_db(proj_query_rows(db, "SELECT id, length(title) FROM books WHERE cat = 'drama'"))
+  guard r_ovf.length() == 1 && r_ovf[0][0] is Integer(5L) && r_ovf[0][1] is Integer(n) && n == big_title.length().to_int64() else {
+    panic("overflow covering key mismatch")
+  }
+
+  // 4. LIMIT 0 short-circuits before evaluating OFFSET (matches SQLite 3.55.0),
+  //    while LIMIT > 0 still evaluates and propagates OFFSET errors.
+  let st_lim0 = must_db(db.prepare("SELECT id FROM books WHERE cat = ?1 ORDER BY title LIMIT 0 OFFSET abs(-9223372036854775808)"))
+  must_db(st_lim0.bind_text(1, "scifi"))
+  guard must_db(st_lim0.step()) is Done else { panic("expected empty set without error for LIMIT 0 OFFSET abs(INT64_MIN)") }
+  must_db(st_lim0.finalize())
+
+  let st_lim0_empty = must_db(db.prepare("SELECT id FROM books WHERE cat = 'scifi' AND title > 'z' AND title < 'a' ORDER BY title LIMIT 0 OFFSET abs(-9223372036854775808)"))
+  guard must_db(st_lim0_empty.step()) is Done else { panic("expected empty set without error for StaticEmpty LIMIT 0 OFFSET abs(INT64_MIN)") }
+  must_db(st_lim0_empty.finalize())
+
+  let st_lim1_err = must_db(db.prepare("SELECT id FROM books WHERE cat = ?1 ORDER BY title LIMIT 1 OFFSET abs(-9223372036854775808)"))
+  must_db(st_lim1_err.bind_text(1, "scifi"))
+  guard st_lim1_err.step() is Err(_) else { panic("expected error from OFFSET abs(INT64_MIN) when LIMIT > 0") }
+  let _ = st_lim1_err.finalize()
+
+  // 5. WITHOUT ROWID covering index direct decode.
+  must_db(
+    db.exec_all(
+      "CREATE TABLE wr(k TEXT, grp INT, v REAL, PRIMARY KEY(k)) WITHOUT ROWID;" +
+      "CREATE INDEX idx_wr_grp ON wr(grp, v);" +
+      "INSERT INTO wr VALUES('a', 1, 10), ('b', 1, 20), ('c', 2, 30);",
+    ),
+  )
+  let r_wr = must_db(proj_query_rows(db, "SELECT k, typeof(v), v FROM wr WHERE grp = 1 ORDER BY v DESC"))
+  guard r_wr.length() == 2 && r_wr[0][0] is Text("b") && r_wr[0][1] is Text("real") && r_wr[1][0] is Text("a") else {
+    panic("WITHOUT ROWID covering direct decode mismatch")
+  }
+
+  must_db(db.close())
+}
+
+test "prepared projection cache invalidates across schema changes and isolates interleaved statements" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE items(id INTEGER PRIMARY KEY, status INT, title TEXT, payload TEXT);" +
+      "CREATE INDEX idx_items_st ON items(status, title);" +
+      "INSERT INTO items VALUES(1, 1, 'a', 'p1'), (2, 1, 'b', 'p2'), (3, 0, 'c', 'p3');" +
+      "CREATE TABLE other(id INTEGER PRIMARY KEY, label TEXT);" +
+      "INSERT INTO other VALUES(1, 'L1'), (2, 'L2');",
+    ),
+  )
+
+  let st_a = must_db(db.prepare("SELECT id, title FROM items WHERE status = ?1 ORDER BY title LIMIT ?2 OFFSET ?3"))
+  let st_b = must_db(db.prepare("SELECT i.id, o.label FROM items i JOIN other o ON i.id = o.id WHERE i.status = 1 ORDER BY i.title LIMIT 5"))
+
+  must_db(st_a.bind_int64(1, 1L))
+  must_db(st_a.bind_int64(2, 1L))
+  must_db(st_a.bind_int64(3, 1L))
+  guard must_db(st_a.step()) is Row && must_db(st_a.column_int64(0)) == 2L && must_db(st_a.column_text(1)) == "b" else {
+    panic("st_a initial mismatch")
+  }
+  guard must_db(st_a.step()) is Done else { panic("st_a expected Done") }
+  must_db(st_a.reset())
+
+  // Interleave st_b (JOIN projection) to verify zero cross-statement leakage.
+  guard must_db(st_b.step()) is Row && must_db(st_b.column_int64(0)) == 1L && must_db(st_b.column_text(1)) == "L1" else {
+    panic("st_b initial mismatch")
+  }
+  guard must_db(st_b.step()) is Row && must_db(st_b.column_int64(0)) == 2L && must_db(st_b.column_text(1)) == "L2" else {
+    panic("st_b second row mismatch")
+  }
+  guard must_db(st_b.step()) is Done else { panic("st_b expected Done") }
+  must_db(st_b.reset())
+
+  // Schema change 1: ALTER TABLE ADD COLUMN + DROP INDEX -> st_a and st_b must invalidate and re-plan cleanly.
+  must_db(db.exec("ALTER TABLE items ADD COLUMN extra TEXT DEFAULT 'def-extra'"))
+  must_db(db.exec("DROP INDEX idx_items_st"))
+  must_db(st_a.bind_int64(3, 0L))
+  guard must_db(st_a.step()) is Row && must_db(st_a.column_int64(0)) == 1L && must_db(st_a.column_text(1)) == "a" else {
+    panic("st_a post-DDL mismatch")
+  }
+  must_db(st_a.reset())
+
+  // Schema change 2: recreate index + deferred seek reading new default column & overflow payload.
+  must_db(db.exec("CREATE INDEX idx_items_st ON items(status, title)"))
+  let r_def = must_db(
+    proj_query_rows(db, "SELECT id, extra FROM items WHERE status = 1 AND title > 'a' ORDER BY title"),
+  )
+  guard r_def.length() == 1 && r_def[0][0] is Integer(2L) && r_def[0][1] is Text("def-extra") else {
+    panic("deferred seek post-ALTER DEFAULT mismatch")
+  }
+
+  must_db(st_a.finalize())
+  must_db(st_b.finalize())
+  must_db(db.close())
+}
+
+test "covering direct decode: COLLATE NOCASE embedded NUL truncation parity" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE);" +
+      "CREATE INDEX idx_k ON t(k COLLATE NOCASE);",
+    ),
+  )
+  let ins = must_db(db.prepare("INSERT INTO t(id, k) VALUES(?1, ?2)"))
+  must_db(ins.bind_int64(1, 1L))
+  must_db(ins.bind_text(2, "a\u{0}b"))
+  guard must_db(ins.step()) is Done else { panic("insert 1 failed") }
+  must_db(ins.reset())
+  must_db(ins.bind_int64(1, 2L))
+  must_db(ins.bind_text(2, "a\u{0}c"))
+  guard must_db(ins.step()) is Done else { panic("insert 2 failed") }
+  must_db(ins.finalize())
+
+  let q = must_db(db.prepare("SELECT id, k FROM t WHERE k = ?1 ORDER BY k ASC"))
+  must_db(q.bind_text(1, "a\u{0}b"))
+  let mut ids : Array[Int64] = []
+  while must_db(q.step()) is Row { ids.push(must_db(q.column_int64(0))) }
+  must_db(q.finalize())
+  guard ids.length() == 2 && ids[0] == 1L && ids[1] == 2L else {
+    panic("expected 2 rows for NOCASE embedded NUL, got " + ids.length().to_string())
+  }
+}
+
+test "covering direct decode: UTF-16LE and UTF-16BE BINARY code-unit order parity" {
+  let db_le = must_db(Db::open_in_memory())
+  must_db(
+    db_le.exec_all(
+      "PRAGMA encoding = 'UTF-16le';" +
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT);" +
+      "CREATE INDEX idx_k ON t(k);" +
+      "INSERT INTO t VALUES(1, 'Ā'), (2, 'a');",
+    ),
+  )
+  let r_le = must_db(proj_query_rows(db_le, "SELECT id, k FROM t WHERE k = 'Ā' ORDER BY k ASC"))
+  guard r_le.length() == 1 && r_le[0][0] is Integer(1L) else {
+    panic("UTF-16LE BINARY covering lookup failed, got " + r_le.length().to_string())
+  }
+  let r_le_desc = must_db(proj_query_rows(db_le, "SELECT id, k FROM t WHERE k = 'Ā' ORDER BY k DESC"))
+  guard r_le_desc.length() == 1 && r_le_desc[0][0] is Integer(1L) else {
+    panic("UTF-16LE BINARY reverse covering lookup failed")
+  }
+
+  let db_be = must_db(Db::open_in_memory())
+  must_db(
+    db_be.exec_all(
+      "PRAGMA encoding = 'UTF-16be';" +
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT);" +
+      "CREATE INDEX idx_k ON t(k);" +
+      "INSERT INTO t VALUES(1, '𐀀'), (2, 'Ａ');",
+    ),
+  )
+  let r_be = must_db(proj_query_rows(db_be, "SELECT id, k FROM t WHERE k = 'Ａ' ORDER BY k ASC"))
+  guard r_be.length() == 1 && r_be[0][0] is Integer(2L) else {
+    panic("UTF-16BE BINARY covering lookup failed, got " + r_be.length().to_string())
+  }
+  let r_be_desc = must_db(proj_query_rows(db_be, "SELECT id, k FROM t WHERE k = 'Ａ' ORDER BY k DESC"))
+  guard r_be_desc.length() == 1 && r_be_desc[0][0] is Integer(2L) else {
+    panic("UTF-16BE BINARY reverse covering lookup failed")
+  }
+}
+
+test "covering direct decode: RawPayload read-only isolation across clean and dirty pages" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE blobs(id INTEGER PRIMARY KEY, k INT, payload BLOB);" +
+      "CREATE INDEX idx_k_p ON blobs(k, payload);" +
+      "INSERT INTO blobs VALUES(1, 10, X'01020304');",
+    ),
+  )
+  // Verify covering scan and projected rowid lookup return isolated immutable values
+  // across both committed (clean cache) and uncommitted (dirty overlay) reads.
+  let r1 = must_db(proj_query_rows(db, "SELECT id, payload FROM blobs WHERE k = 10"))
+  guard r1.length() == 1 && r1[0][1] is Blob(b1) && b1.length() == 4 && b1[0].to_int() == 1 else {
+    panic("clean page covering blob mismatch")
+  }
+  must_db(db.exec_all("BEGIN; UPDATE blobs SET payload = X'AABBCCDD' WHERE id = 1;"))
+  let r2 = must_db(proj_query_rows(db, "SELECT id, payload FROM blobs WHERE k = 10"))
+  guard r2.length() == 1 && r2[0][1] is Blob(b2) && b2.length() == 4 && b2[0].to_int() == 0xAA else {
+    panic("dirty overlay covering blob mismatch")
+  }
+  must_db(db.exec_all("ROLLBACK;"))
+  let r3 = must_db(proj_query_rows(db, "SELECT id, payload FROM blobs WHERE id = 1"))
+  guard r3.length() == 1 && r3[0][1] is Blob(b3) && b3.length() == 4 && b3[0].to_int() == 1 else {
+    panic("post-rollback projected rowid blob mismatch")
+  }
+}
+
+fn corrupt_rec_image(setup : String) -> Bytes {
+  let empty = Bytes::new(0).to_imm()
+  let mem = sqlite_storage::MemoryStorage::new(empty, empty)
+  let db = must_db(Db::from_storage(mem as dyn sqlite_storage::WalStorage, None, None, true, 5000))
+  must_db(db.exec_all(setup))
+  must_db(db.close())
+  let len = match mem.file_len() { Ok(n) => n.to_int(); Err(_) => panic("file_len") }
+  let raw = match mem.reader().read_main(0L, len) { Ok(b) => b; Err(_) => panic("read_main") }
+  let out = Bytes::new(len)
+  raw.blit_to(out, 0, 0, len)
+  out
+}
+
+fn corrupt_rec_patch(img : Bytes, old : Array[Int], new : Array[Int]) -> Unit {
+  if old.length() != new.length() { panic("corrupt patch length mismatch") }
+  let mut found = -1
+  let mut count = 0
+  let n = img.length()
+  let m = old.length()
+  let mut i = 0
+  while i + m <= n {
+    let mut ok = true
+    let mut j = 0
+    while j < m {
+      if img[i + j].to_int() != old[j] { ok = false; break }
+      j = j + 1
+    }
+    if ok {
+      if found < 0 { found = i }
+      count = count + 1
+    }
+    i = i + 1
+  }
+  if count != 1 { panic("corrupt pattern occurrences: " + count.to_string()) }
+  for k in 0..<m { img[found + k] = new[k].to_byte() }
+}
+
+fn corrupt_rec_open(img : Bytes) -> Db {
+  let empty = Bytes::new(0).to_imm()
+  let copy = Bytes::new(img.length())
+  img.blit_to(copy, 0, 0, img.length())
+  let mem = sqlite_storage::MemoryStorage::new(copy.to_imm(), empty)
+  must_db(Db::from_storage(mem as dyn sqlite_storage::WalStorage, None, None, true, 5000))
+}
+
+fn assert_corrupt_malformed(setup : String, old : Array[Int], new : Array[Int], sql : String) -> Unit {
+  let img = corrupt_rec_image(setup)
+  let _ = must_db(proj_query_rows(corrupt_rec_open(img), sql))
+  corrupt_rec_patch(img, old, new)
+  match proj_query_rows(corrupt_rec_open(img), sql) {
+    Err(err) if err.message == "database disk image is malformed" => ()
+    Err(err) => panic("expected malformed, got error: " + err.message)
+    Ok(rows) => panic("expected malformed, got " + rows.length().to_string() + " forged row(s)")
+  }
+}
+
+let corrupt_tab3 : String = "CREATE TABLE c(id INTEGER PRIMARY KEY, k INT, v TEXT); INSERT INTO c VALUES(1, 10, 'abcd');"
+let corrupt_tab4 : String = "CREATE TABLE c(id INTEGER PRIMARY KEY, k INT, v TEXT, w INT); INSERT INTO c VALUES(1, 10, 'abc', NULL);"
+let corrupt_idx : String = "CREATE TABLE c(id INTEGER PRIMARY KEY, k INT, v TEXT); CREATE INDEX ix ON c(k, v); INSERT INTO c VALUES(1, 1, 'aaaaa'), (2, 1, 'bbbbb'), (3, 1, 'ccccc'), (4, 1, 'ddddd'), (5, 1, 'eeeee');"
+
+test "direct decode corrupt: table rowid lookup text serial 0x20000000F select v" {
+  assert_corrupt_malformed(corrupt_tab3, [4, 0, 1, 0x15, 0x0A, 0x61, 0x62, 0x63, 0x64], [8, 0, 8, 0xA0, 0x80, 0x80, 0x80, 0x0F, 0x5A], "SELECT v FROM c WHERE id = 1")
+}
+
+test "direct decode corrupt: table rowid lookup text serial 0x20000000F select k, v" {
+  assert_corrupt_malformed(corrupt_tab3, [4, 0, 1, 0x15, 0x0A, 0x61, 0x62, 0x63, 0x64], [8, 0, 8, 0xA0, 0x80, 0x80, 0x80, 0x0F, 0x5A], "SELECT k, v FROM c WHERE id = 1")
+}
+
+test "direct decode corrupt: table rowid lookup serial 0x20000000B select v" {
+  assert_corrupt_malformed(corrupt_tab3, [4, 0, 1, 0x15, 0x0A, 0x61, 0x62, 0x63, 0x64], [8, 0, 0xA0, 0x80, 0x80, 0x80, 0x0B, 0x11, 0x5A], "SELECT v FROM c WHERE id = 1")
+}
+
+test "direct decode corrupt: table rowid lookup serial 0x20000000B select k" {
+  assert_corrupt_malformed(corrupt_tab3, [4, 0, 1, 0x15, 0x0A, 0x61, 0x62, 0x63, 0x64], [8, 0, 0xA0, 0x80, 0x80, 0x80, 0x0B, 0x11, 0x5A], "SELECT k FROM c WHERE id = 1")
+}
+
+test "direct decode corrupt: table rowid lookup header size varint 2^32+9" {
+  assert_corrupt_malformed(corrupt_tab4, [5, 0, 1, 0x13, 0, 0x0A, 0x61, 0x62, 0x63], [0x90, 0x80, 0x80, 0x80, 0x09, 0, 8, 9, 8], "SELECT k, v, w FROM c WHERE id = 1")
+}
+
+test "direct decode corrupt: covering index scan text serial 0x20000000F" {
+  assert_corrupt_malformed(corrupt_idx, [4, 9, 0x17, 1, 0x65, 0x65, 0x65, 0x65, 0x65, 5], [8, 9, 0xA0, 0x80, 0x80, 0x80, 0x0F, 1, 0x5A, 5], "SELECT k, v FROM c WHERE k = 1")
+}
+
+test "direct decode corrupt: covering index range scan text serial 0x20000000F" {
+  assert_corrupt_malformed(corrupt_idx, [4, 9, 0x17, 1, 0x65, 0x65, 0x65, 0x65, 0x65, 5], [8, 9, 0xA0, 0x80, 0x80, 0x80, 0x0F, 1, 0x5A, 5], "SELECT k, v FROM c WHERE k = 1 AND v > 'A'")
+}
+
+test "direct decode corrupt: covering index reverse scan text serial 0x20000000F" {
+  assert_corrupt_malformed(corrupt_idx, [4, 9, 0x17, 1, 0x65, 0x65, 0x65, 0x65, 0x65, 5], [8, 9, 0xA0, 0x80, 0x80, 0x80, 0x0F, 1, 0x5A, 5], "SELECT k, v FROM c WHERE k = 1 ORDER BY v DESC")
+}
+
+test "direct decode corrupt: covering index scan serial 0x20000000B" {
+  assert_corrupt_malformed(corrupt_idx, [4, 9, 0x17, 1, 0x65, 0x65, 0x65, 0x65, 0x65, 5], [8, 9, 0xA0, 0x80, 0x80, 0x80, 0x0B, 1, 0x5A, 5], "SELECT k, v FROM c WHERE k = 1")
+}
+
+test "direct decode corrupt: covering index range scan serial 0x20000000B" {
+  assert_corrupt_malformed(corrupt_idx, [4, 9, 0x17, 1, 0x65, 0x65, 0x65, 0x65, 0x65, 5], [8, 9, 0xA0, 0x80, 0x80, 0x80, 0x0B, 1, 0x5A, 5], "SELECT k, v FROM c WHERE k = 1 AND v > 'A'")
+}
+
+test "direct decode corrupt: pure ORDER BY index scan serial 0x20000000F" {
+  assert_corrupt_malformed(corrupt_idx, [4, 9, 0x17, 1, 0x65, 0x65, 0x65, 0x65, 0x65, 5], [8, 9, 0xA0, 0x80, 0x80, 0x80, 0x0F, 1, 0x5A, 5], "SELECT k, v FROM c ORDER BY k, v LIMIT 10")
+}

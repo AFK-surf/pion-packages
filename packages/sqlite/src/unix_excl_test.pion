@@ -1,0 +1,218 @@
+import "fs"
+
+test "unix-excl version cache avoids physical reads on warm queries" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let path = dir + "/versions.db"
+  let sql = "SELECT n FROM t WHERE id=1"
+  for vfs in ["unix", "unix-excl"] {
+    let uri = if vfs == "unix-excl" { "file:" + path + "?vfs=unix-excl" } else { path }
+    let flags = OPEN_URI | OPEN_READWRITE | OPEN_CREATE
+    let writer = must_db(Db::open_with_flags(world, uri, flags))
+    must_db(writer.exec_all("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, n); INSERT INTO t VALUES(1,10);"))
+    let reader = must_db(Db::open_with_flags(world, uri, flags))
+    let opened = reader.io_stats(reset=true)
+    for pragma in ["PRAGMA synchronous=NORMAL", "PRAGMA cache_size=-16000", "PRAGMA temp_store=MEMORY", "PRAGMA busy_timeout=50"] {
+      let stmt = must_db(reader.prepare(pragma))
+      let _ = must_db(stmt.step())
+      must_db(stmt.finalize())
+    }
+    let configured = reader.io_stats(reset=true)
+    guard query_int(reader, sql) == 10L else { panic("cold point query") }
+    let first = reader.io_stats(reset=true)
+    for _ in 0..<10 {
+      guard query_int(reader, sql) == 10L else { panic("warm point query") }
+    }
+    let warm = reader.io_stats(reset=true)
+    io_println(world, vfs + " open " + opened.read_ops.to_string() + " / " + opened.read_bytes.to_string() +
+      ", pragmas " + configured.read_ops.to_string() + " / " + configured.read_bytes.to_string() +
+      ", first " + first.read_ops.to_string() + " / " + first.read_bytes.to_string() +
+      ", warm " + warm.read_ops.to_string() + " / " + warm.read_bytes.to_string())
+
+    let version = query_int(reader, "PRAGMA data_version")
+    let stmt = must_db(reader.prepare(sql))
+    must_db(writer.exec("UPDATE t SET n=20 WHERE id=1"))
+    guard must_db(stmt.step()) is Row && must_db(stmt.column_int64(0)) == 20L else {
+      panic("step missed peer commit after prepare")
+    }
+    must_db(stmt.finalize())
+    guard query_int(reader, "PRAGMA data_version") == version + 1L else { panic("peer commit must advance data_version once") }
+    must_db(reader.close())
+    must_db(writer.close())
+    let _ = fs::remove_file(world, path)
+
+    if vfs == "unix-excl" {
+      guard io_stats_empty(warm) else { panic("warm point queries performed physical I/O") }
+    } else {
+      // Ordinary connections still validate metadata on every query, and skip
+      // redundant header/WAL preads once file mtime is past the coarse tick.
+      guard warm.write_ops == 0L else { panic("warm point queries performed writes") }
+    }
+  }
+  io_test_cleanup(world, dir, path)
+}
+
+test "unix-excl version cache follows background checkpoints" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let path = dir + "/checkpoints.db"
+  let uri = "file:" + path + "?vfs=unix-excl"
+  let flags = OPEN_URI | OPEN_READWRITE | OPEN_CREATE
+  let reader = must_db(Db::open_with_flags(world, uri, flags))
+  must_db(reader.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(n); INSERT INTO t VALUES(1),(2),(3);"))
+  guard query_int(reader, "SELECT sum(n) FROM t") == 6L else { panic("initial sum") }
+  let commands : Channel[Int] = Channel::new(0)
+  let completed : Channel[Unit] = Channel::new(0)
+  scope(world, fn(s : Scope) {
+    spawn(s, fn() {
+      let peer = must_db(Db::open_with_flags(world, uri, flags))
+      for _ in 0..<2 {
+        guard commands.recv() is Some(mode) else { panic("missing checkpoint command") }
+        let checkpoint = must_db(peer.wal_checkpoint(mode=mode))
+        guard checkpoint.busy == 0 && checkpoint.log == checkpoint.checkpointed else { panic("incomplete checkpoint") }
+        let _ = completed.send(())
+      }
+      let _ = commands.recv()
+      must_db(peer.close())
+    })
+    for mode in [CKPT_PASSIVE, CKPT_TRUNCATE] {
+      let _ = commands.send(mode)
+      let _ = completed.recv()
+      guard query_int(reader, "SELECT sum(n) FROM t") == 6L else { panic("checkpoint changed visible rows") }
+      let _ = reader.io_stats(reset=true)
+      guard query_int(reader, "SELECT sum(n) FROM t") == 6L else { panic("warm checkpoint result") }
+      guard io_stats_empty(reader.io_stats()) else { panic("warm query after checkpoint performed physical I/O") }
+    }
+    let _ = commands.send(0)
+  })
+  must_db(reader.close())
+  io_test_cleanup(world, dir, path)
+}
+
+test "unix-excl shares WAL checkpoint progress across connections" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let path = dir + "/unix excl.db"
+  let uri = "file:" + dir + "/unix%20excl.db?vfs=unix-excl"
+  let flags = OPEN_URI | OPEN_READWRITE | OPEN_CREATE
+  guard Db::open_with_flags(world, uri + "&mode=rw", flags) is Err(missing) &&
+  missing.code == SQLITE_CANTOPEN else { panic("mode=rw must not create the file") }
+  guard Db::open_with_flags(world, uri + "&mode=rwc", OPEN_URI | OPEN_READWRITE) is Err(perm) &&
+  perm.code == SQLITE_PERM else { panic("mode=rwc requires OPEN_CREATE") }
+  let writer = must_db(Db::open_with_flags(world, uri + "&mode=rwc", flags))
+  must_db(writer.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(n);"))
+  guard fs::lstat(world, path) is Ok(before) else { panic("main database exists") }
+  let ready : Channel[Unit] = Channel::new(0)
+  let commits : Channel[Int] = Channel::new(0)
+  let checkpoints : Channel[(Int, Int, Int)] = Channel::new(0)
+  scope(world, fn(s : Scope) {
+    spawn(s, fn() {
+      let db = must_db(Db::open_with_flags(world, uri + "&mode=rw", OPEN_URI | OPEN_READWRITE))
+      let _ = ready.send(())
+      let mut i = 0
+      while i < 4 {
+        guard commits.recv() is Some(n) else { panic("missing WAL hook") }
+        let ckpt = must_db(db.wal_checkpoint())
+        let _ = checkpoints.send((ckpt.busy, ckpt.checkpointed, n))
+        i = i + 1
+      }
+      must_db(db.close())
+    })
+    let _ = ready.recv()
+    writer.set_wal_hook(Some(fn(n) { if commits.send(n) { SQLITE_OK } else { SQLITE_ERROR } }))
+    let mut initial_wal_size = 0L
+    let mut i = 0
+    while i < 4 {
+      must_db(writer.exec("INSERT INTO t VALUES(" + i.to_string() + ")"))
+      guard checkpoints.recv() is Some((busy, backfilled, n)) else { panic("missing checkpoint") }
+      debug_assert(busy == 0 && backfilled == n && n > 0, "background checkpoint backfilled the committed frames")
+      guard fs::lstat(world, path + "-wal") is Ok(wal) else { panic("WAL exists") }
+      if i == 0 {
+        initial_wal_size = wal.size
+        guard fs::lstat(world, path) is Ok(main) && main.size > before.size else {
+          panic("checkpoint did not grow the main database")
+        }
+      }
+      else { debug_assert(wal.size <= initial_wal_size, "writer reuses checkpointed WAL space") }
+      debug_assert(fs::lstat(world, path + "-shm") is Err(_), "unix-excl uses no SHM file")
+      i = i + 1
+    }
+  })
+  let reader = must_db(Db::open_with_flags(world, uri + "&mode=ro", flags))
+  debug_assert(query_int(reader, "SELECT sum(n) FROM t") == 6L, "read-only connection sees committed rows")
+  guard reader.exec("INSERT INTO t VALUES(4)") is Err(err) && err.code == SQLITE_READONLY else { panic("mode=ro allows reads only") }
+  must_db(writer.close())
+  debug_assert(query_int(reader, "SELECT count(*) FROM t") == 4L, "read-only peer keeps the WAL view")
+  must_db(reader.close())
+  let reopened = must_db(Db::open_with_flags(world, uri + "&mode=ro", OPEN_URI | OPEN_READONLY))
+  debug_assert(query_int(reopened, "SELECT count(*) FROM t") == 4L, "standalone read-only fallback")
+  must_db(reopened.close())
+  io_test_cleanup(world, dir, path)
+}
+
+// Guard entry removes any -shm it finds, so a planted file shows whether a
+// statement still looks.
+fn statement_probes_shm(world : World, db : Db, path : String, sql : String) -> Bool {
+  guard fs::write_file(world, path + "-shm", Bytes::new(136)) is Ok(_) else { panic("plant -shm") }
+  must_db(db.exec(sql))
+  fs::lstat(world, path + "-shm") is Err(_)
+}
+
+test "only the process lock lets statements leave the -shm path alone" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let path = dir + "/probe.db"
+  let statements = ["SELECT 1", "SELECT n FROM t WHERE id=1", "UPDATE t SET n=n+10 WHERE id=1"]
+  let plain = must_db(Db::open(world, path))
+  must_db(plain.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, n); INSERT INTO t VALUES(1,10);"))
+  for sql in statements {
+    guard statement_probes_shm(world, plain, path, sql) else { panic("ordinary connection skipped the probe: " + sql) }
+  }
+  let excl = must_db(Db::open_with_flags(world, "file:" + path + "?vfs=unix-excl", OPEN_URI | OPEN_READWRITE))
+  guard query_int(excl, "SELECT n FROM t WHERE id=1") == 20L else { panic("first unix-excl query") }
+  for db in [excl, plain] {
+    for sql in statements {
+      guard !statement_probes_shm(world, db, path, sql) else { panic("probed under the process lock: " + sql) }
+    }
+  }
+  guard query_int(excl, "SELECT n FROM t WHERE id=1") == 40L else { panic("query after commits") }
+  must_db(plain.close())
+  must_db(excl.close())
+  guard fs::lstat(world, path + "-shm") is Err(_) else { panic("last close must remove -shm") }
+  io_test_cleanup(world, dir, path)
+}
+
+test "taking the process lock refreshes a view that may predate an external commit" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let path = dir + "/entry.db"
+  let schema = "PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, n); INSERT INTO t VALUES(1,"
+  let other = must_db(Db::open(world, dir + "/other.db"))
+  must_db(other.exec_all(schema + "2);"))
+  must_db(other.close())
+  guard fs::read_file(world, dir + "/other.db") is Ok(committed) else { panic("read replacement image") }
+  let plain = must_db(Db::open(world, path))
+  must_db(plain.exec_all(schema + "1);"))
+  let _ = must_db(plain.wal_checkpoint(mode=CKPT_TRUNCATE))
+  let before = query_int(plain, "PRAGMA data_version")
+  // Last, because any statement in the racy window drops the cached pages.
+  guard query_int(plain, "SELECT n FROM t WHERE id=1") == 1L else { panic("warm query") }
+  // An external commit in the same clock tick leaves the file metadata as the
+  // connection last saw it, so sample the version again after the new image.
+  guard fs::write_file(world, path, committed) is Ok(_) else { panic("external commit") }
+  guard plain.file is Some(file) else { panic("file connection") }
+  guard file.storage.version() is Ok(version) && version.is_main_racy() && version.wal_len() == 0L else { panic("not in the racy window") }
+  file.version = version
+
+  let excl = must_db(Db::open_with_flags(world, "file:" + path + "?vfs=unix-excl", OPEN_URI | OPEN_READWRITE))
+  guard query_int(plain, "SELECT n FROM t WHERE id=1") == 2L else { panic("stale read under the process lock") }
+  let after = query_int(plain, "PRAGMA data_version")
+  guard after > before else { panic("data_version must advance") }
+  must_db(plain.exec("UPDATE t SET n=n+100 WHERE id=1"))
+  guard query_int(excl, "SELECT n FROM t WHERE id=1") == 102L else { panic("external commit overwritten") }
+  guard query_int(plain, "PRAGMA data_version") == after else { panic("the refresh must happen once") }
+  must_db(plain.close())
+  must_db(excl.close())
+  let _ = fs::remove_file(world, dir + "/other.db")
+  io_test_cleanup(world, dir, path)
+}

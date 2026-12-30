@@ -1,0 +1,434 @@
+fn QuicConnection::receive_packet(self : QuicConnection, packet : Bytes, may_hold : Bool, out : Array[QuicEvent], datagram : Bytes, known_active : Bool = false, routed_cid : Bool = false) -> Bool {
+  if packet.length() == 0 { return true }
+  let server = self.role is Role::Server
+  let on_active = known_active || self.rx_path.equals(self.active.addr)
+  if (packet[0].to_int() & 0x80) == 0 {
+    // 1-RTT fast path: match the DCID in place (RFC 9000 §17.3).
+    let n = self.ids.local_length
+    if (!self.transport_options.grease_quic_bit && (packet[0].to_int() & 0x40) == 0) || packet.length() < 1 + n { return true }
+    // Only the first short header can reuse mp_route's exact wire match.
+    if routed_cid {
+      return self.receive_protected(packet, may_hold, 2, self.mp.rx_cid, self.empty, 1 + n, on_active, out, datagram)
+    }
+    match self.ids.local_at(packet, 1) {
+      Some(dst) => return self.receive_protected(packet, may_hold, 2, dst, self.empty, 1 + n, on_active, out, datagram)
+      None => {
+        if self.mp.negotiated && self.mp.matches_cid(packet, n) {
+          return self.receive_protected(packet, may_hold, 2, self.mp.rx_cid, self.empty, 1 + n, on_active, out, datagram)
+        }
+        if self.mp.negotiated && self.mp_local_path(packet, 1) is Some(id) {
+          return self.receive_protected(packet, may_hold, 2, id.value, self.empty, 1 + n, on_active, out, datagram)
+        }
+        if on_active { let _ = self.check_stateless_reset(packet, out) }
+        return true
+      }
+    }
+  }
+  let parsed = match parse_packet_header_with_grease(packet, 0, packet.length(), self.ids.local_length, self.transport_options.grease_quic_bit) {
+    Ok(p) => p
+    Err(_) => return true
+  }
+  match parsed {
+    ParsedHeader::Retry(r) => {
+      if !server && on_active { self.receive_retry(packet, r, out) }
+      true
+    }
+    ParsedHeader::Long(header) => {
+      let i = match header.packet_type {
+        LongPacketType::Initial => 0
+        LongPacketType::Handshake => 1
+        _ => return true
+      }
+      // Handshake packets travel only on the path the handshake started on.
+      if !on_active { return true }
+      let to_us = bytes_equal(self.ids.source, header.dcid) ||
+      (server && !self.confirmed && bytes_equal(self.client_initial_dcid, header.dcid))
+      if !to_us { return true }
+      if self.peer_initial_id is Some(known) && !bytes_equal(header.scid, known) { return true }
+      self.receive_protected(packet, may_hold, i, header.dcid, header.scid, header.pn_offset, on_active, out, datagram)
+    }
+    ParsedHeader::Short(_) => true
+    ParsedHeader::VersionNegotiation(vn) => {
+      if !server && on_active { self.receive_version_negotiation(vn, out) }
+      true
+    }
+  }
+}
+
+fn QuicConnection::receive_protected(
+  self : QuicConnection,
+  packet : Bytes,
+  may_hold : Bool,
+  index : Int,
+  dst : Bytes,
+  src : Bytes,
+  pn_offset : Int,
+  on_active : Bool,
+  out : Array[QuicEvent],
+  datagram : Bytes,
+) -> Bool {
+  let server = self.role is Role::Server
+  let space = self.spaces[index]
+  if space.retired { return true }
+  let keys = self.keys[index]
+  let readable = if index == 2 && !self.connected { None } else { keys.rx.current }
+  let rx = match readable {
+    Some(v) => v
+    None => {
+      if may_hold && index > 0 && on_active && self.held.length() < 32 && packet.length() <= 65527 {
+        self.held.push(packet)
+      }
+      return false
+    }
+  }
+  let opened = if index == 2 {
+    let code = self.open_application_with(packet, pn_offset, keys, space.history, rx)
+    if code != open_ok {
+      {
+        if code != 0UL {
+          self.transport_close(code, 0UL, out)
+        } else if !on_active || !self.check_stateless_reset(datagram, out) {
+          keys.failures = keys.failures + 1UL
+          if keys.failures >= integrity_limit(rx) { self.transport_close(0x0fUL, 0UL, out) }
+        }
+        return true
+      }
+    }
+    true
+  } else {
+    let history = space.history
+    if !rx.unmask_fast(packet, pn_offset, packet.length(), true, history.has_largest, history.largest_pn) { return true }
+    let start = pn_offset + rx.res_pn_len
+    let n = rx.open_fast(packet, start, packet.length(), rx.res_pn)
+    if n < 0 { return true }
+    if (rx.res_first & 0x0c) != 0 {
+      // RFC 9001 §5.4.1: reserved bits are checked after authentication.
+      self.transport_close(0x0aUL, 0UL, out)
+      return true
+    }
+    self.rx_start = start
+    self.rx_end = start + n
+    self.rx_pn = rx.res_pn
+    true
+  }
+  if !opened { return true }
+  let number = self.rx_pn
+  if space.history.has(number) { return true }
+  self.mp.path_counters().rx += 1UL
+  if index >= 1 { self.stat_auth_packets_received = self.stat_auth_packets_received + 1UL }
+  if index == 2 && self.mp.slots.length() > 0 { self.mp_authenticated() }
+  let largest = if space.history.has_largest { number > space.history.largest_pn } else { true }
+  if index == 0 && self.peer_initial_id is None {
+    self.peer_initial_id = Some(src)
+    self.ids.destination = src
+  }
+  if !on_active && !self.rx_counted {
+    // Count an authenticated datagram from another path toward its amplification budget.
+    self.rx_counted = true
+    let path = self.path_for(self.rx_path)
+    path.received = path.received + self.rx_datagram_len.to_int64()
+    if index == 2 && self.mp.follow { self.mp_heard(path) }
+  }
+  self.reset_idle_on_send = true
+  self.rx_non_probing = false
+  self.handle_payload(index, dst, packet, self.rx_start, self.rx_end, number, out)
+  if self.closed { return true }
+  if server && index == 1 {
+    // RFC 9000 §8.1: a Handshake packet proves the client owns its address. RFC 9001 §4.9.1:
+    // the server discards Initial keys once it processes one.
+    self.mp.invalidate_primary()
+    self.active.validated = true
+    if !self.spaces[0].retired { self.retire_space(0) }
+  }
+  if index == 2 {
+    if on_active {
+      if largest { self.last_rx_dcid = dst }
+    } else {
+      self.packet_on_other_path(dst, largest, out)
+    }
+  }
+  self.restart_idle()
+  true
+}
+
+fn QuicConnection::receive_version_negotiation(self : QuicConnection, vn : VersionNegotiationPacket, out : Array[QuicEvent]) -> Unit {
+  if self.connected || self.peer_initial_id is Some(_) || self.retry_id is Some(_) {
+    return
+  }
+  if !bytes_equal(vn.dcid, self.ids.source) || !bytes_equal(vn.scid, self.ids.original) { return }
+  for version in vn.versions {
+    if version == quic_v1_version { return }
+  }
+  self.erase()
+  out.push(QuicEvent::VersionNegotiationFailed)
+}
+
+fn QuicConnection::drain_held(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  let mut progress = true
+  while progress && !self.closed && self.held.length() > 0 {
+    let pending = self.held
+    self.held = []
+    progress = false
+    for packet in pending {
+      if self.closed { break }
+      if self.receive_packet(packet, false, out, self.empty) { progress = true }
+      else { self.held.push(packet) }
+    }
+  }
+}
+
+///| Return -1 for the full decoder (including its wire errors). On a transport error
+///| the connection is already closed and the caller exits its frame loop.
+fn QuicConnection::read_stream_body(self : QuicConnection, data : Bytes, at : Int, end : Int, kind : Int, out : Array[QuicEvent]) -> Int {
+  let cursor = self.cursor
+  let mut p = cursor.read(data, at + 1, end)
+  if p < 0 { return -1 }
+  let sid = cursor.value
+  let mut off = 0UL
+  if (kind & 4) != 0 {
+    p = cursor.read(data, p, end)
+    if p < 0 { return -1 }
+    off = cursor.value
+  }
+  let mut len = end - p
+  if (kind & 2) != 0 {
+    p = cursor.read(data, p, end)
+    if p < 0 || cursor.value > (end - p).to_int64().to_uint64() { return -1 }
+    len = cursor.value.to_int64().to_int()
+  }
+  if len.to_int64().to_uint64() > varint_max - off { return -1 }
+  self.rx_non_probing = true
+  let code = self.receive_stream_raw(sid, off, (kind & 1) != 0, data, p, len, out)
+  if code != 0UL {
+    // Match frame_type_code even when the wire explicitly encoded offset zero.
+    let ty = if off == 0UL { kind & 0x0b } else { kind }
+    self.transport_close(code, ty.to_int64().to_uint64(), out)
+  }
+  p + len
+}
+
+fn QuicConnection::read_single_ack(self : QuicConnection, data : Bytes, at : Int, end : Int, kind : Int, out : Array[QuicEvent]) -> Int {
+  let cursor = self.cursor
+  let mut p = at + 1
+  let mut path = varint_max
+  if kind == 0x3e {
+    if !self.mp.ext.is_enabled() || !self.mp.negotiated { return -1 }
+    p = cursor.read(data, p, end)
+    if p < 0 || cursor.value > max_path_id_value { return -1 }
+    path = cursor.value
+  }
+  p = cursor.read(data, p, end)
+  if p < 0 { return -1 }
+  let largest = cursor.value
+  p = cursor.read(data, p, end)
+  if p < 0 { return -1 }
+  let delay = cursor.value
+  p = cursor.read(data, p, end)
+  if p < 0 || cursor.value != 0UL { return -1 }
+  p = cursor.read(data, p, end)
+  if p < 0 || cursor.value > largest { return -1 }
+  self.rx_non_probing = true
+  let code = self.acknowledge_single_range(path, largest, delay, cursor.value, out)
+  if code != 0UL { self.transport_close(code, kind.to_int64().to_uint64(), out) }
+  p
+}
+
+fn QuicConnection::handle_payload(self : QuicConnection, index : Int, dst : Bytes, payload : Bytes, start : Int, end : Int, packet_number : UInt64, out : Array[QuicEvent]) -> Unit {
+  if end == start {
+    self.transport_close(0x0aUL, 0UL, out)
+    return
+  }
+  let mut pos = start
+  let mut eliciting = false
+  let cursor = self.cursor
+  while !self.closed && pos < end {
+    let kind = payload[pos].to_int() & 0xff
+    if index == 2 && (kind == 0x30 || kind == 0x31) {
+      // DATAGRAM goes straight to its event, without a `Frame` per datagram (`handle_frame`
+      // checks the same limit). A malformed one falls through to the decoder's error.
+      let mut p = pos + 1
+      let mut dlen = end - p
+      if kind == 0x31 {
+        p = cursor.read(payload, p, end)
+        dlen = if p < 0 || cursor.value > (end - p).to_int64().to_uint64() { -1 } else { cursor.value.to_int64().to_int() }
+      }
+      if dlen >= 0 {
+        let next = p + dlen
+        eliciting = true
+        self.rx_non_probing = true
+        let allowed = match self.local.max_datagram_frame_size {
+          Some(limit) => (next - pos).to_int64().to_uint64() <= limit
+          None => false
+        }
+        if !allowed {
+          self.transport_close(0x0aUL, kind.to_int64().to_uint64(), out)
+          return
+        }
+        out.push(QuicEvent::Datagram(payload.slice(p, next)))
+        pos = next
+        continue
+      }
+    }
+    if index == 2 && kind >= 0x08 && kind <= 0x0f {
+      let after = self.read_stream_body(payload, pos, end, kind, out)
+      if after >= 0 {
+        if self.closed { return }
+        eliciting = true
+        pos = after
+        continue
+      }
+    }
+    if index == 2 && (kind == 0x02 || kind == 0x3e) {
+      let after = self.read_single_ack(payload, pos, end, kind, out)
+      if after >= 0 {
+        if self.closed { return }
+        pos = after
+        continue
+      }
+    }
+    let fast = decode_data_frame(cursor, payload, pos, end)
+    if fast is None && self.mp.ext.is_enabled() {
+      let kind = if cursor.read(payload, pos, end) >= 0 { cursor.value } else { 0UL }
+      if is_extension_frame_type(kind) {
+        if !self.ext_frame_allowed(kind) {
+          self.transport_close(0x0aUL, kind, out)
+          return
+        }
+        // PATH_ACK (one per received multipath ACK) decodes without a `(frame, next)` tuple.
+        let mut next = 0
+        let ef = match decode_path_ack_fast(cursor, payload, pos, end) {
+          Some(f) => {
+            next = cursor.value.to_int64().to_int()
+            f
+          }
+          None => match decode_extension_frame(payload, pos, end) {
+            Ok((f, n)) => {
+              next = n
+              f
+            }
+            Err(_) => {
+              self.transport_close(0x07UL, kind, out)
+              return
+            }
+          }
+        }
+        if kind != frame_path_ack && kind != frame_path_ack_ecn { eliciting = true }
+        self.rx_non_probing = true
+        match self.handle_ext_frame(index, dst, ef, out) {
+          Ok(_) => ()
+          Err(error) => {
+            self.transport_close(error, kind, out)
+            return
+          }
+        }
+        pos = next
+        continue
+      }
+    }
+    // No `(frame, next)` tuple: it would be one heap box per frame.
+    let mut next = 0
+    let frame = match fast {
+      Some(f) => {
+        next = cursor.value.to_int64().to_int()
+        f
+      }
+      None => match decode_frame(payload, pos, end) {
+        Ok((f, n)) => {
+          next = n
+          f
+        }
+        Err(_) => {
+          let code = match read_varint(payload, pos, end) { Ok((kind, _)) => kind; Err(_) => 0UL }
+          self.transport_close(0x07UL, code, out)
+          return
+        }
+      }
+    }
+    let code = frame_type_code(frame)
+    if !frame_allowed_in_level(code, packet_level(index)) {
+      self.transport_close(0x0aUL, code, out)
+      return
+    }
+    if frame_eliciting(frame) { eliciting = true }
+    if !frame_probing(frame) { self.rx_non_probing = true }
+    match self.handle_frame(index, dst, frame, next - pos, out) {
+      Ok(_) => ()
+      Err(error) => {
+        self.transport_close(error, code, out)
+        return
+      }
+    }
+    pos = next
+  }
+  let space = self.spaces[index]
+  if !self.closed && !space.retired {
+    // RFC 9000 §13.2.1: an earlier timer remains within the advertised bound.
+    let ack_limit = self.local.max_ack_delay.to_int64() * 1000L
+    let rtt = self.rtt.smoothed_rtt_us
+    let delay = if index != 2 { 0L } else if rtt < 4L * ack_limit { ack_limit }
+    else { min_i64(ack_limit, max_i64(1000L, rtt / 32L)) }
+    space.history.record(packet_number, self.now, eliciting, delay)
+    space.history.count_ecn(self.rx_ecn)
+  }
+}
+
+fn QuicConnection::handle_frame(self : QuicConnection, index : Int, dst : Bytes, frame : Frame, wire_size : Int, out : Array[QuicEvent]) -> Result[Unit, UInt64] {
+  match frame {
+    Frame::Padding(_) | Frame::Ping => Ok(())
+    Frame::NewToken(token) => {
+      // RFC 9000 §19.7: only servers send NEW_TOKEN.
+      if self.role is Role::Server { return Err(0x0aUL) }
+      out.push(QuicEvent::NewToken(token))
+      Ok(())
+    }
+    Frame::PathResponse(data) => {
+      self.path_response(data, out)
+      Ok(())
+    }
+    Frame::Ack(ack) => {
+      if index == 2 && self.mp.cur != 0 {
+        // An ACK frame acknowledges path 0 (draft-ietf-quic-multipath §4).
+        let back = self.mp.cur
+        self.use_slot(0)
+        let result = self.acknowledge(index, ack, out, false)
+        self.use_slot(back)
+        result
+      } else {
+        self.acknowledge(index, ack, out, self.rx_path.equals(self.active.addr))
+      }
+    }
+    Frame::Crypto(offset, data) => self.receive_crypto(index, offset, data, out)
+    Frame::ConnectionClose(close) => {
+      self.finish_close(close, out)
+      Ok(())
+    }
+    Frame::HandshakeDone => {
+      if !self.connected || self.role is Role::Server { return Err(0x0aUL) }
+      if !self.confirmed {
+        self.confirmed = true
+        self.peer_validated = true
+        self.retire_space(1)
+        out.push(QuicEvent::HandshakeConfirmed)
+      }
+      Ok(())
+    }
+    Frame::NewConnectionId(id) => self.new_peer_id(id)
+    Frame::RetireConnectionId(seq) => self.retire_local_id(seq, dst, out)
+    Frame::PathChallenge(data) => {
+      // RFC 9000 §8.2.2: answer on the path the challenge arrived on.
+      if self.path_responses.length() < 8 { self.path_responses.push((self.rx_path, data)) }
+      Ok(())
+    }
+    Frame::Datagram(_, data) => {
+      match self.local.max_datagram_frame_size {
+        Some(limit) => {
+          if wire_size.to_int64().to_uint64() > limit { return Err(0x0aUL) }
+          out.push(QuicEvent::Datagram(data))
+          Ok(())
+        }
+        None => Err(0x0aUL)
+      }
+    }
+    _ => self.handle_stream_control(frame, out)
+  }
+}

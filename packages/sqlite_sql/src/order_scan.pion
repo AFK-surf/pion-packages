@@ -1,0 +1,283 @@
+import "sqlite_verify_core"
+
+fn select_index_in_rows[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  cols : Array[BoundCol],
+  where_clause : Option[Expr],
+  params : QueryParams,
+  ctx : EvalCtx,
+  sec_plan : Option[IndexPlan],
+  index_needed_mask : Option[Array[Bool]],
+  group_by : Array[Expr],
+  group_by_satisfied_out : Option[Array[Bool]],
+  order_by : Array[OrderByItem],
+  order_by_limit : Option[Int64],
+  order_by_has_limit : Bool,
+  order_by_satisfied_out : Option[Array[Bool]],
+  early_stop_limit : Option[Int64],
+  forced_index : Option[String] = None,
+) -> Result[Option[Array[EvalRow]], SqlError] {
+  if sec_plan is Some(p) && p.is_unique_shortcut {
+    return Ok(None)
+  }
+  let min_cols = match sec_plan {
+    Some(p) => p.eq_prefix.length() + (if p.is_range { 1 } else { 0 })
+    None => 0
+  }
+  guard plan_index_in_access(
+    catalog, schema, alias, where_clause, cols, params, ctx,
+    min_cols=min_cols, forced_index=forced_index, group_by=group_by, needed_for_covering=index_needed_mask,
+    require_group_by=(sec_plan is Some(p) && p.group_by_satisfied),
+    order_by=order_by,
+    require_order_by=(order_by_has_limit && sec_plan is Some(p) && p.order_by_satisfied),
+    preserve_index_order=forced_index is Some(_), multi_in=true,
+  )? is Some(in_plan) else { return Ok(None) }
+  if sec_plan is Some(sp) && !in_plan_beats_index_plan(in_plan, sp, order_by_has_limit) {
+    return Ok(None)
+  }
+  let has_rid = !schema.without_rowid
+  let eval_rows : Array[EvalRow] = []
+  if in_plan.group_by_satisfied {
+    if group_by_satisfied_out is Some(box) { box[0] = true }
+  }
+  if in_plan.order_by_satisfied {
+    if order_by_satisfied_out is Some(box) { box[0] = true }
+  }
+  let limit = if in_plan.order_by_satisfied { order_by_limit } else { early_stop_limit }
+  // An unordered, unhinted IN search without LIMIT retains the existing table order.
+  // With LIMIT (and no ORDER BY/DISTINCT/GROUP BY), stop in index order as soon as the limit is met.
+  let index_order = forced_index is Some(_) || in_plan.group_by_satisfied || in_plan.order_by_satisfied || limit is Some(_)
+  let rem_where : Option[Expr] = match where_clause {
+    Some(w) => {
+      let conjs : Array[Expr] = []
+      collect_and_conjuncts(w, conjs)
+      let mut rem : Option[Expr] = None
+      let mut ci = 0
+      while ci < conjs.length() {
+        if !in_plan.in_conj_indices.contains(ci) {
+          rem = combine_opt_and(rem, Some(conjs[ci]))
+        }
+        ci = ci + 1
+      }
+      rem
+    }
+    None => None
+  }
+  let bound_rem_where = match rem_where {
+    Some(rw) => Some(WhereFilter::new(prebind_expr_slots(rw, cols), cols))
+    None => None
+  }
+  let reached_limit = fn() {
+    limit is Some(cap) && eval_rows.length().to_int64() >= cap
+  }
+  let filter_eval_row = fn(er : EvalRow) -> Result[Unit, SqlError] {
+    let keep = match bound_rem_where {
+      Some(filter) => filter.test(catalog, er, params, ctx)?
+      None => true
+    }
+    if keep { eval_rows.push(er) }
+    Ok(())
+  }
+  let needed_mask = deferred_needed_mask(index_needed_mask, cols.length())
+  let use_deferred = match (ctx.deferred_rows, ctx.ext.seek_index_deferred) {
+    (Some(store), Some(_)) =>
+    store.can_register_alias(alias) &&
+    store.find_table(alias) is None &&
+    !deferred_index_already_covering(catalog, schema, in_plan.index_name, cols, needed_mask)
+    _ => false
+  }
+  if use_deferred && ctx.deferred_rows is Some(store) && ctx.ext.seek_index_deferred is Some(seek_def) {
+    let dstate = DeferredScanState::new(store, alias, cols, has_rid)
+    let deferred_hits : Array[EvalRow] = []
+    let visit_def = fn(
+      row : Row,
+      covered : Array[Bool],
+      load : () -> Result[Array[Value], SqlError],
+    ) -> Result[Bool, SqlError] {
+      if reached_limit() { return Ok(false) }
+      tick_vm_step(ctx.ext)?
+      let er = dstate.bind_row(row, covered, load)?
+      if index_order { filter_eval_row(er)? } else { deferred_hits.push(er) }
+      Ok(!reached_limit())
+    }
+    visit_index_in_probes(in_plan, fn(probe_key) {
+      if reached_limit() { return Ok(false) }
+      seek_def(in_plan.index_name, probe_key, None, None, in_plan.reverse, needed_mask, visit_def)?
+      Ok(!reached_limit())
+    })?
+    if !index_order {
+      let ordered = eval_rows_in_table_order(schema, cols, deferred_hits, ctx.deferred_rows, ctx.ext.text_encoding)?
+      for er in ordered {
+        if reached_limit() { break }
+        filter_eval_row(er)?
+      }
+    }
+    return Ok(Some(eval_rows))
+  }
+  let filter_row = fn(row : Row) -> Result[Unit, SqlError] {
+    filter_eval_row(EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] })
+  }
+  let hits : Array[Row] = []
+  let visit_in = fn(row : Row) -> Result[Bool, SqlError] {
+    tick_vm_step(ctx.ext)?
+    if index_order { filter_row(row)? } else { hits.push(row) }
+    Ok(!reached_limit())
+  }
+  visit_index_in_probes(in_plan, fn(probe_key) {
+    if reached_limit() { return Ok(false) }
+    let used_prefilter = seek_index_prefiltered(
+      catalog, schema, alias, cols, in_plan.index_name, probe_key,
+      None, None, in_plan.reverse, index_needed_mask, rem_where, params, ctx, visit_in,
+    )?
+    if used_prefilter { return Ok(!reached_limit()) }
+    let seek_forward = fn(visit : (Row) -> Result[Bool, SqlError]) {
+      match (ctx.ext.seek_index_covering, index_needed_mask) {
+        (Some(cf), Some(mask)) => cf(in_plan.index_name, probe_key, None, None, mask, visit)
+        _ => catalog.seek_index(in_plan.index_name, probe_key, visit)
+      }
+    }
+    if !in_plan.reverse {
+      seek_forward(visit_in)?
+    } else if ctx.ext.seek_index_range_reverse is Some(seek) {
+      seek(in_plan.index_name, probe_key, None, None, index_needed_mask, visit_in)?
+    } else {
+      let rows : Array[Row] = []
+      seek_forward(fn(row) { rows.push(row); Ok(true) })?
+      let mut i = rows.length() - 1
+      while i >= 0 {
+        if !visit_in(rows[i])? { break }
+        i = i - 1
+      }
+    }
+    Ok(!reached_limit())
+  })?
+  if !index_order {
+    let ordered = if hits.length() > 1 { rows_in_table_order(schema, hits, ctx.ext.text_encoding) } else { hits }
+    for row in ordered {
+      if reached_limit() { break }
+      filter_row(row)?
+    }
+  }
+  Ok(Some(eval_rows))
+}
+
+fn build_multi_in_probe_keys[C : ReadCatalog](
+  catalog : C, ix : IndexMeta, terms : Array[IndexInTerm], prefix : Array[Value],
+  suffix : Array[(Expr, Affinity)], cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx,
+  reverse : Bool,
+) -> Result[Option[Array[Array[Value]]], SqlError] {
+  let mut probes = [prefix]
+  let mut fixed = 0
+  for term in terms {
+    while fixed < term.suffix_offset {
+      let (expr, aff) = suffix[fixed]
+      let value = eval_expr_ctx(catalog, expr, [], EvalRow::empty(), None, params, ctx)?
+      if value.is_null() { return Ok(Some([])) }
+      guard safe_index_seek_value(value, aff) is Some(key) else { return Ok(None) }
+      for probe in probes { probe.push(key) }
+      fixed = fixed + 1
+    }
+    guard index_in_term_keys(catalog, term, cols, params, ctx)? is Some(keys) else { return Ok(None) }
+    if keys.length() == 0 { return Ok(Some([])) }
+    if keys.length() > max_multi_in_probes / probes.length() { return Ok(None) }
+    let next : Array[Array[Value]] = []
+    let desc = ix.columns[probes[0].length()].desc != reverse
+    for probe in probes {
+      for i in 0..<keys.length() {
+        let key = keys[if desc { keys.length() - 1 - i } else { i }]
+        let combined : Array[Value] = []
+        for value in probe { combined.push(value) }
+        combined.push(key)
+        next.push(combined)
+      }
+    }
+    probes = next
+  }
+  while fixed < suffix.length() {
+    let (expr, aff) = suffix[fixed]
+    let value = eval_expr_ctx(catalog, expr, [], EvalRow::empty(), None, params, ctx)?
+    if value.is_null() { return Ok(Some([])) }
+    guard safe_index_seek_value(value, aff) is Some(key) else { return Ok(None) }
+    for probe in probes { probe.push(key) }
+    fixed = fixed + 1
+  }
+  Ok(Some(probes))
+}
+
+fn visit_index_in_probes(
+  plan : IndexInPlan, visit : (Array[Value]) -> Result[Bool, SqlError],
+) -> Result[Unit, SqlError] {
+  if plan.multi_probe_keys is Some(probes) {
+    for key in probes { if !visit(key)? { break } }
+  } else {
+    for value in plan.in_values {
+      let key : Array[Value] = []
+      for pv in plan.eq_prefix { key.push(pv) }
+      key.push(value)
+      for sv in plan.eq_suffix { key.push(sv) }
+      if !visit(key)? { break }
+    }
+  }
+  Ok(())
+}
+
+fn pick_index_in_subquery_collation[C : ReadCatalog](
+  catalog : C, lhs : Expr, sub : SelectStmt, cols : Array[BoundCol], ctx : EvalCtx,
+) -> Result[sqlite_verify_core::Collation, SqlError] {
+  if planned_independent_width(sub) is Some(1) && planned_core(sub, ctx.planned_cores()) is Some(core) {
+    return pick_in_subquery_collation(lhs, sub, core.out_meta[0].1, cols, ctx)
+  }
+  let ctes = match sub.with_clause {
+    Some(wc) => bind_with_cte_stubs(catalog, wc, Some(sub), [], ctx.ctes, [], ctx.ext)?
+    None => ctx.ctes
+  }
+  let (rhs_cols, _) = bind_from_schema_ctx(catalog, sub.from, [], ctes, [], ctx.ext)?
+  let (_, rhs_exprs, _) = expand_select_list(sub.columns, rhs_cols)?
+  guard rhs_exprs.length() == 1 else { return Err(Bind("expected one IN result column")) }
+  let rcoll = expr_collation_ctx(rhs_exprs[0], rhs_cols, ctx)?.unwrap_or(sqlite_verify_core::Collation::Binary)
+  pick_in_subquery_collation(lhs, sub, rcoll, cols, ctx)
+}
+
+// Standalone binding excludes unresolved outer names. Checking the original
+// scope also covers names that could bind differently after moving the term.
+fn independent_index_in_rhs[C : ReadCatalog](
+  catalog : C, sub : SelectStmt, cols : Array[BoundCol], flags : Array[(String, Bool)],
+  params : QueryParams, ctx : EvalCtx, eqp_mode : Bool,
+) -> Bool {
+  if in_cte_column(sub, ctx) is Some(_) { return true }
+  if sub.from is Some(RefTableValued(name, args, alias)) {
+    guard ascii_eq_ignore_case(name, "json_each") && args.length() == 1 &&
+    ctx.ext.json_each_input_is_safe is Some(input_is_safe) &&
+    expr_is_simple_const_or_param(args[0]) && sub.with_clause is None && sub.values_rows is None &&
+    sub.columns.length() == 1 && sub.columns[0] is SelectItem::Expr(Column(q, col), _, _) &&
+    ascii_eq_ignore_case(col, "value") && (q is None || ascii_eq_ignore_case(q.unwrap_or(""), alias.unwrap_or(name))) &&
+    sub.where_clause is None && sub.group_by.length() == 0 && sub.having is None &&
+    sub.order_by.length() == 0 && sub.windows.length() == 0 && sub.compound_terms.length() == 0 &&
+    sub.limit is None && sub.offset is None else { return false }
+    if eqp_mode { return true }
+    guard eval_expr_ctx(catalog, args[0], [], EvalRow::empty(), None, params, ctx) is Ok(arg) else { return false }
+    // Invalid JSON must reach the original lazy filter, where preceding
+    // predicates and empty JOIN inputs can suppress its evaluation.
+    return input_is_safe(arg)
+  }
+  guard cols.length() > 0 &&
+  validate_select_ncols_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) is Ok(1) else { return false }
+  let scopes = execution_outer_meta(ctx)
+  scopes.push(OuterMeta::{ cols, rowid_flags: flags })
+  !update_query_depends_on_outer(catalog, sub, scopes, ctx, []) &&
+  independent_scalar_slot(catalog, sub, execution_outer_meta(ctx), ctx.ctes, ctx.ext) is Some(_)
+}
+
+fn multi_in_conjuncts_safe[C : ReadCatalog](
+  catalog : C, terms : Array[Expr], cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx, eqp_mode : Bool,
+) -> Bool {
+  let flags = if cols.length() > 0 { [(cols[0].table_alias, true)] } else { [] }
+  for term in terms {
+    if predicate_is_pure_infallible(term, ctx.ext) { continue }
+    guard term is InSubquery(Column(_, _), sub, false) &&
+    independent_index_in_rhs(catalog, sub, cols, flags, params, ctx, eqp_mode) else { return false }
+  }
+  true
+}

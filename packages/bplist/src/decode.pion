@@ -1,0 +1,587 @@
+///| Apple Binary Property List (`bplist00`) strict bounded decoder.
+///  Supports all bplist00 types, arbitrary 1..8 byte offset/ref widths,
+///  cycle detection, container depth limit, global expanded node budget,
+///  global decoded byte budget, and strict UTF-16BE surrogate validation.
+
+///| Hard safety cap on container nesting depth to protect the native call stack.
+let hard_max_depth : Int = 1024
+
+///|
+struct Decoder {
+  data : Bytes
+  offset_int_size : Int
+  object_ref_size : Int
+  num_objects : UInt64
+  off_tbl_int : Int
+  max_depth : Int
+  max_nodes : Int
+  max_decoded_bytes : Int
+  mut nodes_decoded : Int
+  mut decoded_bytes : Int
+  visiting : Array[Int]
+}
+
+///| Read an unsigned big-endian integer of `width` bytes (1 <= width <= 8).
+fn read_uint_be(data : Bytes, pos : Int, width : Int) -> UInt64 {
+  let mut v = 0UL
+  let mut i = 0
+  while i < width {
+    v = (v << 8) | data[pos + i].to_int().to_int64().to_uint64()
+    i = i + 1
+  }
+  v
+}
+
+///| IEEE-754 binary32 (float32) bit pattern to binary64 `Double`.
+fn float32_to_double(bits : Int64) -> Double {
+  let u = bits & 0xFFFFFFFFL
+  let sign : Int64 = (u >> 31) & 1L
+  let exp = ((u >> 23) & 0xFFL).to_int()
+  let frac : Int64 = u & 0x7FFFFFL
+  if exp == 0 {
+    if frac == 0L {
+      return Double::from_bits(sign << 63)
+    }
+    // Subnormal binary32: (-1)^sign * frac * 2^-149
+    let mut f = frac
+    let mut e64 = 897 // 1023 - 126
+    while (f & 0x800000L) == 0L {
+      f = f << 1
+      e64 = e64 - 1
+    }
+    let mant : Int64 = (f & 0x7FFFFFL) << 29
+    return Double::from_bits((sign << 63) | (e64.to_int64() << 52) | mant)
+  }
+  if exp == 255 {
+    if frac == 0L {
+      return Double::from_bits((sign << 63) | (0x7FFL << 52))
+    }
+    let mant : Int64 = frac << 29
+    return Double::from_bits((sign << 63) | (0x7FFL << 52) | mant)
+  }
+  let e64 : Int64 = (exp + 896).to_int64()
+  let mant : Int64 = frac << 29
+  Double::from_bits((sign << 63) | (e64 << 52) | mant)
+}
+
+///| Charge `n` bytes to the global decoded byte budget before allocating.
+fn charge_bytes(dec : Decoder, n : Int) -> Result[Unit, BplistError] {
+  if n < 0 || n > dec.max_decoded_bytes - dec.decoded_bytes {
+    return Err(BplistError::MaxDecodedBytesExceeded(dec.max_decoded_bytes))
+  }
+  dec.decoded_bytes = dec.decoded_bytes + n
+  Ok(())
+}
+
+///| Read the object length from a marker's low nibble `lo` (and optional extended `0x1k` int).
+///  Returns `(count, next_pos)`.
+fn read_length(dec : Decoder, pos : Int, lo : Int) -> Result[(Int, Int), BplistError] {
+  if lo < 0x0F {
+    return Ok((lo, pos + 1))
+  }
+  let int_pos = pos + 1
+  if int_pos >= dec.off_tbl_int {
+    return Err(BplistError::UnexpectedEof(int_pos))
+  }
+  let int_marker = dec.data[int_pos].to_int()
+  if (int_marker >> 4) != 1 {
+    return Err(BplistError::InvalidMarker(int_marker, int_pos))
+  }
+  let n = int_marker & 0x0F
+  if n > 4 {
+    return Err(BplistError::InvalidIntLength(n, int_pos))
+  }
+  let byte_len = 1 << n
+  let val_pos = int_pos + 1
+  if byte_len > dec.off_tbl_int - val_pos {
+    return Err(BplistError::UnexpectedEof(val_pos))
+  }
+  let count_u64 : UInt64 = if n < 3 {
+    read_uint_be(dec.data, val_pos, byte_len)
+  } else if n == 3 {
+    let v = read_uint_be(dec.data, val_pos, 8)
+    // 8-byte integer in bplist00 is signed; negative length is invalid.
+    if (v >> 63) != 0UL {
+      return Err(BplistError::IntegerOutOfRange(int_pos))
+    }
+    v
+  } else {
+    // 16-byte integer: must be non-negative and fit in 63 bits.
+    let hi = read_uint_be(dec.data, val_pos, 8)
+    let lo64 = read_uint_be(dec.data, val_pos + 8, 8)
+    if hi != 0UL || (lo64 >> 63) != 0UL {
+      return Err(BplistError::IntegerOutOfRange(int_pos))
+    }
+    lo64
+  }
+  // Length cannot exceed remaining bytes before offset table (and must fit in Int).
+  let rem = (dec.off_tbl_int - (val_pos + byte_len)).to_int64().to_uint64()
+  if count_u64 > rem || count_u64 > 0x7FFFFFFFUL {
+    return Err(BplistError::UnexpectedEof(val_pos + byte_len))
+  }
+  Ok((count_u64.to_int64().to_int(), val_pos + byte_len))
+}
+
+///| Strictly decode `unit_count` UTF-16BE code units at `str_pos` into a UTF-8 `String`.
+///  Rejects unpaired high or low surrogates without replacement.
+fn decode_utf16be(dec : Decoder, str_pos : Int, unit_count : Int) -> Result[String, BplistError] {
+  if unit_count == 0 {
+    return Ok("")
+  }
+  // Pass 1: validate surrogates and compute exact UTF-8 byte length.
+  let mut utf8_len = 0
+  let mut i = 0
+  while i < unit_count {
+    let bp = str_pos + i * 2
+    let u = (dec.data[bp].to_int() << 8) | dec.data[bp + 1].to_int()
+    if u >= 0xD800 && u <= 0xDBFF {
+      if i + 1 >= unit_count {
+        return Err(BplistError::InvalidUtf16Surrogate(bp))
+      }
+      let bp2 = bp + 2
+      let u2 = (dec.data[bp2].to_int() << 8) | dec.data[bp2 + 1].to_int()
+      if u2 < 0xDC00 || u2 > 0xDFFF {
+        return Err(BplistError::InvalidUtf16Surrogate(bp))
+      }
+      utf8_len = utf8_len + 4
+      i = i + 2
+    } else if u >= 0xDC00 && u <= 0xDFFF {
+      return Err(BplistError::InvalidUtf16Surrogate(bp))
+    } else if u < 0x80 {
+      utf8_len = utf8_len + 1
+      i = i + 1
+    } else if u < 0x800 {
+      utf8_len = utf8_len + 2
+      i = i + 1
+    } else {
+      utf8_len = utf8_len + 3
+      i = i + 1
+    }
+  }
+  match charge_bytes(dec, utf8_len) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  // Pass 2: encode validated scalar values to UTF-8.
+  let out = Bytes::new(utf8_len)
+  let mut out_pos = 0
+  i = 0
+  while i < unit_count {
+    let bp = str_pos + i * 2
+    let u = (dec.data[bp].to_int() << 8) | dec.data[bp + 1].to_int()
+    if u >= 0xD800 && u <= 0xDBFF {
+      let bp2 = bp + 2
+      let u2 = (dec.data[bp2].to_int() << 8) | dec.data[bp2 + 1].to_int()
+      let cp = 0x10000 + ((u - 0xD800) << 10) + (u2 - 0xDC00)
+      out[out_pos] = (0xF0 | (cp >> 18)).to_byte()
+      out[out_pos + 1] = (0x80 | ((cp >> 12) & 0x3F)).to_byte()
+      out[out_pos + 2] = (0x80 | ((cp >> 6) & 0x3F)).to_byte()
+      out[out_pos + 3] = (0x80 | (cp & 0x3F)).to_byte()
+      out_pos = out_pos + 4
+      i = i + 2
+    } else if u < 0x80 {
+      out[out_pos] = u.to_byte()
+      out_pos = out_pos + 1
+      i = i + 1
+    } else if u < 0x800 {
+      out[out_pos] = (0xC0 | (u >> 6)).to_byte()
+      out[out_pos + 1] = (0x80 | (u & 0x3F)).to_byte()
+      out_pos = out_pos + 2
+      i = i + 1
+    } else {
+      out[out_pos] = (0xE0 | (u >> 12)).to_byte()
+      out[out_pos + 1] = (0x80 | ((u >> 6) & 0x3F)).to_byte()
+      out[out_pos + 2] = (0x80 | (u & 0x3F)).to_byte()
+      out_pos = out_pos + 3
+      i = i + 1
+    }
+  }
+  Ok(out.to_string())
+}
+
+///| Check whether `obj_idx` is currently on the DFS recursion stack.
+fn is_visiting(visiting : Array[Int], obj_idx : Int) -> Bool {
+  let mut i = 0
+  while i < visiting.length() {
+    if visiting[i] == obj_idx {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| Decode a single object at `obj_idx` with current container nesting `depth`.
+fn decode_object(dec : Decoder, obj_idx : Int, depth : Int) -> Result[PlistValue, BplistError] {
+  if is_visiting(dec.visiting, obj_idx) {
+    return Err(BplistError::CycleDetected(obj_idx))
+  }
+  if dec.nodes_decoded >= dec.max_nodes {
+    return Err(BplistError::MaxNodesExceeded(dec.max_nodes))
+  }
+  dec.nodes_decoded = dec.nodes_decoded + 1
+
+  let off_pos = dec.off_tbl_int + obj_idx * dec.offset_int_size
+  let pos = read_uint_be(dec.data, off_pos, dec.offset_int_size).to_int64().to_int()
+  let marker = dec.data[pos].to_int()
+  let hi = marker >> 4
+  let lo = marker & 0x0F
+
+  if hi == 0 {
+    if lo == 0x00 {
+      return Ok(PlistValue::Null)
+    }
+    if lo == 0x08 {
+      return Ok(PlistValue::Bool(false))
+    }
+    if lo == 0x09 {
+      return Ok(PlistValue::Bool(true))
+    }
+    return Err(BplistError::InvalidMarker(marker, pos))
+  }
+
+  if hi == 1 {
+    if lo > 4 {
+      return Err(BplistError::InvalidIntLength(lo, pos))
+    }
+    let byte_len = 1 << lo
+    let val_pos = pos + 1
+    if byte_len > dec.off_tbl_int - val_pos {
+      return Err(BplistError::UnexpectedEof(val_pos))
+    }
+    if lo < 3 {
+      let u = read_uint_be(dec.data, val_pos, byte_len)
+      return Ok(PlistValue::Int(u.to_int64()))
+    }
+    if lo == 3 {
+      let u = read_uint_be(dec.data, val_pos, 8)
+      return Ok(PlistValue::Int(u.to_int64()))
+    }
+    // lo == 4: 16-byte signed two's complement integer
+    let hi64 = read_uint_be(dec.data, val_pos, 8)
+    let lo64 = read_uint_be(dec.data, val_pos + 8, 8)
+    if hi64 == 0UL {
+      if (lo64 >> 63) == 0UL {
+        return Ok(PlistValue::Int(lo64.to_int64()))
+      }
+      return Ok(PlistValue::UInt(lo64))
+    }
+    if hi64 == 0xFFFFFFFFFFFFFFFFUL && (lo64 >> 63) == 1UL {
+      return Ok(PlistValue::Int(lo64.to_int64()))
+    }
+    return Err(BplistError::IntegerOutOfRange(pos))
+  }
+
+  if hi == 2 {
+    if lo == 2 {
+      let val_pos = pos + 1
+      if 4 > dec.off_tbl_int - val_pos {
+        return Err(BplistError::UnexpectedEof(val_pos))
+      }
+      let bits = read_uint_be(dec.data, val_pos, 4).to_int64()
+      return Ok(PlistValue::Real(float32_to_double(bits)))
+    }
+    if lo == 3 {
+      let val_pos = pos + 1
+      if 8 > dec.off_tbl_int - val_pos {
+        return Err(BplistError::UnexpectedEof(val_pos))
+      }
+      let bits = read_uint_be(dec.data, val_pos, 8).to_int64()
+      return Ok(PlistValue::Real(Double::from_bits(bits)))
+    }
+    return Err(BplistError::InvalidRealSize(lo, pos))
+  }
+
+  if hi == 3 {
+    if lo != 3 {
+      return Err(BplistError::InvalidDateSize(lo, pos))
+    }
+    let val_pos = pos + 1
+    if 8 > dec.off_tbl_int - val_pos {
+      return Err(BplistError::UnexpectedEof(val_pos))
+    }
+    let bits = read_uint_be(dec.data, val_pos, 8).to_int64()
+    return Ok(PlistValue::Date(Double::from_bits(bits)))
+  }
+
+  if hi == 4 {
+    let (count, data_pos) = match read_length(dec, pos, lo) {
+      Ok(pair) => pair
+      Err(e) => return Err(e)
+    }
+    if count > dec.off_tbl_int - data_pos {
+      return Err(BplistError::UnexpectedEof(data_pos))
+    }
+    match charge_bytes(dec, count) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    let out = Bytes::new(count)
+    let mut i = 0
+    while i < count {
+      out[i] = dec.data[data_pos + i]
+      i = i + 1
+    }
+    return Ok(PlistValue::Data(out))
+  }
+
+  if hi == 5 {
+    let (count, str_pos) = match read_length(dec, pos, lo) {
+      Ok(pair) => pair
+      Err(e) => return Err(e)
+    }
+    if count > dec.off_tbl_int - str_pos {
+      return Err(BplistError::UnexpectedEof(str_pos))
+    }
+    match charge_bytes(dec, count) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    let out = Bytes::new(count)
+    let mut i = 0
+    while i < count {
+      let b = dec.data[str_pos + i]
+      if b.to_int() >= 0x80 {
+        return Err(BplistError::InvalidAsciiString(str_pos + i))
+      }
+      out[i] = b
+      i = i + 1
+    }
+    return Ok(PlistValue::String(out.to_string()))
+  }
+
+  if hi == 6 {
+    let (unit_count, str_pos) = match read_length(dec, pos, lo) {
+      Ok(pair) => pair
+      Err(e) => return Err(e)
+    }
+    if unit_count > (dec.off_tbl_int - str_pos) / 2 {
+      return Err(BplistError::UnexpectedEof(str_pos))
+    }
+    match decode_utf16be(dec, str_pos, unit_count) {
+      Ok(s) => return Ok(PlistValue::String(s))
+      Err(e) => return Err(e)
+    }
+  }
+
+  if hi == 8 {
+    let byte_len = lo + 1
+    let val_pos = pos + 1
+    if byte_len > dec.off_tbl_int - val_pos {
+      return Err(BplistError::UnexpectedEof(val_pos))
+    }
+    if byte_len <= 8 {
+      let u = read_uint_be(dec.data, val_pos, byte_len)
+      return Ok(PlistValue::Uid(u))
+    }
+    // 9..16 bytes: leading bytes must be 0 to fit in UInt64.
+    let mut i = 0
+    while i < byte_len - 8 {
+      if dec.data[val_pos + i].to_int() != 0 {
+        return Err(BplistError::IntegerOutOfRange(pos))
+      }
+      i = i + 1
+    }
+    let u = read_uint_be(dec.data, val_pos + (byte_len - 8), 8)
+    return Ok(PlistValue::Uid(u))
+  }
+
+  if hi == 10 || hi == 12 {
+    if depth >= dec.max_depth {
+      return Err(BplistError::MaxDepthExceeded(dec.max_depth))
+    }
+    let (count, ref_pos) = match read_length(dec, pos, lo) {
+      Ok(pair) => pair
+      Err(e) => return Err(e)
+    }
+    if count > (dec.off_tbl_int - ref_pos) / dec.object_ref_size {
+      return Err(BplistError::UnexpectedEof(ref_pos))
+    }
+    if count > dec.max_nodes - dec.nodes_decoded {
+      return Err(BplistError::MaxNodesExceeded(dec.max_nodes))
+    }
+    dec.visiting.push(obj_idx)
+    let items : Array[PlistValue] = []
+    let mut i = 0
+    while i < count {
+      let rp = ref_pos + i * dec.object_ref_size
+      let ref_u64 = read_uint_be(dec.data, rp, dec.object_ref_size)
+      if ref_u64 >= dec.num_objects {
+        let _ = dec.visiting.pop()
+        return Err(BplistError::ObjectRefOutOfBounds(rp, ref_u64))
+      }
+      match decode_object(dec, ref_u64.to_int64().to_int(), depth + 1) {
+        Ok(v) => items.push(v)
+        Err(e) => {
+          let _ = dec.visiting.pop()
+          return Err(e)
+        }
+      }
+      i = i + 1
+    }
+    let _ = dec.visiting.pop()
+    if hi == 10 {
+      return Ok(PlistValue::Array(items))
+    }
+    return Ok(PlistValue::Set(items))
+  }
+
+  if hi == 13 {
+    if depth >= dec.max_depth {
+      return Err(BplistError::MaxDepthExceeded(dec.max_depth))
+    }
+    let (count, ref_pos) = match read_length(dec, pos, lo) {
+      Ok(pair) => pair
+      Err(e) => return Err(e)
+    }
+    if count > (dec.off_tbl_int - ref_pos) / (2 * dec.object_ref_size) {
+      return Err(BplistError::UnexpectedEof(ref_pos))
+    }
+    if count > (dec.max_nodes - dec.nodes_decoded) / 2 {
+      return Err(BplistError::MaxNodesExceeded(dec.max_nodes))
+    }
+    dec.visiting.push(obj_idx)
+    let entries : Array[(String, PlistValue)] = []
+    let vals_base = ref_pos + count * dec.object_ref_size
+    let mut i = 0
+    while i < count {
+      let kp = ref_pos + i * dec.object_ref_size
+      let kref = read_uint_be(dec.data, kp, dec.object_ref_size)
+      if kref >= dec.num_objects {
+        let _ = dec.visiting.pop()
+        return Err(BplistError::ObjectRefOutOfBounds(kp, kref))
+      }
+      let key_str = match decode_object(dec, kref.to_int64().to_int(), depth + 1) {
+        Ok(PlistValue::String(s)) => s
+        Ok(_) => {
+          let _ = dec.visiting.pop()
+          return Err(BplistError::NonStringDictKey(kp))
+        }
+        Err(e) => {
+          let _ = dec.visiting.pop()
+          return Err(e)
+        }
+      }
+      let vp = vals_base + i * dec.object_ref_size
+      let vref = read_uint_be(dec.data, vp, dec.object_ref_size)
+      if vref >= dec.num_objects {
+        let _ = dec.visiting.pop()
+        return Err(BplistError::ObjectRefOutOfBounds(vp, vref))
+      }
+      let val_obj = match decode_object(dec, vref.to_int64().to_int(), depth + 1) {
+        Ok(v) => v
+        Err(e) => {
+          let _ = dec.visiting.pop()
+          return Err(e)
+        }
+      }
+      entries.push((key_str, val_obj))
+      i = i + 1
+    }
+    let _ = dec.visiting.pop()
+    return Ok(PlistValue::Dict(entries))
+  }
+
+  Err(BplistError::InvalidMarker(marker, pos))
+}
+
+///| Decode a `bplist00` payload using `Limits::default()`.
+pub fn decode(data : Bytes) -> Result[PlistValue, BplistError] {
+  decode_with_limits(data, Limits::default())
+}
+
+///| Decode a `bplist00` payload with caller-supplied safety `Limits`.
+pub fn decode_with_limits(data : Bytes, limits : Limits) -> Result[PlistValue, BplistError] {
+  if limits.max_input_bytes < 40 {
+    return Err(BplistError::InvalidLimits("max_input_bytes must be >= 40"))
+  }
+  if limits.max_depth < 1 || limits.max_depth > hard_max_depth {
+    return Err(BplistError::InvalidLimits("max_depth must be in 1..=1024"))
+  }
+  if limits.max_nodes < 1 {
+    return Err(BplistError::InvalidLimits("max_nodes must be >= 1"))
+  }
+  if limits.max_decoded_bytes < 0 {
+    return Err(BplistError::InvalidLimits("max_decoded_bytes must be >= 0"))
+  }
+
+  let len = data.length()
+  if len < 40 {
+    return Err(BplistError::InputTooShort(len))
+  }
+  if len > limits.max_input_bytes {
+    return Err(BplistError::InputTooLarge(len))
+  }
+
+  // Check 8-byte magic header "bplist00"
+  if data[0].to_int() != 0x62 ||
+  data[1].to_int() != 0x70 ||
+  data[2].to_int() != 0x6C ||
+  data[3].to_int() != 0x69 ||
+  data[4].to_int() != 0x73 ||
+  data[5].to_int() != 0x74 ||
+  data[6].to_int() != 0x30 ||
+  data[7].to_int() != 0x30 {
+    return Err(BplistError::InvalidMagic)
+  }
+
+  // Parse 32-byte trailer
+  let t = len - 32
+  let offset_int_size = data[t + 6].to_int()
+  let object_ref_size = data[t + 7].to_int()
+  if offset_int_size < 1 || offset_int_size > 8 {
+    return Err(BplistError::InvalidTrailer("offsetIntSize must be in 1..=8"))
+  }
+  if object_ref_size < 1 || object_ref_size > 8 {
+    return Err(BplistError::InvalidTrailer("objectRefSize must be in 1..=8"))
+  }
+
+  let num_objects = read_uint_be(data, t + 8, 8)
+  let top_object = read_uint_be(data, t + 16, 8)
+  let offset_table_offset = read_uint_be(data, t + 24, 8)
+
+  if num_objects == 0UL {
+    return Err(BplistError::InvalidTrailer("numObjects must be >= 1"))
+  }
+  if top_object >= num_objects {
+    return Err(BplistError::InvalidTrailer("topObject >= numObjects"))
+  }
+  let trailer_off_u64 = t.to_int64().to_uint64()
+  if offset_table_offset < 8UL || offset_table_offset > trailer_off_u64 {
+    return Err(BplistError::InvalidOffsetTable("offsetTableOffset out of range"))
+  }
+
+  // Overflow-free exact check: offsetTableOffset + numObjects * offsetIntSize == fileSize - 32
+  let avail = trailer_off_u64 - offset_table_offset
+  let off_sz_u64 = offset_int_size.to_int64().to_uint64()
+  if avail % off_sz_u64 != 0UL || avail / off_sz_u64 != num_objects {
+    return Err(BplistError::InvalidOffsetTable("offset table size mismatch or overflow"))
+  }
+
+  // Validate every offset table entry upfront (zero allocation): 8 <= offset < offsetTableOffset
+  let num_obj_int = num_objects.to_int64().to_int()
+  let off_tbl_int = offset_table_offset.to_int64().to_int()
+  let mut idx = 0
+  while idx < num_obj_int {
+    let off = read_uint_be(data, off_tbl_int + idx * offset_int_size, offset_int_size)
+    if off < 8UL || off >= offset_table_offset {
+      return Err(BplistError::ObjectOffsetOutOfBounds(idx, off.to_int64()))
+    }
+    idx = idx + 1
+  }
+
+  let dec = Decoder::{
+    data: data,
+    offset_int_size: offset_int_size,
+    object_ref_size: object_ref_size,
+    num_objects: num_objects,
+    off_tbl_int: off_tbl_int,
+    max_depth: limits.max_depth,
+    max_nodes: limits.max_nodes,
+    max_decoded_bytes: limits.max_decoded_bytes,
+    nodes_decoded: 0,
+    decoded_bytes: 0,
+    visiting: [],
+  }
+  decode_object(dec, top_object.to_int64().to_int(), 0)
+}

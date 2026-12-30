@@ -1,0 +1,3548 @@
+///| High-performance pure Pion Brotli (RFC 7932) decoder.
+///| Features:
+///| - 64-bit bit buffer with checked word reloads and bytewise tail handling
+///| - Flattened 2-level canonical prefix-code LUT (up to 8 primary bits + dynamic subtables, zero inner-loop RC)
+///| - Branchless single-symbol prefix encoding (`(1 << 24) | sym`, zero `singles` array in hot loops)
+///| - Precomputed 704-entry packed command LUT hoisted outside hot loops
+///| - Split single-tree (`decode_mb_single`) and multi-tree (`decode_mb_multi`) `Int`-returning hot loops
+///| - Single-meta-block fresh `Bytes::new(left)` fast path (zero final copy)
+///| - Single-exit error handling inside hot loops (zero RC drop bloat, minimal QBE stack frame)
+///| - Reusable `CodeScratch` per meta-block for low-allocation small-packet decoding
+///| - Packed 32xUInt64 IMTF (8x faster than byte-by-byte shift, defeats IMTF CPU amplification)
+///| - Strict `DecodeLimits` enforcement clamped to runtime container max (2,147,483,631 B)
+
+///| Runtime maximum `Bytes` container length (2^31 - 17).
+let max_container_bytes : Int = 2147483631
+
+///|
+let length_order : ImmArray[Int] = [
+  1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+]
+
+///|
+let length_prefix_len : ImmArray[Int] = [
+  2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4,
+]
+
+///|
+let length_prefix_value : ImmArray[Int] = [
+  0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5,
+]
+
+///|
+let block_len_base : ImmArray[Int] = [
+  1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369,
+  497, 753, 1265, 2289, 4337, 8433, 16625,
+]
+
+///|
+let block_len_bits : ImmArray[Int] = [
+  2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13,
+  24,
+]
+
+///| RFC 7932 section 4. The first four codes select recent distances,
+///| the other twelve adjust one of the two most recent by up to three.
+let distance_back : ImmArray[Int] = [
+  0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1,
+]
+
+///|
+let distance_delta : ImmArray[Int] = [
+  0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3,
+]
+
+///| 64-bit LSB-first bitstream reader with exact EOF tracking.
+struct BitReader {
+  data : Bytes
+  len : Int
+  mut pos : Int
+  mut buf : UInt64
+  mut cnt : Int
+}
+
+///|
+fn BitReader::new(data : Bytes) -> BitReader {
+  BitReader::{ data: data, len: data.length(), pos: 0, buf: 0UL, cnt: 0 }
+}
+
+///| Refill `buf` with up to 64 bits from `data`.
+fn BitReader::fill(self : BitReader) -> Unit {
+  let data = self.data
+  let len = self.len
+  let mut pos = self.pos
+  let mut buf = self.buf
+  let mut cnt = self.cnt
+  if cnt <= 32 && pos + 4 <= len {
+    let w = data.read_u32_le(pos)
+    buf = buf | (w.to_uint64() << cnt)
+    pos = pos + 4
+    cnt = cnt + 32
+  }
+  while cnt <= 56 && pos < len {
+    buf = buf | (data[pos].to_int().to_uint().to_uint64() << cnt)
+    pos = pos + 1
+    cnt = cnt + 8
+  }
+  self.pos = pos
+  self.buf = buf
+  self.cnt = cnt
+}
+
+///| Cold refill helper invoked from hot loops when `in_pos + 4 > in_len` or extra-bit underflow.
+fn refill_cold(
+  b : BitReader,
+  bitbuf : UInt64,
+  bitcnt : Int,
+  in_pos : Int,
+) -> Unit {
+  b.buf = bitbuf
+  b.cnt = bitcnt
+  b.pos = in_pos
+  b.fill()
+}
+
+///| Read `k` bits (`0 <= k <= 32`) LSB-first.
+fn BitReader::take(self : BitReader, k : Int) -> Result[Int, BrotliError] {
+  if k == 0 {
+    return Ok(0)
+  }
+  if self.cnt < k {
+    self.fill()
+    if self.cnt < k {
+      return Err(BrotliError::UnexpectedEof("bitstream ended unexpectedly"))
+    }
+  }
+  let v = (self.buf & ((1UL << k) - 1UL)).to_int()
+  self.buf = self.buf >> k
+  self.cnt = self.cnt - k
+  Ok(v)
+}
+
+///| Align to the next byte boundary, verifying all skipped fill bits are zero (RFC 7932 §9.2).
+fn BitReader::align_zero(self : BitReader) -> Result[Unit, BrotliError] {
+  let drop = self.cnt & 7
+  if drop > 0 {
+    if (self.buf & ((1UL << drop) - 1UL)) != 0UL {
+      return Err(BrotliError::InvalidTrailingBits("non-zero padding bits"))
+    }
+    self.buf = self.buf >> drop
+    self.cnt = self.cnt - drop
+  }
+  Ok(())
+}
+
+///| Flush buffered whole bytes back to `pos` after byte alignment so bulk byte copies can run.
+fn BitReader::rewind_aligned(self : BitReader) -> Unit {
+  let whole = self.cnt >> 3
+  self.pos = self.pos - whole
+  self.buf = 0UL
+  self.cnt = 0
+}
+
+///| Verify clean stream termination: zero trailing bits and zero trailing bytes.
+fn BitReader::finish_stream(self : BitReader) -> Result[Unit, BrotliError] {
+  let _ = self.align_zero()?
+  let remaining = (self.len - self.pos) + (self.cnt >> 3)
+  if remaining > 0 {
+    return Err(BrotliError::TrailingData(remaining))
+  }
+  Ok(())
+}
+
+///| Reusable scratch arrays for prefix code construction (lazily grown to avoid small-packet churn).
+struct CodeScratch {
+  empty : FixedArray[Int]
+  ///| Zero offsets for a single prefix tree, kept per decode.
+  zero_offsets : FixedArray[Int]
+  ///| Histogram or length buckets [0,16), canonical cursors [16,32),
+  ///| 32 decoder bytes [32,40) and packed (length,symbol) [40,744).
+  mut work : FixedArray[Int]
+  mut sym_codes : FixedArray[Int]
+  mut sub_max_len : FixedArray[Int]
+  mut sub_offsets : FixedArray[Int]
+}
+
+///|
+fn CodeScratch::new() -> CodeScratch {
+  let empty : FixedArray[Int] = []
+  CodeScratch::{
+    empty,
+    zero_offsets: FixedArray::make(4, 0),
+    work: empty,
+    sym_codes: empty,
+    sub_max_len: empty,
+    sub_offsets: empty,
+  }
+}
+
+///| Only complex prefix codes need the length alphabet and histograms.
+fn CodeScratch::ensure_complex(self : CodeScratch) -> Unit {
+  if self.work.length() == 0 {
+    // The largest prefix alphabet is the 704 command symbols.
+    self.work = FixedArray::make(40 + 704, 0)
+  }
+}
+
+///|
+fn CodeScratch::ensure_sub(self : CodeScratch, size : Int) -> Unit {
+  if self.sym_codes.length() < size {
+    let cap = if size < 256 { 256 } else { 704 }
+    self.sym_codes = FixedArray::make(cap, 0)
+  }
+  if self.sub_max_len.length() == 0 {
+    self.sub_max_len = FixedArray::make(256, 0)
+    self.sub_offsets = FixedArray::make(256, 0)
+  }
+}
+
+///| A single short tree can use just 2^max_len entries. Subtables
+///| and concatenated trees always retain the full 8-bit primary index.
+fn root_mask(table : FixedArray[Int]) -> UInt64 {
+  if table.length() < 256 { (table.length() - 1).to_uint().to_uint64() } else { 255UL }
+}
+
+///| 2-level canonical Huffman table (up to 8 primary bits + dynamic subtables for lengths 9..15).
+///| Entry encoding:
+///| - `entry > 0`: direct hit, `bits = (entry >> 16) & 31` (`0` for single-sym via `1 << 24`), `sym = entry & 0xFFFF`
+///| - `entry < 0`: subtable pointer, `enc = -entry`, `sub_off = enc & 0xFFFFF`, `sub_bits = enc >> 20`
+///| - `entry == 0`: invalid code
+struct PrefixCode {
+  table : FixedArray[Int]
+  single : Int
+}
+
+///| Build from the nonzero lengths and matching histogram collected
+///| during parsing. Only symbols 1..15 and repeats of those lengths
+///| reach the histogram. The Kraft check below uses the deepest level.
+fn build_prefix_from_scratch(
+  sc : CodeScratch,
+  used : Int,
+  max_len : Int,
+  compact : Bool,
+) -> Result[FixedArray[Int], BrotliError] {
+  let r8 = rev8
+  let counts = sc.work
+  let mut i = 0
+  if used == 0 {
+    return Err(BrotliError::InvalidPrefixCode("empty prefix code"))
+  }
+  if used == 1 {
+    return Ok(FixedArray::make(1, (1 << 24) | (counts[40] & 65535)))
+  }
+
+  let mut code = 0
+  let mut l = 1
+  while l <= max_len {
+    code = (code + counts[l - 1]) << 1
+    counts[16 + l] = code
+    l = l + 1
+  }
+  if code + counts[max_len] != (1 << max_len) {
+    return Err(BrotliError::InvalidPrefixCode("incomplete or oversubscribed prefix code"))
+  }
+
+  if max_len <= 8 {
+    let width = if compact { 1 << max_len } else { 256 }
+    let table : FixedArray[Int] = FixedArray::make(width, 0)
+    // Reversed codes are nonnegative and the loop bounds every
+    // store by the freshly allocated root width (at most 256).
+    let root = unsafe { fixed_array_data_ptr(table) }
+    let work = unsafe { fixed_array_data_ptr(counts) }
+    i = 0
+    while i < used {
+      // The parser stores exactly used entries with lengths 1..8 here.
+      let packed = unsafe { ptr_read_i32(work, (160 + i * 4).to_int64()) }
+      let cl = packed >> 16
+      let off = (64 + cl * 4).to_int64()
+      let c = unsafe { ptr_read_i32(work, off) }
+      unsafe { ptr_write_i32(work, off, c + 1) }
+      let rev = r8[c] >> (8 - cl)
+      let entry = packed
+      let step = 1 << cl
+      // Every code covers a power of two slots. Write the
+      // first two directly, then consume the remaining pairs.
+      unsafe { ptr_write_i32(root, (rev * 4).to_int64(), entry) }
+      if step < width {
+        unsafe { ptr_write_i32(root, ((rev + step) * 4).to_int64(), entry) }
+        let mut idx = rev + step * 2
+        while idx < width {
+          unsafe { ptr_write_i32(root, (idx * 4).to_int64(), entry) }
+          unsafe { ptr_write_i32(root, ((idx + step) * 4).to_int64(), entry) }
+          idx = idx + step * 2
+        }
+      }
+      i = i + 1
+    }
+    return Ok(table)
+  }
+
+  sc.ensure_sub(used)
+  let sym_codes = sc.sym_codes
+  let sub_max_len = sc.sub_max_len
+  // Longer canonical codes occupy a contiguous suffix in MSB order.
+  let first = counts[24] + counts[8]
+  let mut p = first
+  while p < 256 {
+    sub_max_len[r8[p]] = 0
+    p = p + 1
+  }
+  i = 0
+  while i < used {
+    let packed = counts[40 + i]
+    let cl = packed >> 16
+    let c = counts[16 + cl]
+    counts[16 + cl] = c + 1
+    sym_codes[i] = c
+    if cl > 8 {
+      let p_raw = c >> (cl - 8)
+      let pref = r8[p_raw & 255]
+      if cl > sub_max_len[pref] {
+        sub_max_len[pref] = cl
+      }
+    }
+    i = i + 1
+  }
+
+  let sub_offsets = sc.sub_offsets
+  let mut total_size = 256
+  p = first
+  while p < 256 {
+    let pref = r8[p]
+    let ml = sub_max_len[pref]
+    if ml > 8 {
+      sub_offsets[pref] = total_size
+      total_size = total_size + (1 << (ml - 8))
+    }
+    p = p + 1
+  }
+
+  let table : FixedArray[Int] = FixedArray::make(total_size, 0)
+  p = first
+  while p < 256 {
+    let pref = r8[p]
+    let ml = sub_max_len[pref]
+    if ml > 8 {
+      let sub_bits = ml - 8
+      table[pref] = -(sub_offsets[pref] | (sub_bits << 20))
+    }
+    p = p + 1
+  }
+
+  i = 0
+  while i < used {
+    let packed = counts[40 + i]
+    let cl = packed >> 16
+    let c = sym_codes[i]
+    if cl <= 8 {
+      let rev = r8[c] >> (8 - cl)
+      let entry = packed
+      let step = 1 << cl
+      let mut idx = rev
+      if cl <= 6 {
+        while idx < 64 {
+          table[idx] = entry
+          table[idx + 64] = entry
+          table[idx + 128] = entry
+          table[idx + 192] = entry
+          idx = idx + step
+        }
+      } else {
+        while idx < 256 {
+          table[idx] = entry
+          idx = idx + step
+        }
+      }
+    } else {
+      let rev_full = ((r8[c & 255] << 8) | r8[(c >> 8) & 255]) >> (16 - cl)
+      let pref = rev_full & 255
+      let sub_bits = sub_max_len[pref] - 8
+      let sub_size = 1 << sub_bits
+      let sub_off = sub_offsets[pref]
+      let extra = cl - 8
+      let entry = (extra << 16) | (packed & 65535)
+      let step = 1 << extra
+      let mut idx = rev_full >> 8
+      while idx < sub_size {
+        table[sub_off + idx] = entry
+        idx = idx + step
+      }
+    }
+    i = i + 1
+  }
+
+  Ok(table)
+}
+
+///| Decode one symbol from `b` using this 2-level LUT.
+fn PrefixCode::read(self : PrefixCode, b : BitReader) -> Result[Int, BrotliError] {
+  if self.single >= 0 {
+    return Ok(self.single)
+  }
+  if b.cnt < 15 {
+    b.fill()
+  }
+  let tbl = self.table
+  let entry = tbl[(b.buf & root_mask(tbl)).to_int()]
+  if entry > 0 {
+    let bits = entry >> 16
+    if b.cnt < bits {
+      return Err(BrotliError::UnexpectedEof("truncated prefix code symbol"))
+    }
+    b.buf = b.buf >> bits
+    b.cnt = b.cnt - bits
+    return Ok(entry & 65535)
+  }
+  if entry < 0 {
+    if b.cnt < 8 {
+      return Err(BrotliError::UnexpectedEof("truncated prefix code prefix"))
+    }
+    let enc = -entry
+    let sub_off = enc & 1048575
+    let sub_bits = enc >> 20
+    let sub_idx = ((b.buf >> 8) & ((1UL << sub_bits) - 1UL)).to_int()
+    let sub_entry = tbl[sub_off + sub_idx]
+    if sub_entry <= 0 {
+      return Err(BrotliError::InvalidPrefixCode("invalid secondary table entry"))
+    }
+    let total = 8 + (sub_entry >> 16)
+    if b.cnt < total {
+      return Err(BrotliError::UnexpectedEof("truncated prefix code subsymbol"))
+    }
+    b.buf = b.buf >> total
+    b.cnt = b.cnt - total
+    return Ok(sub_entry & 65535)
+  }
+  Err(BrotliError::InvalidPrefixCode("invalid prefix code entry"))
+}
+
+///| Build a fast 32-entry 5-bit LUT in `sc.work` for the 18-symbol code-length prefix code.
+unsafe fn build_clc_in_scratch(table : Ptr) -> Unit {
+  // Visit each nonempty bucket in symbol order. The Kraft sum
+  // guarantees that all 32 cells are covered exactly once.
+  let mut code = 0
+  for len in 1..<6 {
+    code = code << 1
+    let mut group = ptr_read_i32(table, (4 * len).to_int64())
+    let step = 1 << len
+    while group != 0 {
+      let symbol = group.trailing_zeros()
+      group = group & (group - 1)
+      let mut idx = rev8[code] >> (8 - len)
+      let entry = (len << 5) | symbol
+      while idx < 32 {
+        ptr_write_u8(table, (128 + idx).to_int64(), entry)
+        idx = idx + step
+      }
+      code = code + 1
+    }
+  }
+}
+
+///| Read a Brotli prefix code (simple or complex, RFC 7932 §3.4-3.5) reusing `sc`.
+fn read_table(
+  b : BitReader,
+  size : Int,
+  sc : CodeScratch,
+  compact : Bool,
+) -> Result[FixedArray[Int], BrotliError] {
+  let hskip = if b.cnt >= 2 {
+    let v = (b.buf & 3UL).to_int()
+    b.buf = b.buf >> 2
+    b.cnt = b.cnt - 2
+    v
+  } else {
+    b.take(2)?
+  }
+  if hskip == 1 {
+    let bits = 32 - (size - 1).leading_zeros()
+    let nsym = b.take(2)? + 1
+    let mut s0 = 0
+    let mut s1 = 0
+    let mut s2 = 0
+    let mut s3 = 0
+    let mut i = 0
+    while i < nsym {
+      let sv = b.take(bits)?
+      if sv >= size {
+        return Err(BrotliError::InvalidPrefixCode("simple prefix symbol out of range"))
+      }
+      if (i >= 1 && sv == s0) || (i >= 2 && sv == s1) || (i >= 3 && sv == s2) {
+        return Err(BrotliError::InvalidPrefixCode("duplicate symbol in simple prefix code"))
+      }
+      if i == 0 {
+        s0 = sv
+      } else if i == 1 {
+        s1 = sv
+      } else if i == 2 {
+        s2 = sv
+      } else {
+        s3 = sv
+      }
+      i = i + 1
+    }
+    if nsym == 1 {
+      return Ok(FixedArray::make(1, (1 << 24) | s0))
+    }
+    let width = if compact { 8 } else { 256 }
+    let table : FixedArray[Int] = FixedArray::make(width, 0)
+    if nsym == 2 {
+      let a = if s0 < s1 { s0 } else { s1 }
+      let c = if s0 < s1 { s1 } else { s0 }
+      let e0 = (1 << 16) | a
+      let e1 = (1 << 16) | c
+      let mut idx = 0
+      while idx < width {
+        table[idx] = e0
+        table[idx + 1] = e1
+        idx = idx + 2
+      }
+      return Ok(table)
+    }
+    if nsym == 3 {
+      let a = if s1 < s2 { s1 } else { s2 }
+      let c = if s1 < s2 { s2 } else { s1 }
+      let e0 = (1 << 16) | s0
+      let e1 = (2 << 16) | a
+      let e2 = (2 << 16) | c
+      let mut idx = 0
+      while idx < width {
+        table[idx] = e0
+        table[idx + 1] = e1
+        table[idx + 2] = e0
+        table[idx + 3] = e2
+        idx = idx + 4
+      }
+      return Ok(table)
+    }
+    let tree_select = b.take(1)?
+    if tree_select == 0 {
+      if s0 > s1 {
+        let t = s0
+        s0 = s1
+        s1 = t
+      }
+      if s2 > s3 {
+        let t = s2
+        s2 = s3
+        s3 = t
+      }
+      if s0 > s2 {
+        let t = s0
+        s0 = s2
+        s2 = t
+      }
+      if s1 > s3 {
+        let t = s1
+        s1 = s3
+        s3 = t
+      }
+      if s1 > s2 {
+        let t = s1
+        s1 = s2
+        s2 = t
+      }
+      let e0 = (2 << 16) | s0
+      let e1 = (2 << 16) | s1
+      let e2 = (2 << 16) | s2
+      let e3 = (2 << 16) | s3
+      let mut idx = 0
+      while idx < width {
+        table[idx] = e0
+        table[idx + 1] = e2
+        table[idx + 2] = e1
+        table[idx + 3] = e3
+        idx = idx + 4
+      }
+      return Ok(table)
+    }
+    let a = if s2 < s3 { s2 } else { s3 }
+    let c = if s2 < s3 { s3 } else { s2 }
+    let e0 = (1 << 16) | s0
+    let e1 = (2 << 16) | s1
+    let e2 = (3 << 16) | a
+    let e3 = (3 << 16) | c
+    let mut idx = 0
+    while idx < width {
+      table[idx] = e0
+      table[idx + 1] = e1
+      table[idx + 2] = e0
+      table[idx + 3] = e2
+      table[idx + 4] = e0
+      table[idx + 5] = e1
+      table[idx + 6] = e0
+      table[idx + 7] = e3
+      idx = idx + 8
+    }
+    return Ok(table)
+  }
+
+  sc.ensure_complex()
+  let l_order = length_order
+  let l_plen = length_prefix_len
+  let l_pval = length_prefix_value
+  let hist = sc.work
+  let work = unsafe { fixed_array_data_ptr(hist) }
+  for n in 0..<3 {
+    unsafe { ptr_write_i64(work, (n * 8).to_int64(), 0L) }
+  }
+  let mut last_sym = 0
+  let mut space = 32
+  let mut nonzero = 0
+  let data = b.data
+  let limit = b.len - 4
+  let mut bits = b.buf
+  let mut avail = b.cnt
+  let mut at = b.pos
+  let mut i = hskip
+  while i < 18 {
+    if avail < 4 {
+      if at <= limit {
+        bits = bits | (data.read_u32_le(at).to_uint64() << avail)
+        at = at + 4
+        avail = avail + 32
+      } else {
+        refill_cold(b, bits, avail, at)
+        bits = b.buf
+        avail = b.cnt
+        at = b.pos
+      }
+    }
+    let v = (bits & 15UL).to_int()
+    let plen = l_plen[v]
+    if avail < plen {
+      return Err(BrotliError::UnexpectedEof("truncated code-length code"))
+    }
+    bits = bits >> plen
+    avail = avail - plen
+    let l = l_pval[v]
+    // length_order permutes 0..17 and the prefix LUT yields 0..5.
+    let symbol = l_order[i]
+    if l != 0 {
+      let off = (l * 4).to_int64()
+      unsafe { ptr_write_i32(work, off, ptr_read_i32(work, off) | (1 << symbol)) }
+      last_sym = symbol
+      space = space - (32 >> l)
+      nonzero = nonzero + 1
+      if space <= 0 {
+        break
+      }
+    }
+    i = i + 1
+  }
+  if nonzero == 0 || (nonzero != 1 && space != 0) {
+    return Err(BrotliError::InvalidPrefixCode("invalid code-length prefix code"))
+  }
+  if nonzero > 1 {
+    unsafe { build_clc_in_scratch(work) }
+  }
+  // Reuse the length buckets as the alphabet histogram.
+  // ensure_complex allocated 744 Int slots. Clear the first 16
+  // without touching the 32-entry decoder at offset 32.
+  for k in 0..<8 {
+    unsafe { ptr_write_i64(work, (k * 8).to_int64(), 0L) }
+  }
+  let mut lengths = 0
+  let mut used = 0
+  i = 0
+  let mut prev = 8
+  // Positive for symbol 17 (zeroes), negative for 16 (previous
+  // nonzero length). Any explicit length resets both repeat chains.
+  // Consecutive runs grow as ((old - 2) << extra) + 3 + bits.
+  // Each checked run is bounded by the alphabet size (at most 704).
+  let mut repeat = 0
+  let mut room = 32768
+  // A singleton occupies every slot and consumes zero bits.
+  if nonzero == 1 {
+    for k in 0..<32 {
+      unsafe { ptr_write_u8(work, (128 + k).to_int64(), last_sym) }
+    }
+  }
+  while i < size && room > 0 {
+    if avail < 8 {
+      if at <= limit {
+        bits = bits | (data.read_u32_le(at).to_uint64() << avail)
+        at = at + 4
+        avail = avail + 32
+      } else {
+        refill_cold(b, bits, avail, at)
+        bits = b.buf
+        avail = b.cnt
+        at = b.pos
+      }
+    }
+    let ent = unsafe { ptr_read_u8(work, (128 + (bits & 31UL).to_int()).to_int64()) }
+    let nb = ent >> 5
+    if avail < nb {
+      return Err(BrotliError::UnexpectedEof("truncated code-length symbol"))
+    }
+    bits = bits >> nb
+    avail = avail - nb
+    let sym = ent & 31
+    if sym < 16 {
+      repeat = 0
+      if sym != 0 {
+        let off = (sym * 4).to_int64()
+        unsafe { ptr_write_i32(work, off, ptr_read_i32(work, off) + 1) }
+        lengths = lengths | (1 << sym)
+        // used <= i < size <= 704, including after checked repeats.
+        unsafe { ptr_write_i32(work, (160 + used * 4).to_int64(), (sym << 16) | i) }
+        used = used + 1
+        prev = sym
+        room = room - (32768 >> sym)
+      }
+      i = i + 1
+    } else if sym == 17 {
+      if avail < 3 {
+        return Err(BrotliError::UnexpectedEof("bitstream ended unexpectedly"))
+      }
+      let old = if repeat > 0 { repeat } else { 0 }
+      repeat = (if old == 0 { 3 } else { (old << 3) - 13 }) + (bits & 7UL).to_int()
+      bits = bits >> 3
+      avail = avail - 3
+      i = i + (repeat - old)
+      if i > size {
+        return Err(BrotliError::InvalidPrefixCode("code-length repeat past alphabet"))
+      }
+    } else {
+      if avail < 2 {
+        return Err(BrotliError::UnexpectedEof("bitstream ended unexpectedly"))
+      }
+      let old = if repeat < 0 { -repeat } else { 0 }
+      let run = (if old == 0 { 3 } else { (old << 2) - 5 }) + (bits & 3UL).to_int()
+      repeat = -run
+      bits = bits >> 2
+      avail = avail - 2
+      let delta = run - old
+      let end = i + delta
+      if end > size {
+        return Err(BrotliError::InvalidPrefixCode("code-length repeat past alphabet"))
+      }
+      // prev is either 8 or a nonzero length. Each repeat adds
+      // at least one cell and the checked end bounds every write.
+      let off = (prev * 4).to_int64()
+      unsafe { ptr_write_i32(work, off, ptr_read_i32(work, off) + delta) }
+      lengths = lengths | (1 << prev)
+      while i < end {
+        unsafe { ptr_write_i32(work, (160 + used * 4).to_int64(), (prev << 16) | i) }
+        used = used + 1
+        i = i + 1
+      }
+      room = room - delta * (32768 >> prev)
+    }
+  }
+  if room != 0 {
+    return Err(BrotliError::InvalidPrefixCode("incomplete complex prefix code"))
+  }
+  b.buf = bits
+  b.cnt = avail
+  b.pos = at
+  build_prefix_from_scratch(sc, used, 31 - lengths.leading_zeros(), compact)
+}
+
+///| A single-symbol tree is the only one with a one-entry root.
+///| Keep the table directly for compact readers. General block and
+///| context readers also need the symbol outside their hot loops.
+fn read_code(
+  b : BitReader,
+  size : Int,
+  sc : CodeScratch,
+  compact : Bool,
+) -> Result[PrefixCode, BrotliError] {
+  let table = read_table(b, size, sc, compact)?
+  let single = if table.length() == 1 { table[0] & 65535 } else { -1 }
+  Ok(PrefixCode::{ table, single })
+}
+
+///| A singleton consumes no bits. Keep a nonzero marker for readers
+///| that distinguish direct entries from subtable links by sign.
+fn PrefixCode::flat(self : PrefixCode, compact : Bool) -> FixedArray[Int] {
+  if self.single < 0 || compact {
+    self.table
+  } else {
+    FixedArray::make(256, (1 << 24) | self.single)
+  }
+}
+
+///| Canonical lengths increase in MSB order. If the all-zero and
+///| all-one prefixes both consume eight bits, all 256 literals have
+///| length eight and their canonical symbols are bit-reversed bytes.
+fn byte_code(table : FixedArray[Int], base : Int) -> Bool {
+  (table[base] >> 16) == 8 && (table[base + 255] >> 16) == 8
+}
+
+///| Read `count` prefix codes of alphabet `alpha_size` and flatten them into one table.
+fn read_flat_codes(
+  b : BitReader,
+  count : Int,
+  alpha_size : Int,
+  sc : CodeScratch,
+  compact : Bool,
+) -> Result[(FixedArray[Int], FixedArray[Int], Int), BrotliError] {
+  if count == 1 {
+    let pc0 = read_code(b, alpha_size, sc, compact)?
+    return Ok((pc0.flat(compact), sc.zero_offsets, pc0.single))
+  }
+  let codes : Array[PrefixCode] = []
+  let offs : FixedArray[Int] = FixedArray::make(count, 0)
+  let mut total = 0
+  let mut i = 0
+  while i < count {
+    let pc = read_code(b, alpha_size, sc, false)?
+    offs[i] = total
+    total = total + (if pc.single >= 0 { 256 } else { pc.table.length() })
+    codes.push(pc)
+    i = i + 1
+  }
+  let flat : FixedArray[Int] = FixedArray::make(total, 0)
+  i = 0
+  while i < count {
+    let pc = codes[i]
+    let base = offs[i]
+    if pc.single >= 0 {
+      let ent = (1 << 24) | pc.single
+      let mut j = 0
+      while j < 256 {
+        flat[base + j] = ent
+        j = j + 1
+      }
+    } else {
+      let src = pc.table
+      src.blit_to(flat, len=src.length(), dst_offset=base)
+    }
+    i = i + 1
+  }
+  Ok((flat, offs, -1))
+}
+
+///| Read variable-length 8-bit integer (RFC 7932 §9.2 `NBLTYPES` / `NTREES`).
+fn read_var8(b : BitReader) -> Result[Int, BrotliError] {
+  if b.take(1)? == 0 {
+    return Ok(0)
+  }
+  let n = b.take(3)?
+  if n == 0 {
+    Ok(1)
+  } else {
+    let ex = b.take(n)?
+    Ok((1 << n) + ex)
+  }
+}
+
+///| Growable `Bytes` output buffer with strict `max_bytes` guard and Int64-safe 1.5x growth.
+struct OutBuf {
+  mut buf : Bytes
+  mut n : Int
+  max_bytes : Int
+}
+
+///|
+fn OutBuf::new(max_bytes : Int) -> OutBuf {
+  OutBuf::{ buf: Bytes::new(0), n: 0, max_bytes: max_bytes }
+}
+
+///| Grow `self.buf` to hold at least `self.n + add` bytes, rejecting if `> max_bytes`.
+fn OutBuf::ensure_additional(
+  self : OutBuf,
+  add : Int,
+) -> Result[Unit, BrotliError] {
+  if add < 0 || add > self.max_bytes - self.n {
+    return Err(BrotliError::OutputLimitExceeded(self.max_bytes))
+  }
+  let needed64 = self.n.to_int64() + add.to_int64()
+  let cur_cap64 = self.buf.length().to_int64()
+  if needed64 <= cur_cap64 {
+    return Ok(())
+  }
+  let max64 = self.max_bytes.to_int64()
+  if self.n == 0 {
+    let cap = needed64.to_int()
+    self.buf = Bytes::new(cap)
+    return Ok(())
+  }
+  let mut new_cap64 = cur_cap64
+  if new_cap64 < 256L {
+    new_cap64 = 256L
+  }
+  while new_cap64 < needed64 {
+    let grown = new_cap64 + (new_cap64 >> 1)
+    if grown >= max64 || grown <= new_cap64 {
+      new_cap64 = max64
+      break
+    }
+    new_cap64 = grown
+  }
+  if new_cap64 < needed64 {
+    new_cap64 = needed64
+  }
+  if new_cap64 > max64 {
+    new_cap64 = max64
+  }
+  let new_cap = new_cap64.to_int()
+  let next = Bytes::new(new_cap)
+  self.buf.blit_to(next, 0, 0, self.n)
+  self.buf = next
+  Ok(())
+}
+
+///| Block-type state machine (literal / insert-and-copy / distance).
+struct Blocks {
+  count : Int
+  types : Option[PrefixCode]
+  lens : Option[PrefixCode]
+  mut kind : Int
+  mut left : Int
+  mut last : Int
+  mut second : Int
+}
+
+///|
+fn read_block_len(b : BitReader, c : PrefixCode) -> Result[Int, BrotliError] {
+  let s = c.read(b)?
+  let bits = block_len_bits
+  let base = block_len_base
+  let ex = b.take(bits[s])?
+  Ok(base[s] + ex)
+}
+
+///|
+fn unsplit_blocks() -> Blocks {
+  Blocks::{
+    count: 1,
+    types: None,
+    lens: None,
+    kind: 0,
+    left: 1 << 28,
+    last: 0,
+    second: 1,
+  }
+}
+
+///|
+fn read_blocks(b : BitReader, sc : CodeScratch) -> Result[Blocks, BrotliError] {
+  let count = read_var8(b)? + 1
+  if count < 2 {
+    return Ok(unsplit_blocks())
+  }
+  let types = read_code(b, count + 2, sc, false)?
+  let lens = read_code(b, 26, sc, false)?
+  let left = read_block_len(b, lens)?
+  Ok(Blocks::{
+    count: count,
+    types: Some(types),
+    lens: Some(lens),
+    kind: 0,
+    left: left,
+    last: 0,
+    second: 1,
+  })
+}
+
+///| Advance block type; returns `0` on success or negative error code (zero Result in hot loop).
+fn Blocks::next_code(self : Blocks, b : BitReader) -> Int {
+  if self.left > 0 {
+    return 0
+  }
+  match self.types {
+    Some(types) => {
+      match self.lens {
+        Some(lens) => {
+          let s = match types.read(b) {
+            Ok(v) => v
+            Err(BrotliError::UnexpectedEof(_)) => return -25
+            Err(_) => return -26
+          }
+          let mut t = if s == 0 {
+            self.second
+          } else if s == 1 {
+            self.last + 1
+          } else {
+            s - 2
+          }
+          if t >= self.count {
+            t = t - self.count
+          }
+          self.second = self.last
+          self.last = t
+          self.kind = t
+          match read_block_len(b, lens) {
+            Ok(v) => {
+              self.left = v
+              0
+            }
+            Err(BrotliError::UnexpectedEof(_)) => -25
+            Err(_) => -26
+          }
+        }
+        None => 0
+      }
+    }
+    None => 0
+  }
+}
+
+///| Packed-word Inverse Move-To-Front transform (8 bytes shifted per UInt64 op).
+fn inverse_mtf_inplace(map : FixedArray[Int], size : Int) -> Unit {
+  let init_w = init_mtf_words
+  let w : FixedArray[UInt64] = FixedArray::make(32, 0UL)
+  let mut wi0 = 0
+  while wi0 < 32 {
+    w[wi0] = init_w[wi0]
+    wi0 = wi0 + 1
+  }
+  let all_ones = 18446744073709551615UL
+  let mut j = 0
+  while j < size {
+    let idx = map[j]
+    if idx == 0 {
+      map[j] = (w[0] & 255UL).to_int()
+      j = j + 1
+      continue
+    }
+    let wi = idx >> 3
+    let bi = (idx & 7) << 3
+    let v_u64 = (w[wi] >> bi) & 255UL
+    map[j] = v_u64.to_int()
+    let keep_mask = if bi == 56 { 0UL } else { all_ones << (bi + 8) }
+    let low_mask = (1UL << bi) - 1UL
+    if wi == 0 {
+      w[0] = (w[0] & keep_mask) | ((w[0] & low_mask) << 8) | v_u64
+    } else {
+      w[wi] = (w[wi] & keep_mask) | ((w[wi] & low_mask) << 8) | (w[wi - 1] >> 56)
+      let mut k = wi - 1
+      while k > 0 {
+        w[k] = (w[k] << 8) | (w[k - 1] >> 56)
+        k = k - 1
+      }
+      w[0] = (w[0] << 8) | v_u64
+    }
+    j = j + 1
+  }
+}
+
+///| Read a context map (RFC 7932 §7.3).
+fn read_context_map(
+  b : BitReader,
+  size : Int,
+  trees : Int,
+  sc : CodeScratch,
+) -> Result[FixedArray[Int], BrotliError] {
+  if trees < 2 {
+    return Ok(FixedArray::make(size, 0))
+  }
+  let map : FixedArray[Int] = FixedArray::make(size, 0)
+  let has_rle = b.take(1)?
+  let rle = if has_rle == 1 { b.take(4)? + 1 } else { 0 }
+  let c = read_code(b, trees + rle, sc, false)?
+  let mut i = 0
+  if c.single >= 0 {
+    let s = c.single
+    if s == 0 {
+      i = size
+    } else if s <= rle {
+      while i < size {
+        let run = (1 << s) + b.take(s)?
+        if run > size - i {
+          return Err(BrotliError::InvalidContextMap("context map RLE run exceeds size"))
+        }
+        i = i + run
+      }
+    } else {
+      let tree_id = s - rle
+      if tree_id >= trees {
+        return Err(BrotliError::InvalidContextMap("context map tree id out of range"))
+      }
+      while i < size {
+        map[i] = tree_id
+        i = i + 1
+      }
+    }
+  } else {
+    while i < size {
+      let s = c.read(b)?
+      if s == 0 {
+        i = i + 1
+      } else if s <= rle {
+        let run = (1 << s) + b.take(s)?
+        if run > size - i {
+          return Err(BrotliError::InvalidContextMap("context map RLE run exceeds size"))
+        }
+        i = i + run
+      } else {
+        let tree_id = s - rle
+        if tree_id >= trees {
+          return Err(BrotliError::InvalidContextMap("context map tree id out of range"))
+        }
+        map[i] = tree_id
+        i = i + 1
+      }
+    }
+  }
+  if b.take(1)? == 1 {
+    inverse_mtf_inplace(map, size)
+  }
+  Ok(map)
+}
+
+///| RFC 7932 §8 UTF-8 uppercase transform applied in-place on `buf[base + at .. base + n]`.
+fn upper_inplace(buf : Bytes, base : Int, at : Int, n : Int) -> Int {
+  let c = buf[base + at].to_int()
+  if c < 192 {
+    if c >= 97 && c <= 122 {
+      buf[base + at] = (c ^ 32).to_byte()
+    }
+    1
+  } else if c < 224 {
+    if at + 1 < n {
+      buf[base + at + 1] = (buf[base + at + 1].to_int() ^ 32).to_byte()
+    }
+    2
+  } else {
+    if at + 2 < n {
+      buf[base + at + 2] = (buf[base + at + 2].to_int() ^ 5).to_byte()
+    }
+    3
+  }
+}
+
+///| Write a transformed static dictionary word directly into pre-allocated `buf[pos..]`.
+///| Returns `written >= 0`, `-1` for invalid transform id, or `-2` if `written > left`.
+fn write_dict_word_fast(
+  buf : Bytes,
+  pos0 : Int,
+  len : Int,
+  word : Int,
+  left : Int,
+) -> Int {
+  let db = dict_bits
+  let doff = dict_offsets
+  let nbits = db[len]
+  let idx = word & ((1 << nbits) - 1)
+  let t = word >> nbits
+  if t < 0 || t >= flat_tr_kinds.length() {
+    return -1
+  }
+  let start = doff[len] + idx * len
+  // Identity needs no transform metadata or case conversion.
+  if t == 0 {
+    if len > left {
+      return -2
+    }
+    static_dict.blit_to(buf, start, pos0, len)
+    return len
+  }
+  let kind = flat_tr_kinds[t]
+  let mut from = 0
+  let mut n = len
+  if kind >= 1 && kind <= 9 {
+    n = if kind > n { 0 } else { n - kind }
+  } else if kind >= 12 {
+    from = if kind - 11 > n { n } else { kind - 11 }
+  }
+  let wn = n - from
+  let poff = flat_tr_pref_off[t]
+  let plen = flat_tr_pref_len[t]
+  let soff = flat_tr_suff_off[t]
+  let slen = flat_tr_suff_len[t]
+  let written = plen + wn + slen
+  if written > left {
+    return -2
+  }
+  let word_base = pos0 + plen
+  if plen == 1 {
+    buf[pos0] = flat_tr_blob[poff]
+  } else if plen > 0 {
+    flat_tr_blob.blit_to(buf, poff, pos0, plen)
+  }
+  static_dict.blit_to(buf, start + from, word_base, wn)
+  if kind == 10 && wn > 0 {
+    let _ = upper_inplace(buf, word_base, 0, wn)
+  } else if kind == 11 {
+    let mut ui = 0
+    while ui < wn {
+      let c = buf[word_base + ui].to_int()
+      if c < 192 {
+        if c >= 97 && c <= 122 {
+          buf[word_base + ui] = (c ^ 32).to_byte()
+        }
+        ui = ui + 1
+      } else {
+        ui = ui + upper_inplace(buf, word_base, ui, wn)
+      }
+    }
+  }
+  if slen == 1 {
+    buf[word_base + wn] = flat_tr_blob[soff]
+  } else if slen > 0 {
+    flat_tr_blob.blit_to(buf, soff, word_base + wn, slen)
+  }
+  written
+}
+
+///| Extend the available periodic prefix after each non-overlapping copy.
+///| A single memmove would read unwritten bytes when the match exceeds d.
+fn copy_overlap(buf : Bytes, pos : Int, d : Int, count : Int) -> Unit {
+  let mut span = d
+  let mut at = pos
+  let mut rest = count
+  while rest > span {
+    buf.blit_to(buf, pos - d, at, span)
+    at = at + span
+    rest = rest - span
+    span = span * 2
+  }
+  buf.blit_to(buf, pos - d, at, rest)
+}
+
+///| Parsed compressed meta-block header & flattened prefix tables.
+struct MetaBlock {
+  lit : Blocks
+  cmd : Blocks
+  dst : Blocks
+  postfix : Int
+  direct : Int
+  modes : FixedArray[Int]
+  lit_trees : Int
+  lit0_single : Int
+  lit_map : FixedArray[Int]
+  dst_map : FixedArray[Int]
+  lit_flat : FixedArray[Int]
+  cmd_flat : FixedArray[Int]
+  cmd_offs : FixedArray[Int]
+  dst_flat : FixedArray[Int]
+  has_byte_code : Bool
+}
+
+///| Parse compressed meta-block header and build flattened Huffman tables (cold path).
+fn read_meta_block_header(
+  b : BitReader,
+  sc : CodeScratch,
+) -> Result[MetaBlock, BrotliError] {
+  // Three one-bit NBLTYPES and two one-bit NTREES fields select one
+  // tree each. The intervening NPOSTFIX, NDIRECT and CMODE use 8 bits.
+  // With one literal tree CMODE cannot affect the lookup.
+  if b.cnt >= 13 && (b.buf & 0x1807UL) == 0UL {
+    let postfix = ((b.buf >> 3) & 3UL).to_int()
+    let direct = ((b.buf >> 5) & 15UL).to_int() << postfix
+    b.buf = b.buf >> 13
+    b.cnt = b.cnt - 13
+    let lit_code = read_table(b, 256, sc, true)?
+    let cmd_code = read_table(b, 704, sc, true)?
+    let dst_alpha = 16 + direct + (48 << postfix)
+    let dst_code = read_table(b, dst_alpha, sc, true)?
+    return Ok(MetaBlock::{
+      lit: unsplit_blocks(),
+      cmd: unsplit_blocks(),
+      dst: unsplit_blocks(),
+      postfix,
+      direct,
+      modes: sc.empty,
+      lit_trees: 1,
+      has_byte_code: false,
+      lit0_single: if lit_code.length() == 1 { lit_code[0] & 65535 } else { -1 },
+      lit_map: sc.empty,
+      dst_map: sc.zero_offsets,
+      lit_flat: lit_code,
+      cmd_flat: cmd_code,
+      cmd_offs: sc.zero_offsets,
+      dst_flat: dst_code,
+    })
+  }
+  let lit = read_blocks(b, sc)?
+  let cmd = read_blocks(b, sc)?
+  let dst = read_blocks(b, sc)?
+  let postfix = b.take(2)?
+  let direct = b.take(4)? << postfix
+  let modes : FixedArray[Int] = if lit.count == 1 {
+    let m0 = b.take(2)?
+    let a : FixedArray[Int] = FixedArray::make(1, m0)
+    a
+  } else {
+    let a : FixedArray[Int] = FixedArray::make(lit.count, 0)
+    let mut i = 0
+    while i < lit.count {
+      a[i] = b.take(2)?
+      i = i + 1
+    }
+    a
+  }
+  let mut i = 0
+  let lit_trees = read_var8(b)? + 1
+  let lit_map = if lit_trees == 1 {
+    sc.empty
+  } else {
+    read_context_map(b, 64 * lit.count, lit_trees, sc)?
+  }
+  let dst_trees = read_var8(b)? + 1
+  let dst_map = if dst_trees == 1 && dst.count == 1 {
+    sc.zero_offsets
+  } else {
+    read_context_map(b, 4 * dst.count, dst_trees, sc)?
+  }
+  let (lit_flat, lit_offs, lit0_single) = read_flat_codes(b, lit_trees, 256, sc, lit_trees == 1)?
+  let (cmd_flat, cmd_offs, _) = read_flat_codes(b, cmd.count, 704, sc, lit_trees == 1)?
+  let dst_alpha = 16 + direct + (48 << postfix)
+  let (dst_flat, dst_offs, _) = read_flat_codes(b, dst_trees, dst_alpha, sc, lit_trees == 1)?
+  let mut has_byte_code = false
+  if lit_trees > 1 {
+    let lm_len = lit_map.length()
+    i = 0
+    while i < lm_len {
+      let off = lit_offs[lit_map[i]]
+      // A negative offset selects the shared byte code.
+      if byte_code(lit_flat, off) {
+        has_byte_code = true
+        lit_map[i] = -1
+      } else {
+        lit_map[i] = off
+      }
+      i = i + 1
+    }
+  }
+  if dst_trees > 1 {
+    let dm_len = dst_map.length()
+    i = 0
+    while i < dm_len {
+      dst_map[i] = dst_offs[dst_map[i]]
+      i = i + 1
+    }
+  }
+  Ok(MetaBlock::{
+    lit: lit,
+    cmd: cmd,
+    dst: dst,
+    postfix: postfix,
+    direct: direct,
+    modes: modes,
+    lit_trees: lit_trees,
+    has_byte_code,
+    lit0_single: lit0_single,
+    lit_map: lit_map,
+    dst_map: dst_map,
+    lit_flat: lit_flat,
+    cmd_flat: cmd_flat,
+    cmd_offs: cmd_offs,
+    dst_flat: dst_flat,
+  })
+}
+
+///| Read WBITS stream header (RFC 7932 §9.1).
+fn read_window_bits(b : BitReader) -> Result[Int, BrotliError] {
+  if b.take(1)? == 0 {
+    return Ok(16)
+  }
+  let nv = b.take(3)?
+  if nv != 0 {
+    return Ok(17 + nv)
+  }
+  let mv = b.take(3)?
+  if mv == 1 {
+    return Err(BrotliError::InvalidWindowBits(25))
+  }
+  if mv == 0 {
+    Ok(17)
+  } else {
+    Ok(8 + mv)
+  }
+}
+
+///| Skip a metadata meta-block (RFC 7932 §9.2).
+fn skip_metadata_block(b : BitReader) -> Result[Unit, BrotliError] {
+  if b.take(1)? != 0 {
+    return Err(BrotliError::InvalidMetaBlock("reserved metadata bit must be 0"))
+  }
+  let skip_bytes = b.take(2)?
+  let skip = if skip_bytes == 0 {
+    0
+  } else {
+    let skip_raw = b.take(skip_bytes * 8)?
+    if skip_bytes > 1 && (skip_raw >> ((skip_bytes - 1) * 8)) == 0 {
+      return Err(BrotliError::InvalidMetaBlock("non-canonical MSKIPLEN"))
+    }
+    skip_raw + 1
+  }
+  let _ = b.align_zero()?
+  b.rewind_aligned()
+  if skip > b.len - b.pos {
+    return Err(BrotliError::UnexpectedEof("metadata block truncated"))
+  }
+  b.pos = b.pos + skip
+  Ok(())
+}
+
+///| Copy an uncompressed meta-block directly into `out`.
+fn copy_uncompressed_block(
+  b : BitReader,
+  out : OutBuf,
+  left : Int,
+) -> Result[Unit, BrotliError] {
+  let _ = b.align_zero()?
+  b.rewind_aligned()
+  if left > b.len - b.pos {
+    return Err(BrotliError::UnexpectedEof("uncompressed meta-block truncated"))
+  }
+  let _ = out.ensure_additional(left)?
+  let dst_buf = out.buf
+  let data = b.data
+  data.blit_to(dst_buf, b.pos, out.n, left)
+  b.pos = b.pos + left
+  out.n = out.n + left
+  Ok(())
+}
+
+///| Map negative hot-loop error codes to structured `BrotliError`.
+fn map_hot_err(code : Int) -> BrotliError {
+  if code == -1 {
+    BrotliError::UnexpectedEof("truncated command symbol")
+  } else if code == -2 {
+    BrotliError::UnexpectedEof("truncated command prefix")
+  } else if code == -3 {
+    BrotliError::InvalidPrefixCode("invalid command subtable entry")
+  } else if code == -4 {
+    BrotliError::UnexpectedEof("truncated command subsymbol")
+  } else if code == -5 {
+    BrotliError::InvalidPrefixCode("invalid command prefix entry")
+  } else if code == -6 {
+    BrotliError::UnexpectedEof("truncated insert extra bits")
+  } else if code == -7 {
+    BrotliError::UnexpectedEof("truncated copy extra bits")
+  } else if code == -8 {
+    BrotliError::InvalidMetaBlock("insert exceeds meta-block length")
+  } else if code == -9 {
+    BrotliError::UnexpectedEof("truncated literal symbol")
+  } else if code == -10 {
+    BrotliError::UnexpectedEof("truncated literal prefix")
+  } else if code == -11 {
+    BrotliError::InvalidPrefixCode("invalid literal subtable entry")
+  } else if code == -12 {
+    BrotliError::UnexpectedEof("truncated literal subsymbol")
+  } else if code == -13 {
+    BrotliError::InvalidPrefixCode("invalid literal prefix entry")
+  } else if code == -14 {
+    BrotliError::UnexpectedEof("truncated distance symbol")
+  } else if code == -15 {
+    BrotliError::UnexpectedEof("truncated distance prefix")
+  } else if code == -16 {
+    BrotliError::InvalidPrefixCode("invalid distance subtable entry")
+  } else if code == -17 {
+    BrotliError::UnexpectedEof("truncated distance subsymbol")
+  } else if code == -18 {
+    BrotliError::InvalidPrefixCode("invalid distance prefix entry")
+  } else if code == -19 {
+    BrotliError::UnexpectedEof("truncated distance extra bits")
+  } else if code == -20 {
+    BrotliError::InvalidDistance("non-positive distance")
+  } else if code == -21 {
+    BrotliError::InvalidDictionaryRef("dictionary word length out of 4..24")
+  } else if code == -22 {
+    BrotliError::InvalidDictionaryRef("transform id out of range")
+  } else if code == -23 {
+    BrotliError::InvalidMetaBlock("dictionary word exceeds meta-block length")
+  } else if code == -24 {
+    BrotliError::InvalidMetaBlock("copy exceeds meta-block length")
+  } else if code == -25 {
+    BrotliError::UnexpectedEof("truncated block-type symbol")
+  } else {
+    BrotliError::InvalidPrefixCode("invalid block-type prefix code")
+  }
+}
+
+///| Hot-loop literal decoder for single-tree meta-blocks (`lit_trees == 1`).
+fn decode_lits_single(
+  b : BitReader,
+  buf : Bytes,
+  pos0 : Int,
+  chunk : Int,
+  lit_flat : FixedArray[Int],
+  lit0_single : Int,
+) -> Int {
+  let lit_mask = root_mask(lit_flat)
+  let mut pos = pos0
+  if lit0_single >= 0 {
+    let fb = lit0_single.to_byte()
+    let end_p = pos + chunk
+    let lim8 = end_p - 8
+    while pos <= lim8 {
+      buf[pos] = fb
+      buf[pos + 1] = fb
+      buf[pos + 2] = fb
+      buf[pos + 3] = fb
+      buf[pos + 4] = fb
+      buf[pos + 5] = fb
+      buf[pos + 6] = fb
+      buf[pos + 7] = fb
+      pos = pos + 8
+    }
+    while pos < end_p {
+      buf[pos] = fb
+      pos = pos + 1
+    }
+    return 0
+  }
+  let data = b.data
+  let fast_in_lim = b.len - 4
+  let mut bitbuf = b.buf
+  let mut bitcnt = b.cnt
+  let mut in_pos = b.pos
+  let end_pos = pos + chunk
+  let fast_end = end_pos - 4
+  let mut err = 0
+  while pos <= fast_end && in_pos <= fast_in_lim {
+    if bitcnt < 32 {
+      let w = data.read_u32_le(in_pos)
+      bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+      in_pos = in_pos + 4
+      bitcnt = bitcnt + 32
+    }
+    let e1 = lit_flat[(bitbuf & lit_mask).to_int()]
+    if e1 > 0 {
+      let nb1 = e1 >> 16
+      bitbuf = bitbuf >> nb1
+      bitcnt = bitcnt - nb1
+      buf[pos] = (e1 & 65535).to_byte()
+      pos = pos + 1
+      let e2 = lit_flat[(bitbuf & lit_mask).to_int()]
+      if e2 > 0 {
+        let nb2 = e2 >> 16
+        bitbuf = bitbuf >> nb2
+        bitcnt = bitcnt - nb2
+        buf[pos] = (e2 & 65535).to_byte()
+        pos = pos + 1
+        let e3 = lit_flat[(bitbuf & lit_mask).to_int()]
+        if e3 > 0 {
+          let nb3 = e3 >> 16
+          bitbuf = bitbuf >> nb3
+          bitcnt = bitcnt - nb3
+          buf[pos] = (e3 & 65535).to_byte()
+          pos = pos + 1
+          let e4 = lit_flat[(bitbuf & lit_mask).to_int()]
+          if e4 > 0 {
+            let nb4 = e4 >> 16
+            bitbuf = bitbuf >> nb4
+            bitcnt = bitcnt - nb4
+            buf[pos] = (e4 & 65535).to_byte()
+            pos = pos + 1
+          }
+        }
+      }
+      continue
+    }
+    if e1 < 0 {
+      let enc = -e1
+      let sub_ent = lit_flat[(enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+      if sub_ent <= 0 {
+        err = -11
+        break
+      }
+      let total = 8 + (sub_ent >> 16)
+      bitbuf = bitbuf >> total
+      bitcnt = bitcnt - total
+      buf[pos] = (sub_ent & 65535).to_byte()
+      pos = pos + 1
+    } else {
+      err = -13
+      break
+    }
+  }
+  if err == 0 {
+    while pos < end_pos {
+      if bitcnt < 15 {
+        if in_pos <= fast_in_lim {
+          let w = data.read_u32_le(in_pos)
+          bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+          in_pos = in_pos + 4
+          bitcnt = bitcnt + 32
+        } else {
+          refill_cold(b, bitbuf, bitcnt, in_pos)
+          bitbuf = b.buf
+          bitcnt = b.cnt
+          in_pos = b.pos
+        }
+      }
+      let ent = lit_flat[(bitbuf & lit_mask).to_int()]
+      if ent > 0 {
+        let nb = ent >> 16
+        if bitcnt < nb {
+          err = -9
+          break
+        }
+        bitbuf = bitbuf >> nb
+        bitcnt = bitcnt - nb
+        buf[pos] = (ent & 65535).to_byte()
+        pos = pos + 1
+      } else if ent < 0 {
+        if bitcnt < 8 {
+          err = -10
+          break
+        }
+        let enc = -ent
+        let sub_ent = lit_flat[(enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+        if sub_ent <= 0 {
+          err = -11
+          break
+        }
+        let total = 8 + (sub_ent >> 16)
+        if bitcnt < total {
+          err = -12
+          break
+        }
+        bitbuf = bitbuf >> total
+        bitcnt = bitcnt - total
+        buf[pos] = (sub_ent & 65535).to_byte()
+        pos = pos + 1
+      } else {
+        err = -13
+        break
+      }
+    }
+  }
+  b.buf = bitbuf
+  b.cnt = bitcnt
+  b.pos = in_pos
+  err
+}
+
+///| Direct roots consume at most eight bits. Only commit the input
+///| cursor, output length and distance ring after a whole command.
+///| On fallback any speculative literals past pos are overwritten.
+fn decode_short_runs(
+  b : BitReader,
+  out : OutBuf,
+  mb : MetaBlock,
+  left : Int,
+  window : Int,
+  dist : FixedArray[Int],
+) -> Int {
+  let cmd = mb.cmd_flat
+  let lit = mb.lit_flat
+  let dst = mb.dst_flat
+  let cm = root_mask(cmd)
+  let lm = root_mask(lit)
+  let dm = root_mask(dst)
+  let data = b.data
+  let buf = out.buf
+  let mut pos = out.n
+  let end = pos + left
+  let mut di = dist[4]
+  let mut at = b.pos - ((b.cnt + 7) >> 3)
+  let mut skip = (0 - b.cnt) & 7
+  // Each direct table has a power-of-two size. Their product
+  // covers every combination of prefix bits, including 0-bit codes.
+  // Amortize a joint prefix table only over large blocks with small
+  // alphabets. A zero cell leaves the command for the ordinary loop.
+  let cells = cmd.length() * lit.length() * dst.length()
+  if left >= 32768 && cells <= 4096 {
+    let joint : FixedArray[UInt64] = FixedArray::make(cells, 0UL)
+    for i in 0..<cells {
+      let entry = cmd[i & (cmd.length() - 1)]
+      let sym = entry & 65535
+      let lengths = cmd_lut[sym]
+      if sym >= 128 && (lengths & 32767UL) == 1UL && ((lengths >> 32) & 63UL) == 0UL {
+        let nc = (entry >> 16) & 31
+        let le = lit[(i >> nc) & (lit.length() - 1)]
+        let nl = nc + ((le >> 16) & 31)
+        let de = dst[(i >> nl) & (dst.length() - 1)]
+        let n = nl + ((de >> 16) & 31)
+        let copy = ((lengths >> 15) & 4095UL).to_int()
+        // Literal (8 bits), copy (4), distance code (6), prefix
+        // length (5), total bits (6) and normal distance base (26).
+        let code = de & 63
+        let width = if code < 16 { 0 } else { (code >> 1) - 7 }
+        let base = if code < 16 { 0 } else { ((2 + (code & 1)) << width) - 3 }
+        let low = (le & 255) | (copy << 8) | (code << 12) | (n << 18) | ((n + width) << 23)
+        joint[i] = low.to_uint().to_uint64() | (base.to_uint().to_uint64() << 32)
+      }
+    }
+    let mask = (cells - 1).to_uint().to_uint64()
+    // Relative cursor fits in Int: MLEN <= 2^24 bytes, each
+    // command consumes at most 36 bits and emits at least 3 bytes.
+    let start = at
+    let mut cursor = skip
+    while start + (cursor >> 3) <= b.len - 8 && end - pos >= 3 {
+      let bits = data.read_u64_le(start + (cursor >> 3)) >> (cursor & 7)
+      let packed = joint[(bits & mask).to_int()]
+      let item = packed.to_int()
+      let copy = (item >> 8) & 15
+      if item == 0 || copy >= end - pos {
+        break
+      }
+      let code = (item >> 12) & 63
+      let consumed = item >> 23
+      let d = if code < 16 {
+        dist[(di - distance_back[code]) & 3] + distance_delta[code]
+      } else {
+        let n = (item >> 18) & 31
+        let extra = ((bits >> n) & ((1UL << (consumed - n)) - 1UL)).to_int()
+        (packed >> 32).to_int() + extra
+      }
+      let to = pos + 1
+      if d < copy || d > to || d > window {
+        break
+      }
+      buf[pos] = item.to_byte()
+      if copy == 4 {
+        buf.write_u32_le(to, buf.read_u32_le(to - d))
+      } else {
+        buf.blit_to(buf, to - d, to, copy)
+      }
+      if code != 0 {
+        di = (di + 1) & 3
+        dist[di] = d
+      }
+      pos = to + copy
+      cursor = cursor + consumed
+    }
+    at = start + (cursor >> 3)
+    skip = cursor & 7
+  }
+  // The masks select entries within the three direct roots.
+  let cp = unsafe { fixed_array_data_ptr(cmd) }
+  let lp = unsafe { fixed_array_data_ptr(lit) }
+  let dp = unsafe { fixed_array_data_ptr(dst) }
+  let limit = b.len - 8
+  while at <= limit && pos < end {
+    let mut bits = data.read_u64_le(at) >> skip
+    let ent = unsafe { ptr_read_i32(cp, ((bits & cm) << 2).to_int64()) }
+    let sym = ent & 65535
+    let lengths = cmd_lut[sym]
+    let ib = ((lengths >> 27) & 31UL).to_int()
+    let extra = ((lengths >> 32) & 63UL).to_int()
+    let nc = (ent >> 16) & 31
+    let ex = bits >> nc
+    let insert = (lengths & 32767UL).to_int() + (ex & ((1UL << ib) - 1UL)).to_int()
+    let copy = ((lengths >> 15) & 4095UL).to_int() + ((ex >> ib) & (lengths >> 40)).to_int()
+    if insert >= end - pos {
+      break
+    }
+    let to = pos + insert
+    let mut n = nc + extra
+    let mut base = at
+    let mut shift = skip
+    let mut i = pos
+    // A word contains at least 57 usable bits. Reload before a
+    // literal needs more than that, or before the final 8+24 bits.
+    while i < to {
+      if n > 49 {
+        shift = shift + n
+        base = base + (shift >> 3)
+        if base > limit {
+          break
+        }
+        shift = shift & 7
+        bits = data.read_u64_le(base) >> shift
+        n = 0
+      }
+      let le = unsafe { ptr_read_i32(lp, (((bits >> n) & lm) << 2).to_int64()) }
+      n = n + ((le >> 16) & 31)
+      buf[i] = le.to_byte()
+      i = i + 1
+    }
+    if i != to {
+      break
+    }
+    if n > 25 {
+      shift = shift + n
+      base = base + (shift >> 3)
+      if base > limit {
+        break
+      }
+      shift = shift & 7
+      bits = data.read_u64_le(base) >> shift
+      n = 0
+    }
+    let mut code = 0
+    if sym >= 128 {
+      let de = unsafe { ptr_read_i32(dp, (((bits >> n) & dm) << 2).to_int64()) }
+      code = de & 65535
+      n = n + ((de >> 16) & 31)
+    }
+    let d = if code < 16 {
+      dist[(di - distance_back[code]) & 3] + distance_delta[code]
+    } else {
+      let x = code - 16
+      let width = 1 + (x >> 1)
+      let extra = ((bits >> n) & ((1UL << width) - 1UL)).to_int()
+      n = n + width
+      ((2 + (x & 1)) << width) - 3 + extra
+    }
+    let reach = if to < window { to } else { window }
+    if d > reach {
+      // Dictionary references do not update the distance ring.
+      // On failure the writer has made no stores, so the regular
+      // loop can retry the entire command at the original cursor.
+      if copy < 4 || copy > 24 {
+        break
+      }
+      let written = write_dict_word_fast(buf, to, copy, d - reach - 1, end - to)
+      if written <= 0 {
+        break
+      }
+      pos = to + written
+    } else {
+      if d <= 0 || copy > end - to {
+        break
+      }
+      if code != 0 {
+        di = (di + 1) & 3
+        dist[di] = d
+      }
+      if copy > d {
+        copy_overlap(buf, to, d, copy)
+      } else if copy <= 8 && d >= 8 && end - to >= 8 {
+        // Extra bytes stay inside the block and are replaced before use.
+        buf.write_u64_le(to, buf.read_u64_le(to - d))
+      } else if copy == 4 {
+        buf.write_u32_le(to, buf.read_u32_le(to - d))
+      } else {
+        buf.blit_to(buf, to - d, to, copy)
+      }
+      pos = to + copy
+    }
+    skip = shift + n
+    at = base + (skip >> 3)
+    skip = skip & 7
+  }
+  if pos != out.n {
+    // The final command read at most 57 bits from a full word.
+    if skip == 0 {
+      b.buf = 0UL
+      b.cnt = 0
+      b.pos = at
+    } else {
+      b.buf = data[at].to_int().to_uint().to_uint64() >> skip
+      b.cnt = 8 - skip
+      b.pos = at + 1
+    }
+    dist[4] = di
+    out.n = pos
+  }
+  end - pos
+}
+
+///| Specialized hot loop for single-literal-tree meta-blocks (`lit_trees == 1`, fresh `Bytes`).
+///| Allocates `Bytes::new(left0)` directly so the compiler elides all per-write `Bytes.flags` checks.
+fn decode_mb_single_fresh(
+  b : BitReader,
+  out : OutBuf,
+  mb : MetaBlock,
+  left0 : Int,
+  window : Int,
+  dist : FixedArray[Int],
+) -> Int {
+  let buf = Bytes::new(left0)
+  let data = b.data
+  let fast_in_lim = b.len - 4
+  let mut pos = 0
+  let mut left = left0
+  let mut di = dist[4]
+
+  let commands = cmd_lut
+  let cmd_flat = mb.cmd_flat
+  let dst_flat = mb.dst_flat
+  let dst_map = mb.dst_map
+  let lit_flat = mb.lit_flat
+  let lit_mask = root_mask(lit_flat)
+  let cmd_mask = root_mask(cmd_flat)
+  let dst_mask = root_mask(dst_flat)
+
+  let lit = mb.lit
+  let cmd = mb.cmd
+  let dst = mb.dst
+  let postfix = mb.postfix
+  let direct = mb.direct
+  let postfix_mask = (1 << postfix) - 1
+  let lit0_single = mb.lit0_single
+
+  let mut cmd_base = mb.cmd_offs[cmd.kind]
+  let mut bitbuf = b.buf
+  let mut bitcnt = b.cnt
+  let mut in_pos = b.pos
+  let mut err = 0
+
+  while left > 0 {
+    if cmd.left == 0 {
+      b.buf = bitbuf
+      b.cnt = bitcnt
+      b.pos = in_pos
+      let cerr = cmd.next_code(b)
+      if cerr < 0 {
+        err = cerr
+        break
+      }
+      cmd_base = mb.cmd_offs[cmd.kind]
+      bitbuf = b.buf
+      bitcnt = b.cnt
+      in_pos = b.pos
+    }
+    cmd.left = cmd.left - 1
+
+    // Reload a full word from the byte containing the next bit.
+    let at = in_pos - ((bitcnt + 7) >> 3)
+    if at <= fast_in_lim - 4 {
+      let skip = (0 - bitcnt) & 7
+      bitbuf = data.read_u64_le(at) >> skip
+      in_pos = at + 8
+      bitcnt = 64 - skip
+    } else if bitcnt <= 32 {
+      refill_cold(b, bitbuf, bitcnt, in_pos)
+      bitbuf = b.buf
+      bitcnt = b.cnt
+      in_pos = b.pos
+    }
+
+    let ent = cmd_flat[cmd_base + (bitbuf & cmd_mask).to_int()]
+    let mut sym = 0
+    if ent > 0 {
+      let nb = (ent >> 16) & 31
+      if bitcnt < nb {
+        err = -1
+        break
+      }
+      bitbuf = bitbuf >> nb
+      bitcnt = bitcnt - nb
+      sym = ent & 65535
+    } else if ent < 0 {
+      if bitcnt < 8 {
+        err = -2
+        break
+      }
+      let enc = -ent
+      let sub_ent = cmd_flat[cmd_base + (enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+      if sub_ent <= 0 {
+        err = -3
+        break
+      }
+      let total = 8 + (sub_ent >> 16)
+      if bitcnt < total {
+        err = -4
+        break
+      }
+      bitbuf = bitbuf >> total
+      bitcnt = bitcnt - total
+      sym = sub_ent & 65535
+    } else {
+      err = -5
+      break
+    }
+
+    // One lookup supplies both lengths. Zero copy bits give a zero mask.
+    let lengths = commands[sym]
+    let ib = ((lengths >> 27) & 31UL).to_int()
+    let mut insert = (lengths & 32767UL).to_int()
+    let mut copy = ((lengths >> 15) & 4095UL).to_int()
+    let extra = ((lengths >> 32) & 63UL).to_int()
+    if bitcnt < extra {
+      refill_cold(b, bitbuf, bitcnt, in_pos)
+      bitbuf = b.buf
+      bitcnt = b.cnt
+      in_pos = b.pos
+      if bitcnt < extra {
+        err = if bitcnt < ib { -6 } else { -7 }
+        break
+      }
+    }
+    if ib == 0 {
+      copy = copy + (bitbuf & (lengths >> 40)).to_int()
+    } else {
+      insert = insert + (bitbuf & ((1UL << ib) - 1UL)).to_int()
+      copy = copy + ((bitbuf >> ib) & (lengths >> 40)).to_int()
+    }
+    bitbuf = bitbuf >> extra
+    bitcnt = bitcnt - extra
+
+    if insert > 0 {
+      if insert > left {
+        err = -8
+        break
+      }
+      let mut rem = insert
+      if insert == 1 && lit.left > 0 && bitcnt >= 8 {
+        let le = lit_flat[(bitbuf & lit_mask).to_int()]
+        if le > 0 {
+          let nb = (le >> 16) & 31
+          bitbuf = bitbuf >> nb
+          bitcnt = bitcnt - nb
+          buf[pos] = le.to_byte()
+          pos = pos + 1
+          lit.left = lit.left - 1
+          rem = 0
+        }
+      }
+      while rem > 0 {
+        if lit.left == 0 {
+          b.buf = bitbuf
+          b.cnt = bitcnt
+          b.pos = in_pos
+          let lerr = lit.next_code(b)
+          if lerr < 0 {
+            err = lerr
+            break
+          }
+          bitbuf = b.buf
+          bitcnt = b.cnt
+          in_pos = b.pos
+        }
+        let chunk = if lit.left < rem { lit.left } else { rem }
+        lit.left = lit.left - chunk
+        if lit0_single >= 0 {
+          let fb = lit0_single.to_byte()
+          let end_p = pos + chunk
+          let lim8 = end_p - 8
+          while pos <= lim8 {
+            buf[pos] = fb
+            buf[pos + 1] = fb
+            buf[pos + 2] = fb
+            buf[pos + 3] = fb
+            buf[pos + 4] = fb
+            buf[pos + 5] = fb
+            buf[pos + 6] = fb
+            buf[pos + 7] = fb
+            pos = pos + 8
+          }
+          while pos < end_p {
+            buf[pos] = fb
+            pos = pos + 1
+          }
+        } else {
+          let end_p = pos + chunk
+          // Decode four independent bytes per refill. Leave the
+          // partial word and input tail to the checked scalar loop.
+          if chunk >= 16 && lit_flat.length() == 256 && byte_code(lit_flat, 0) {
+            let r = rev8
+            while pos <= end_p - 4 && in_pos <= fast_in_lim {
+              if bitcnt < 32 {
+                bitbuf = bitbuf | (data.read_u32_le(in_pos).to_uint64() << bitcnt)
+                in_pos = in_pos + 4
+                bitcnt = bitcnt + 32
+              }
+              buf[pos] = r[(bitbuf & 255UL).to_int()].to_byte()
+              buf[pos + 1] = r[((bitbuf >> 8) & 255UL).to_int()].to_byte()
+              buf[pos + 2] = r[((bitbuf >> 16) & 255UL).to_int()].to_byte()
+              buf[pos + 3] = r[((bitbuf >> 24) & 255UL).to_int()].to_byte()
+              pos = pos + 4
+              bitbuf = bitbuf >> 32
+              bitcnt = bitcnt - 32
+            }
+          }
+          let fast_end = end_p - 4
+          while pos <= fast_end && in_pos <= fast_in_lim {
+            if bitcnt < 32 {
+              let w = data.read_u32_le(in_pos)
+              bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+              in_pos = in_pos + 4
+              bitcnt = bitcnt + 32
+            }
+            let e1 = lit_flat[(bitbuf & lit_mask).to_int()]
+            if e1 > 0 {
+              let nb1 = e1 >> 16
+              bitbuf = bitbuf >> nb1
+              bitcnt = bitcnt - nb1
+              buf[pos] = (e1 & 65535).to_byte()
+              pos = pos + 1
+              let e2 = lit_flat[(bitbuf & lit_mask).to_int()]
+              if e2 > 0 {
+                let nb2 = e2 >> 16
+                bitbuf = bitbuf >> nb2
+                bitcnt = bitcnt - nb2
+                buf[pos] = (e2 & 65535).to_byte()
+                pos = pos + 1
+                let e3 = lit_flat[(bitbuf & lit_mask).to_int()]
+                if e3 > 0 {
+                  let nb3 = e3 >> 16
+                  bitbuf = bitbuf >> nb3
+                  bitcnt = bitcnt - nb3
+                  buf[pos] = (e3 & 65535).to_byte()
+                  pos = pos + 1
+                  let e4 = lit_flat[(bitbuf & lit_mask).to_int()]
+                  if e4 > 0 {
+                    let nb4 = e4 >> 16
+                    bitbuf = bitbuf >> nb4
+                    bitcnt = bitcnt - nb4
+                    buf[pos] = (e4 & 65535).to_byte()
+                    pos = pos + 1
+                  }
+                }
+              }
+              continue
+            }
+            if e1 < 0 {
+              let enc = -e1
+              let se = lit_flat[(enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+              if se <= 0 {
+                err = -11
+                break
+              }
+              let tot = 8 + (se >> 16)
+              bitbuf = bitbuf >> tot
+              bitcnt = bitcnt - tot
+              buf[pos] = (se & 65535).to_byte()
+              pos = pos + 1
+            } else {
+              err = -13
+              break
+            }
+          }
+          if err < 0 {
+            break
+          }
+          while pos < end_p {
+            if bitcnt < 15 {
+              if in_pos <= fast_in_lim {
+                let w = data.read_u32_le(in_pos)
+                bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+                in_pos = in_pos + 4
+                bitcnt = bitcnt + 32
+              } else {
+                refill_cold(b, bitbuf, bitcnt, in_pos)
+                bitbuf = b.buf
+                bitcnt = b.cnt
+                in_pos = b.pos
+              }
+            }
+            let le = lit_flat[(bitbuf & lit_mask).to_int()]
+            if le > 0 {
+              let nb = le >> 16
+              if bitcnt < nb {
+                err = -9
+                break
+              }
+              bitbuf = bitbuf >> nb
+              bitcnt = bitcnt - nb
+              buf[pos] = (le & 65535).to_byte()
+            } else if le < 0 {
+              if bitcnt < 8 {
+                err = -10
+                break
+              }
+              let enc = -le
+              let se = lit_flat[(enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+              if se <= 0 {
+                err = -11
+                break
+              }
+              let tot = 8 + (se >> 16)
+              if bitcnt < tot {
+                err = -12
+                break
+              }
+              bitbuf = bitbuf >> tot
+              bitcnt = bitcnt - tot
+              buf[pos] = (se & 65535).to_byte()
+            } else {
+              err = -13
+              break
+            }
+            pos = pos + 1
+          }
+          if err < 0 {
+            break
+          }
+        }
+        rem = rem - chunk
+      }
+      if err < 0 {
+        break
+      }
+      left = left - insert
+      if left == 0 {
+        break
+      }
+    }
+
+    let mut code = 0
+    if sym >= 128 {
+      if dst.left == 0 {
+        b.buf = bitbuf
+        b.cnt = bitcnt
+        b.pos = in_pos
+        let derr = dst.next_code(b)
+        if derr < 0 {
+          err = derr
+          break
+        }
+        bitbuf = b.buf
+        bitcnt = b.cnt
+        in_pos = b.pos
+      }
+      dst.left = dst.left - 1
+      let cidx = ((lengths >> 38) & 3UL).to_int()
+      let doff = dst_map[dst.kind * 4 + cidx]
+      if bitcnt < 15 {
+        if in_pos <= fast_in_lim {
+          let w = data.read_u32_le(in_pos)
+          bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+          in_pos = in_pos + 4
+          bitcnt = bitcnt + 32
+        } else {
+          refill_cold(b, bitbuf, bitcnt, in_pos)
+          bitbuf = b.buf
+          bitcnt = b.cnt
+          in_pos = b.pos
+        }
+      }
+      let dent = dst_flat[doff + (bitbuf & dst_mask).to_int()]
+      if dent > 0 {
+        let nb = (dent >> 16) & 31
+        if bitcnt < nb {
+          err = -14
+          break
+        }
+        bitbuf = bitbuf >> nb
+        bitcnt = bitcnt - nb
+        code = dent & 65535
+      } else if dent < 0 {
+        if bitcnt < 8 {
+          err = -15
+          break
+        }
+        let enc = -dent
+        let sub_ent = dst_flat[doff + (enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+        if sub_ent <= 0 {
+          err = -16
+          break
+        }
+        let total = 8 + (sub_ent >> 16)
+        if bitcnt < total {
+          err = -17
+          break
+        }
+        bitbuf = bitbuf >> total
+        bitcnt = bitcnt - total
+        code = sub_ent & 65535
+      } else {
+        err = -18
+        break
+      }
+    }
+
+    let d = if code < 4 {
+      dist[(di - code) & 3]
+    } else if code < 16 {
+      dist[(di - distance_back[code]) & 3] + distance_delta[code]
+    } else if code < 16 + direct {
+      code - 15
+    } else {
+      let x = code - direct - 16
+      let h = x >> postfix
+      let nbits = 1 + (h >> 1)
+      let low = x & postfix_mask
+      let off = ((2 + (h & 1)) << nbits) - 4
+      if bitcnt < nbits {
+        refill_cold(b, bitbuf, bitcnt, in_pos)
+        bitbuf = b.buf
+        bitcnt = b.cnt
+        in_pos = b.pos
+        if bitcnt < nbits {
+          err = -19
+          break
+        }
+      }
+      let ex = (bitbuf & ((1UL << nbits) - 1UL)).to_int()
+      bitbuf = bitbuf >> nbits
+      bitcnt = bitcnt - nbits
+      ((off + ex) << postfix) + low + direct + 1
+    }
+
+    if d <= 0 {
+      err = -20
+      break
+    }
+
+    let reach = if pos < window { pos } else { window }
+    if d > reach {
+      if copy < 4 || copy > 24 {
+        err = -21
+        break
+      }
+      let written = write_dict_word_fast(buf, pos, copy, d - reach - 1, left)
+      if written < 0 {
+        err = if written == -1 { -22 } else { -23 }
+        break
+      }
+      pos = pos + written
+      left = left - written
+    } else {
+      if code != 0 {
+        di = (di + 1) & 3
+        dist[di] = d
+      }
+      if copy > left {
+        err = -24
+        break
+      }
+      if copy == 4 && d >= 4 {
+        buf.write_u32_le(pos, buf.read_u32_le(pos - d))
+      } else if copy <= d {
+        buf.blit_to(buf, pos - d, pos, copy)
+      } else {
+        copy_overlap(buf, pos, d, copy)
+      }
+      pos = pos + copy
+      left = left - copy
+    }
+  }
+
+  b.buf = bitbuf
+  b.cnt = bitcnt
+  b.pos = in_pos
+  out.buf = buf
+  out.n = pos
+  dist[4] = di
+  err
+}
+
+///| Specialized hot loop for single-literal-tree meta-blocks (`lit_trees == 1`).
+fn decode_mb_single(
+  b : BitReader,
+  out : OutBuf,
+  mb : MetaBlock,
+  left0 : Int,
+  window : Int,
+  dist : FixedArray[Int],
+) -> Int {
+  let data = b.data
+  let fast_in_lim = b.len - 4
+  let buf = out.buf
+  let mut pos = out.n
+  let mut left = left0
+  let mut di = dist[4]
+
+  let commands = cmd_lut
+  let cmd_flat = mb.cmd_flat
+  let dst_flat = mb.dst_flat
+  let dst_map = mb.dst_map
+  let lit_flat = mb.lit_flat
+  let lit_mask = root_mask(lit_flat)
+  let cmd_mask = root_mask(cmd_flat)
+  let dst_mask = root_mask(dst_flat)
+
+  let lit = mb.lit
+  let cmd = mb.cmd
+  let dst = mb.dst
+  let postfix = mb.postfix
+  let direct = mb.direct
+  let postfix_mask = (1 << postfix) - 1
+  let lit0_single = mb.lit0_single
+
+  let mut cmd_base = mb.cmd_offs[cmd.kind]
+  let mut bitbuf = b.buf
+  let mut bitcnt = b.cnt
+  let mut in_pos = b.pos
+  let mut err = 0
+
+  while left > 0 {
+    if cmd.left == 0 {
+      b.buf = bitbuf
+      b.cnt = bitcnt
+      b.pos = in_pos
+      let cerr = cmd.next_code(b)
+      if cerr < 0 {
+        err = cerr
+        break
+      }
+      cmd_base = mb.cmd_offs[cmd.kind]
+      bitbuf = b.buf
+      bitcnt = b.cnt
+      in_pos = b.pos
+    }
+    cmd.left = cmd.left - 1
+
+    // Reload a full word from the byte containing the next bit.
+    let at = in_pos - ((bitcnt + 7) >> 3)
+    if at <= fast_in_lim - 4 {
+      let skip = (0 - bitcnt) & 7
+      bitbuf = data.read_u64_le(at) >> skip
+      in_pos = at + 8
+      bitcnt = 64 - skip
+    } else if bitcnt <= 32 {
+      refill_cold(b, bitbuf, bitcnt, in_pos)
+      bitbuf = b.buf
+      bitcnt = b.cnt
+      in_pos = b.pos
+    }
+
+    let ent = cmd_flat[cmd_base + (bitbuf & cmd_mask).to_int()]
+    let mut sym = 0
+    if ent > 0 {
+      let nb = (ent >> 16) & 31
+      if bitcnt < nb {
+        err = -1
+        break
+      }
+      bitbuf = bitbuf >> nb
+      bitcnt = bitcnt - nb
+      sym = ent & 65535
+    } else if ent < 0 {
+      if bitcnt < 8 {
+        err = -2
+        break
+      }
+      let enc = -ent
+      let sub_ent = cmd_flat[cmd_base + (enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+      if sub_ent <= 0 {
+        err = -3
+        break
+      }
+      let total = 8 + (sub_ent >> 16)
+      if bitcnt < total {
+        err = -4
+        break
+      }
+      bitbuf = bitbuf >> total
+      bitcnt = bitcnt - total
+      sym = sub_ent & 65535
+    } else {
+      err = -5
+      break
+    }
+
+    // One lookup supplies both lengths. Zero copy bits give a zero mask.
+    let lengths = commands[sym]
+    let ib = ((lengths >> 27) & 31UL).to_int()
+    let mut insert = (lengths & 32767UL).to_int()
+    let mut copy = ((lengths >> 15) & 4095UL).to_int()
+    let extra = ((lengths >> 32) & 63UL).to_int()
+    if bitcnt < extra {
+      refill_cold(b, bitbuf, bitcnt, in_pos)
+      bitbuf = b.buf
+      bitcnt = b.cnt
+      in_pos = b.pos
+      if bitcnt < extra {
+        err = if bitcnt < ib { -6 } else { -7 }
+        break
+      }
+    }
+    if ib == 0 {
+      copy = copy + (bitbuf & (lengths >> 40)).to_int()
+    } else {
+      insert = insert + (bitbuf & ((1UL << ib) - 1UL)).to_int()
+      copy = copy + ((bitbuf >> ib) & (lengths >> 40)).to_int()
+    }
+    bitbuf = bitbuf >> extra
+    bitcnt = bitcnt - extra
+
+    if insert > 0 {
+      if insert > left {
+        err = -8
+        break
+      }
+      let mut rem = insert
+      if insert == 1 && lit.left > 0 && bitcnt >= 8 {
+        let le = lit_flat[(bitbuf & lit_mask).to_int()]
+        if le > 0 {
+          let nb = (le >> 16) & 31
+          bitbuf = bitbuf >> nb
+          bitcnt = bitcnt - nb
+          buf[pos] = le.to_byte()
+          pos = pos + 1
+          lit.left = lit.left - 1
+          rem = 0
+        }
+      }
+      while rem > 0 {
+        if lit.left == 0 {
+          b.buf = bitbuf
+          b.cnt = bitcnt
+          b.pos = in_pos
+          let lerr = lit.next_code(b)
+          if lerr < 0 {
+            err = lerr
+            break
+          }
+          bitbuf = b.buf
+          bitcnt = b.cnt
+          in_pos = b.pos
+        }
+        let chunk = if lit.left < rem { lit.left } else { rem }
+        lit.left = lit.left - chunk
+        if lit0_single < 0 && chunk <= 4 && in_pos <= fast_in_lim {
+          let mut k = 0
+          while k < chunk {
+            if bitcnt < 15 {
+              if in_pos <= fast_in_lim {
+                let w = data.read_u32_le(in_pos)
+                bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+                in_pos = in_pos + 4
+                bitcnt = bitcnt + 32
+              } else {
+                refill_cold(b, bitbuf, bitcnt, in_pos)
+                bitbuf = b.buf
+                bitcnt = b.cnt
+                in_pos = b.pos
+              }
+            }
+            let le = lit_flat[(bitbuf & lit_mask).to_int()]
+            if le > 0 {
+              let nb = le >> 16
+              if bitcnt < nb {
+                err = -9
+                break
+              }
+              bitbuf = bitbuf >> nb
+              bitcnt = bitcnt - nb
+              buf[pos] = (le & 65535).to_byte()
+            } else if le < 0 {
+              if bitcnt < 8 {
+                err = -10
+                break
+              }
+              let enc = -le
+              let se = lit_flat[(enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+              if se <= 0 {
+                err = -11
+                break
+              }
+              let tot = 8 + (se >> 16)
+              if bitcnt < tot {
+                err = -12
+                break
+              }
+              bitbuf = bitbuf >> tot
+              bitcnt = bitcnt - tot
+              buf[pos] = (se & 65535).to_byte()
+            } else {
+              err = -13
+              break
+            }
+            pos = pos + 1
+            k = k + 1
+          }
+          if err < 0 {
+            break
+          }
+        } else {
+          b.buf = bitbuf
+          b.cnt = bitcnt
+          b.pos = in_pos
+          let lerr = decode_lits_single(b, buf, pos, chunk, lit_flat, lit0_single)
+          if lerr < 0 {
+            err = lerr
+            break
+          }
+          bitbuf = b.buf
+          bitcnt = b.cnt
+          in_pos = b.pos
+          pos = pos + chunk
+        }
+        rem = rem - chunk
+      }
+      if err < 0 {
+        break
+      }
+      left = left - insert
+      if left == 0 {
+        break
+      }
+    }
+
+    let mut code = 0
+    if sym >= 128 {
+      if dst.left == 0 {
+        b.buf = bitbuf
+        b.cnt = bitcnt
+        b.pos = in_pos
+        let derr = dst.next_code(b)
+        if derr < 0 {
+          err = derr
+          break
+        }
+        bitbuf = b.buf
+        bitcnt = b.cnt
+        in_pos = b.pos
+      }
+      dst.left = dst.left - 1
+      let cidx = ((lengths >> 38) & 3UL).to_int()
+      let doff = dst_map[dst.kind * 4 + cidx]
+      if bitcnt < 15 {
+        if in_pos <= fast_in_lim {
+          let w = data.read_u32_le(in_pos)
+          bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+          in_pos = in_pos + 4
+          bitcnt = bitcnt + 32
+        } else {
+          refill_cold(b, bitbuf, bitcnt, in_pos)
+          bitbuf = b.buf
+          bitcnt = b.cnt
+          in_pos = b.pos
+        }
+      }
+      let dent = dst_flat[doff + (bitbuf & dst_mask).to_int()]
+      if dent > 0 {
+        let nb = (dent >> 16) & 31
+        if bitcnt < nb {
+          err = -14
+          break
+        }
+        bitbuf = bitbuf >> nb
+        bitcnt = bitcnt - nb
+        code = dent & 65535
+      } else if dent < 0 {
+        if bitcnt < 8 {
+          err = -15
+          break
+        }
+        let enc = -dent
+        let sub_ent = dst_flat[doff + (enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+        if sub_ent <= 0 {
+          err = -16
+          break
+        }
+        let total = 8 + (sub_ent >> 16)
+        if bitcnt < total {
+          err = -17
+          break
+        }
+        bitbuf = bitbuf >> total
+        bitcnt = bitcnt - total
+        code = sub_ent & 65535
+      } else {
+        err = -18
+        break
+      }
+    }
+
+    let d = if code < 4 {
+      dist[(di - code) & 3]
+    } else if code < 16 {
+      dist[(di - distance_back[code]) & 3] + distance_delta[code]
+    } else if code < 16 + direct {
+      code - 15
+    } else {
+      let x = code - direct - 16
+      let h = x >> postfix
+      let nbits = 1 + (h >> 1)
+      let low = x & postfix_mask
+      let off = ((2 + (h & 1)) << nbits) - 4
+      if bitcnt < nbits {
+        refill_cold(b, bitbuf, bitcnt, in_pos)
+        bitbuf = b.buf
+        bitcnt = b.cnt
+        in_pos = b.pos
+        if bitcnt < nbits {
+          err = -19
+          break
+        }
+      }
+      let ex = (bitbuf & ((1UL << nbits) - 1UL)).to_int()
+      bitbuf = bitbuf >> nbits
+      bitcnt = bitcnt - nbits
+      ((off + ex) << postfix) + low + direct + 1
+    }
+
+    if d <= 0 {
+      err = -20
+      break
+    }
+
+    let reach = if pos < window { pos } else { window }
+    if d > reach {
+      if copy < 4 || copy > 24 {
+        err = -21
+        break
+      }
+      let written = write_dict_word_fast(buf, pos, copy, d - reach - 1, left)
+      if written < 0 {
+        err = if written == -1 { -22 } else { -23 }
+        break
+      }
+      pos = pos + written
+      left = left - written
+    } else {
+      if code != 0 {
+        di = (di + 1) & 3
+        dist[di] = d
+      }
+      if copy > left {
+        err = -24
+        break
+      }
+      if copy == 4 && d >= 4 {
+        buf.write_u32_le(pos, buf.read_u32_le(pos - d))
+      } else if copy <= d {
+        buf.blit_to(buf, pos - d, pos, copy)
+      } else {
+        copy_overlap(buf, pos, d, copy)
+      }
+      pos = pos + copy
+      left = left - copy
+    }
+  }
+
+  b.buf = bitbuf
+  b.cnt = bitcnt
+  b.pos = in_pos
+  out.n = pos
+  dist[4] = di
+  err
+}
+
+///| Decode context-modeled literals into the reserved output range.
+fn decode_mb_multi(
+  b : BitReader,
+  out : OutBuf,
+  mb : MetaBlock,
+  left0 : Int,
+  window : Int,
+  dist : FixedArray[Int],
+) -> Int {
+  let data = b.data
+  let fast_in_lim = b.len - 4
+  let buf = out.buf
+  let mut pos = out.n
+  let mut left = left0
+  let mut di = dist[4]
+
+  let commands = cmd_lut
+  let lut = static_context_lut
+  let cmd_flat = mb.cmd_flat
+  let dst_flat = mb.dst_flat
+  let dst_map = mb.dst_map
+  let lit_flat = mb.lit_flat
+  let lit_map = mb.lit_map
+
+  let lit = mb.lit
+  let cmd = mb.cmd
+  let dst = mb.dst
+  let postfix = mb.postfix
+  let direct = mb.direct
+  let postfix_mask = (1 << postfix) - 1
+
+  let mut cmd_base = mb.cmd_offs[cmd.kind]
+
+  let mut bitbuf = b.buf
+  let mut bitcnt = b.cnt
+  let mut in_pos = b.pos
+  let mut err = 0
+
+  while left > 0 {
+    if cmd.left == 0 {
+      b.buf = bitbuf
+      b.cnt = bitcnt
+      b.pos = in_pos
+      let cerr = cmd.next_code(b)
+      if cerr < 0 {
+        err = cerr
+        break
+      }
+      cmd_base = mb.cmd_offs[cmd.kind]
+      bitbuf = b.buf
+      bitcnt = b.cnt
+      in_pos = b.pos
+    }
+    cmd.left = cmd.left - 1
+
+    if bitcnt <= 32 {
+      if in_pos <= fast_in_lim {
+        let w = data.read_u32_le(in_pos)
+        bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+        in_pos = in_pos + 4
+        bitcnt = bitcnt + 32
+      } else {
+        refill_cold(b, bitbuf, bitcnt, in_pos)
+        bitbuf = b.buf
+        bitcnt = b.cnt
+        in_pos = b.pos
+      }
+    }
+
+    let ent = cmd_flat[cmd_base + (bitbuf & 255UL).to_int()]
+    let mut sym = 0
+    if ent > 0 {
+      let nb = (ent >> 16) & 31
+      if bitcnt < nb {
+        err = -1
+        break
+      }
+      bitbuf = bitbuf >> nb
+      bitcnt = bitcnt - nb
+      sym = ent & 65535
+    } else if ent < 0 {
+      if bitcnt < 8 {
+        err = -2
+        break
+      }
+      let enc = -ent
+      let sub_ent = cmd_flat[cmd_base + (enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+      if sub_ent <= 0 {
+        err = -3
+        break
+      }
+      let total = 8 + (sub_ent >> 16)
+      if bitcnt < total {
+        err = -4
+        break
+      }
+      bitbuf = bitbuf >> total
+      bitcnt = bitcnt - total
+      sym = sub_ent & 65535
+    } else {
+      err = -5
+      break
+    }
+
+    // One lookup supplies both lengths. Zero copy bits give a zero mask.
+    let lengths = commands[sym]
+    let ib = ((lengths >> 27) & 31UL).to_int()
+    let mut insert = (lengths & 32767UL).to_int()
+    let mut copy = ((lengths >> 15) & 4095UL).to_int()
+    let extra = ((lengths >> 32) & 63UL).to_int()
+    if bitcnt < extra {
+      refill_cold(b, bitbuf, bitcnt, in_pos)
+      bitbuf = b.buf
+      bitcnt = b.cnt
+      in_pos = b.pos
+      if bitcnt < extra {
+        err = if bitcnt < ib { -6 } else { -7 }
+        break
+      }
+    }
+    if ib == 0 {
+      copy = copy + (bitbuf & (lengths >> 40)).to_int()
+    } else {
+      insert = insert + (bitbuf & ((1UL << ib) - 1UL)).to_int()
+      copy = copy + ((bitbuf >> ib) & (lengths >> 40)).to_int()
+    }
+    bitbuf = bitbuf >> extra
+    bitcnt = bitcnt - extra
+
+    if insert > 0 {
+      if insert > left {
+        err = -8
+        break
+      }
+      // Context is consumed only by inserts. Load history once per run.
+      let mut prev1 = if pos >= 1 { buf[pos - 1].to_int() } else { 0 }
+      let mut prev2 = if pos >= 2 { buf[pos - 2].to_int() } else { 0 }
+      let mut rem = insert
+      while rem > 0 {
+        if lit.left == 0 {
+          b.buf = bitbuf
+          b.cnt = bitcnt
+          b.pos = in_pos
+          let lerr = lit.next_code(b)
+          if lerr < 0 {
+            err = lerr
+            break
+          }
+          bitbuf = b.buf
+          bitcnt = b.cnt
+          in_pos = b.pos
+        }
+        let lk = lit.kind
+        let cur_lit_mode1 = mb.modes[lk] * 512
+        let cur_lit_mode2 = cur_lit_mode1 + 256
+        let cur_lit_map_base = lk * 64
+        let chunk = if lit.left < rem { lit.left } else { rem }
+        lit.left = lit.left - chunk
+        let end_p = pos + chunk
+        while pos < end_p {
+          if bitcnt < 15 {
+            if in_pos <= fast_in_lim {
+              let w = data.read_u32_le(in_pos)
+              bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+              in_pos = in_pos + 4
+              bitcnt = bitcnt + 32
+            } else {
+              refill_cold(b, bitbuf, bitcnt, in_pos)
+              bitbuf = b.buf
+              bitcnt = b.cnt
+              in_pos = b.pos
+            }
+          }
+          let ctx = lut[cur_lit_mode1 + prev1] | lut[cur_lit_mode2 + prev2]
+          let loff = lit_map[cur_lit_map_base + ctx]
+          let le = lit_flat[loff + (bitbuf & 255UL).to_int()]
+          let mut lb = 0
+          if le > 0 {
+            let nb = (le >> 16) & 31
+            if bitcnt < nb {
+              err = -9
+              break
+            }
+            bitbuf = bitbuf >> nb
+            bitcnt = bitcnt - nb
+            lb = le & 65535
+          } else if le < 0 {
+            if bitcnt < 8 {
+              err = -10
+              break
+            }
+            let enc = -le
+            let se = lit_flat[loff + (enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+            if se <= 0 {
+              err = -11
+              break
+            }
+            let tot = 8 + (se >> 16)
+            if bitcnt < tot {
+              err = -12
+              break
+            }
+            bitbuf = bitbuf >> tot
+            bitcnt = bitcnt - tot
+            lb = se & 65535
+          } else {
+            err = -13
+            break
+          }
+          buf[pos] = lb.to_byte()
+          pos = pos + 1
+          prev2 = prev1
+          prev1 = lb
+        }
+        if err < 0 {
+          break
+        }
+        rem = rem - chunk
+      }
+      if err < 0 {
+        break
+      }
+      left = left - insert
+      if left == 0 {
+        break
+      }
+    }
+
+    let mut code = 0
+    if sym >= 128 {
+      if dst.left == 0 {
+        b.buf = bitbuf
+        b.cnt = bitcnt
+        b.pos = in_pos
+        let derr = dst.next_code(b)
+        if derr < 0 {
+          err = derr
+          break
+        }
+        bitbuf = b.buf
+        bitcnt = b.cnt
+        in_pos = b.pos
+      }
+      dst.left = dst.left - 1
+      let cidx = ((lengths >> 38) & 3UL).to_int()
+      let doff = dst_map[dst.kind * 4 + cidx]
+      if bitcnt < 15 {
+        if in_pos <= fast_in_lim {
+          let w = data.read_u32_le(in_pos)
+          bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+          in_pos = in_pos + 4
+          bitcnt = bitcnt + 32
+        } else {
+          refill_cold(b, bitbuf, bitcnt, in_pos)
+          bitbuf = b.buf
+          bitcnt = b.cnt
+          in_pos = b.pos
+        }
+      }
+      let dent = dst_flat[doff + (bitbuf & 255UL).to_int()]
+      if dent > 0 {
+        let nb = (dent >> 16) & 31
+        if bitcnt < nb {
+          err = -14
+          break
+        }
+        bitbuf = bitbuf >> nb
+        bitcnt = bitcnt - nb
+        code = dent & 65535
+      } else if dent < 0 {
+        if bitcnt < 8 {
+          err = -15
+          break
+        }
+        let enc = -dent
+        let sub_ent = dst_flat[doff + (enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+        if sub_ent <= 0 {
+          err = -16
+          break
+        }
+        let total = 8 + (sub_ent >> 16)
+        if bitcnt < total {
+          err = -17
+          break
+        }
+        bitbuf = bitbuf >> total
+        bitcnt = bitcnt - total
+        code = sub_ent & 65535
+      } else {
+        err = -18
+        break
+      }
+    }
+
+    let d = if code < 4 {
+      dist[(di - code) & 3]
+    } else if code < 16 {
+      dist[(di - distance_back[code]) & 3] + distance_delta[code]
+    } else if code < 16 + direct {
+      code - 15
+    } else {
+      let x = code - direct - 16
+      let h = x >> postfix
+      let nbits = 1 + (h >> 1)
+      let low = x & postfix_mask
+      let off = ((2 + (h & 1)) << nbits) - 4
+      if bitcnt < nbits {
+        refill_cold(b, bitbuf, bitcnt, in_pos)
+        bitbuf = b.buf
+        bitcnt = b.cnt
+        in_pos = b.pos
+        if bitcnt < nbits {
+          err = -19
+          break
+        }
+      }
+      let ex = (bitbuf & ((1UL << nbits) - 1UL)).to_int()
+      bitbuf = bitbuf >> nbits
+      bitcnt = bitcnt - nbits
+      ((off + ex) << postfix) + low + direct + 1
+    }
+
+    if d <= 0 {
+      err = -20
+      break
+    }
+
+    let reach = if pos < window { pos } else { window }
+    if d > reach {
+      if copy < 4 || copy > 24 {
+        err = -21
+        break
+      }
+      let written = write_dict_word_fast(buf, pos, copy, d - reach - 1, left)
+      if written < 0 {
+        err = if written == -1 { -22 } else { -23 }
+        break
+      }
+      pos = pos + written
+      left = left - written
+    } else {
+      if code != 0 {
+        di = (di + 1) & 3
+        dist[di] = d
+      }
+      if copy > left {
+        err = -24
+        break
+      }
+      if copy <= d {
+        buf.blit_to(buf, pos - d, pos, copy)
+      } else {
+        copy_overlap(buf, pos, d, copy)
+      }
+      pos = pos + copy
+      left = left - copy
+    }
+  }
+
+  b.buf = bitbuf
+  b.cnt = bitcnt
+  b.pos = in_pos
+  out.n = pos
+  dist[4] = di
+  err
+}
+
+///| Same command and distance handling as decode_mb_multi. Keep
+///| the byte-code branch out of the ordinary per-literal loop.
+fn decode_mb_multi_byte_code(
+  b : BitReader,
+  out : OutBuf,
+  mb : MetaBlock,
+  left0 : Int,
+  window : Int,
+  dist : FixedArray[Int],
+) -> Int {
+  let data = b.data
+  let fast_in_lim = b.len - 4
+  let buf = out.buf
+  let mut pos = out.n
+  let mut left = left0
+  let mut di = dist[4]
+
+  let commands = cmd_lut
+  let lut = static_context_lut
+  let cmd_flat = mb.cmd_flat
+  let dst_flat = mb.dst_flat
+  let dst_map = mb.dst_map
+  let lit_flat = mb.lit_flat
+  let lit_map = mb.lit_map
+
+  let lit = mb.lit
+  let cmd = mb.cmd
+  let dst = mb.dst
+  let postfix = mb.postfix
+  let direct = mb.direct
+  let postfix_mask = (1 << postfix) - 1
+
+  let mut cmd_base = mb.cmd_offs[cmd.kind]
+
+  let mut bitbuf = b.buf
+  let mut bitcnt = b.cnt
+  let mut in_pos = b.pos
+  let mut err = 0
+
+  while left > 0 {
+    if cmd.left == 0 {
+      b.buf = bitbuf
+      b.cnt = bitcnt
+      b.pos = in_pos
+      let cerr = cmd.next_code(b)
+      if cerr < 0 {
+        err = cerr
+        break
+      }
+      cmd_base = mb.cmd_offs[cmd.kind]
+      bitbuf = b.buf
+      bitcnt = b.cnt
+      in_pos = b.pos
+    }
+    cmd.left = cmd.left - 1
+
+    if bitcnt <= 32 {
+      if in_pos <= fast_in_lim {
+        let w = data.read_u32_le(in_pos)
+        bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+        in_pos = in_pos + 4
+        bitcnt = bitcnt + 32
+      } else {
+        refill_cold(b, bitbuf, bitcnt, in_pos)
+        bitbuf = b.buf
+        bitcnt = b.cnt
+        in_pos = b.pos
+      }
+    }
+
+    let ent = cmd_flat[cmd_base + (bitbuf & 255UL).to_int()]
+    let mut sym = 0
+    if ent > 0 {
+      let nb = (ent >> 16) & 31
+      if bitcnt < nb {
+        err = -1
+        break
+      }
+      bitbuf = bitbuf >> nb
+      bitcnt = bitcnt - nb
+      sym = ent & 65535
+    } else if ent < 0 {
+      if bitcnt < 8 {
+        err = -2
+        break
+      }
+      let enc = -ent
+      let sub_ent = cmd_flat[cmd_base + (enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+      if sub_ent <= 0 {
+        err = -3
+        break
+      }
+      let total = 8 + (sub_ent >> 16)
+      if bitcnt < total {
+        err = -4
+        break
+      }
+      bitbuf = bitbuf >> total
+      bitcnt = bitcnt - total
+      sym = sub_ent & 65535
+    } else {
+      err = -5
+      break
+    }
+
+    // One lookup supplies both lengths. Zero copy bits give a zero mask.
+    let lengths = commands[sym]
+    let ib = ((lengths >> 27) & 31UL).to_int()
+    let mut insert = (lengths & 32767UL).to_int()
+    let mut copy = ((lengths >> 15) & 4095UL).to_int()
+    let extra = ((lengths >> 32) & 63UL).to_int()
+    if bitcnt < extra {
+      refill_cold(b, bitbuf, bitcnt, in_pos)
+      bitbuf = b.buf
+      bitcnt = b.cnt
+      in_pos = b.pos
+      if bitcnt < extra {
+        err = if bitcnt < ib { -6 } else { -7 }
+        break
+      }
+    }
+    if ib == 0 {
+      copy = copy + (bitbuf & (lengths >> 40)).to_int()
+    } else {
+      insert = insert + (bitbuf & ((1UL << ib) - 1UL)).to_int()
+      copy = copy + ((bitbuf >> ib) & (lengths >> 40)).to_int()
+    }
+    bitbuf = bitbuf >> extra
+    bitcnt = bitcnt - extra
+
+    if insert > 0 {
+      if insert > left {
+        err = -8
+        break
+      }
+      // Context is consumed only by inserts. Load history once per run.
+      let mut prev1 = if pos >= 1 { buf[pos - 1].to_int() } else { 0 }
+      let mut prev2 = if pos >= 2 { buf[pos - 2].to_int() } else { 0 }
+      let mut rem = insert
+      while rem > 0 {
+        if lit.left == 0 {
+          b.buf = bitbuf
+          b.cnt = bitcnt
+          b.pos = in_pos
+          let lerr = lit.next_code(b)
+          if lerr < 0 {
+            err = lerr
+            break
+          }
+          bitbuf = b.buf
+          bitcnt = b.cnt
+          in_pos = b.pos
+        }
+        let lk = lit.kind
+        let cur_lit_mode1 = mb.modes[lk] * 512
+        let cur_lit_mode2 = cur_lit_mode1 + 256
+        let cur_lit_map_base = lk * 64
+        let chunk = if lit.left < rem { lit.left } else { rem }
+        lit.left = lit.left - chunk
+        let end_p = pos + chunk
+        while pos < end_p {
+          if bitcnt < 15 {
+            if in_pos <= fast_in_lim {
+              let w = data.read_u32_le(in_pos)
+              bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+              in_pos = in_pos + 4
+              bitcnt = bitcnt + 32
+            } else {
+              refill_cold(b, bitbuf, bitcnt, in_pos)
+              bitbuf = b.buf
+              bitcnt = b.cnt
+              in_pos = b.pos
+            }
+          }
+          let ctx = lut[cur_lit_mode1 + prev1] | lut[cur_lit_mode2 + prev2]
+          let loff = lit_map[cur_lit_map_base + ctx]
+          if loff < 0 {
+            if bitcnt < 8 {
+              err = -9
+              break
+            }
+            prev2 = prev1
+            prev1 = rev8[(bitbuf & 255UL).to_int()]
+            buf[pos] = prev1.to_byte()
+            pos = pos + 1
+            bitbuf = bitbuf >> 8
+            bitcnt = bitcnt - 8
+            continue
+          }
+          let le = lit_flat[loff + (bitbuf & 255UL).to_int()]
+          let mut lb = 0
+          if le > 0 {
+            let nb = (le >> 16) & 31
+            if bitcnt < nb {
+              err = -9
+              break
+            }
+            bitbuf = bitbuf >> nb
+            bitcnt = bitcnt - nb
+            lb = le & 65535
+          } else if le < 0 {
+            if bitcnt < 8 {
+              err = -10
+              break
+            }
+            let enc = -le
+            let se = lit_flat[loff + (enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+            if se <= 0 {
+              err = -11
+              break
+            }
+            let tot = 8 + (se >> 16)
+            if bitcnt < tot {
+              err = -12
+              break
+            }
+            bitbuf = bitbuf >> tot
+            bitcnt = bitcnt - tot
+            lb = se & 65535
+          } else {
+            err = -13
+            break
+          }
+          buf[pos] = lb.to_byte()
+          pos = pos + 1
+          prev2 = prev1
+          prev1 = lb
+        }
+        if err < 0 {
+          break
+        }
+        rem = rem - chunk
+      }
+      if err < 0 {
+        break
+      }
+      left = left - insert
+      if left == 0 {
+        break
+      }
+    }
+
+    let mut code = 0
+    if sym >= 128 {
+      if dst.left == 0 {
+        b.buf = bitbuf
+        b.cnt = bitcnt
+        b.pos = in_pos
+        let derr = dst.next_code(b)
+        if derr < 0 {
+          err = derr
+          break
+        }
+        bitbuf = b.buf
+        bitcnt = b.cnt
+        in_pos = b.pos
+      }
+      dst.left = dst.left - 1
+      let cidx = ((lengths >> 38) & 3UL).to_int()
+      let doff = dst_map[dst.kind * 4 + cidx]
+      if bitcnt < 15 {
+        if in_pos <= fast_in_lim {
+          let w = data.read_u32_le(in_pos)
+          bitbuf = bitbuf | (w.to_uint64() << bitcnt)
+          in_pos = in_pos + 4
+          bitcnt = bitcnt + 32
+        } else {
+          refill_cold(b, bitbuf, bitcnt, in_pos)
+          bitbuf = b.buf
+          bitcnt = b.cnt
+          in_pos = b.pos
+        }
+      }
+      let dent = dst_flat[doff + (bitbuf & 255UL).to_int()]
+      if dent > 0 {
+        let nb = (dent >> 16) & 31
+        if bitcnt < nb {
+          err = -14
+          break
+        }
+        bitbuf = bitbuf >> nb
+        bitcnt = bitcnt - nb
+        code = dent & 65535
+      } else if dent < 0 {
+        if bitcnt < 8 {
+          err = -15
+          break
+        }
+        let enc = -dent
+        let sub_ent = dst_flat[doff + (enc & 1048575) + ((bitbuf >> 8) & ((1UL << (enc >> 20)) - 1UL)).to_int()]
+        if sub_ent <= 0 {
+          err = -16
+          break
+        }
+        let total = 8 + (sub_ent >> 16)
+        if bitcnt < total {
+          err = -17
+          break
+        }
+        bitbuf = bitbuf >> total
+        bitcnt = bitcnt - total
+        code = sub_ent & 65535
+      } else {
+        err = -18
+        break
+      }
+    }
+
+    let d = if code < 4 {
+      dist[(di - code) & 3]
+    } else if code < 16 {
+      dist[(di - distance_back[code]) & 3] + distance_delta[code]
+    } else if code < 16 + direct {
+      code - 15
+    } else {
+      let x = code - direct - 16
+      let h = x >> postfix
+      let nbits = 1 + (h >> 1)
+      let low = x & postfix_mask
+      let off = ((2 + (h & 1)) << nbits) - 4
+      if bitcnt < nbits {
+        refill_cold(b, bitbuf, bitcnt, in_pos)
+        bitbuf = b.buf
+        bitcnt = b.cnt
+        in_pos = b.pos
+        if bitcnt < nbits {
+          err = -19
+          break
+        }
+      }
+      let ex = (bitbuf & ((1UL << nbits) - 1UL)).to_int()
+      bitbuf = bitbuf >> nbits
+      bitcnt = bitcnt - nbits
+      ((off + ex) << postfix) + low + direct + 1
+    }
+
+    if d <= 0 {
+      err = -20
+      break
+    }
+
+    let reach = if pos < window { pos } else { window }
+    if d > reach {
+      if copy < 4 || copy > 24 {
+        err = -21
+        break
+      }
+      let written = write_dict_word_fast(buf, pos, copy, d - reach - 1, left)
+      if written < 0 {
+        err = if written == -1 { -22 } else { -23 }
+        break
+      }
+      pos = pos + written
+      left = left - written
+    } else {
+      if code != 0 {
+        di = (di + 1) & 3
+        dist[di] = d
+      }
+      if copy > left {
+        err = -24
+        break
+      }
+      if copy <= d {
+        buf.blit_to(buf, pos - d, pos, copy)
+      } else {
+        copy_overlap(buf, pos, d, copy)
+      }
+      pos = pos + copy
+      left = left - copy
+    }
+  }
+
+  b.buf = bitbuf
+  b.cnt = bitcnt
+  b.pos = in_pos
+  out.n = pos
+  dist[4] = di
+  err
+}
+
+///| Decode a complete Brotli (RFC 7932) stream with default resource limits.
+pub fn decode(data : Bytes) -> Result[Bytes, BrotliError] {
+  decode_with_limits(data, DecodeLimits::default())
+}
+
+///| Decode a complete Brotli (RFC 7932) stream with explicit resource limits.
+pub fn decode_with_limits(
+  data : Bytes,
+  limits : DecodeLimits,
+) -> Result[Bytes, BrotliError] {
+  if limits.max_output_bytes < 0 {
+    return Err(BrotliError::OutputLimitExceeded(limits.max_output_bytes))
+  }
+  if limits.max_window_bits < 10 || limits.max_window_bits > 24 {
+    return Err(BrotliError::InvalidWindowBits(limits.max_window_bits))
+  }
+  if data.length() == 0 {
+    return Err(BrotliError::UnexpectedEof("empty brotli input"))
+  }
+
+  let eff_max_output = if limits.max_output_bytes > max_container_bytes {
+    max_container_bytes
+  } else {
+    limits.max_output_bytes
+  }
+
+  let b = BitReader::new(data)
+  if data.length() >= 8 {
+    b.buf = data.read_u64_le(0)
+    b.cnt = 64
+    b.pos = 8
+  }
+  let wbits = read_window_bits(b)?
+  if wbits > limits.max_window_bits {
+    return Err(BrotliError::WindowLimitExceeded(wbits))
+  }
+  let window = (1 << wbits) - 16
+  let out = OutBuf::new(eff_max_output)
+  let sc = CodeScratch::new()
+
+  // Four recent distances followed by the ring cursor.
+  let dist : FixedArray[Int] = FixedArray::make(5, 0)
+  dist[0] = 16
+  dist[1] = 15
+  dist[2] = 11
+  dist[3] = 4
+  dist[4] = 3
+
+  let mut last = false
+  while !last {
+    last = b.take(1)? == 1
+    if last && b.take(1)? == 1 {
+      break
+    }
+    let nb_raw = b.take(2)?
+    let nibbles = if nb_raw == 3 { 0 } else { nb_raw + 4 }
+    if nibbles == 0 {
+      let _ = skip_metadata_block(b)?
+      continue
+    }
+
+    let mlen_raw = b.take(nibbles * 4)?
+    if nibbles > 4 && (mlen_raw >> ((nibbles - 1) * 4)) == 0 {
+      return Err(BrotliError::InvalidMetaBlock("non-canonical MLEN"))
+    }
+    let left = mlen_raw + 1
+
+    if !last && b.take(1)? == 1 {
+      let _ = copy_uncompressed_block(b, out, left)?
+      continue
+    }
+
+    // Reject bombs before parsing Huffman tables or allocating output space
+    if left > eff_max_output - out.n {
+      return Err(BrotliError::OutputLimitExceeded(eff_max_output))
+    }
+
+    let mb = read_meta_block_header(b, sc)?
+    let hot_err = if mb.lit_trees == 1 {
+      if out.n == 0 && out.buf.length() == 0 && left > 4096 {
+        decode_mb_single_fresh(b, out, mb, left, window, dist)
+      } else {
+        if out.buf.length() == 0 {
+          out.buf = Bytes::new(left)
+        } else {
+          let _ = out.ensure_additional(left)?
+        }
+        // An unsplit block has no block counters to advance. Each extra
+        // tree occupies at least 256 cells, and each subtable extends
+        // its root beyond 256. These bounds guarantee direct entries.
+        let rest = if mb.cmd.count == 1 && mb.lit.count == 1 && mb.dst.count == 1 &&
+        mb.cmd_flat.length() <= 256 && mb.lit_flat.length() <= 256 && mb.dst_flat.length() <= 256 &&
+        mb.postfix == 0 && mb.direct == 0 {
+          decode_short_runs(b, out, mb, left, window, dist)
+        } else {
+          left
+        }
+        decode_mb_single(b, out, mb, rest, window, dist)
+      }
+    } else {
+      if out.n == 0 && out.buf.length() == 0 {
+        out.buf = Bytes::new(left)
+      } else {
+        let _ = out.ensure_additional(left)?
+      }
+      if mb.has_byte_code {
+        decode_mb_multi_byte_code(b, out, mb, left, window, dist)
+      } else {
+        decode_mb_multi(b, out, mb, left, window, dist)
+      }
+    }
+    if hot_err < 0 {
+      return Err(map_hot_err(hot_err))
+    }
+  }
+
+  let _ = b.finish_stream()?
+  if out.n == out.buf.length() {
+    return Ok(out.buf)
+  }
+  Ok(out.buf.slice(0, out.n))
+}

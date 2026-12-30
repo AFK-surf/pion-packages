@@ -1,0 +1,142 @@
+///| Adversarial tests for raw_scan cursor reuse, reentrancy isolation,
+///| overflow/corrupt bounds checking, and on-demand column decoding semantics.
+
+import "sqlite_storage"
+
+test "raw_scan reuse: nested correlated subquery, self-join, and deferred seek reentrancy" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE items(id INTEGER PRIMARY KEY, grp INT, k INT, score REAL, label TEXT, pad TEXT);" +
+      "CREATE INDEX idx_grp_k ON items(grp, k);",
+    ),
+  )
+  let mut i = 1
+  while i <= 80 {
+    let g = (i % 5) + 1
+    let k = (i * 13) % 41
+    must_db(
+      db.exec_all(
+        "INSERT INTO items VALUES(" + i.to_string() + ", " + g.to_string() + ", " + k.to_string() + ", " +
+        (i * 3).to_string() + ", 'lbl-" + i.to_string() + "', 'pad-" + i.to_string() + "');",
+      ),
+    )
+    i = i + 1
+  }
+
+  // Correlated subquery inside outer index scan + table lookup (reentrant pager access).
+  let r1 = must_db(
+    proj_query_rows(
+      db,
+      "SELECT a.id, a.label, (SELECT b.label FROM items b WHERE b.id = a.id + 1), typeof(a.score) " +
+      "FROM items a WHERE a.grp = 2 ORDER BY a.k ASC, a.id ASC",
+    ),
+  )
+  guard r1.length() == 16 else { panic("expected 16 rows in grp=2, got " + r1.length().to_string()) }
+  for row in r1 {
+    guard row[0] is Integer(id) && row[1] is Text(lbl) && row[3] is Text(tp) else { panic("bad row types") }
+    guard lbl == "lbl-" + id.to_string() else { panic("outer label clobbered: " + lbl + " for id " + id.to_string()) }
+    guard tp == "real" else { panic("AffReal lost: " + tp) }
+    if id < 80L {
+      guard row[2] is Text(next_lbl) && next_lbl == "lbl-" + (id + 1L).to_string() else {
+        panic("inner correlated label mismatch for id " + id.to_string())
+      }
+    } else {
+      guard row[2] is Null else { panic("expected NULL for id 80+1") }
+    }
+  }
+
+  // Self-join + deferred lookup + ORDER BY + LIMIT.
+  let r2 = must_db(
+    proj_query_rows(
+      db,
+      "SELECT a.id, a.pad, b.id, b.pad FROM items a JOIN items b ON a.grp = b.grp AND a.k = b.k " +
+      "WHERE a.grp = 3 ORDER BY a.k DESC, a.id ASC LIMIT 10",
+    ),
+  )
+  guard r2.length() == 10 else { panic("expected 10 self-join rows") }
+  for row in r2 {
+    guard row[0] is Integer(aid) && row[1] is Text(apad) && row[2] is Integer(bid) && row[3] is Text(bpad) else {
+      panic("bad self-join row types")
+    }
+    guard apad == "pad-" + aid.to_string() && bpad == "pad-" + bid.to_string() else {
+      panic("self-join pad clobbered")
+    }
+  }
+}
+
+test "raw_scan reuse: AffReal, ADD COLUMN defaults, INTEGER PRIMARY KEY, and overflow projection" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, r REAL, big TEXT);" +
+      "INSERT INTO t VALUES(10, 5, 42, '" + repeat_text("overflow-body-", 400) + "');" +
+      "INSERT INTO t VALUES(20, 6, 99, 'small');" +
+      "ALTER TABLE t ADD COLUMN extra_real REAL DEFAULT 7;" +
+      "ALTER TABLE t ADD COLUMN extra_null TEXT;",
+    ),
+  )
+  let rows = must_db(
+    proj_query_rows(
+      db,
+      "SELECT id, typeof(r), r, typeof(extra_real), extra_real, extra_null FROM t ORDER BY id ASC",
+    ),
+  )
+  guard rows.length() == 2 else { panic("expected 2 rows") }
+  guard rows[0][0] is Integer(10L) && rows[0][1] is Text("real") && rows[0][2] is Real(r0) && r0 == 42.0 &&
+  rows[0][3] is Text("real") && rows[0][4] is Real(e0) && e0 == 7.0 && rows[0][5] is Null else {
+    panic("row 10 semantics mismatch")
+  }
+  guard rows[1][0] is Integer(20L) && rows[1][1] is Text("real") && rows[1][2] is Real(r1) && r1 == 99.0 &&
+  rows[1][3] is Text("real") && rows[1][4] is Real(e1) && e1 == 7.0 && rows[1][5] is Null else {
+    panic("row 20 semantics mismatch")
+  }
+}
+
+test "raw_scan reuse: corrupt truncated body returns Corrupt without panic" {
+  // 1. Corrupt table record: header [0x04, 0x00 (rowid alias NULL), 0x01 (1-byte int 100), 0x19 (6-byte text 'abcdef')].
+  // Inflate the text serial to 0x7F (width 57 > payload) and verify scan_rows_projected returns Corrupt without panic.
+  let img_tbl = corrupt_rec_image(
+    "CREATE TABLE c(id INTEGER PRIMARY KEY, k INT, v TEXT);" +
+    "INSERT INTO c VALUES(1, 100, 'abcdef');",
+  )
+  corrupt_rec_patch(img_tbl, [0x04, 0x00, 0x01, 0x19, 0x64, 0x61, 0x62], [0x04, 0x00, 0x01, 0x7F, 0x64, 0x61, 0x62])
+  let mem_tbl = sqlite_storage::MemoryStorage::new(img_tbl.to_imm(), ImmBytes::new())
+  let db_tbl = must_db(Db::from_storage(mem_tbl as dyn sqlite_storage::WalStorage, None, None, true, 5000))
+  let res_tbl = proj_query_rows(db_tbl, "SELECT id, k, v FROM c")
+  guard res_tbl is Err(_) else { panic("expected Corrupt error on truncated table record body, got Ok") }
+  let _ = db_tbl.close()
+
+  // 2. Corrupt covering index record: header [0x04, 0x01 (k=100), 0x19 (v='abcdef'), 0x09 (rowid=1)].
+  let img_idx = corrupt_rec_image(
+    "CREATE TABLE c(id INTEGER PRIMARY KEY, k INT, v TEXT);" +
+    "CREATE INDEX idx_k ON c(k, v);" +
+    "INSERT INTO c VALUES(1, 100, 'abcdef');",
+  )
+  corrupt_rec_patch(img_idx, [0x04, 0x01, 0x19, 0x09, 0x64, 0x61, 0x62], [0x04, 0x01, 0x7F, 0x09, 0x64, 0x61, 0x62])
+  let mem_idx = sqlite_storage::MemoryStorage::new(img_idx.to_imm(), ImmBytes::new())
+  let db_idx = must_db(Db::from_storage(mem_idx as dyn sqlite_storage::WalStorage, None, None, true, 5000))
+  let res_idx = proj_query_rows(db_idx, "SELECT id, k, v FROM c WHERE k = 100")
+  guard res_idx is Err(_) else { panic("expected Corrupt error on truncated covering index record, got Ok") }
+  let _ = db_idx.close()
+}
+
+test "StorageCatalog::find_table_row_direct_scratch clears scratch_rec after hit, miss, and deferred load" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec("CREATE TABLE s(id INTEGER PRIMARY KEY, a INTEGER, v TEXT)"))
+  must_db(db.exec("CREATE INDEX idx_s_a ON s(a)"))
+  must_db(db.exec("INSERT INTO s VALUES(1, 10, 'hello'), (2, 20, 'world')"))
+  let r_hit = must_db(proj_query_rows(db, "SELECT v FROM s WHERE id = 1"))
+  guard r_hit.length() == 1 else { panic("expected 1 row on hit") }
+  guard db.catalog.scratch_rec is Some(rec1) else { panic("expected scratch_rec populated after hit") }
+  guard rec1.payload().len() == 0 && rec1.next_serial() == -1 else { panic("scratch_rec must be cleared after hit") }
+  let r_miss = must_db(proj_query_rows(db, "SELECT v FROM s WHERE id = 999"))
+  guard r_miss.length() == 0 else { panic("expected 0 rows on miss") }
+  guard db.catalog.scratch_rec is Some(rec2) else { panic("expected scratch_rec retained after miss") }
+  guard rec2.payload().len() == 0 && rec2.next_serial() == -1 else { panic("scratch_rec must be cleared after miss") }
+  let r_def = must_db(proj_query_rows(db, "SELECT v FROM s WHERE a IN (10, 999)"))
+  guard r_def.length() == 1 else { panic("expected 1 row on IN deferred") }
+  guard db.catalog.scratch_rec is Some(rec3) else { panic("expected scratch_rec retained after deferred") }
+  guard rec3.payload().len() == 0 && rec3.next_serial() == -1 else { panic("scratch_rec must be cleared after deferred") }
+  let _ = db.close()
+}

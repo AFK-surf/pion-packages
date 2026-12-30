@@ -1,0 +1,189 @@
+///| NetMap peer sync, route-owner slot allocation, revocation and receiver-index mapping:
+///| `apply_netmap`, `rebuild_peers`, `revoke_all`, `refresh_indices` and `peer_index_by_*`.
+
+import "disco"
+import "netaddr"
+import "wireguard"
+
+fn is_host_prefix(p : netaddr::IpPrefix) -> Bool {
+  let (v6, _, _) = addr_words(p.address())
+  p.bits() == (if v6 { 128 } else { 32 })
+}
+
+///| Dense route-owner slot for a 64-bit node ID, stable while the peer stays in the map.
+fn Engine::slot_for(self : Engine, node_id : Int64) -> Int {
+  match self.slots.get(node_id) {
+    Some(s) => s
+    None => {
+      let s = match self.free_slots.pop() {
+        Some(f) => f
+        None => {
+          self.next_slot += 1
+          self.next_slot - 1
+        }
+      }
+      self.slots.set(node_id, s)
+      s
+    }
+  }
+}
+
+///| Reconcile peers with a NetMap: only authorized peers keep or get WireGuard state, and
+///| sessions of unchanged keys survive.
+pub fn Engine::apply_netmap(self : Engine, nm : NetMap, now_ms : Int64) -> Unit {
+  self.netmap = nm
+  self.self_addrs = match nm.self_node { Some(n) => n.addresses; None => [] }
+  let now_unix = self.now_unix_s(now_ms)
+  let acl_cuts = self.firewall.set_rules(nm.filter_rules(), exempt=Some(fn(rev, peer_id) { self.peerapi_flow_kept(rev, peer_id, now_unix) }))
+  self.record_cuts(acl_cuts)
+  self.rebuild_peers(now_ms)
+}
+
+fn Engine::rebuild_peers(self : Engine, now_ms : Int64) -> Unit {
+  let nm = self.netmap
+  let now_unix = self.now_unix_s(now_ms)
+  let mut routes : netaddr::LpmTrie[Int] = netaddr::LpmTrie::new()
+  let mut mesh : netaddr::LpmTrie[Int] = netaddr::LpmTrie::new()
+  let authorized = authorized_routes(nm, self.accept_routes, self.exit_node, now_unix)
+  let live : Map[Int64, Bool] = Map::new()
+  let can_open : Map[Int64, Bool] = Map::new()
+  for node in nm.peers {
+    if node.authorized(now_unix) {
+      live.set(node.id, true)
+      if !node.is_jailed { can_open.set(node.id, true) }
+    }
+  }
+  for old in self.peers {
+    if live.get(old.node.id).is_none() {
+      let _ = self.slots.remove(old.node.id)
+      self.free_slots.push(old.owner)
+    }
+  }
+  for r in authorized {
+    let owner = self.slot_for(nm.peers[r.peer].id)
+    routes.insert(r.prefix, owner)
+    if r.prefix.bits() > 0 { mesh.insert(r.prefix, owner) }
+  }
+  let next : Array[EnginePeer] = []
+  for node in nm.peers {
+    if !node.authorized(now_unix) { continue }
+    let owner = self.slot_for(node.id)
+    let mut kept : Option[EnginePeer] = None
+    for old in self.peers {
+      if old.node.id == node.id && old.owner == owner && bytes_eq(old.node.node_key, node.node_key) &&
+      old.node.hybrid_wireguard() == node.hybrid_wireguard() {
+        kept = Some(old)
+      }
+    }
+    match kept {
+      Some(old) => {
+        let path = if same_disco_key(old.node.disco_key, node.disco_key) { old.path } else { self.new_path() }
+        next.push(EnginePeer::{ ..old, node, path, probe_lost_ms: if node.online { old.probe_lost_ms } else { -1L } })
+      }
+      None => {
+        let region = if node.home_derp > 0 { node.home_derp } else { self.home_derp }
+        let config = wireguard::PeerConfig::{
+          private_key: self.identity.node.private_key, remote_static: node.node_key, psk: Bytes::new(32),
+          endpoint: Some(derp_endpoint(region)), persistent_keepalive_ms: 0L, allowed_ips: routes, route_owner: owner,
+          hybrid: node.hybrid_wireguard(), reserved: Bytes::new(3),
+        }
+        match wireguard::Peer::new(config) {
+          Ok(wg) => next.push(EnginePeer::{
+            node, owner, wg, path: self.new_path(), pending_ip: None, tx_bytes: 0L, rx_bytes: 0L, indices: [], initiated_ms: -1L,
+            rtt_ms: -1, rtt_at_ms: -1L, rtt_direct: false, probe_lost_ms: -1L,
+          })
+          Err(_) => ()
+        }
+      }
+    }
+  }
+  for p in next {
+    let mut wg = p.wg
+    if is_exit(p.node) {
+      // The exit may serve named flows independently of the default-route selection.
+      // Deliver still checks the authenticated peer against the exact flow's owner.
+      wg.set_allowed_ips(self.exit_allowed_ips(p, authorized))
+    } else {
+      wg.set_allowed_ips(routes)
+    }
+    p.wg = wg
+  }
+  self.peers = next
+  self.refresh_disco_keys()
+  self.routes = routes
+  self.mesh_routes = mesh
+  let _ = self.cut(fn(key, st) {
+    match st.inbound_peer {
+      Some(pid) => can_open.get(pid).is_none() || self.mesh_routes.lookup(words_addr(key.v6, key.dst_hi, key.dst_lo)) != self.slots.get(pid)
+      None => false
+    }
+  })
+  self.by_index.clear()
+  self.update_derp_paths(now_ms)
+  let mut i = 0
+  while i < self.peers.length() {
+    self.peers[i].indices = []
+    self.refresh_indices(i)
+    if self.cfg.allow_direct && self.peers[i].node.disco_key.is_some() {
+      self.path_event(i, disco::PathEvent::EndpointsFromNetmap(self.peers[i].node.endpoints), now_ms)
+    }
+    i += 1
+  }
+}
+
+///| Drop every peer, route and session at once (key expired, rejected or blocked by policy).
+pub fn Engine::revoke_all(self : Engine) -> Unit {
+  let _ = self.cut(fn(_, st) { st.inbound_peer.is_some() })
+  self.effects.clear()
+  self.wipe_disco_keys()
+  self.peers = []
+  self.routes = netaddr::LpmTrie::new()
+  self.mesh_routes = netaddr::LpmTrie::new()
+  self.by_index.clear()
+  self.slots.clear()
+  self.free_slots.clear()
+  self.next_slot = 0
+  self.netmap = NetMap::empty()
+  self.self_addrs = []
+}
+
+///| Keep the receiver-index map in step with one peer's live sessions (at most four).
+fn Engine::refresh_indices(self : Engine, i : Int) -> Unit {
+  let peer = self.peers[i]
+  let now = peer.wg.receiver_indices()
+  if now.length() == peer.indices.length() {
+    let mut same = true
+    let mut k = 0
+    while k < now.length() {
+      if now[k] != peer.indices[k] { same = false }
+      k += 1
+    }
+    if same { return }
+  }
+  for idx in peer.indices {
+    match self.by_index.get(idx.to_int64()) {
+      Some(owner) if owner == i => { let _ = self.by_index.remove(idx.to_int64()) }
+      _ => ()
+    }
+  }
+  for idx in now { self.by_index.set(idx.to_int64(), i) }
+  peer.indices = now
+}
+
+fn Engine::peer_index_by_key(self : Engine, node_key : Bytes) -> Int {
+  let mut i = 0
+  while i < self.peers.length() {
+    if bytes_eq(self.peers[i].node.node_key, node_key) { return i }
+    i += 1
+  }
+  -1
+}
+
+fn Engine::peer_index_by_owner(self : Engine, owner : Int) -> Int {
+  let mut i = 0
+  while i < self.peers.length() {
+    if self.peers[i].owner == owner { return i }
+    i += 1
+  }
+  -1
+}

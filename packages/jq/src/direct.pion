@@ -1,0 +1,2162 @@
+///| Compile-time direct execution plans and zero-copy `Bytes` / `String`
+///| single-pass RFC 8259 scanners for `packages/jq`.
+///|
+///| Handles three high-frequency streaming patterns without building `JqVal`
+///| trees or `EvalCtx` frames while preserving 100% strict RFC 8259 validation,
+///| duplicate-key last-wins semantics, and exact big-integer arithmetic:
+///|   1. Pure literal path extraction (e.g. `.user.id`, `.rare`, `.a.b.c`)
+///|   2. Scalar `select(.k <op> <const>) | <rhs>` with zero-alloc early prune
+///|   3. Single literal path integer addition/subtraction (e.g. `.ms + 1`)
+///|
+///| Any unsupported syntax, non-object root, escaped key, non-canonical scalar,
+///| float/big-int arithmetic, or tight step limit falls back to the general
+///| projected evaluator without changing outputs or errors.
+
+let DIRECT_MAX_SLOTS : Int = 9
+
+let DIRECT_MAX_PATH_DEPTH : Int = 8
+
+let DIRECT_MAX_DELTA : Int64 = 1000000000000000000L
+
+// Direct comparison operators.
+let DCMP_EQ : Int = 0
+let DCMP_NE : Int = 1
+let DCMP_LT : Int = 2
+let DCMP_LE : Int = 3
+let DCMP_GT : Int = 4
+let DCMP_GE : Int = 5
+
+// Captured leaf value tags.
+let DTAG_NONE : Int = 0
+let DTAG_NULL : Int = 1
+let DTAG_TRUE : Int = 2
+let DTAG_FALSE : Int = 3
+let DTAG_INT : Int = 4
+let DTAG_BIGINT : Int = 5
+let DTAG_STR : Int = 6
+let DTAG_OTHER : Int = 7
+
+enum DirectConst {
+  Null
+  Bool(Bool)
+  Int(Int64)
+  Str(String)
+}
+
+enum DirectRhs {
+  Path
+  Obj(Array[String])
+  Fallback
+}
+
+enum DirectKind {
+  Path
+  PathAddInt(Int64)
+  SelectFilter(Int, DirectConst, DirectRhs)
+}
+
+struct DirectPlan {
+  kind : DirectKind
+  paths : Array[Array[String]]
+  // Conservative upper bounds on evaluator steps and depth needed by this query.
+  // Any call with `limits.max_steps < min_steps || limits.max_depth < min_depth`
+  // falls back to the general evaluator so tight limits trigger identically.
+  min_steps : Int
+  min_depth : Int
+  slot_tag : FixedArray[Int]
+  slot_start : FixedArray[Int]
+  slot_end : FixedArray[Int]
+  slot_num : FixedArray[Int64]
+  slot_fb : FixedArray[Bool]
+}
+
+enum DirectArrayResult {
+  Done(Array[String])
+  Fallback
+  Err(JqError)
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time plan recognition
+// ---------------------------------------------------------------------------
+
+fn is_plain_ascii_str(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    if !is_json_str_fast_byte(b) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn extract_literal_path_into(exprs : Array[Expr], id : Int, out : Array[String], depth : Int) -> Bool {
+  if id < 0 || depth > 32 {
+    return false
+  }
+  match exprs[id] {
+    Expr::Identity => true
+    Expr::Field(t, k, opt) => {
+      if opt || !is_plain_ascii_str(k) {
+        return false
+      }
+      if !extract_literal_path_into(exprs, t, out, depth + 1) {
+        return false
+      }
+      out.push(k)
+      out.length() <= DIRECT_MAX_PATH_DEPTH
+    }
+    Expr::FieldChain(t, fields) => {
+      if !extract_literal_path_into(exprs, t, out, depth + 1) {
+        return false
+      }
+      let mut i = 0
+      while i < fields.length() {
+        let (k, opt) = fields[i]
+        if opt || !is_plain_ascii_str(k) {
+          return false
+        }
+        out.push(k)
+        if out.length() > DIRECT_MAX_PATH_DEPTH {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    Expr::Index(t, idx, opt) => {
+      if opt {
+        return false
+      }
+      match exprs[idx] {
+        Expr::StrLit(k) => {
+          if !is_plain_ascii_str(k) {
+            return false
+          }
+          if !extract_literal_path_into(exprs, t, out, depth + 1) {
+            return false
+          }
+          out.push(k)
+          out.length() <= DIRECT_MAX_PATH_DEPTH
+        }
+        _ => false
+      }
+    }
+    Expr::Bin(BinOp::Pipe, l, r) => {
+      if !extract_literal_path_into(exprs, l, out, depth + 1) {
+        return false
+      }
+      extract_literal_path_into(exprs, r, out, depth + 1)
+    }
+    Expr::PipeChain(stages) => {
+      let mut i = 0
+      while i < stages.length() {
+        if !extract_literal_path_into(exprs, stages[i], out, depth + 1) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn extract_literal_path(exprs : Array[Expr], id : Int) -> Option[Array[String]] {
+  let out : Array[String] = []
+  if extract_literal_path_into(exprs, id, out, 0) && out.length() >= 1 && out.length() <= DIRECT_MAX_PATH_DEPTH {
+    Some(out)
+  } else {
+    None
+  }
+}
+
+fn extract_direct_const(exprs : Array[Expr], id : Int) -> Option[DirectConst] {
+  if id < 0 {
+    return None
+  }
+  match exprs[id] {
+    Expr::NullLit => Some(DirectConst::Null)
+    Expr::BoolLit(b) => Some(DirectConst::Bool(b))
+    Expr::NumLit(JqVal::Int(v)) => Some(DirectConst::Int(v))
+    Expr::Neg(inner) =>
+    match exprs[inner] {
+      Expr::NumLit(JqVal::Int(v)) =>
+      if v > -9223372036854775808L { Some(DirectConst::Int(-v)) } else { None }
+      _ => None
+    }
+    Expr::StrLit(s) =>
+    if is_plain_ascii_str(s) { Some(DirectConst::Str(s)) } else { None }
+    _ => None
+  }
+}
+
+fn binop_to_dcmp(op : BinOp) -> Int {
+  match op {
+    BinOp::Eq => DCMP_EQ
+    BinOp::Ne => DCMP_NE
+    BinOp::Lt => DCMP_LT
+    BinOp::Le => DCMP_LE
+    BinOp::Gt => DCMP_GT
+    BinOp::Ge => DCMP_GE
+    _ => -1
+  }
+}
+
+fn flip_dcmp(op : Int) -> Int {
+  if op == DCMP_LT {
+    DCMP_GT
+  } else if op == DCMP_LE {
+    DCMP_GE
+  } else if op == DCMP_GT {
+    DCMP_LT
+  } else if op == DCMP_GE {
+    DCMP_LE
+  } else {
+    op
+  }
+}
+
+fn path_is_strict_prefix(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() >= b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn paths_have_prefix_conflict(paths : Array[Array[String]]) -> Bool {
+  let n = paths.length()
+  let mut i = 0
+  while i < n {
+    let mut j = 0
+    while j < n {
+      if i != j && path_is_strict_prefix(paths[i], paths[j]) {
+        return true
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| Compute `(node_count, max_ast_depth)` for `exprs[id]` with a conservative cap.
+fn direct_ast_stats(exprs : Array[Expr], id : Int, cur_depth : Int) -> (Int, Int) {
+  if id < 0 || cur_depth > 256 {
+    return (10000, 300)
+  }
+  match exprs[id] {
+    Expr::Identity | Expr::NullLit | Expr::BoolLit(_) | Expr::NumLit(_) | Expr::StrLit(_) |
+    Expr::VarRef(_) | Expr::Recurse | Expr::Format(_) | Expr::Break(_) => (1, 1)
+    Expr::Field(t, _, _) | Expr::Neg(t) | Expr::Pos(t) | Expr::Optional(t) |
+    Expr::Iter(t, _) | Expr::ArrayCons(t) | Expr::Label(_, t) => {
+      let (tn, td) = direct_ast_stats(exprs, t, cur_depth + 1)
+      (1 + tn, 1 + td)
+    }
+    Expr::FieldChain(t, fields) => {
+      let (tn, td) = direct_ast_stats(exprs, t, cur_depth + 1)
+      (1 + fields.length() + tn, 1 + td)
+    }
+    Expr::Index(t, idx, _) => {
+      let (tn, td) = direct_ast_stats(exprs, t, cur_depth + 1)
+      let (in_, id_) = direct_ast_stats(exprs, idx, cur_depth + 1)
+      let md = if td > id_ { td } else { id_ }
+      (1 + tn + in_, 1 + md)
+    }
+    Expr::Bin(_, l, r) => {
+      let (ln, ld) = direct_ast_stats(exprs, l, cur_depth + 1)
+      let (rn, rd) = direct_ast_stats(exprs, r, cur_depth + 1)
+      let md = if ld > rd { ld } else { rd }
+      (1 + ln + rn, 1 + md)
+    }
+    Expr::PipeChain(stages) | Expr::CommaChain(stages) => {
+      let mut total = 1
+      let mut max_d = 0
+      let mut i = 0
+      while i < stages.length() {
+        let (sn, sd) = direct_ast_stats(exprs, stages[i], cur_depth + 1)
+        total = total + sn
+        if sd > max_d {
+          max_d = sd
+        }
+        if total > 4096 {
+          return (total, max_d + 1)
+        }
+        i = i + 1
+      }
+      (total, 1 + max_d)
+    }
+    Expr::ObjCons(entries) => {
+      let mut total = 1
+      let mut max_d = 0
+      let mut i = 0
+      while i < entries.length() {
+        let (vn, vd) = direct_ast_stats(exprs, entries[i].val_expr, cur_depth + 1)
+        total = total + 1 + vn
+        if vd > max_d {
+          max_d = vd
+        }
+        match entries[i].key {
+          ObjKey::Expr(ke) => {
+            let (kn, kd) = direct_ast_stats(exprs, ke, cur_depth + 1)
+            total = total + kn
+            if kd > max_d {
+              max_d = kd
+            }
+          }
+          _ => ()
+        }
+        if total > 4096 {
+          return (total, max_d + 1)
+        }
+        i = i + 1
+      }
+      (total, 1 + max_d)
+    }
+    Expr::Call(_, args) => {
+      let mut total = 1
+      let mut max_d = 0
+      let mut i = 0
+      while i < args.length() {
+        let (an, ad) = direct_ast_stats(exprs, args[i], cur_depth + 1)
+        total = total + an
+        if ad > max_d {
+          max_d = ad
+        }
+        if total > 4096 {
+          return (total, max_d + 1)
+        }
+        i = i + 1
+      }
+      (total, 1 + max_d)
+    }
+    _ => (10000, 300)
+  }
+}
+
+fn make_direct_plan(
+  exprs : Array[Expr],
+  root : Int,
+  kind : DirectKind,
+  paths : Array[Array[String]],
+) -> Option[DirectPlan] {
+  let n = paths.length()
+  if n == 0 || n > DIRECT_MAX_SLOTS || paths_have_prefix_conflict(paths) {
+    return None
+  }
+  let (nodes, ast_depth) = direct_ast_stats(exprs, root, 0)
+  let min_steps = nodes * 2 + 16
+  let min_depth = ast_depth + 4
+  // Reject pathological long/deep queries so default limits (max_depth=256,
+  // max_steps=2_000_000) always satisfy min_depth and min_steps with zero
+  // per-row overhead in `run_json_bytes_into`.
+  if min_depth > 256 || min_steps > 4096 {
+    return None
+  }
+  Some(
+    DirectPlan::{
+      kind: kind,
+      paths: paths,
+      min_steps: min_steps,
+      min_depth: min_depth,
+      slot_tag: FixedArray::make(n, DTAG_NONE),
+      slot_start: FixedArray::make(n, 0),
+      slot_end: FixedArray::make(n, 0),
+      slot_num: FixedArray::make(n, 0L),
+      slot_fb: FixedArray::make(n, false),
+    },
+  )
+}
+
+fn try_build_select_plan(exprs : Array[Expr], root : Int, pred_expr : Int, rhs_expr : Int) -> Option[DirectPlan] {
+  let (op, l, r) = match exprs[pred_expr] {
+    Expr::Bin(bop, le, re) => {
+      let c = binop_to_dcmp(bop)
+      if c < 0 {
+        return None
+      }
+      (c, le, re)
+    }
+    _ => return None
+  }
+  let (pred_path, dcmp, cval) = match (extract_literal_path(exprs, l), extract_direct_const(exprs, r)) {
+    (Some(p), Some(c)) => (p, op, c)
+    _ =>
+    match (extract_direct_const(exprs, l), extract_literal_path(exprs, r)) {
+      (Some(c), Some(p)) => (p, flip_dcmp(op), c)
+      _ => return None
+    }
+  }
+  // Only top-level or nested literal path for predicate.
+  let paths : Array[Array[String]] = [pred_path]
+  if rhs_expr < 0 {
+    return make_direct_plan(exprs, root, DirectKind::SelectFilter(dcmp, cval, DirectRhs::Fallback), paths)
+  }
+  match extract_literal_path(exprs, rhs_expr) {
+    Some(rp) => {
+      paths.push(rp)
+      return make_direct_plan(exprs, root, DirectKind::SelectFilter(dcmp, cval, DirectRhs::Path), paths)
+    }
+    None => ()
+  }
+  match exprs[rhs_expr] {
+    Expr::ObjCons(entries) => {
+      let m = entries.length()
+      if m >= 1 && m <= DIRECT_MAX_SLOTS - 1 {
+        let out_keys : Array[String] = []
+        let mut ok = true
+        let mut i = 0
+        while i < m {
+          match entries[i].key {
+            ObjKey::Lit(k) => {
+              if !is_plain_ascii_str(k) {
+                ok = false
+                break
+              }
+              // Reject duplicate output keys so last-wins rewriting stays in general eval.
+              let mut dup = false
+              let mut d = 0
+              while d < out_keys.length() {
+                if out_keys[d] == k {
+                  dup = true
+                  break
+                }
+                d = d + 1
+              }
+              if dup {
+                ok = false
+                break
+              }
+              match extract_literal_path(exprs, entries[i].val_expr) {
+                Some(fp) => {
+                  out_keys.push(k)
+                  paths.push(fp)
+                }
+                None => {
+                  ok = false
+                  break
+                }
+              }
+            }
+            _ => {
+              ok = false
+              break
+            }
+          }
+          i = i + 1
+        }
+        if ok {
+          match make_direct_plan(exprs, root, DirectKind::SelectFilter(dcmp, cval, DirectRhs::Obj(out_keys)), paths) {
+            Some(pl) => return Some(pl)
+            None => ()
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  // Fallback RHS: still gets zero-alloc early prune when predicate is false.
+  make_direct_plan(exprs, root, DirectKind::SelectFilter(dcmp, cval, DirectRhs::Fallback), [pred_path])
+}
+
+fn build_direct_plan(exprs : Array[Expr], root : Int) -> Option[DirectPlan] {
+  if root < 0 {
+    return None
+  }
+  // 1. Pure literal path: `.user.id`, `.rare`, `.a.b.c`, `.["a"].b`, `.a | .b`
+  match extract_literal_path(exprs, root) {
+    Some(p) => return make_direct_plan(exprs, root, DirectKind::Path, [p])
+    None => ()
+  }
+  // 2. Single literal path + / - small Int64 constant: `.ms + 1`, `.n - 1`
+  match exprs[root] {
+    Expr::Bin(BinOp::Add, l, r) =>
+    match (extract_literal_path(exprs, l), extract_direct_const(exprs, r)) {
+      (Some(p), Some(DirectConst::Int(k))) =>
+      if k >= -DIRECT_MAX_DELTA && k <= DIRECT_MAX_DELTA {
+        return make_direct_plan(exprs, root, DirectKind::PathAddInt(k), [p])
+      }
+      _ =>
+      match (extract_direct_const(exprs, l), extract_literal_path(exprs, r)) {
+        (Some(DirectConst::Int(k)), Some(p)) =>
+        if k >= -DIRECT_MAX_DELTA && k <= DIRECT_MAX_DELTA {
+          return make_direct_plan(exprs, root, DirectKind::PathAddInt(k), [p])
+        }
+        _ => ()
+      }
+    }
+    Expr::Bin(BinOp::Sub, l, r) =>
+    match (extract_literal_path(exprs, l), extract_direct_const(exprs, r)) {
+      (Some(p), Some(DirectConst::Int(k))) =>
+      if k >= -DIRECT_MAX_DELTA && k <= DIRECT_MAX_DELTA {
+        return make_direct_plan(exprs, root, DirectKind::PathAddInt(-k), [p])
+      }
+      _ => ()
+    }
+    // 3. `select(.k <op> <const>) | <rhs>`
+    Expr::Bin(BinOp::Pipe, l, r) =>
+    match exprs[l] {
+      Expr::Call(name, args) =>
+      if name == "select" && args.length() == 1 {
+        return try_build_select_plan(exprs, root, args[0], r)
+      }
+      _ => ()
+    }
+    Expr::PipeChain(stages) =>
+    if stages.length() >= 2 {
+      match exprs[stages[0]] {
+        Expr::Call(name, args) =>
+        if name == "select" && args.length() == 1 {
+          let rhs_id = if stages.length() == 2 { stages[1] } else { -1 }
+          return try_build_select_plan(exprs, root, args[0], rhs_id)
+        }
+        _ => ()
+      }
+    }
+    Expr::Call(name, args) =>
+    if name == "select" && args.length() == 1 {
+      return try_build_select_plan(exprs, root, args[0], -1)
+    }
+    _ => ()
+  }
+  None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy Bytes strict RFC 8259 scanners (SIMD + 8B SWAR)
+// ---------------------------------------------------------------------------
+
+fn bytes_skip_ws(b : Bytes, start : Int, end : Int) -> Int {
+  let mut i = start
+  while i < end {
+    let c = b[i].to_int()
+    if c > 32 {
+      break
+    }
+    if is_json_ws(c) {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  i
+}
+
+fn bytes_skip_hex4(b : Bytes, start : Int) -> Int {
+  let mut v = 0
+  let mut k = 0
+  while k < 4 {
+    let h = hex_val(b[start + k].to_int())
+    if h < 0 {
+      return -1
+    }
+    v = v * 16 + h
+    k = k + 1
+  }
+  v
+}
+
+///| Validate a JSON string in `b[start..end)` using 8-byte SWAR for short strings
+///| and SIMD quote/backslash search + 8-byte SWAR range check for longer strings.
+///| Returns the index after the closing quote, or a negative `SKIP_E_*` error code.
+fn bytes_skip_string(b : Bytes, start : Int, end : Int) -> Int {
+  if start >= end || b[start].to_int() != 34 {
+    return SKIP_E_QUOTE
+  }
+  let mut i = start + 1
+  // Fast 8-byte SWAR probe for short ASCII strings (most JSON keys and short values):
+  // avoids the C call to `simd_find_any2_bytes` when the closing `"` sits in the first 8 bytes.
+  if i + 8 <= end {
+    let w = b.read_u64_le(i)
+    let bad_rng = (w | (w - 0x2020202020202020UL)) & 0x8080808080808080UL
+    let xq = w ^ 0x2222222222222222UL
+    let has_q = (xq - 0x0101010101010101UL) & (xq ^ 0xFFFFFFFFFFFFFFFFUL) & 0x8080808080808080UL
+    let xb = w ^ 0x5C5C5C5C5C5C5C5CUL
+    let has_b = (xb - 0x0101010101010101UL) & (xb ^ 0xFFFFFFFFFFFFFFFFUL) & 0x8080808080808080UL
+    let m = bad_rng | has_q | has_b
+    if m != 0UL {
+      let pos = i + (m.trailing_zeros() >> 3)
+      if b[pos].to_int() == 34 {
+        return pos + 1
+      }
+      i = pos
+    } else {
+      i = i + 8
+    }
+  }
+  while i < end {
+    let hit = simd_find_any2_bytes(b, i, end, 34, 92)
+    let stop = if hit < 0 { end } else { hit }
+    let mut p = i
+    // 8-byte SWAR fast check: `((w | (w - 0x20..20)) & 0x80..80) == 0` iff all
+    // 8 bytes lie in `[0x20, 0x7F]`. First offending byte is at `tz >> 3`.
+    while p + 8 <= stop {
+      let w = b.read_u64_le(p)
+      let bad = (w | (w - 0x2020202020202020UL)) & 0x8080808080808080UL
+      if bad != 0UL {
+        p = p + (bad.trailing_zeros() >> 3)
+        break
+      }
+      p = p + 8
+    }
+    while p < stop {
+      let c = b[p].to_int()
+      if c >= 0x20 && c < 0x80 {
+        p = p + 1
+      } else if c < 0x20 {
+        return SKIP_E_CTRL
+      } else if (c & 0xE0) == 0xC0 {
+        if p + 1 >= end || c < 0xC2 {
+          return SKIP_E_UTF8_SEQ
+        }
+        if (b[p + 1].to_int() & 0xC0) != 0x80 {
+          return SKIP_E_UTF8_CONT
+        }
+        p = p + 2
+      } else if (c & 0xF0) == 0xE0 {
+        if p + 2 >= end {
+          return SKIP_E_UTF8_TRUNC
+        }
+        let b1 = b[p + 1].to_int()
+        let b2 = b[p + 2].to_int()
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+          return SKIP_E_UTF8_CONT
+        }
+        if (c == 0xE0 && b1 < 0xA0) || (c == 0xED && b1 >= 0xA0) {
+          return SKIP_E_UTF8_OVERLONG
+        }
+        p = p + 3
+      } else if (c & 0xF8) == 0xF0 {
+        if p + 3 >= end || c > 0xF4 {
+          return SKIP_E_UTF8_4
+        }
+        let b1 = b[p + 1].to_int()
+        let b2 = b[p + 2].to_int()
+        let b3 = b[p + 3].to_int()
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+          return SKIP_E_UTF8_CONT
+        }
+        if (c == 0xF0 && b1 < 0x90) || (c == 0xF4 && b1 >= 0x90) {
+          return SKIP_E_UTF8_RANGE
+        }
+        p = p + 4
+      } else {
+        return SKIP_E_UTF8_LEAD
+      }
+    }
+    if hit < 0 {
+      return SKIP_E_STR_END
+    }
+    if b[hit].to_int() == 34 {
+      return hit + 1
+    }
+    if hit + 1 >= end {
+      return SKIP_E_ESC_END
+    }
+    let esc = b[hit + 1].to_int()
+    if esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116 {
+      i = hit + 2
+    } else if esc == 117 {
+      if hit + 6 > end {
+        return SKIP_E_U_SHORT
+      }
+      let u1 = bytes_skip_hex4(b, hit + 2)
+      if u1 < 0 {
+        return SKIP_E_U_BAD
+      }
+      i = hit + 6
+      if is_high_surrogate(u1) && i + 6 <= end && b[i].to_int() == 92 && b[i + 1].to_int() == 117 {
+        let u2 = bytes_skip_hex4(b, i + 2)
+        if u2 < 0 {
+          return SKIP_E_U_SURR
+        }
+        if is_low_surrogate(u2) {
+          i = i + 6
+        }
+      }
+    } else {
+      return SKIP_E_ESC_BAD
+    }
+  }
+  SKIP_E_STR_END
+}
+
+///| End (index of the closing quote) of an unescaped printable ASCII string at
+///| `b[start..end)`, or -1 when it has escapes, non-ASCII/control bytes, or no end.
+fn bytes_fast_string_end(b : Bytes, start : Int, end : Int) -> Int {
+  let mut p = start + 1
+  // Fast 8-byte SWAR loop for keys and short ASCII strings (0 runtime calls).
+  if p + 8 <= end {
+    let w = b.read_u64_le(p)
+    let bad_rng = (w | (w - 0x2020202020202020UL)) & 0x8080808080808080UL
+    let xq = w ^ 0x2222222222222222UL
+    let has_q = (xq - 0x0101010101010101UL) & (xq ^ 0xFFFFFFFFFFFFFFFFUL) & 0x8080808080808080UL
+    let xb = w ^ 0x5C5C5C5C5C5C5C5CUL
+    let has_b = (xb - 0x0101010101010101UL) & (xb ^ 0xFFFFFFFFFFFFFFFFUL) & 0x8080808080808080UL
+    let m = bad_rng | has_q | has_b
+    if m != 0UL {
+      let pos = p + (m.trailing_zeros() >> 3)
+      return if b[pos].to_int() == 34 { pos } else { -1 }
+    }
+    p = p + 8
+  }
+  let hit = simd_find_any2_bytes(b, p, end, 34, 92)
+  if hit < 0 || b[hit].to_int() != 34 {
+    return -1
+  }
+  while p + 8 <= hit {
+    let w = b.read_u64_le(p)
+    if ((w | (w - 0x2020202020202020UL)) & 0x8080808080808080UL) != 0UL {
+      return -1
+    }
+    p = p + 8
+  }
+  while p < hit {
+    let c = b[p].to_int()
+    if c < 0x20 || c >= 0x80 {
+      return -1
+    }
+    p = p + 1
+  }
+  hit
+}
+
+fn bytes_skip_number(b : Bytes, start : Int, end : Int) -> Int {
+  let mut i = start
+  if i < end && b[i].to_int() == 45 {
+    i = i + 1
+  }
+  if i >= end {
+    return SKIP_E_NUM
+  }
+  let c0 = b[i].to_int()
+  if c0 == 48 {
+    i = i + 1
+    if i < end && is_ascii_digit(b[i].to_int()) {
+      return SKIP_E_NUM_ZERO
+    }
+  } else if c0 >= 49 && c0 <= 57 {
+    i = i + 1
+    while i < end && is_ascii_digit(b[i].to_int()) {
+      i = i + 1
+    }
+  } else {
+    return SKIP_E_NUM
+  }
+  if i < end && b[i].to_int() == 46 {
+    i = i + 1
+    if i >= end || !is_ascii_digit(b[i].to_int()) {
+      return SKIP_E_NUM_FRAC
+    }
+    while i < end && is_ascii_digit(b[i].to_int()) {
+      i = i + 1
+    }
+  }
+  if i < end && (b[i].to_int() == 101 || b[i].to_int() == 69) {
+    i = i + 1
+    if i < end && (b[i].to_int() == 43 || b[i].to_int() == 45) {
+      i = i + 1
+    }
+    if i >= end || !is_ascii_digit(b[i].to_int()) {
+      return SKIP_E_NUM_EXP
+    }
+    while i < end && is_ascii_digit(b[i].to_int()) {
+      i = i + 1
+    }
+  }
+  i
+}
+
+fn bytes_skip_key_colon(b : Bytes, start : Int, end : Int) -> Int {
+  let j = bytes_skip_string(b, start, end)
+  if j < 0 {
+    return j
+  }
+  let mut i = j
+  if i < end && b[i].to_int() <= 32 {
+    i = bytes_skip_ws(b, i, end)
+  }
+  if i >= end || b[i].to_int() != 58 {
+    return SKIP_E_COLON
+  }
+  i = i + 1
+  if i < end && b[i].to_int() <= 32 {
+    i = bytes_skip_ws(b, i, end)
+  }
+  i
+}
+
+fn bytes_skip_value(b : Bytes, start : Int, end : Int, base_depth : Int, max_depth : Int) -> Int {
+  let mut low = 0L
+  let mut high : Option[Array[Bool]] = None
+  let mut depth = 0
+  let mut i = start
+  while true {
+    if i >= end {
+      return SKIP_E_EOF
+    }
+    let c = b[i].to_int()
+    if c == 34 {
+      i = bytes_skip_string(b, i, end)
+    } else if c == 45 || (c >= 48 && c <= 57) {
+      i = bytes_skip_number(b, i, end)
+    } else if c == 91 || c == 123 {
+      if base_depth + depth >= max_depth {
+        return SKIP_E_DEPTH
+      }
+      i = i + 1
+      if i < end && b[i].to_int() <= 32 {
+        i = bytes_skip_ws(b, i, end)
+      }
+      let empty = i < end && b[i].to_int() == (if c == 91 { 93 } else { 125 })
+      if empty {
+        i = i + 1
+      } else {
+        let is_obj = c == 123
+        if is_obj {
+          i = bytes_skip_key_colon(b, i, end)
+          if i < 0 {
+            return i
+          }
+        }
+        if depth < 62 {
+          let bit = 1L << depth
+          low = if is_obj { low | bit } else { low & (-1L ^ bit) }
+        } else {
+          let hi = match high {
+            Some(h) => h
+            None => {
+              let h : Array[Bool] = []
+              high = Some(h)
+              h
+            }
+          }
+          while hi.length() <= depth - 62 {
+            hi.push(false)
+          }
+          hi[depth - 62] = is_obj
+        }
+        depth = depth + 1
+        continue
+      }
+    } else if c == 110 {
+      if i + 4 <= end && b[i + 1].to_int() == 117 && b[i + 2].to_int() == 108 && b[i + 3].to_int() == 108 {
+        i = i + 4
+      } else {
+        return SKIP_E_TOKEN
+      }
+    } else if c == 116 {
+      if i + 4 <= end && b[i + 1].to_int() == 114 && b[i + 2].to_int() == 117 && b[i + 3].to_int() == 101 {
+        i = i + 4
+      } else {
+        return SKIP_E_TOKEN
+      }
+    } else if c == 102 {
+      if i + 5 <= end && b[i + 1].to_int() == 97 && b[i + 2].to_int() == 108 && b[i + 3].to_int() == 115 && b[i + 4].to_int() == 101 {
+        i = i + 5
+      } else {
+        return SKIP_E_TOKEN
+      }
+    } else {
+      return SKIP_E_CHAR
+    }
+    if i < 0 {
+      return i
+    }
+    let mut need_next_val = false
+    while depth > 0 {
+      let d = depth - 1
+      let obj = if d < 62 {
+        ((low >> d) & 1L) == 1L
+      } else {
+        match high {
+          Some(h) => h[d - 62]
+          None => false
+        }
+      }
+      if i < end && b[i].to_int() <= 32 {
+        i = bytes_skip_ws(b, i, end)
+      }
+      if i >= end {
+        return if obj { SKIP_E_OBJ_END } else { SKIP_E_ARR_END }
+      }
+      let sep = b[i].to_int()
+      if sep == 44 {
+        i = i + 1
+        if i < end && b[i].to_int() <= 32 {
+          i = bytes_skip_ws(b, i, end)
+        }
+        if obj {
+          i = bytes_skip_key_colon(b, i, end)
+          if i < 0 {
+            return i
+          }
+        }
+        need_next_val = true
+        break
+      } else if sep == (if obj { 125 } else { 93 }) {
+        i = i + 1
+        depth = d
+      } else {
+        return if obj { SKIP_E_OBJ_SEP } else { SKIP_E_ARR_SEP }
+      }
+    }
+    if !need_next_val {
+      return i
+    }
+  }
+  SKIP_E_EOF
+}
+
+// ---------------------------------------------------------------------------
+// Key matching, scalar capture, comparison, and zero-alloc formatting
+// ---------------------------------------------------------------------------
+
+fn bytes_eq_str(b : Bytes, start : Int, end : Int, s : String) -> Bool {
+  let len = end - start
+  if s.length() != len {
+    return false
+  }
+  let mut i = 0
+  while i < len {
+    if b[start + i].to_int() != s.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn bytes_cmp_str(b : Bytes, start : Int, end : Int, s : String) -> Int {
+  let la = end - start
+  let lb = s.length()
+  let m = if la < lb { la } else { lb }
+  let mut i = 0
+  while i < m {
+    let ca = b[start + i].to_int()
+    let cb = s.code_unit_at(i)
+    if ca != cb {
+      return if ca < cb { -1 } else { 1 }
+    }
+    i = i + 1
+  }
+  if la < lb { -1 } else if la > lb { 1 } else { 0 }
+}
+
+fn str_slice_eq(src : String, start : Int, end : Int, s : String) -> Bool {
+  let len = end - start
+  if s.length() != len {
+    return false
+  }
+  let mut i = 0
+  while i < len {
+    if src.code_unit_at(start + i) != s.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn str_slice_cmp(src : String, start : Int, end : Int, s : String) -> Int {
+  let la = end - start
+  let lb = s.length()
+  let m = if la < lb { la } else { lb }
+  let mut i = 0
+  while i < m {
+    let ca = src.code_unit_at(start + i)
+    let cb = s.code_unit_at(i)
+    if ca != cb {
+      return if ca < cb { -1 } else { 1 }
+    }
+    i = i + 1
+  }
+  if la < lb { -1 } else if la > lb { 1 } else { 0 }
+}
+
+///| Write `v` as decimal ASCII into `out` with zero heap allocation.
+fn sb_write_int64(out : StringBuilder, v : Int64) -> Unit {
+  if v == 0L {
+    out.write_byte(48.to_byte())
+    return
+  }
+  let mut x = v
+  if x < 0L {
+    out.write_byte(45.to_byte())
+    // DirectPlan restricts |v| + |delta| <= 2e18, so -x never overflows.
+    x = -x
+  }
+  let mut div = 1L
+  while x / div >= 10L {
+    div = div * 10L
+  }
+  while div > 0L {
+    let d = (x / div).to_int()
+    out.write_byte((48 + d).to_byte())
+    x = x % div
+    div = div / 10L
+  }
+}
+
+fn int64_decimal_len(v : Int64) -> Int {
+  if v == 0L {
+    return 1
+  }
+  let mut len = 0
+  let mut x = v
+  if x < 0L {
+    len = 1
+    x = -x
+  }
+  while x > 0L {
+    len = len + 1
+    x = x / 10L
+  }
+  len
+}
+
+fn sb_write_bytes_range(out : StringBuilder, b : Bytes, start : Int, end : Int) -> Unit {
+  let mut i = start
+  while i < end {
+    out.write_byte(b[i])
+    i = i + 1
+  }
+}
+
+fn direct_slot_out_len(plan : DirectPlan, slot : Int) -> Int {
+  let tag = plan.slot_tag[slot]
+  if tag == DTAG_NONE || tag == DTAG_NULL || tag == DTAG_TRUE {
+    4
+  } else if tag == DTAG_FALSE {
+    5
+  } else if tag == DTAG_INT || tag == DTAG_BIGINT || tag == DTAG_STR {
+    plan.slot_end[slot] - plan.slot_start[slot]
+  } else {
+    -1
+  }
+}
+
+fn sb_write_direct_slot_bytes(out : StringBuilder, plan : DirectPlan, slot : Int, b : Bytes) -> Unit {
+  let tag = plan.slot_tag[slot]
+  if tag == DTAG_NONE || tag == DTAG_NULL {
+    out.write_string("null")
+  } else if tag == DTAG_TRUE {
+    out.write_string("true")
+  } else if tag == DTAG_FALSE {
+    out.write_string("false")
+  } else {
+    sb_write_bytes_range(out, b, plan.slot_start[slot], plan.slot_end[slot])
+  }
+}
+
+fn direct_slot_to_str_bytes(plan : DirectPlan, slot : Int, b : Bytes) -> String {
+  let tag = plan.slot_tag[slot]
+  if tag == DTAG_NONE || tag == DTAG_NULL {
+    "null"
+  } else if tag == DTAG_TRUE {
+    "true"
+  } else if tag == DTAG_FALSE {
+    "false"
+  } else {
+    b.slice(plan.slot_start[slot], plan.slot_end[slot]).to_string()
+  }
+}
+
+fn direct_slot_to_str_src(plan : DirectPlan, slot : Int, src : String) -> String {
+  let tag = plan.slot_tag[slot]
+  if tag == DTAG_NONE || tag == DTAG_NULL {
+    "null"
+  } else if tag == DTAG_TRUE {
+    "true"
+  } else if tag == DTAG_FALSE {
+    "false"
+  } else {
+    src.slice(plan.slot_start[slot], plan.slot_end[slot])
+  }
+}
+
+fn direct_reset_slots(plan : DirectPlan) -> Unit {
+  let n = plan.paths.length()
+  let mut i = 0
+  while i < n {
+    plan.slot_tag[i] = DTAG_NONE
+    plan.slot_fb[i] = false
+    i = i + 1
+  }
+}
+
+fn direct_eval_cmp_ord(ord : Int, op : Int) -> Bool {
+  if op == DCMP_EQ {
+    ord == 0
+  } else if op == DCMP_NE {
+    ord != 0
+  } else if op == DCMP_LT {
+    ord < 0
+  } else if op == DCMP_LE {
+    ord <= 0
+  } else if op == DCMP_GT {
+    ord > 0
+  } else {
+    ord >= 0
+  }
+}
+
+///| Evaluate predicate on slot 0 using jq total order:
+///| `null < false < true < number < string < array < object`.
+///| Returns: 1 = true, 0 = false, -1 = fallback needed.
+fn direct_eval_pred_bytes(plan : DirectPlan, op : Int, c : DirectConst, b : Bytes) -> Int {
+  if plan.slot_fb[0] {
+    return -1
+  }
+  let tag = plan.slot_tag[0]
+  if tag == DTAG_OTHER || tag == DTAG_BIGINT {
+    return -1
+  }
+  // Map slot tag to jq total-order rank (0=null, 1=false, 2=true, 3=num, 4=str).
+  let r_lhs = if tag == DTAG_NONE || tag == DTAG_NULL {
+    0
+  } else if tag == DTAG_FALSE {
+    1
+  } else if tag == DTAG_TRUE {
+    2
+  } else if tag == DTAG_INT {
+    3
+  } else {
+    4
+  }
+  let r_rhs = match c {
+    DirectConst::Null => 0
+    DirectConst::Bool(bv) => if bv { 2 } else { 1 }
+    DirectConst::Int(_) => 3
+    DirectConst::Str(_) => 4
+  }
+  let ord = if r_lhs != r_rhs {
+    if r_lhs < r_rhs { -1 } else { 1 }
+  } else {
+    match c {
+      DirectConst::Null | DirectConst::Bool(_) => 0
+      DirectConst::Int(cv) => {
+        let lv = plan.slot_num[0]
+        if lv < cv { -1 } else if lv > cv { 1 } else { 0 }
+      }
+      DirectConst::Str(cs) =>
+      bytes_cmp_str(b, plan.slot_start[0] + 1, plan.slot_end[0] - 1, cs)
+    }
+  }
+  if direct_eval_cmp_ord(ord, op) { 1 } else { 0 }
+}
+
+fn direct_eval_pred_src(plan : DirectPlan, op : Int, c : DirectConst, src : String) -> Int {
+  if plan.slot_fb[0] {
+    return -1
+  }
+  let tag = plan.slot_tag[0]
+  if tag == DTAG_OTHER || tag == DTAG_BIGINT {
+    return -1
+  }
+  let r_lhs = if tag == DTAG_NONE || tag == DTAG_NULL {
+    0
+  } else if tag == DTAG_FALSE {
+    1
+  } else if tag == DTAG_TRUE {
+    2
+  } else if tag == DTAG_INT {
+    3
+  } else {
+    4
+  }
+  let r_rhs = match c {
+    DirectConst::Null => 0
+    DirectConst::Bool(bv) => if bv { 2 } else { 1 }
+    DirectConst::Int(_) => 3
+    DirectConst::Str(_) => 4
+  }
+  let ord = if r_lhs != r_rhs {
+    if r_lhs < r_rhs { -1 } else { 1 }
+  } else {
+    match c {
+      DirectConst::Null | DirectConst::Bool(_) => 0
+      DirectConst::Int(cv) => {
+        let lv = plan.slot_num[0]
+        if lv < cv { -1 } else if lv > cv { 1 } else { 0 }
+      }
+      DirectConst::Str(cs) =>
+      str_slice_cmp(src, plan.slot_start[0] + 1, plan.slot_end[0] - 1, cs)
+    }
+  }
+  if direct_eval_cmp_ord(ord, op) { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Direct Bytes scanner (single pass, strict RFC 8259, duplicate-key last-wins)
+// ---------------------------------------------------------------------------
+
+///| Scan one leaf JSON value at `b[start..end)` into `(tag, v_start, v_end, num)`
+///| and record it into every slot in `mask`. Returns next index or negative `SKIP_E_*`.
+fn direct_capture_leaf_bytes(
+  b : Bytes,
+  start : Int,
+  end : Int,
+  plan : DirectPlan,
+  mask : Int,
+  base_depth : Int,
+  max_depth : Int,
+) -> Int {
+  if start >= end {
+    return SKIP_E_EOF
+  }
+  let c = b[start].to_int()
+  let mut tag = DTAG_OTHER
+  let mut num = 0L
+  let mut next_i = -1
+  if c == 34 {
+    let qend = bytes_fast_string_end(b, start, end)
+    if qend >= 0 {
+      tag = DTAG_STR
+      next_i = qend + 1
+    } else {
+      next_i = bytes_skip_string(b, start, end)
+      if next_i < 0 {
+        return next_i
+      }
+    }
+  } else if c == 45 || (c >= 48 && c <= 57) {
+    let mut i = start
+    let neg = c == 45
+    if neg {
+      i = i + 1
+    }
+    if i >= end {
+      return SKIP_E_NUM
+    }
+    let c0 = b[i].to_int()
+    let mut acc = 0L
+    let mut digits = 0
+    if c0 == 48 {
+      i = i + 1
+      digits = 1
+      if i < end && is_ascii_digit(b[i].to_int()) {
+        return SKIP_E_NUM_ZERO
+      }
+    } else if c0 >= 49 && c0 <= 57 {
+      acc = (c0 - 48).to_int64()
+      digits = 1
+      i = i + 1
+      while i < end {
+        let ch = b[i].to_int()
+        if ch >= 48 && ch <= 57 {
+          if digits < 18 {
+            acc = acc * 10L + (ch - 48).to_int64()
+          }
+          digits = digits + 1
+          i = i + 1
+        } else {
+          break
+        }
+      }
+    } else {
+      return SKIP_E_NUM
+    }
+    let mut is_float = false
+    if i < end && b[i].to_int() == 46 {
+      is_float = true
+      i = i + 1
+      if i >= end || !is_ascii_digit(b[i].to_int()) {
+        return SKIP_E_NUM_FRAC
+      }
+      while i < end && is_ascii_digit(b[i].to_int()) {
+        i = i + 1
+      }
+    }
+    if i < end && (b[i].to_int() == 101 || b[i].to_int() == 69) {
+      is_float = true
+      i = i + 1
+      if i < end && (b[i].to_int() == 43 || b[i].to_int() == 45) {
+        i = i + 1
+      }
+      if i >= end || !is_ascii_digit(b[i].to_int()) {
+        return SKIP_E_NUM_EXP
+      }
+      while i < end && is_ascii_digit(b[i].to_int()) {
+        i = i + 1
+      }
+    }
+    next_i = i
+    if !is_float {
+      if neg && digits == 1 && acc == 0L {
+        // `-0` parses as Float(-0.0); fall back to general evaluator.
+        tag = DTAG_OTHER
+      } else if digits <= 18 {
+        tag = DTAG_INT
+        num = if neg { -acc } else { acc }
+      } else {
+        tag = DTAG_BIGINT
+      }
+    }
+  } else if c == 110 {
+    if start + 4 <= end && b[start + 1].to_int() == 117 && b[start + 2].to_int() == 108 && b[start + 3].to_int() == 108 {
+      tag = DTAG_NULL
+      next_i = start + 4
+    } else {
+      return SKIP_E_TOKEN
+    }
+  } else if c == 116 {
+    if start + 4 <= end && b[start + 1].to_int() == 114 && b[start + 2].to_int() == 117 && b[start + 3].to_int() == 101 {
+      tag = DTAG_TRUE
+      next_i = start + 4
+    } else {
+      return SKIP_E_TOKEN
+    }
+  } else if c == 102 {
+    if start + 5 <= end && b[start + 1].to_int() == 97 && b[start + 2].to_int() == 108 && b[start + 3].to_int() == 115 && b[start + 4].to_int() == 101 {
+      tag = DTAG_FALSE
+      next_i = start + 5
+    } else {
+      return SKIP_E_TOKEN
+    }
+  } else {
+    next_i = bytes_skip_value(b, start, end, base_depth, max_depth)
+    if next_i < 0 {
+      return next_i
+    }
+  }
+  let mut s = 0
+  let n = plan.paths.length()
+  while s < n {
+    if ((mask >> s) & 1) != 0 {
+      plan.slot_tag[s] = tag
+      plan.slot_start[s] = start
+      plan.slot_end[s] = next_i
+      plan.slot_num[s] = num
+      plan.slot_fb[s] = false
+    }
+    s = s + 1
+  }
+  next_i
+}
+
+///| Scan a JSON object starting at `{` (`b[start] == 123`) at path depth `pdepth`
+///| (bounded by `DIRECT_MAX_PATH_DEPTH <= 8`). `active_mask` is the bitmask of
+///| plan slots whose prefix matches the current path.
+///| Returns the index after `}`, or a negative `SKIP_E_*` error code.
+///| Sets `slot_fb[s] = true` on any slot that needs general fallback (escaped key
+///| or non-object intermediate value).
+fn direct_scan_obj_bytes(
+  b : Bytes,
+  start : Int,
+  end : Int,
+  plan : DirectPlan,
+  active_mask : Int,
+  pdepth : Int,
+  max_depth : Int,
+) -> Int {
+  if pdepth >= max_depth {
+    return SKIP_E_DEPTH
+  }
+  let mut i = start + 1
+  if i < end && b[i].to_int() <= 32 {
+    i = bytes_skip_ws(b, i, end)
+  }
+  if i >= end {
+    return SKIP_E_OBJ_END
+  }
+  if b[i].to_int() == 125 {
+    return i + 1
+  }
+  let nslots = plan.paths.length()
+  while true {
+    if i >= end || b[i].to_int() != 34 {
+      return SKIP_E_QUOTE
+    }
+    let kstart = i + 1
+    let kend = bytes_fast_string_end(b, i, end)
+    let mut leaf_mask = 0
+    let mut nested_mask = 0
+    if kend >= 0 {
+      i = kend + 1
+      let mut s = 0
+      while s < nslots {
+        if ((active_mask >> s) & 1) != 0 {
+          let p = plan.paths[s]
+          if bytes_eq_str(b, kstart, kend, p[pdepth]) {
+            if p.length() == pdepth + 1 {
+              leaf_mask = leaf_mask | (1 << s)
+            } else {
+              nested_mask = nested_mask | (1 << s)
+            }
+          }
+        }
+        s = s + 1
+      }
+    } else {
+      // Escaped or non-ASCII key: validate it strictly and mark active slots for fallback.
+      let j = bytes_skip_string(b, i, end)
+      if j < 0 {
+        return j
+      }
+      i = j
+      let mut s = 0
+      while s < nslots {
+        if ((active_mask >> s) & 1) != 0 {
+          plan.slot_fb[s] = true
+        }
+        s = s + 1
+      }
+    }
+    if i < end && b[i].to_int() <= 32 {
+      i = bytes_skip_ws(b, i, end)
+    }
+    if i >= end || b[i].to_int() != 58 {
+      return SKIP_E_COLON
+    }
+    i = i + 1
+    if i < end && b[i].to_int() <= 32 {
+      i = bytes_skip_ws(b, i, end)
+    }
+    if i >= end {
+      return SKIP_E_EOF
+    }
+    if leaf_mask != 0 {
+      i = direct_capture_leaf_bytes(b, i, end, plan, leaf_mask, pdepth + 1, max_depth)
+      if i < 0 {
+        return i
+      }
+    } else if nested_mask != 0 {
+      // Duplicate-key last-wins: reset all slots under this nested key first.
+      let mut s = 0
+      while s < nslots {
+        if ((nested_mask >> s) & 1) != 0 {
+          plan.slot_tag[s] = DTAG_NONE
+          plan.slot_fb[s] = false
+        }
+        s = s + 1
+      }
+      let vc = b[i].to_int()
+      if vc == 123 {
+        i = direct_scan_obj_bytes(b, i, end, plan, nested_mask, pdepth + 1, max_depth)
+        if i < 0 {
+          return i
+        }
+      } else if vc == 110 {
+        // `null.x == null`: validate `null`, keep slots as DTAG_NONE.
+        if i + 4 <= end && b[i + 1].to_int() == 117 && b[i + 2].to_int() == 108 && b[i + 3].to_int() == 108 {
+          i = i + 4
+        } else {
+          return SKIP_E_TOKEN
+        }
+      } else {
+        // Non-object intermediate value: validate it and mark these slots for fallback.
+        i = bytes_skip_value(b, i, end, pdepth + 1, max_depth)
+        if i < 0 {
+          return i
+        }
+        let mut s2 = 0
+        while s2 < nslots {
+          if ((nested_mask >> s2) & 1) != 0 {
+            plan.slot_fb[s2] = true
+          }
+          s2 = s2 + 1
+        }
+      }
+    } else {
+      i = bytes_skip_value(b, i, end, pdepth + 1, max_depth)
+      if i < 0 {
+        return i
+      }
+    }
+    if i < end && b[i].to_int() <= 32 {
+      i = bytes_skip_ws(b, i, end)
+    }
+    if i >= end {
+      return SKIP_E_OBJ_END
+    }
+    let sep = b[i].to_int()
+    if sep == 44 {
+      i = i + 1
+      if i < end && b[i].to_int() <= 32 {
+        i = bytes_skip_ws(b, i, end)
+      }
+    } else if sep == 125 {
+      return i + 1
+    } else {
+      return SKIP_E_OBJ_SEP
+    }
+  }
+  SKIP_E_OBJ_END
+}
+
+let DIRECT_RC_FALLBACK : Int = -1
+let DIRECT_RC_OUT_LIMIT : Int = -2
+let DIRECT_RC_EMPTY : Int = -3
+let DIRECT_RC_TRAILING : Int = -4
+
+fn direct_rc_to_err(rc : Int) -> JqError {
+  if rc == DIRECT_RC_OUT_LIMIT {
+    JqError::LimitExceeded("serialized JSON exceeds max_output_bytes")
+  } else if rc == DIRECT_RC_EMPTY {
+    JqError::InvalidJson("empty JSON input")
+  } else if rc == DIRECT_RC_TRAILING {
+    JqError::InvalidJson("trailing data after JSON value")
+  } else {
+    skip_error(rc + 100)
+  }
+}
+
+///| Zero-allocation direct execution into `out`.
+///| Returns: `>= 0` (emitted count, 0 or 1), `DIRECT_RC_FALLBACK` (-1),
+///| or a negative error code decoded by `direct_rc_to_err`.
+fn run_direct_bytes_into_raw(
+  plan : DirectPlan,
+  b : Bytes,
+  start : Int,
+  end : Int,
+  max_output_bytes : Int,
+  json_depth : Int,
+  out : StringBuilder,
+) -> Int {
+  let mut i0 = start
+  if i0 < end && b[i0].to_int() <= 32 {
+    i0 = bytes_skip_ws(b, i0, end)
+  }
+  if i0 >= end {
+    return DIRECT_RC_EMPTY
+  }
+  if b[i0].to_int() != 123 {
+    return DIRECT_RC_FALLBACK
+  }
+  direct_reset_slots(plan)
+  let all_mask = (1 << plan.paths.length()) - 1
+  let after_obj = direct_scan_obj_bytes(b, i0, end, plan, all_mask, 0, json_depth)
+  if after_obj < 0 {
+    return after_obj - 100
+  }
+  let mut tail = after_obj
+  if tail < end && b[tail].to_int() <= 32 {
+    tail = bytes_skip_ws(b, tail, end)
+  }
+  if tail != end {
+    return DIRECT_RC_TRAILING
+  }
+  match plan.kind {
+    DirectKind::Path => {
+      if plan.slot_fb[0] {
+        return DIRECT_RC_FALLBACK
+      }
+      let olen = direct_slot_out_len(plan, 0)
+      if olen < 0 {
+        return DIRECT_RC_FALLBACK
+      }
+      if olen > max_output_bytes {
+        return DIRECT_RC_OUT_LIMIT
+      }
+      sb_write_direct_slot_bytes(out, plan, 0, b)
+      out.write_byte(10.to_byte())
+      1
+    }
+    DirectKind::PathAddInt(delta) => {
+      if plan.slot_fb[0] || plan.slot_tag[0] != DTAG_INT {
+        return DIRECT_RC_FALLBACK
+      }
+      let sum = plan.slot_num[0] + delta
+      let olen = int64_decimal_len(sum)
+      if olen > max_output_bytes {
+        return DIRECT_RC_OUT_LIMIT
+      }
+      sb_write_int64(out, sum)
+      out.write_byte(10.to_byte())
+      1
+    }
+    DirectKind::SelectFilter(op, cval, rhs) => {
+      let pred = direct_eval_pred_bytes(plan, op, cval, b)
+      if pred < 0 {
+        return DIRECT_RC_FALLBACK
+      }
+      if pred == 0 {
+        return 0
+      }
+      match rhs {
+        DirectRhs::Fallback => DIRECT_RC_FALLBACK
+        DirectRhs::Path => {
+          if plan.slot_fb[1] {
+            return DIRECT_RC_FALLBACK
+          }
+          let olen = direct_slot_out_len(plan, 1)
+          if olen < 0 {
+            return DIRECT_RC_FALLBACK
+          }
+          if olen > max_output_bytes {
+            return DIRECT_RC_OUT_LIMIT
+          }
+          sb_write_direct_slot_bytes(out, plan, 1, b)
+          out.write_byte(10.to_byte())
+          1
+        }
+        DirectRhs::Obj(out_keys) => {
+          let m = out_keys.length()
+          let mut total = 2 + (m - 1)
+          let mut k = 0
+          while k < m {
+            let slot = k + 1
+            if plan.slot_fb[slot] {
+              return DIRECT_RC_FALLBACK
+            }
+            let vlen = direct_slot_out_len(plan, slot)
+            if vlen < 0 {
+              return DIRECT_RC_FALLBACK
+            }
+            total = total + out_keys[k].length() + 3 + vlen
+            k = k + 1
+          }
+          if total > max_output_bytes {
+            return DIRECT_RC_OUT_LIMIT
+          }
+          out.write_byte(123.to_byte())
+          k = 0
+          while k < m {
+            if k > 0 {
+              out.write_byte(44.to_byte())
+            }
+            out.write_byte(34.to_byte())
+            out.write_string(out_keys[k])
+            out.write_byte(34.to_byte())
+            out.write_byte(58.to_byte())
+            sb_write_direct_slot_bytes(out, plan, k + 1, b)
+            k = k + 1
+          }
+          out.write_byte(125.to_byte())
+          out.write_byte(10.to_byte())
+          1
+        }
+      }
+    }
+  }
+}
+
+///| Execute `plan` directly on `b[start..end)` returning `Array[String]`.
+fn run_direct_bytes_array(
+  plan : DirectPlan,
+  b : Bytes,
+  start : Int,
+  end : Int,
+  limits : JqLimits,
+) -> DirectArrayResult {
+  if limits.max_steps < plan.min_steps || limits.max_depth < plan.min_depth {
+    return DirectArrayResult::Fallback
+  }
+  let json_depth = if limits.max_depth > 10000 { limits.max_depth } else { 10000 }
+  let i0 = bytes_skip_ws(b, start, end)
+  if i0 >= end {
+    return DirectArrayResult::Err(JqError::InvalidJson("empty JSON input"))
+  }
+  if b[i0].to_int() != 123 {
+    return DirectArrayResult::Fallback
+  }
+  direct_reset_slots(plan)
+  let all_mask = (1 << plan.paths.length()) - 1
+  let after_obj = direct_scan_obj_bytes(b, i0, end, plan, all_mask, 0, json_depth)
+  if after_obj < 0 {
+    return DirectArrayResult::Err(skip_error(after_obj))
+  }
+  let tail = bytes_skip_ws(b, after_obj, end)
+  if tail != end {
+    return DirectArrayResult::Err(JqError::InvalidJson("trailing data after JSON value"))
+  }
+  match plan.kind {
+    DirectKind::Path => {
+      if plan.slot_fb[0] {
+        return DirectArrayResult::Fallback
+      }
+      let olen = direct_slot_out_len(plan, 0)
+      if olen < 0 {
+        return DirectArrayResult::Fallback
+      }
+      if olen > limits.max_output_bytes {
+        return DirectArrayResult::Err(JqError::LimitExceeded("serialized JSON exceeds max_output_bytes"))
+      }
+      DirectArrayResult::Done([direct_slot_to_str_bytes(plan, 0, b)])
+    }
+    DirectKind::PathAddInt(delta) => {
+      if plan.slot_fb[0] || plan.slot_tag[0] != DTAG_INT {
+        return DirectArrayResult::Fallback
+      }
+      let sum = plan.slot_num[0] + delta
+      let s = sum.to_string()
+      if s.length() > limits.max_output_bytes {
+        return DirectArrayResult::Err(JqError::LimitExceeded("serialized JSON exceeds max_output_bytes"))
+      }
+      DirectArrayResult::Done([s])
+    }
+    DirectKind::SelectFilter(op, cval, rhs) => {
+      let pred = direct_eval_pred_bytes(plan, op, cval, b)
+      if pred < 0 {
+        return DirectArrayResult::Fallback
+      }
+      if pred == 0 {
+        return DirectArrayResult::Done([])
+      }
+      match rhs {
+        DirectRhs::Fallback => DirectArrayResult::Fallback
+        DirectRhs::Path => {
+          if plan.slot_fb[1] {
+            return DirectArrayResult::Fallback
+          }
+          let olen = direct_slot_out_len(plan, 1)
+          if olen < 0 {
+            return DirectArrayResult::Fallback
+          }
+          if olen > limits.max_output_bytes {
+            return DirectArrayResult::Err(JqError::LimitExceeded("serialized JSON exceeds max_output_bytes"))
+          }
+          DirectArrayResult::Done([direct_slot_to_str_bytes(plan, 1, b)])
+        }
+        DirectRhs::Obj(out_keys) => {
+          let m = out_keys.length()
+          let mut total = 2 + (m - 1)
+          let mut k = 0
+          while k < m {
+            let slot = k + 1
+            if plan.slot_fb[slot] {
+              return DirectArrayResult::Fallback
+            }
+            let vlen = direct_slot_out_len(plan, slot)
+            if vlen < 0 {
+              return DirectArrayResult::Fallback
+            }
+            total = total + out_keys[k].length() + 3 + vlen
+            k = k + 1
+          }
+          if total > limits.max_output_bytes {
+            return DirectArrayResult::Err(JqError::LimitExceeded("serialized JSON exceeds max_output_bytes"))
+          }
+          let sb = StringBuilder::with_capacity(total)
+          sb.write_byte(123.to_byte())
+          k = 0
+          while k < m {
+            if k > 0 {
+              sb.write_byte(44.to_byte())
+            }
+            sb.write_byte(34.to_byte())
+            sb.write_string(out_keys[k])
+            sb.write_byte(34.to_byte())
+            sb.write_byte(58.to_byte())
+            sb_write_direct_slot_bytes(sb, plan, k + 1, b)
+            k = k + 1
+          }
+          sb.write_byte(125.to_byte())
+          DirectArrayResult::Done([sb.to_string()])
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Direct String scanner (for `run_json` on String inputs)
+// ---------------------------------------------------------------------------
+
+fn direct_capture_leaf_str(
+  src : String,
+  start : Int,
+  plan : DirectPlan,
+  mask : Int,
+  base_depth : Int,
+  max_depth : Int,
+) -> Int {
+  let end = src.length()
+  if start >= end {
+    return SKIP_E_EOF
+  }
+  let c = src.code_unit_at(start)
+  let mut tag = DTAG_OTHER
+  let mut num = 0L
+  let mut next_i = -1
+  if c == 34 {
+    let qend = fast_string_end(src, start)
+    if qend >= 0 {
+      tag = DTAG_STR
+      next_i = qend + 1
+    } else {
+      next_i = json_skip_string(src, start)
+      if next_i < 0 {
+        return next_i
+      }
+    }
+  } else if c == 45 || (c >= 48 && c <= 57) {
+    let mut i = start
+    let neg = c == 45
+    if neg {
+      i = i + 1
+    }
+    if i >= end {
+      return SKIP_E_NUM
+    }
+    let c0 = src.code_unit_at(i)
+    let mut acc = 0L
+    let mut digits = 0
+    if c0 == 48 {
+      i = i + 1
+      digits = 1
+      if i < end && is_ascii_digit(src.code_unit_at(i)) {
+        return SKIP_E_NUM_ZERO
+      }
+    } else if c0 >= 49 && c0 <= 57 {
+      acc = (c0 - 48).to_int64()
+      digits = 1
+      i = i + 1
+      while i < end {
+        let ch = src.code_unit_at(i)
+        if ch >= 48 && ch <= 57 {
+          if digits < 18 {
+            acc = acc * 10L + (ch - 48).to_int64()
+          }
+          digits = digits + 1
+          i = i + 1
+        } else {
+          break
+        }
+      }
+    } else {
+      return SKIP_E_NUM
+    }
+    let mut is_float = false
+    if i < end && src.code_unit_at(i) == 46 {
+      is_float = true
+      i = i + 1
+      if i >= end || !is_ascii_digit(src.code_unit_at(i)) {
+        return SKIP_E_NUM_FRAC
+      }
+      while i < end && is_ascii_digit(src.code_unit_at(i)) {
+        i = i + 1
+      }
+    }
+    if i < end && (src.code_unit_at(i) == 101 || src.code_unit_at(i) == 69) {
+      is_float = true
+      i = i + 1
+      if i < end && (src.code_unit_at(i) == 43 || src.code_unit_at(i) == 45) {
+        i = i + 1
+      }
+      if i >= end || !is_ascii_digit(src.code_unit_at(i)) {
+        return SKIP_E_NUM_EXP
+      }
+      while i < end && is_ascii_digit(src.code_unit_at(i)) {
+        i = i + 1
+      }
+    }
+    next_i = i
+    if !is_float {
+      if neg && digits == 1 && acc == 0L {
+        tag = DTAG_OTHER
+      } else if digits <= 18 {
+        tag = DTAG_INT
+        num = if neg { -acc } else { acc }
+      } else {
+        tag = DTAG_BIGINT
+      }
+    }
+  } else if c == 110 {
+    if start + 4 <= end && src.code_unit_at(start + 1) == 117 && src.code_unit_at(start + 2) == 108 && src.code_unit_at(start + 3) == 108 {
+      tag = DTAG_NULL
+      next_i = start + 4
+    } else {
+      return SKIP_E_TOKEN
+    }
+  } else if c == 116 {
+    if start + 4 <= end && src.code_unit_at(start + 1) == 114 && src.code_unit_at(start + 2) == 117 && src.code_unit_at(start + 3) == 101 {
+      tag = DTAG_TRUE
+      next_i = start + 4
+    } else {
+      return SKIP_E_TOKEN
+    }
+  } else if c == 102 {
+    if start + 5 <= end && src.code_unit_at(start + 1) == 97 && src.code_unit_at(start + 2) == 108 && src.code_unit_at(start + 3) == 115 && src.code_unit_at(start + 4) == 101 {
+      tag = DTAG_FALSE
+      next_i = start + 5
+    } else {
+      return SKIP_E_TOKEN
+    }
+  } else {
+    next_i = json_skip_value(src, start, base_depth, max_depth)
+    if next_i < 0 {
+      return next_i
+    }
+  }
+  let mut s = 0
+  let n = plan.paths.length()
+  while s < n {
+    if ((mask >> s) & 1) != 0 {
+      plan.slot_tag[s] = tag
+      plan.slot_start[s] = start
+      plan.slot_end[s] = next_i
+      plan.slot_num[s] = num
+      plan.slot_fb[s] = false
+    }
+    s = s + 1
+  }
+  next_i
+}
+
+fn direct_scan_obj_str(
+  src : String,
+  start : Int,
+  plan : DirectPlan,
+  active_mask : Int,
+  pdepth : Int,
+  max_depth : Int,
+) -> Int {
+  let end = src.length()
+  if pdepth >= max_depth {
+    return SKIP_E_DEPTH
+  }
+  let mut i = json_skip_ws(src, start + 1)
+  if i >= end {
+    return SKIP_E_OBJ_END
+  }
+  if src.code_unit_at(i) == 125 {
+    return i + 1
+  }
+  let nslots = plan.paths.length()
+  while true {
+    if i >= end || src.code_unit_at(i) != 34 {
+      return SKIP_E_QUOTE
+    }
+    let kstart = i + 1
+    let kend = fast_string_end(src, i)
+    let mut leaf_mask = 0
+    let mut nested_mask = 0
+    if kend >= 0 {
+      i = kend + 1
+      let mut s = 0
+      while s < nslots {
+        if ((active_mask >> s) & 1) != 0 {
+          let p = plan.paths[s]
+          if str_slice_eq(src, kstart, kend, p[pdepth]) {
+            if p.length() == pdepth + 1 {
+              leaf_mask = leaf_mask | (1 << s)
+            } else {
+              nested_mask = nested_mask | (1 << s)
+            }
+          }
+        }
+        s = s + 1
+      }
+    } else {
+      let j = json_skip_string(src, i)
+      if j < 0 {
+        return j
+      }
+      i = j
+      let mut s = 0
+      while s < nslots {
+        if ((active_mask >> s) & 1) != 0 {
+          plan.slot_fb[s] = true
+        }
+        s = s + 1
+      }
+    }
+    i = json_skip_ws(src, i)
+    if i >= end || src.code_unit_at(i) != 58 {
+      return SKIP_E_COLON
+    }
+    i = json_skip_ws(src, i + 1)
+    if i >= end {
+      return SKIP_E_EOF
+    }
+    if leaf_mask != 0 {
+      i = direct_capture_leaf_str(src, i, plan, leaf_mask, pdepth + 1, max_depth)
+      if i < 0 {
+        return i
+      }
+    } else if nested_mask != 0 {
+      let mut s = 0
+      while s < nslots {
+        if ((nested_mask >> s) & 1) != 0 {
+          plan.slot_tag[s] = DTAG_NONE
+          plan.slot_fb[s] = false
+        }
+        s = s + 1
+      }
+      let vc = src.code_unit_at(i)
+      if vc == 123 {
+        i = direct_scan_obj_str(src, i, plan, nested_mask, pdepth + 1, max_depth)
+        if i < 0 {
+          return i
+        }
+      } else if vc == 110 {
+        if i + 4 <= end && src.code_unit_at(i + 1) == 117 && src.code_unit_at(i + 2) == 108 && src.code_unit_at(i + 3) == 108 {
+          i = i + 4
+        } else {
+          return SKIP_E_TOKEN
+        }
+      } else {
+        i = json_skip_value(src, i, pdepth + 1, max_depth)
+        if i < 0 {
+          return i
+        }
+        let mut s2 = 0
+        while s2 < nslots {
+          if ((nested_mask >> s2) & 1) != 0 {
+            plan.slot_fb[s2] = true
+          }
+          s2 = s2 + 1
+        }
+      }
+    } else {
+      i = json_skip_value(src, i, pdepth + 1, max_depth)
+      if i < 0 {
+        return i
+      }
+    }
+    i = json_skip_ws(src, i)
+    if i >= end {
+      return SKIP_E_OBJ_END
+    }
+    let sep = src.code_unit_at(i)
+    if sep == 44 {
+      i = json_skip_ws(src, i + 1)
+    } else if sep == 125 {
+      return i + 1
+    } else {
+      return SKIP_E_OBJ_SEP
+    }
+  }
+  SKIP_E_OBJ_END
+}
+
+fn sb_write_direct_slot_str(out : StringBuilder, plan : DirectPlan, slot : Int, src : String) -> Unit {
+  let tag = plan.slot_tag[slot]
+  if tag == DTAG_NONE || tag == DTAG_NULL {
+    out.write_string("null")
+  } else if tag == DTAG_TRUE {
+    out.write_string("true")
+  } else if tag == DTAG_FALSE {
+    out.write_string("false")
+  } else {
+    out.write_substring(src, plan.slot_start[slot], plan.slot_end[slot])
+  }
+}
+
+fn run_direct_str_array(
+  plan : DirectPlan,
+  src : String,
+  limits : JqLimits,
+) -> DirectArrayResult {
+  if limits.max_steps < plan.min_steps || limits.max_depth < plan.min_depth {
+    return DirectArrayResult::Fallback
+  }
+  let end = src.length()
+  let json_depth = if limits.max_depth > 10000 { limits.max_depth } else { 10000 }
+  let i0 = json_skip_ws(src, 0)
+  if i0 >= end {
+    return DirectArrayResult::Err(JqError::InvalidJson("empty JSON input"))
+  }
+  if src.code_unit_at(i0) != 123 {
+    return DirectArrayResult::Fallback
+  }
+  direct_reset_slots(plan)
+  let all_mask = (1 << plan.paths.length()) - 1
+  let after_obj = direct_scan_obj_str(src, i0, plan, all_mask, 0, json_depth)
+  if after_obj < 0 {
+    return DirectArrayResult::Err(skip_error(after_obj))
+  }
+  let tail = json_skip_ws(src, after_obj)
+  if tail != end {
+    return DirectArrayResult::Err(JqError::InvalidJson("trailing data after JSON value"))
+  }
+  match plan.kind {
+    DirectKind::Path => {
+      if plan.slot_fb[0] {
+        return DirectArrayResult::Fallback
+      }
+      let olen = direct_slot_out_len(plan, 0)
+      if olen < 0 {
+        return DirectArrayResult::Fallback
+      }
+      if olen > limits.max_output_bytes {
+        return DirectArrayResult::Err(JqError::LimitExceeded("serialized JSON exceeds max_output_bytes"))
+      }
+      DirectArrayResult::Done([direct_slot_to_str_src(plan, 0, src)])
+    }
+    DirectKind::PathAddInt(delta) => {
+      if plan.slot_fb[0] || plan.slot_tag[0] != DTAG_INT {
+        return DirectArrayResult::Fallback
+      }
+      let sum = plan.slot_num[0] + delta
+      let s = sum.to_string()
+      if s.length() > limits.max_output_bytes {
+        return DirectArrayResult::Err(JqError::LimitExceeded("serialized JSON exceeds max_output_bytes"))
+      }
+      DirectArrayResult::Done([s])
+    }
+    DirectKind::SelectFilter(op, cval, rhs) => {
+      let pred = direct_eval_pred_src(plan, op, cval, src)
+      if pred < 0 {
+        return DirectArrayResult::Fallback
+      }
+      if pred == 0 {
+        return DirectArrayResult::Done([])
+      }
+      match rhs {
+        DirectRhs::Fallback => DirectArrayResult::Fallback
+        DirectRhs::Path => {
+          if plan.slot_fb[1] {
+            return DirectArrayResult::Fallback
+          }
+          let olen = direct_slot_out_len(plan, 1)
+          if olen < 0 {
+            return DirectArrayResult::Fallback
+          }
+          if olen > limits.max_output_bytes {
+            return DirectArrayResult::Err(JqError::LimitExceeded("serialized JSON exceeds max_output_bytes"))
+          }
+          DirectArrayResult::Done([direct_slot_to_str_src(plan, 1, src)])
+        }
+        DirectRhs::Obj(out_keys) => {
+          let m = out_keys.length()
+          let mut total = 2 + (m - 1)
+          let mut k = 0
+          while k < m {
+            let slot = k + 1
+            if plan.slot_fb[slot] {
+              return DirectArrayResult::Fallback
+            }
+            let vlen = direct_slot_out_len(plan, slot)
+            if vlen < 0 {
+              return DirectArrayResult::Fallback
+            }
+            total = total + out_keys[k].length() + 3 + vlen
+            k = k + 1
+          }
+          if total > limits.max_output_bytes {
+            return DirectArrayResult::Err(JqError::LimitExceeded("serialized JSON exceeds max_output_bytes"))
+          }
+          let sb = StringBuilder::with_capacity(total)
+          sb.write_byte(123.to_byte())
+          k = 0
+          while k < m {
+            if k > 0 {
+              sb.write_byte(44.to_byte())
+            }
+            sb.write_byte(34.to_byte())
+            sb.write_string(out_keys[k])
+            sb.write_byte(34.to_byte())
+            sb.write_byte(58.to_byte())
+            sb_write_direct_slot_str(sb, plan, k + 1, src)
+            k = k + 1
+          }
+          sb.write_byte(125.to_byte())
+          DirectArrayResult::Done([sb.to_string()])
+        }
+      }
+    }
+  }
+}

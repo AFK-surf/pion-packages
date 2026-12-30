@@ -1,0 +1,143 @@
+///| Drive the shared Disco state machine and bind its authenticated envelopes to NetMap peers.
+import "crypto"
+import "disco"
+import "netaddr"
+
+fn same_disco_key(a : Option[Bytes], b : Option[Bytes]) -> Bool {
+  match (a, b) {
+    (Some(x), Some(y)) => bytes_eq(x, y)
+    (None, None) => true
+    _ => false
+  }
+}
+
+fn Engine::new_path(self : Engine) -> disco::PeerPathState {
+  match disco::PeerPathState::new(disco::Timings::tailscale_default(), self.random(32)) {
+    Ok(path) => path
+    Err(_) => panic("Disco seed")
+  }
+}
+
+pub fn Engine::network_changed(self : Engine, now_ms : Int64) -> Unit {
+  self.network_generation += 1
+  for i in 0..<self.peers.length() {
+    self.path_event(i, disco::PathEvent::NetworkGeneration(self.network_generation), now_ms)
+  }
+}
+
+///| Offer our new direct candidates to every peer with a live session through its relay, so both ends probe them
+///| now rather than at the next path upgrade.
+pub fn Engine::announce_endpoints(self : Engine, now_ms : Int64) -> Unit {
+  if !self.cfg.allow_direct || self.endpoints.length() == 0 { return }
+  for peer in self.peers {
+    let region = peer.path.status().derp_region_id
+    if region > 0 && peer.wg.status(now_ms).has_live_session {
+      self.send_disco(peer, disco::SendTarget::Derp(region), disco::Message::CallMeMaybe(self.endpoints))
+    }
+  }
+}
+
+fn Engine::path_event(self : Engine, i : Int, event : disco::PathEvent, now_ms : Int64) -> Unit {
+  self.now_ms = now_ms
+  let peer = self.peers[i]
+  let mut path = peer.path
+  let actions = path.step(now_ms, event)
+  peer.path = path
+  let st = path.status()
+  if st.rtt_ms >= 0 && st.last_pong_ms > peer.rtt_at_ms {
+    peer.rtt_ms = st.rtt_ms
+    peer.rtt_at_ms = st.last_pong_ms
+    peer.rtt_direct = true
+    peer.probe_lost_ms = -1L
+  }
+  for action in actions {
+    match action {
+      disco::PathAction::SendPing(target, tx) =>
+      self.send_disco(peer, target, disco::Message::Ping(tx, Some(self.identity.node.public_key), 0))
+      disco::PathAction::SendPong(target, tx, observed) =>
+      self.send_disco(peer, target, disco::Message::Pong(tx, observed))
+      disco::PathAction::SendCallMeMaybe(region) => if self.endpoints.length() > 0 {
+        self.send_disco(peer, disco::SendTarget::Derp(region), disco::Message::CallMeMaybe(self.endpoints))
+      }
+      disco::PathAction::SetBestPath(_) => ()
+    }
+  }
+}
+
+fn Engine::refresh_disco_keys(self : Engine) -> Unit {
+  let next : Map[String, crypto::NaclBoxKey] = Map::new()
+  for peer in self.peers {
+    let remote = match peer.node.disco_key { Some(k) => k; None => continue }
+    let id = hex_lower(remote)
+    if next.get(id).is_some() { continue }
+    match self.disco_keys.get(id) {
+      Some(key) => next.set(id, key)
+      None => match crypto::NaclBoxKey::new(remote, self.identity.disco.private_key) {
+        Ok(key) => next.set(id, key)
+        Err(_) => ()
+      }
+    }
+  }
+  for id in self.disco_keys.keys() {
+    if next.get(id).is_none() { self.wipe_disco_key(id) }
+  }
+  self.disco_keys = next
+}
+
+fn Engine::wipe_disco_key(self : Engine, id : String) -> Unit {
+  match self.disco_keys.get(id) {
+    Some(key) => {
+      let mut shared = key
+      shared.wipe()
+    }
+    None => ()
+  }
+}
+
+///| Erase every cached shared key in place before forgetting it.
+fn Engine::wipe_disco_keys(self : Engine) -> Unit {
+  for id in self.disco_keys.keys() { self.wipe_disco_key(id) }
+  self.disco_keys.clear()
+}
+
+fn Engine::send_disco(self : Engine, peer : EnginePeer, target : disco::SendTarget, msg : disco::Message) -> Unit {
+  let remote = match peer.node.disco_key { Some(k) => k; None => return }
+  let key = match self.disco_keys.get(hex_lower(remote)) { Some(k) => k; None => return }
+  let packet = match disco::seal_envelope(key, self.identity.disco.public_key, self.random(24), msg) {
+    Ok(b) => b
+    Err(_) => return
+  }
+  match target {
+    disco::SendTarget::Udp(addr) => self.effects.push(EngineEffect::SendUdp(addr, packet))
+    disco::SendTarget::Derp(region) => self.effects.push(EngineEffect::SendDerp(region, peer.node.node_key, packet))
+  }
+}
+
+fn Engine::on_disco(self : Engine, from : netaddr::SocketAddr, region : Int, expected : Int, data : Bytes, now_ms : Int64) -> Unit {
+  let sender = match disco::envelope_source(data) { Some(k) => k; None => return }
+  let mut i = expected
+  if i < 0 {
+    for j in 0..<self.peers.length() {
+      if same_disco_key(self.peers[j].node.disco_key, Some(sender)) {
+        i = j
+        break
+      }
+    }
+  }
+  if i < 0 { return }
+  if !same_disco_key(self.peers[i].node.disco_key, Some(sender)) {
+    self.counters.relay_mismatch += 1L
+    return
+  }
+  let key = match self.disco_keys.get(hex_lower(sender)) { Some(k) => k; None => return }
+  let (_, msg) = match disco::open_envelope(key, data) { Ok(m) => m; Err(_) => return }
+  let via = if region > 0 { disco::RxVia::Derp(region) } else { disco::RxVia::Udp }
+  let event = match msg {
+    disco::Message::Ping(tx, _, _) => disco::PathEvent::RxPing(via, from, tx)
+    disco::Message::Pong(tx, observed) =>
+    disco::PathEvent::RxPong(via, if region == 0 { Some(from) } else { None }, tx, observed)
+    disco::Message::CallMeMaybe(eps) if self.cfg.allow_direct => disco::PathEvent::RxCallMeMaybe(region > 0, eps)
+    _ => return
+  }
+  self.path_event(i, event, now_ms)
+}

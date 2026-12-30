@@ -1,0 +1,650 @@
+///| Index-only residual WHERE pre-filtering before table lookup (`SeekRowid` / PK seek).
+///|
+///| Reuses `predicate_safety.pion` (`predicate_is_pure_infallible`, `select_has_volatile_call`)
+///| to extract a leading prefix of safe conjuncts that only reference columns available
+///| in the secondary index entry (plus rowid / INTEGER PRIMARY KEY / outer scopes /
+///| constants / parameters). Stops strictly before the first non-pushable, volatile,
+///| fallible, or uncovered current-table predicate so errors and volatile call counts
+///| are never altered.
+
+enum IndexResidualRef {
+  IndexOnly
+  DriverOnlyOrJoin
+  UncoveredOrUnknown
+}
+
+fn index_covered_col_mask(
+  schema : TableSchema,
+  ix : IndexMeta,
+  cols : Array[BoundCol],
+) -> Array[Bool] {
+  let mask : Array[Bool] = []
+  let mut i = 0
+  while i < cols.length() {
+    let is_rowid_alias = !schema.without_rowid &&
+    (match schema.rowid_alias_col { Some(rc) => rc == i; None => false })
+    let mut covered = is_rowid_alias
+    if !covered {
+      for ic in ix.columns {
+        if index_col_matches_name(ic.expr, cols[i].col_name) {
+          covered = true
+          break
+        }
+      }
+    }
+    if !covered && schema.without_rowid {
+      for pk_col in schema.primary_key_columns {
+        if ascii_eq_ignore_case(pk_col, cols[i].col_name) {
+          covered = true
+          break
+        }
+      }
+      if !covered && i < schema.columns.length() && schema.columns[i].primary_key {
+        covered = true
+      }
+    }
+    mask.push(covered)
+    i = i + 1
+  }
+  mask
+}
+
+fn index_residual_from_safe(tref : TableRef, ext : CatalogExtHooks) -> Bool {
+  match tref {
+    RefTable(_, _, _, _) => true
+    RefSubquery(sub, _) => subquery_is_pure_infallible(sub, ext)
+    RefJoin(l, _, r, cond) => {
+      let cond_ok = match cond {
+        JoinOn(e) => predicate_is_pure_infallible(e, ext)
+        _ => true
+      }
+      cond_ok && index_residual_from_safe(l, ext) && index_residual_from_safe(r, ext)
+    }
+    RefTableValued(_, _, _) => false
+  }
+}
+
+fn subquery_is_pure_infallible(sub : SelectStmt, ext : CatalogExtHooks) -> Bool {
+  if select_has_volatile_call(sub, ext) { return false }
+  if sub.with_clause is Some(wc) {
+    for cte in wc.ctes {
+      if !subquery_is_pure_infallible(cte.query, ext) { return false }
+    }
+  }
+  if sub.from is Some(tref) && !index_residual_from_safe(tref, ext) { return false }
+  for item in sub.columns {
+    if item is SelectItem::Expr(e, _, _) && !predicate_is_pure_infallible(e, ext) {
+      return false
+    }
+  }
+  if sub.where_clause is Some(w) && !predicate_is_pure_infallible(w, ext) { return false }
+  for g in sub.group_by {
+    if !predicate_is_pure_infallible(g, ext) { return false }
+  }
+  if sub.having is Some(h) && !predicate_is_pure_infallible(h, ext) { return false }
+  for ob in sub.order_by {
+    if !predicate_is_pure_infallible(ob.expr, ext) { return false }
+  }
+  if sub.limit is Some(le) && !predicate_is_pure_infallible(le, ext) { return false }
+  if sub.offset is Some(oe) && !predicate_is_pure_infallible(oe, ext) { return false }
+  if sub.values_rows is Some(vrows) {
+    for vrow in vrows {
+      for ve in vrow {
+        if !predicate_is_pure_infallible(ve, ext) { return false }
+      }
+    }
+  }
+  for term in sub.compound_terms {
+    if !subquery_is_pure_infallible(term.1, ext) { return false }
+  }
+  true
+}
+
+fn index_residual_expr_safe[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  alias : String,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Bool {
+  if predicate_is_pure_infallible(expr, ctx.ext) { return true }
+  match expr {
+    Binary(And, a, b) | Binary(Or, a, b) =>
+    index_residual_expr_safe(catalog, a, alias, cols, ctx) &&
+    index_residual_expr_safe(catalog, b, alias, cols, ctx)
+    Unary(Not, a) => index_residual_expr_safe(catalog, a, alias, cols, ctx)
+    InSubquery(lhs, sub, _) => {
+      let expected_width = match lhs {
+        RowValue(elems) => elems.length()
+        _ => 1
+      }
+      predicate_is_pure_infallible(lhs, ctx.ext) &&
+      subquery_is_pure_infallible(sub, ctx.ext) &&
+      validate_select_ncols_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) is Ok(ncols) &&
+      ncols == expected_width
+    }
+    _ => false
+  }
+}
+
+fn merge_index_ref(a : IndexResidualRef, b : IndexResidualRef) -> IndexResidualRef {
+  match (a, b) {
+    (UncoveredOrUnknown, _) | (_, UncoveredOrUnknown) => UncoveredOrUnknown
+    (DriverOnlyOrJoin, _) | (_, DriverOnlyOrJoin) => DriverOnlyOrJoin
+    _ => IndexOnly
+  }
+}
+
+fn classify_index_residual_cols(
+  expr : Expr,
+  schema : TableSchema,
+  alias : String,
+  cols : Array[BoundCol],
+  covered_mask : Array[Bool],
+  ctx : EvalCtx,
+  join_scope : Option[(Array[BoundCol], Int)],
+) -> IndexResidualRef {
+  let rec = fn(child : Expr) {
+    classify_index_residual_cols(child, schema, alias, cols, covered_mask, ctx, join_scope)
+  }
+  match expr {
+    Column(tbl_opt, name) =>
+    match join_scope {
+      Some((combined, col_offset)) => {
+        let col_end = col_offset + cols.length()
+        match resolve_column_index(combined, tbl_opt, name) {
+          Ok(Some(slot)) =>
+          if slot >= col_offset && slot < col_end {
+            let local = slot - col_offset
+            if local >= 0 && local < covered_mask.length() && covered_mask[local] {
+              IndexOnly
+            } else {
+              UncoveredOrUnknown
+            }
+          } else {
+            DriverOnlyOrJoin
+          }
+          Ok(None) => {
+            let shadowed_in_join = match tbl_opt {
+              Some(tbl) => {
+                let mut found = false
+                for c in combined {
+                  if ascii_eq_ignore_case(c.table_alias, tbl) {
+                    found = true
+                    break
+                  }
+                }
+                found
+              }
+              None => false
+            }
+            if !schema.without_rowid && is_rowid_name(name) &&
+            tbl_opt is Some(t) && ascii_eq_ignore_case(t, alias) {
+              IndexOnly
+            } else if is_rowid_name(name) && tbl_opt is Some(_) {
+              DriverOnlyOrJoin
+            } else if !shadowed_in_join && bound_outer_column_value(expr, combined, ctx) is Some(_) {
+              IndexOnly
+            } else {
+              UncoveredOrUnknown
+            }
+          }
+          Err(_) => UncoveredOrUnknown
+        }
+      }
+      None =>
+      match resolve_column_index(cols, tbl_opt, name) {
+        Ok(Some(slot)) =>
+        if slot >= 0 && slot < covered_mask.length() && covered_mask[slot] {
+          IndexOnly
+        } else {
+          UncoveredOrUnknown
+        }
+        Ok(None) =>
+        if !schema.without_rowid && is_rowid_name(name) &&
+        (tbl_opt is None || (tbl_opt is Some(t) && ascii_eq_ignore_case(t, alias))) {
+          IndexOnly
+        } else if bound_outer_column_value(expr, cols, ctx) is Some(_) {
+          IndexOnly
+        } else {
+          UncoveredOrUnknown
+        }
+        Err(_) => UncoveredOrUnknown
+      }
+    }
+    ColumnSlot(slot, _, _) | BoundColumn(slot) =>
+    match join_scope {
+      Some((_, col_offset)) => {
+        let col_end = col_offset + cols.length()
+        if slot >= col_offset && slot < col_end {
+          let local = slot - col_offset
+          if local >= 0 && local < covered_mask.length() && covered_mask[local] {
+            IndexOnly
+          } else {
+            UncoveredOrUnknown
+          }
+        } else if slot >= 0 {
+          DriverOnlyOrJoin
+        } else {
+          UncoveredOrUnknown
+        }
+      }
+      None =>
+      if slot >= 0 && slot < covered_mask.length() && covered_mask[slot] {
+        IndexOnly
+      } else {
+        UncoveredOrUnknown
+      }
+    }
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => IndexOnly
+    Collate(e, _) | Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) => rec(e)
+    Binary(_, a, b) => merge_index_ref(rec(a), rec(b))
+    Between(v, lo, hi, _) => merge_index_ref(rec(v), merge_index_ref(rec(lo), rec(hi)))
+    RowValue(elems) => {
+      let mut acc = IndexOnly
+      for el in elems {
+        acc = merge_index_ref(acc, rec(el))
+        if acc is UncoveredOrUnknown { return acc }
+      }
+      acc
+    }
+    InList(e, items, _) => {
+      let mut acc = rec(e)
+      if acc is UncoveredOrUnknown { return acc }
+      for it in items {
+        acc = merge_index_ref(acc, rec(it))
+        if acc is UncoveredOrUnknown { return acc }
+      }
+      acc
+    }
+    InSubquery(lhs, _, _) => rec(lhs)
+    Call(_, false, args, false) => {
+      let mut acc = IndexOnly
+      for arg in args {
+        acc = merge_index_ref(acc, rec(arg))
+        if acc is UncoveredOrUnknown { return acc }
+      }
+      acc
+    }
+    _ => UncoveredOrUnknown
+  }
+}
+
+fn expr_in_table_scope(
+  expr : Expr,
+  alias : String,
+  cols : Array[BoundCol],
+  join_scope : Option[(Array[BoundCol], Int)],
+) -> Bool {
+  let scope_cols = match join_scope { Some((combined, _)) => combined; None => cols }
+  !expr_refs_column(expr, fn(qualifier, name) {
+    match resolve_column_index(scope_cols, qualifier, name) {
+      Ok(Some(slot)) => !ascii_eq_ignore_case(scope_cols[slot].table_alias, alias)
+      _ => true
+    }
+  }, nested=Some(fn(_) { true }))
+}
+
+fn extract_index_only_prefilter[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  ix : IndexMeta,
+  alias : String,
+  cols : Array[BoundCol],
+  where_clause : Option[Expr],
+  ctx : EvalCtx,
+  join_scope : Option[(Array[BoundCol], Int)] = None,
+) -> Option[Expr] {
+  guard where_clause is Some(w) else { return None }
+  let covered_mask = index_covered_col_mask(schema, ix, cols)
+  let raw : Array[Expr] = []
+  collect_and_conjuncts(w, raw)
+  let pw_conjuncts : Array[Expr] = []
+  if ix.where_clause is Some(pw) {
+    collect_and_conjuncts(pw, pw_conjuncts)
+  }
+  let mut prefilter : Option[Expr] = None
+  for conj in raw {
+    if !index_residual_expr_safe(catalog, conj, alias, cols, ctx) {
+      break
+    }
+    match classify_index_residual_cols(conj, schema, alias, cols, covered_mask, ctx, join_scope) {
+      IndexOnly => prefilter = combine_opt_and(prefilter, Some(conj))
+      DriverOnlyOrJoin =>
+      if join_scope is Some(_) && predicate_is_pure_infallible(conj, ctx.ext) {
+        continue
+      } else {
+        break
+      }
+      UncoveredOrUnknown =>
+      if pw_conjuncts.length() > 0 && predicate_is_pure_infallible(conj, ctx.ext) &&
+      expr_in_table_scope(conj, alias, cols, join_scope) &&
+      partial_where_implied(conj, pw_conjuncts, alias, cols) {
+        continue
+      } else {
+        break
+      }
+    }
+  }
+  prefilter
+}
+
+fn index_residual_needed_mask(needed : Option[Array[Bool]], width : Int) -> Array[Bool] {
+  match needed {
+    Some(mask) if mask.length() == width => mask
+    _ => {
+      let all : Array[Bool] = []
+      let mut i = 0
+      while i < width { all.push(true); i = i + 1 }
+      all
+    }
+  }
+}
+
+fn materialize_deferred_row(
+  row : Row,
+  covered : Array[Bool],
+  load : () -> Result[Array[Value], SqlError],
+) -> Result[Row, SqlError] {
+  let mut any_missing = false
+  for b in covered {
+    if !b { any_missing = true; break }
+  }
+  if !any_missing {
+    return Ok(row)
+  }
+  let full = load()?
+  let merged : Array[Value] = []
+  let n = row.values.length()
+  let mut i = 0
+  while i < n {
+    if i < covered.length() && !covered[i] && i < full.length() {
+      merged.push(full[i])
+    } else {
+      merged.push(row.values[i])
+    }
+    i = i + 1
+  }
+  Ok(Row::{ rowid: row.rowid, values: merged })
+}
+
+fn seek_index_prefiltered[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  cols : Array[BoundCol],
+  index_name : String,
+  eq_prefix : Array[Value],
+  lower_tuple : Option[(Array[Value], Bool)],
+  upper_tuple : Option[(Array[Value], Bool)],
+  reverse : Bool,
+  needed_opt : Option[Array[Bool]],
+  where_clause : Option[Expr],
+  params : QueryParams,
+  ctx : EvalCtx,
+  visit : (Row) -> Result[Bool, SqlError],
+  join_scope : Option[(Array[BoundCol], Int)] = None,
+) -> Result[Bool, SqlError] {
+  guard ctx.ext.seek_index_deferred is Some(seek_def) else { return Ok(false) }
+  let mut ix_opt : Option[IndexMeta] = None
+  for ix in catalog.list_indexes(schema.name) {
+    if ascii_eq_ignore_case(ix.name, index_name) {
+      ix_opt = Some(ix)
+      break
+    }
+  }
+  guard ix_opt is Some(ix) else { return Ok(false) }
+  let needed = index_residual_needed_mask(needed_opt, cols.length())
+  if index_covers_needed_cols(schema, ix, cols, needed) {
+    return Ok(false)
+  }
+  guard extract_index_only_prefilter(
+    catalog, schema, ix, alias, cols, where_clause, ctx, join_scope=join_scope,
+  ) is Some(pf_raw) else { return Ok(false) }
+  let pf = WhereFilter::new(prebind_expr_slots(pf_raw, cols), cols)
+  let has_rid = !schema.without_rowid
+  let pf_ctx = EvalCtx::{ ..ctx, deferred_rows: None }
+  seek_def(index_name, eq_prefix, lower_tuple, upper_tuple, reverse, needed, fn(row, covered, load) {
+    tick_vm_step(ctx.ext)?
+    let er = EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] }
+    if !pf.test(catalog, er, params, pf_ctx)? {
+      return Ok(true)
+    }
+    let full_row = materialize_deferred_row(row, covered, load)?
+    visit(full_row)
+  })?
+  Ok(true)
+}
+
+fn without_rowid_rows_in_pk_order(
+  schema : TableSchema,
+  rows : Array[Row],
+  enc : sqlite_verify_core::TextEnc,
+) -> Bool {
+  if rows.length() <= 1 { return true }
+  let slots : Array[(Int, sqlite_verify_core::Collation, Bool)] = []
+  for i, name in schema.primary_key_columns {
+    guard schema.find_column(name) is Some(slot) else { return false }
+    let coll = if i < schema.pk_collations.length() { schema.pk_collations[i] } else { schema.columns[slot].collation }
+    slots.push((slot, coll, i < schema.pk_descending.length() && schema.pk_descending[i]))
+  }
+  let mut ri = 1
+  while ri < rows.length() {
+    let prev = rows[ri - 1].values
+    let cur = rows[ri].values
+    let mut cmp = 0
+    for entry in slots {
+      let (slot, coll, desc) = entry
+      let c = compare_values(prev[slot], cur[slot], coll, enc)
+      if c != 0 { cmp = if desc { -c } else { c }; break }
+    }
+    if cmp > 0 { return false }
+    ri = ri + 1
+  }
+  true
+}
+
+fn probe_index_tuples_with_residual[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  cols : Array[BoundCol],
+  ix : IndexMeta,
+  tuples : Array[Array[Value]],
+  key_colls : Array[sqlite_verify_core::Collation],
+  best_needed : Option[Array[Bool]],
+  combined_pred : Option[Expr],
+  combined_cols : Array[BoundCol],
+  empty : BoundSource,
+  params : QueryParams,
+  ctx : EvalCtx,
+  preserve_table_order : Bool = true,
+) -> Result[Option[BoundSource], SqlError] {
+  let needed = index_residual_needed_mask(best_needed, cols.length())
+  let prefilter : Option[WhereFilter] = if ctx.ext.seek_index_deferred is Some(_) &&
+  !index_covers_needed_cols(schema, ix, cols, needed) {
+    match extract_index_only_prefilter(
+      catalog, schema, ix, alias, cols, combined_pred, ctx,
+      join_scope=Some((combined_cols, combined_cols.length() - cols.length())),
+    ) {
+      Some(pf_raw) => Some(WhereFilter::new(prebind_expr_slots(pf_raw, cols), cols))
+      None => None
+    }
+  } else {
+    None
+  }
+  let has_rid = !schema.without_rowid
+  let pf_ctx = EvalCtx::{ ..ctx, deferred_rows: None }
+  let alias_unique = {
+    let prefix_len = combined_cols.length() - cols.length()
+    let mut ok = true
+    let mut ci = 0
+    while ci < prefix_len {
+      if ascii_eq_ignore_case(combined_cols[ci].table_alias, alias) { ok = false; break }
+      ci = ci + 1
+    }
+    ok
+  }
+  let can_defer = alias_unique && prefilter is Some(_) && ctx.deferred_rows is Some(st) &&
+  st.can_register_alias(alias) && ctx.ext.seek_index_deferred is Some(_) &&
+  !index_covers_needed_cols(schema, ix, cols, needed)
+  if can_defer && ctx.deferred_rows is Some(store) && ctx.ext.seek_index_deferred is Some(seek_def) {
+    let dstate = DeferredScanState::new(store, alias, cols, has_rid, reuse_existing=true)
+    let deferred_rows : Array[EvalRow] = []
+    let seen_rids : Map[Int64, Bool] = Map::new()
+    for tuple in distinct_key_tuples(tuples, key_colls, ctx.ext.text_encoding) {
+      seek_def(ix.name, tuple, None, None, false, needed, fn(row, covered, load) {
+        tick_vm_step(ctx.ext)?
+        if has_rid {
+          if row.rowid is Some(rid) {
+            if seen_rids.get(rid) is Some(true) { return Ok(true) }
+            seen_rids.set(rid, true)
+          }
+        }
+        if prefilter is Some(pf) {
+          let pf_row = EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] }
+          if !pf.test(catalog, pf_row, params, pf_ctx)? {
+            return Ok(true)
+          }
+        }
+        let er = dstate.bind_row(row, covered, load)?
+        deferred_rows.push(er)
+        Ok(true)
+      })?
+    }
+    let ordered = if preserve_table_order {
+      eval_rows_in_table_order(schema, cols, deferred_rows, ctx.deferred_rows, ctx.ext.text_encoding)?
+    } else {
+      deferred_rows
+    }
+    return Ok(Some(BoundSource::{ ..empty, rows: ordered }))
+  }
+  let candidates : Array[Row] = []
+  let seen_rids : Map[Int64, Bool] = Map::new()
+  let batch_probe = match (prefilter, ctx.ext.prepare_index_probe) {
+    (None, Some(prep)) => prep(ctx.ext, ix.name, best_needed, preserve_table_order, false, false)
+    _ => None
+  }
+  for tuple in distinct_key_tuples(tuples, key_colls, ctx.ext.text_encoding) {
+    match (ctx.ext.seek_index_deferred, prefilter) {
+      (Some(seek_def), Some(pf)) =>
+      seek_def(ix.name, tuple, None, None, false, needed, fn(row, covered, load) {
+        tick_vm_step(ctx.ext)?
+        if has_rid {
+          if row.rowid is Some(rid) {
+            if seen_rids.get(rid) is Some(true) { return Ok(true) }
+            seen_rids.set(rid, true)
+          }
+        }
+        let er = EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] }
+        if !pf.test(catalog, er, params, pf_ctx)? {
+          return Ok(true)
+        }
+        let full_row = materialize_deferred_row(row, covered, load)?
+        candidates.push(full_row)
+        Ok(true)
+      })?
+      _ => {
+        let visit_row = fn(row : Row) -> Result[Bool, SqlError] {
+          tick_vm_step(ctx.ext)?
+          if has_rid {
+            if row.rowid is Some(rid) {
+              if seen_rids.get(rid) is Some(true) { return Ok(true) }
+              seen_rids.set(rid, true)
+            }
+          }
+          candidates.push(row)
+          Ok(true)
+        }
+        match (batch_probe, ctx.ext.seek_index_covering, best_needed) {
+          (Some(bp), _, _) => bp(tuple, None, None, visit_row)?
+          (None, Some(cf), Some(mask)) => cf(ix.name, tuple, None, None, mask, visit_row)?
+          _ => catalog.seek_index(ix.name, tuple, visit_row)?
+        }
+      }
+    }
+  }
+  let ordered = if preserve_table_order && candidates.length() > 1 &&
+  !(is_without_rowid_pk(schema, ix) && without_rowid_rows_in_pk_order(schema, candidates, ctx.ext.text_encoding)) {
+    rows_in_table_order(schema, candidates, ctx.ext.text_encoding)
+  } else {
+    candidates
+  }
+  let rows : Array[EvalRow] = []
+  for row in ordered {
+    rows.push(EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] })
+  }
+  Ok(Some(BoundSource::{ ..empty, rows }))
+}
+
+fn scan_forced_index_fallback[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  cols : Array[BoundCol],
+  ix : IndexMeta,
+  where_clause : Option[Expr],
+  index_needed_mask : Option[Array[Bool]],
+  early_stop_limit : Option[Int64],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[(BoundSource, Bool), SqlError] {
+  let has_rid = !schema.without_rowid
+  let bound_where = match where_clause {
+    Some(w) => Some(WhereFilter::new(prebind_expr_slots(w, cols), cols))
+    None => None
+  }
+  let eval_rows : Array[EvalRow] = []
+  let needed_mask = deferred_needed_mask(index_needed_mask, cols.length())
+  if ctx.deferred_rows is Some(store) && ctx.ext.seek_index_deferred is Some(seek_def) &&
+  store.can_register_alias(alias) && store.find_table(alias) is None &&
+  !index_covers_needed_cols(schema, ix, cols, needed_mask) {
+    let dstate = DeferredScanState::new(store, alias, cols, has_rid)
+    seek_def(ix.name, [], None, None, false, needed_mask, fn(r, covered, load) {
+      match early_stop_limit {
+        Some(max_n) => if eval_rows.length().to_int64() >= max_n { return Ok(false) }
+        None => ()
+      }
+      tick_vm_step(ctx.ext)?
+      let er = dstate.bind_row(r, covered, load)?
+      let keep = match bound_where {
+        Some(filter) => filter.test(catalog, er, params, ctx)?
+        None => true
+      }
+      if keep { eval_rows.push(er) }
+      match early_stop_limit {
+        Some(max_n) => Ok(eval_rows.length().to_int64() < max_n)
+        None => Ok(true)
+      }
+    })?
+    return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
+  }
+  let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+    match early_stop_limit {
+      Some(max_n) => if eval_rows.length().to_int64() >= max_n { return Ok(false) }
+      None => ()
+    }
+    tick_vm_step(ctx.ext)?
+    let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+    let keep = match bound_where {
+      Some(filter) => filter.test(catalog, er, params, ctx)?
+      None => true
+    }
+    if keep { eval_rows.push(er) }
+    match early_stop_limit {
+      Some(max_n) => Ok(eval_rows.length().to_int64() < max_n)
+      None => Ok(true)
+    }
+  }
+  if seek_index_prefiltered(
+    catalog, schema, alias, cols, ix.name, [], None, None, false,
+    index_needed_mask, where_clause, params, ctx, visitor,
+  )? {
+    return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
+  }
+  match (ctx.ext.seek_index_covering, index_needed_mask) {
+    (Some(cf), Some(mask)) => cf(ix.name, [], None, None, mask, visitor)?
+    _ => catalog.seek_index(ix.name, [], visitor)?
+  }
+  Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
+}

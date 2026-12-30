@@ -1,0 +1,515 @@
+///| Cross-blob shared v4 pack batch uploads, pipelined audits across `audits[0..]`,
+///| unmodified BlindBlobReader interoperability, BlindCollector two-phase GC, and
+///| tombstone collision recovery on shared packs.
+
+import "crypto"
+import "dstate_sync"
+
+fn small_blob_bytes(index : Int, len : Int) -> Bytes {
+  let out = Bytes::new(len)
+  for i in 0..<len {
+    out[i] = ((index * 31 + i * 17 + 13) & 0xFF).to_byte()
+  }
+  out
+}
+
+fn upload_batch(
+  host : ObjectHost,
+  replica : BlindReplica,
+  keys : BlindKeys,
+  manifests : Array[dstate_sync::PackedBlobManifest],
+  chunks_by_digest : Map[String, Array[Bytes]],
+) -> Unit {
+  let mut pending = replica.step(BlindEvent::BeginBlobBatch(manifests), host.now)
+  while pending.length() > 0 {
+    let next : Array[BlindEffect] = []
+    for effect in pending {
+      let replied = match effect {
+        NeedPack(job) => {
+          let slices : Array[Bytes] = []
+          for i in 0..<job.chunk_count() {
+            let key = hex(job.chunk_digest(i))
+            guard chunks_by_digest.get(key) is Some(list) else { panic("missing chunk source for batch pack") }
+            slices.push(list[job.chunk_index(i)])
+          }
+          let pack = must(keys.seal_pack(job, slices))
+          replica.step(BlindEvent::PackReady(pack), host.now)
+        }
+        Create(name, bytes) => replica.step(BlindEvent::Created(name, must(host.create(name, bytes))), host.now)
+        Get(name) => replica.step(BlindEvent::Got(name, must(host.get(name))), host.now)
+        Exists(name) => replica.step(BlindEvent::Existed(name, must(host.exists(name))), host.now)
+        Changed => []
+        Fault(err) => panic("unexpected fault in batch upload: " + err.to_string())
+        _ => []
+      }
+      for item in replied { next.push(item) }
+    }
+    pending = next
+  }
+}
+
+fn count_pack_objects(host : ObjectHost) -> Int {
+  let mut count = 0
+  for name in host.data.keys() {
+    if name.contains("/p/") && !name.contains("/tomb/") { count = count + 1 }
+  }
+  count
+}
+
+fn count_manifest_objects(host : ObjectHost) -> Int {
+  let mut count = 0
+  for name in host.data.keys() {
+    if name.contains("/m/") && !name.contains("/tomb/") { count = count + 1 }
+  }
+  count
+}
+
+test "T1-1/T1-2: 32 small blobs share 2 v4 packs, verify via unmodified BlindBlobReader, and pipeline audits" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 3401)
+  let roster = test_roster(domain, [owner])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), must(roster.open_epoch(owner))))
+  let writer = must(BlindReplica::new(keys, roster, owner))
+  let host = ObjectHost::new()
+
+  let count = 32
+  let manifests : Array[dstate_sync::PackedBlobManifest] = []
+  let payloads : Array[Bytes] = []
+  let chunks_by_digest : Map[String, Array[Bytes]] = Map::new()
+  for i in 0..<count {
+    let data = small_blob_bytes(i, 1024 + (i % 7) * 113)
+    let manifest = must(build_blob_manifest(data))
+    manifests.push(manifest)
+    payloads.push(data)
+    chunks_by_digest.set(hex(manifest.digest), [data])
+  }
+
+  upload_batch(host, writer, keys, manifests, chunks_by_digest)
+
+  // 32 single-chunk small files -> 2 shared v4/p/* packs (16 chunks each) + 32 v4/m/* roots.
+  let pack_count = count_pack_objects(host)
+  let manifest_count = count_manifest_objects(host)
+  if pack_count != 2 { panic("expected 2 shared v4/p/* packs for 32 small blobs, got " + pack_count.to_string()) }
+  if manifest_count != count { panic("expected 32 v4/m/* roots, got " + manifest_count.to_string()) }
+
+  // Unmodified BlindBlobReader verifies every single small blob byte-for-byte.
+  for i in 0..<count {
+    if !writer.blob_available(manifests[i].digest) { panic("blob not available after batch upload") }
+    let pointer = writer.blob_pointers(manifests[i].digest)[0]
+    let reader = must(keys.begin_blob_verify(manifests[i].digest, pointer))
+    let mut reconstructed = Bytes::new(0)
+    while must(reader.next_object()) is Some(name) {
+      guard host.data.get(name) is Some(bytes) else { panic("missing stored object: " + name) }
+      for chunk in must(reader.accept(bytes)) { reconstructed = reconstructed.concat(chunk) }
+    }
+    let _ = must(reader.finish())
+    if reconstructed != payloads[i] { panic("BlindBlobReader mismatch for blob " + i.to_string()) }
+  }
+
+  // Publish all 32 blobs in one store update and verify run_audits pipelines across all 32 audits.
+  let store = dstate_sync::SyncStore::new()
+  for i in 0..<count {
+    example_cell(store, owner, (i * 2 + 1).to_int64(), "small-" + i.to_string(), "blob", blob_cell(manifests[i]))
+  }
+  let delta = dstate_sync::extract_delta_ctx(store, dstate_sync::DotContext::new())
+  let mut pending = writer.step(BlindEvent::Publish(delta, sample_bytes(12, 11), sample_bytes(32, 12)), 10L)
+  let mut peak_audit_exists = 0
+  let mut peak_audit_gets = 0
+  while pending.length() > 0 {
+    let mut wave_exists = 0
+    let mut wave_gets = 0
+    for effect in pending {
+      match effect {
+        Exists(_) => wave_exists = wave_exists + 1
+        Get(name) if name.contains("/tomb/") => wave_gets = wave_gets + 1
+        _ => ()
+      }
+    }
+    if wave_exists > peak_audit_exists { peak_audit_exists = wave_exists }
+    if wave_gets > peak_audit_gets { peak_audit_gets = wave_gets }
+    let next : Array[BlindEffect] = []
+    for effect in pending {
+      let replied = match effect {
+        Create(name, bytes) => writer.step(BlindEvent::Created(name, must(host.create(name, bytes))), 10L)
+        Get(name) => writer.step(BlindEvent::Got(name, must(host.get(name))), 10L)
+        Exists(name) => writer.step(BlindEvent::Existed(name, must(host.exists(name))), 10L)
+        Fault(err) => panic("unexpected fault during publish/audit: " + err.to_string())
+        _ => []
+      }
+      for item in replied { next.push(item) }
+    }
+    pending = next
+  }
+  // 34 distinct objects (2 shared packs + 32 roots) -> first wave must fill audit_window (32) instead of 2!
+  if peak_audit_exists < audit_window || peak_audit_gets < audit_window {
+    panic(
+      "run_audits did not pipeline across audits: peak_exists=" + peak_audit_exists.to_string() +
+      " peak_tomb_gets=" + peak_audit_gets.to_string(),
+    )
+  }
+  if !writer.is_settled() || !writer.is_idle() {
+    panic("writer did not settle after pipelined audits")
+  }
+}
+
+test "T1-1: BlindCollector two-phase GC keeps shared pack alive until all referencing blobs are deleted" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 3411)
+  let roster = test_roster(domain, [owner])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), must(roster.open_epoch(owner))))
+  let replica = must(BlindReplica::new(keys, roster, owner))
+  must(replica.set_grace(100L))
+  let collector = must(BlindCollector::new(replica))
+  let host = ObjectHost::new()
+
+  let count = 32
+  let manifests : Array[dstate_sync::PackedBlobManifest] = []
+  let payloads : Array[Bytes] = []
+  let chunks_by_digest : Map[String, Array[Bytes]] = Map::new()
+  for i in 0..<count {
+    let data = small_blob_bytes(100 + i, 512 + i * 19)
+    let manifest = must(build_blob_manifest(data))
+    manifests.push(manifest)
+    payloads.push(data)
+    chunks_by_digest.set(hex(manifest.digest), [data])
+  }
+
+  upload_batch(host, replica, keys, manifests, chunks_by_digest)
+  if count_pack_objects(host) != 2 { panic("expected 2 shared packs") }
+
+  let store = dstate_sync::SyncStore::new()
+  for i in 0..<count {
+    example_cell(store, owner, (i * 2 + 1).to_int64(), "item-" + i.to_string(), "blob", blob_cell(manifests[i]))
+  }
+  host.publish(replica, store, 1)
+  host.now = 10L
+  let _ = host.collect(collector, replica)
+
+  // Delete half the files (even indices: 8 from pack 0 and 8 from pack 1).
+  let mut seq = 100L
+  for i in 0..<count {
+    if i % 2 == 0 {
+      seq = seq + 1L
+      let _ = store.remove_local_field("item-" + i.to_string(), "blob", dstate_sync::Dot::new(owner.card.actor_id(), seq))
+    }
+  }
+  host.publish(replica, store, 2)
+  host.now = 20L
+  let _ = host.collect(collector, replica)
+  // Advance past grace period (100ms) and run full two-phase GC.
+  host.now = 130L
+  let deleted_half = host.collect(collector, replica)
+  if deleted_half != 16 { panic("expected 16 deleted manifest roots, got " + deleted_half.to_string()) }
+  if count_pack_objects(host) != 2 { panic("shared packs were prematurely collected while half the blobs lived") }
+  if count_manifest_objects(host) != 16 { panic("expected 16 live manifest roots") }
+
+  // Verify every surviving (odd-indexed) blob is still byte-for-byte readable.
+  for i in 0..<count {
+    if i % 2 == 1 {
+      let got = read_blob(host, replica, manifests[i].digest)
+      if got != Some(payloads[i]) { panic("surviving blob corrupted after half-delete GC: " + i.to_string()) }
+    }
+  }
+
+  // Now delete the remaining 16 blobs and run GC past grace period.
+  for i in 0..<count {
+    if i % 2 == 1 {
+      seq = seq + 1L
+      let _ = store.remove_local_field("item-" + i.to_string(), "blob", dstate_sync::Dot::new(owner.card.actor_id(), seq))
+    }
+  }
+  host.publish(replica, store, 3)
+  host.now = 200L
+  let _ = host.collect(collector, replica)
+  host.now = 310L
+  let deleted_rest = host.collect(collector, replica)
+  if deleted_rest != 18 { panic("expected 16 roots + 2 shared packs reclaimed, got " + deleted_rest.to_string()) }
+  if count_pack_objects(host) != 0 || count_manifest_objects(host) != 0 {
+    panic("shared packs or manifests leaked after all blobs were deleted")
+  }
+}
+
+test "T1-1: shared pack hitting tombstone during audit burns retry, re-uploads to new path, and converges" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 3421)
+  let roster = test_roster(domain, [owner])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), must(roster.open_epoch(owner))))
+  let replica = must(BlindReplica::new(keys, roster, owner))
+  let host = ObjectHost::new()
+
+  let count = 16
+  let manifests : Array[dstate_sync::PackedBlobManifest] = []
+  let payloads : Array[Bytes] = []
+  let chunks_by_digest : Map[String, Array[Bytes]] = Map::new()
+  for i in 0..<count {
+    let data = small_blob_bytes(200 + i, 768 + i * 23)
+    let manifest = must(build_blob_manifest(data))
+    manifests.push(manifest)
+    payloads.push(data)
+    chunks_by_digest.set(hex(manifest.digest), [data])
+  }
+
+  upload_batch(host, replica, keys, manifests, chunks_by_digest)
+  if count_pack_objects(host) != 1 { panic("expected 1 shared pack for 16 small blobs") }
+
+  // Find the shared pack path and plant a valid delete marker for it before audit runs.
+  let mut first_pack_name = ""
+  for name in host.data.keys() {
+    if name.contains("/p/") { first_pack_name = name }
+  }
+  if first_pack_name == "" { panic("shared pack path not found") }
+  let tomb_obj = must(keys.seal_delete_marker(roster.group_id(), first_pack_name, sample_bytes(32, 77), 10L))
+  let _ = must(host.create(tomb_obj.name, tomb_obj.bytes))
+
+  // Publish all 16 blobs; audit must detect the tombstone and request re-upload of all 16.
+  let store = dstate_sync::SyncStore::new()
+  for i in 0..<count {
+    example_cell(store, owner, (i * 2 + 1).to_int64(), "tomb-" + i.to_string(), "blob", blob_cell(manifests[i]))
+  }
+  let delta = dstate_sync::extract_delta_ctx(store, dstate_sync::DotContext::new())
+  let mut pending = replica.step(BlindEvent::Publish(delta, sample_bytes(12, 21), sample_bytes(32, 22)), 10L)
+  let needed : Map[String, Bool] = Map::new()
+  while pending.length() > 0 {
+    let next : Array[BlindEffect] = []
+    for effect in pending {
+      let replied = match effect {
+        Create(name, bytes) => replica.step(BlindEvent::Created(name, must(host.create(name, bytes))), 10L)
+        Get(name) => replica.step(BlindEvent::Got(name, must(host.get(name))), 10L)
+        Exists(name) => replica.step(BlindEvent::Existed(name, must(host.exists(name))), 10L)
+        NeedBlob(digest) => {
+          needed.set(hex(digest), true)
+          []
+        }
+        Fault(err) => panic("unexpected fault during tombstoned audit: " + err.to_string())
+        _ => []
+      }
+      for item in replied { next.push(item) }
+    }
+    pending = next
+  }
+  if needed.length() != count {
+    panic("expected all 16 blobs to require re-upload after shared pack tombstone, got " + needed.length().to_string())
+  }
+
+  // Re-upload the batch: burned pack retry must advance so the new shared pack uses a different path.
+  upload_batch(host, replica, keys, manifests, chunks_by_digest)
+  if count_pack_objects(host) != 2 {
+    panic("expected new retried shared pack alongside tombstoned pack, got " + count_pack_objects(host).to_string())
+  }
+  // Pump any repoint publish + audit effects that upload_batch may have triggered, then verify settled.
+  // Re-check / drive any remaining publish/audit effects cleanly.
+  let mut rest = replica.step(BlindEvent::Recheck, 20L)
+  while rest.length() > 0 {
+    let next : Array[BlindEffect] = []
+    for effect in rest {
+      let replied = match effect {
+        Create(name, bytes) => replica.step(BlindEvent::Created(name, must(host.create(name, bytes))), 20L)
+        Get(name) => replica.step(BlindEvent::Got(name, must(host.get(name))), 20L)
+        Exists(name) => replica.step(BlindEvent::Existed(name, must(host.exists(name))), 20L)
+        Fault(err) => panic("unexpected fault during repoint convergence: " + err.to_string())
+        _ => []
+      }
+      for item in replied { next.push(item) }
+    }
+    rest = next
+  }
+  if !replica.is_settled() || !replica.is_idle() {
+    panic("replica did not settle after shared pack tombstone recovery")
+  }
+  for i in 0..<count {
+    let got = read_blob(host, replica, manifests[i].digest)
+    if got != Some(payloads[i]) { panic("blob lost after tombstone recovery: " + i.to_string()) }
+  }
+}
+
+test "P1-1: mixed repair batch (blocked=false + blocked=true) verifies tampered shared pack via UploadCheck and recovers both blobs" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 3431)
+  let roster = test_roster(domain, [owner])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), must(roster.open_epoch(owner))))
+  let replica = must(BlindReplica::new(keys, roster, owner))
+  let host = ObjectHost::new()
+
+  let data_a = small_blob_bytes(301, 1024)
+  let data_b = small_blob_bytes(302, 1024)
+  let manifest_a = must(build_blob_manifest(data_a))
+  let manifest_b = must(build_blob_manifest(data_b))
+  let chunks_by_digest : Map[String, Array[Bytes]] = Map::new()
+  chunks_by_digest.set(hex(manifest_a.digest), [data_a])
+  chunks_by_digest.set(hex(manifest_b.digest), [data_b])
+
+  // Initial shared pack upload + publish of both blobs.
+  upload_batch(host, replica, keys, [manifest_a, manifest_b], chunks_by_digest)
+  if count_pack_objects(host) != 1 { panic("expected 1 shared pack for Blob_A and Blob_B") }
+  let store = dstate_sync::SyncStore::new()
+  example_cell(store, owner, 1L, "mix-a", "blob", blob_cell(manifest_a))
+  example_cell(store, owner, 3L, "mix-b", "blob", blob_cell(manifest_b))
+  host.publish(replica, store, 1)
+  if !replica.is_settled() { panic("initial publish did not settle") }
+
+  // Locate shared pack P_0 and tamper its bytes silently on the shelf.
+  let mut pack0_name = ""
+  for name in host.data.keys() {
+    if name.contains("/p/") && !name.contains("/tomb/") { pack0_name = name }
+  }
+  if pack0_name == "" { panic("missing shared pack P_0") }
+  guard host.data.get(pack0_name) is Some(orig_pack) else { panic("missing P_0 bytes") }
+  let tampered = owned(orig_pack)
+  tampered[0] = (tampered[0].to_int() ^ 0xFF).to_byte()
+  tampered[tampered.length() - 1] = (tampered[tampered.length() - 1].to_int() ^ 0xFF).to_byte()
+  host.data.set(pack0_name, tampered)
+
+  // Confirm reads now fail on the tampered pack.
+  if read_blob(host, replica, manifest_a.digest).is_some() || read_blob(host, replica, manifest_b.digest).is_some() {
+    panic("tampered shared pack unexpectedly authenticated")
+  }
+
+  // Trigger BlobMissing on Blob_A -> blocked[A] = Some(false).
+  let miss_eff = replica.step(BlindEvent::BlobMissing(manifest_a.digest), 10L)
+  if miss_eff.length() != 1 || !(miss_eff[0] is NeedBlob(_)) {
+    panic("BlobMissing did not request re-upload for Blob_A")
+  }
+  if replica.blocked.get(hex(manifest_a.digest)) != Some(false) {
+    panic("Blob_A expected blocked=Some(false)")
+  }
+
+  // Plant a delete marker on Blob_B's root v4/m/* and run Recheck so Blob_B enters blocked=Some(true).
+  let ptr_b = replica.blob_pointers(manifest_b.digest)[0]
+  let root_b_name = must(keys.manifest_path(ptr_b))
+  let tomb_b = must(keys.seal_delete_marker(roster.group_id(), root_b_name, sample_bytes(32, 88), 10L))
+  let _ = must(host.create(tomb_b.name, tomb_b.bytes))
+  guard replica.entry_of(replica.own_id(), hex(manifest_b.digest)) is Some(entry_b) else { panic("missing entry_b") }
+  entry_b.settled = false
+  replica.unsettled.set(hex(manifest_b.digest), true)
+  let mut recheck_pending = replica.step(BlindEvent::Recheck, 15L)
+  while recheck_pending.length() > 0 {
+    let next : Array[BlindEffect] = []
+    for effect in recheck_pending {
+      let replied = match effect {
+        Get(name) => replica.step(BlindEvent::Got(name, must(host.get(name))), 15L)
+        Exists(name) => replica.step(BlindEvent::Existed(name, must(host.exists(name))), 15L)
+        Fault(err) => panic("unexpected fault in Recheck: " + err.to_string())
+        _ => []
+      }
+      for item in replied { next.push(item) }
+    }
+    recheck_pending = next
+  }
+  if replica.blocked.get(hex(manifest_b.digest)) != Some(true) {
+    panic("Blob_B expected blocked=Some(true) after root tombstone Recheck")
+  }
+
+  // Upload both in one mixed repair batch: P_0 must be caught by UploadCheck, burned, and moved to retry=1.
+  upload_batch(host, replica, keys, [manifest_a, manifest_b], chunks_by_digest)
+  if count_pack_objects(host) != 2 {
+    panic("expected burned P_0 plus new retry=1 shared pack, got " + count_pack_objects(host).to_string())
+  }
+  let mut finish = replica.step(BlindEvent::Recheck, 20L)
+  while finish.length() > 0 {
+    let next : Array[BlindEffect] = []
+    for effect in finish {
+      let replied = match effect {
+        Create(name, bytes) => replica.step(BlindEvent::Created(name, must(host.create(name, bytes))), 20L)
+        Get(name) => replica.step(BlindEvent::Got(name, must(host.get(name))), 20L)
+        Exists(name) => replica.step(BlindEvent::Existed(name, must(host.exists(name))), 20L)
+        Fault(err) => panic("unexpected fault in mixed repair finish: " + err.to_string())
+        _ => []
+      }
+      for item in replied { next.push(item) }
+    }
+    finish = next
+  }
+  if !replica.is_settled() || !replica.is_idle() {
+    panic("replica did not settle after mixed repair batch")
+  }
+  if read_blob(host, replica, manifest_a.digest) != Some(data_a) {
+    panic("Blob_A did not recover after mixed repair batch")
+  }
+  if read_blob(host, replica, manifest_b.digest) != Some(data_b) {
+    panic("Blob_B did not recover after mixed repair batch")
+  }
+}
+
+test "plan_packs: duplicate chunk with allow_base_pack=false reuses in-flight pack slot without OOB panic" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 3441)
+  let roster = test_roster(domain, [owner])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), must(roster.open_epoch(owner))))
+  let replica = must(BlindReplica::new(keys, roster, owner))
+  let host = ObjectHost::new()
+
+  let chunk_dup = small_blob_bytes(401, dstate_sync::fastcdc_min_size)
+  let chunk_tail = small_blob_bytes(402, dstate_sync::fastcdc_min_size)
+  let dup_hash = crypto::blake3(chunk_dup)
+  let tail_hash = crypto::blake3(chunk_tail)
+
+  // Blob A repeats the exact same chunk twice; Blob B shares that chunk plus a distinct tail chunk.
+  let data_a = chunk_dup.concat(chunk_dup)
+  let data_b = chunk_dup.concat(chunk_tail)
+  guard dstate_sync::PackedBlobManifest::from_chunks(
+    crypto::blake3(data_a),
+    data_a.length().to_int64(),
+    dstate_sync::chunking_fastcdc_256k,
+    [(dup_hash, chunk_dup.length()), (dup_hash, chunk_dup.length())],
+  ) is Ok(manifest_a) else {
+    panic("manifest_a build failed")
+  }
+  guard dstate_sync::PackedBlobManifest::from_chunks(
+    crypto::blake3(data_b),
+    data_b.length().to_int64(),
+    dstate_sync::chunking_fastcdc_256k,
+    [(dup_hash, chunk_dup.length()), (tail_hash, chunk_tail.length())],
+  ) is Ok(manifest_b) else {
+    panic("manifest_b build failed")
+  }
+
+  let chunks_by_digest : Map[String, Array[Bytes]] = Map::new()
+  chunks_by_digest.set(hex(manifest_a.digest), [chunk_dup, chunk_dup])
+  chunks_by_digest.set(hex(manifest_b.digest), [chunk_dup, chunk_tail])
+
+  // Initial upload + publish so both blobs are tracked and settled.
+  upload_batch(host, replica, keys, [manifest_a, manifest_b], chunks_by_digest)
+  let store = dstate_sync::SyncStore::new()
+  example_cell(store, owner, 1L, "dup-a", "blob", blob_cell(manifest_a))
+  example_cell(store, owner, 3L, "dup-b", "blob", blob_cell(manifest_b))
+  host.publish(replica, store, 1)
+  if !replica.is_settled() { panic("initial publish did not settle") }
+
+  // Mark both blobs missing so blocked[digest] == Some(false) -> allow_base_pack == false.
+  let _ = replica.step(BlindEvent::BlobMissing(manifest_a.digest), 10L)
+  let _ = replica.step(BlindEvent::BlobMissing(manifest_b.digest), 10L)
+  if replica.blocked.get(hex(manifest_a.digest)) != Some(false) {
+    panic("manifest_a expected blocked=Some(false)")
+  }
+  if replica.blocked.get(hex(manifest_b.digest)) != Some(false) {
+    panic("manifest_b expected blocked=Some(false)")
+  }
+
+  // Re-upload in one batch: chunk 0 enters the unflushed `slots` (place.0 == upload.packs.length()),
+  // then the duplicate chunk in Blob A and Blob B must reuse that in-flight slot without OOB panic.
+  upload_batch(host, replica, keys, [manifest_a, manifest_b], chunks_by_digest)
+  let mut finish = replica.step(BlindEvent::Recheck, 20L)
+  while finish.length() > 0 {
+    let next : Array[BlindEffect] = []
+    for effect in finish {
+      let replied = match effect {
+        Create(name, bytes) => replica.step(BlindEvent::Created(name, must(host.create(name, bytes))), 20L)
+        Get(name) => replica.step(BlindEvent::Got(name, must(host.get(name))), 20L)
+        Exists(name) => replica.step(BlindEvent::Existed(name, must(host.exists(name))), 20L)
+        Fault(err) => panic("unexpected fault in duplicate chunk repair: " + err.to_string())
+        _ => []
+      }
+      for item in replied { next.push(item) }
+    }
+    finish = next
+  }
+  if !replica.is_settled() || !replica.is_idle() {
+    panic("replica did not settle after duplicate chunk repair")
+  }
+  if read_blob(host, replica, manifest_a.digest) != Some(data_a) {
+    panic("Blob A mismatch after duplicate chunk repair")
+  }
+  if read_blob(host, replica, manifest_b.digest) != Some(data_b) {
+    panic("Blob B mismatch after duplicate chunk repair")
+  }
+}

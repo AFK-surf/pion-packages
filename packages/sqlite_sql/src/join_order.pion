@@ -1,0 +1,1287 @@
+///| Index-ordered JOIN execution and driver predicate selection.
+
+import "sqlite_verify_core"
+
+// Resolve references before narrowing to the driver's columns. A name bound
+// to a sibling table must never become an outer-scope lookup during planning.
+fn ordered_join_predicate(
+  where_clause : Option[Expr], alias : String, join_cols : Array[BoundCol], ctx : EvalCtx,
+  has_rid : Bool = false, unique_rowid_driver : Bool = false,
+) -> Option[Expr] {
+  guard where_clause is Some(predicate) else { return None }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(predicate, conjuncts)
+  let mut driver : Option[Expr] = None
+  for term in conjuncts {
+    if !predicate_is_pure_infallible(term, ctx.ext) { break }
+    if term is Binary(Or, _, _) && !predicate_is_pure_infallible_no_ext(predicate) { continue }
+    if !expr_refs_column(term, fn(qualifier, name) {
+      match resolve_column_index(join_cols, qualifier, name) {
+        Ok(Some(slot)) => !ascii_eq_ignore_case(join_cols[slot].table_alias, alias)
+        _ =>
+        !(has_rid && is_rowid_name(name) &&
+          match qualifier {
+            Some(q) => ascii_eq_ignore_case(q, alias)
+            None => unique_rowid_driver
+        })
+      }
+    }) {
+      driver = combine_opt_and(driver, Some(term))
+    }
+  }
+  driver
+}
+
+fn ordered_join_scan_predicate(
+  original : Option[Expr], pushed : Option[Expr], alias : String, cols : Array[BoundCol], ctx : EvalCtx,
+) -> Option[Expr] {
+  if pushed is Some(predicate) {
+    let conjuncts : Array[Expr] = []
+    collect_and_conjuncts(predicate, conjuncts)
+    for term in conjuncts {
+      if term is InSubquery(Column(Some(q), _), _, false) && ascii_eq_ignore_case(q, alias) { return pushed }
+    }
+  }
+  ordered_join_predicate(original, alias, cols, ctx)
+}
+
+///| What a probe of `alias` through the partial index `index` leaves of `root`, kept with the FROM plan.
+struct RightStripMemo { alias : String; index : String; root : Expr; strip : RightStrip }
+
+// Recompute a probe's mask only once the index and its ON guarantees are known.
+struct JoinProbeProjection {
+  has_order_by : Bool
+  needed : (String, IndexMeta) -> Option[Array[Bool]]
+  core : Option[PreparedSelectCore]
+  ///| The WHERE to check after the join, and its compiled form when a probe has shortened it.
+  residual : Array[Option[Expr]]
+  mut compiled : Option[CompiledResidual]
+}
+
+// Every row of a committed inner right probe satisfies the partial predicate, so the WHERE after the join
+// need not load a table row to check it again. LEFT JOIN rows can be NULL-extended and prove nothing.
+fn strip_right_partial(
+  pp : Option[JoinProbeProjection], jt : JoinType, ac : Option[Map[String, Int]], al : String,
+  rc : Array[BoundCol], ix : IndexMeta, p : BoundSource,
+) -> Unit { if p.rows.length() > 0 { strip_right_hit(pp, jt, ac, al, rc, ix) } }
+
+fn strip_right_hit(
+  projection : Option[JoinProbeProjection], join_type : JoinType, alias_counts : Option[Map[String, Int]],
+  alias : String, right_cols : Array[BoundCol], ix : IndexMeta,
+) -> Unit {
+  guard ix.where_clause is Some(partial) && !(join_type is Left) && projection is Some(pp) &&
+  pp.core is Some(core) && pp.residual[0] is Some(current) else { return }
+  // A residual that a driver scan built for this execution alone is never seen again, so it is not remembered.
+  let (bound, lasting) = match pp.compiled {
+    Some(c) if physical_equal(c.raw, current) => (Some(c.bound), c.slot is Some(_))
+    _ => if core.resolved_where is Some(w) && physical_equal(w, current) { (core.bound_where, true) } else { (None, false) }
+  }
+  let memos = if lasting && core.from_plan is Some(fp) { Some(fp.right_strips) } else { None }
+  let mut known : Option[RightStrip] = None
+  if memos is Some(list) { for memo in list { if physical_equal(memo.root, current) && memo.alias == alias && memo.index == ix.name { known = Some(memo.strip); break } } }
+  let strip = match known {
+    Some(found) => found
+    None => {
+      guard alias_counts is Some(counts) && counts.get(ascii_lower_string(alias)) is Some(1) else { return }
+      let bound = match bound { Some(b) => b; None => prebind_expr_slots(current, core.schema_cols) }
+      let built = strip_bound_partial_where(current, bound, partial, alias, right_cols, core.schema_cols, lasting)
+      if memos is Some(list) { list.push(RightStripMemo::{ alias, index: ix.name, root: current, strip: built }) }
+      built
+    }
+  }
+  match strip {
+    StripNone => ()
+    StripToEmpty => { pp.residual[0] = None; pp.compiled = None }
+    StripTo(rest) => { pp.residual[0] = Some(rest.raw); pp.compiled = Some(rest) }
+  }
+}
+
+// The bound WHERE to run after the join, and where its program is kept.
+fn select_post_filter(
+  core : PreparedSelectCore, resolved_where : Option[Expr], wexpr : Expr, has_join_keys : Bool,
+  cols : Array[BoundCol], projection : Option[JoinProbeProjection],
+) -> (Expr, Option[ProgSlot]) {
+  if !has_join_keys && projection is Some(pp) && pp.compiled is Some(rest) && physical_equal(rest.raw, wexpr) &&
+  cols.length() == core.schema_cols.length() { return (rest.bound, rest.slot) }
+  let bound = select_post_from_where(core, resolved_where, wexpr, has_join_keys, cols)
+  (bound, match core.bound_where { Some(bw) if physical_equal(bw, bound) => Some(core.where_prog); _ => None })
+}
+
+fn join_probe_projection[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, tref : TableRef, cols : Array[BoundCol], proj_exprs : Array[Expr],
+  aliases : Array[(String, Expr)], where_clause : Option[Expr], group_by : Array[Expr], having : Option[Expr],
+  core : Option[PreparedSelectCore] = None, residual : Array[Option[Expr]] = [None],
+) -> JoinProbeProjection {
+  JoinProbeProjection::{ core, residual, compiled: None, has_order_by: stmt.order_by.length() > 0, needed: fn(alias, ix) {
+    match build_select_table_projections(catalog, stmt, tref, cols, proj_exprs, aliases, where_clause,
+      group_by, having, selected=Some((alias, ix))) {
+      Some(map) => map.get(ascii_lower_string(alias))
+      None => None
+    }
+  } }
+}
+
+fn leftmost_join_table(tref : TableRef) -> TableRef {
+  match tref {
+    RefJoin(left, _, _, _) => leftmost_join_table(left)
+    _ => tref
+  }
+}
+
+struct IndexDriverProjection {
+  alias : String
+  bound_cols : Array[BoundCol]
+  where_clause : Expr
+  needed : (Option[Expr]) -> Option[Array[Bool]]
+  residual : Array[Option[Expr]]
+}
+
+fn index_driver_projection[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, tref : TableRef, cols : Array[BoundCol], proj_exprs : Array[Expr], aliases : Array[(String, Expr)],
+  where_clause : Option[Expr], group_by : Array[Expr], having : Option[Expr], residual : Array[Option[Expr]],
+) -> Option[IndexDriverProjection] {
+  guard leftmost_join_table(tref) is RefTable(_, name, alias_opt, _) && where_clause is Some(predicate) else { return None }
+  if tref is RefJoin(_, _, _, _) && !predicate_is_pure_infallible_no_ext(predicate) { return None }
+  let alias = alias_opt.unwrap_or(name)
+  let needed = fn(filtered : Option[Expr]) {
+    match build_select_table_projections(catalog, stmt, tref, cols, proj_exprs, aliases, filtered, group_by, having) {
+      Some(map) => map.get(ascii_lower_string(alias))
+      None => None
+    }
+  }
+  Some(IndexDriverProjection::{ alias, bound_cols: cols, where_clause: predicate, needed, residual })
+}
+
+fn project_partial_driver[C : ReadCatalog](
+  coverage : Option[IndexDriverProjection], catalog : C, schema : TableSchema, alias : String, cols : Array[BoundCol],
+  index_name : String, where_clause : Option[Expr], needed : Option[Array[Bool]],
+) -> (Option[Expr], Option[Array[Bool]]) {
+  guard coverage is Some(driver) && needed is Some(_) && ascii_eq_ignore_case(driver.alias, alias) &&
+  where_clause is Some(_) && selected_partial_predicate(catalog, schema, index_name) is Some(partial) else {
+    return (where_clause, needed)
+  }
+  let residual = residual_index_where(Some(driver.where_clause), Some(partial), alias, cols, join_scope=Some(driver.bound_cols))
+  let local_residual = residual_index_where(where_clause, Some(partial), alias, cols, join_scope=Some(driver.bound_cols))
+  guard driver.needed(residual) is Some(mask) && mask.length() == cols.length() else { return (where_clause, needed) }
+  driver.residual[0] = residual
+  (local_residual, Some(mask))
+}
+
+fn join_left_predicate[C : ReadCatalog](
+  catalog : C,
+  left : TableRef,
+  right : TableRef,
+  where_clause : Option[Expr],
+  ctx : EvalCtx,
+  alias_counts : Map[String, Int],
+  projection : Option[IndexDriverProjection] = None,
+  join_cond : JoinCondition = NoJoinCond,
+  params : QueryParams = QueryParams::empty(),
+) -> Option[Expr] {
+  if where_clause is Some(Binary(Or, lhs, rhs)) &&
+  or_range_operand(lhs) is Some((Column(None, name), _)) &&
+  or_range_operand(rhs) is Some((Column(None, other), _)) && ascii_eq_ignore_case(name, other) &&
+  tref_has_column(catalog, left, name, ctx) is Some(true) &&
+  tref_has_column(catalog, right, name, ctx) is Some(false) {
+    return where_clause
+  }
+  let on_pure = match join_cond {
+    JoinOn(on_e) => predicate_is_pure_infallible(on_e, ctx.ext)
+    _ => true
+  }
+  if on_pure && join_left_independent_in(catalog, left, right, where_clause, params, ctx, alias_counts) is Some(pred) {
+    return Some(pred)
+  }
+  if on_pure && where_clause is Some(predicate) && left is RefTable(_, name, alias_opt, hint) && !(hint is NotIndexed) &&
+  predicate_is_pure_infallible(predicate, ctx.ext) {
+    let left_alias = alias_opt.unwrap_or(name)
+    if alias_counts.get(ascii_lower_string(left_alias)) is Some(1) && catalog.get_table(name) is Some(schema) {
+      let left_cols = table_bound_cols(schema, left_alias)
+      let terms : Array[Expr] = []
+      collect_and_conjuncts(predicate, terms)
+      for term in terms {
+        if term is Binary(Or, _, _) {
+          let only_left = !expr_refs_column(term, fn(q, cname) {
+            match q {
+              Some(tbl) => !ascii_eq_ignore_case(tbl, left_alias)
+              None => !(resolve_column_index(left_cols, None, cname) is Ok(Some(_)) && tref_has_column(catalog, right, cname, ctx) is Some(false))
+            }
+          })
+          if only_left { return Some(term) }
+        }
+      }
+    }
+  }
+  // A local partial-index proof can use predicates omitted by the ordinary
+  // JOIN search-key extractor, even when the ORDER BY cannot use this input.
+  if projection is Some(driver) && left is RefTable(_, name, alias, hint) && !(hint is NotIndexed) &&
+  ascii_eq_ignore_case(driver.alias, alias.unwrap_or(name)) &&
+  alias_counts.get(ascii_lower_string(driver.alias)) is Some(1) &&
+  catalog.get_table(name) is Some(schema) {
+    let local = ordered_join_predicate(Some(driver.where_clause), driver.alias, driver.bound_cols, ctx)
+    if local is Some(pred) {
+      let terms : Array[Expr] = []
+      collect_and_conjuncts(pred, terms)
+      let cols = table_bound_cols(schema, driver.alias)
+      for ix in catalog.list_indexes(name) {
+        if ix.where_clause is Some(partial) && partial_where_implied(partial, terms, driver.alias, cols) {
+          return local
+        }
+      }
+    }
+  }
+  let mut base_pushed = join_source_where(left, where_clause, ctx, alias_counts)
+  if on_pure && where_clause is Some(predicate) && predicate_is_pure_infallible(predicate, ctx.ext) {
+    let terms : Array[Expr] = []
+    collect_and_conjuncts(predicate, terms)
+    for term in terms {
+      guard term is InList(Column(Some(alias), _), items, false) &&
+      alias_counts.get(ascii_lower_string(alias)) is Some(1) &&
+      join_source_has_alias(left, alias) else { continue }
+      let mut all_static = true
+      for item in items {
+        if !static_match_expr(item) { all_static = false; break }
+      }
+      if all_static {
+        base_pushed = combine_opt_and(base_pushed, Some(term))
+      }
+    }
+  }
+  let eq_pushed = join_left_equality(left, right, where_clause, ctx, alias_counts, existing=base_pushed)
+  combine_opt_and(base_pushed, eq_pushed)
+}
+
+///| Push left-table equalities with constants, pure column-free expressions,
+///| or correlated outer columns into that table's ordinary access planner.
+fn join_left_equality(
+  left : TableRef,
+  right : TableRef,
+  where_clause : Option[Expr],
+  ctx : EvalCtx,
+  alias_counts : Map[String, Int],
+  existing : Option[Expr] = None,
+) -> Option[Expr] {
+  guard left is RefTable(_, lt, la, _) && where_clause is Some(where) else { return None }
+  let left_alias = la.unwrap_or(lt)
+  if !(alias_counts.get(ascii_lower_string(left_alias)) is Some(1)) { return None }
+  let right_alias = match right {
+    RefTable(_, name, alias, _) | RefTableValued(name, _, alias) => alias.unwrap_or(name)
+    _ => return None
+  }
+  if ascii_eq_ignore_case(left_alias, right_alias) { return None }
+  let existing_terms : Array[Expr] = []
+  if existing is Some(ex) { collect_and_conjuncts(ex, existing_terms) }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(where, conjuncts)
+  let mut pushed : Option[Expr] = None
+  for expr in conjuncts {
+    guard expr is Binary(Eq, lhs, rhs) else { continue }
+    let mut dup = false
+    for ex in existing_terms { if physical_equal(ex, expr) { dup = true; break } }
+    if dup { continue }
+    let other =
+    if lhs is Column(Some(qualifier), _) && ascii_eq_ignore_case(qualifier, left_alias) { rhs }
+    else if rhs is Column(Some(qualifier), _) && ascii_eq_ignore_case(qualifier, left_alias) { lhs }
+    else { continue }
+    let ok = match other {
+      Param(_) | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | NullLit => true
+      Column(Some(qualifier), name) => {
+        if ascii_eq_ignore_case(qualifier, left_alias) || ascii_eq_ignore_case(qualifier, right_alias) {
+          false
+        } else {
+          let mut found = false
+          for enclosing in ctx.outer_scopes {
+            if resolve_column_index(enclosing.cols, Some(qualifier), name) is Ok(Some(_)) { found = true; break }
+          }
+          found
+        }
+      }
+      _ => !expr_refs_column(other, fn(_, _) { true }) && predicate_is_pure_infallible(other, ctx.ext)
+    }
+    if ok { pushed = combine_opt_and(pushed, Some(expr)) }
+  }
+  pushed
+}
+
+fn selected_partial_predicate[C : ReadCatalog](catalog : C, schema : TableSchema, index_name : String) -> Option[Expr] {
+  for ix in catalog.list_indexes(schema.name) {
+    if ascii_eq_ignore_case(ix.name, index_name) { return ix.where_clause }
+  }
+  None
+}
+
+struct OrderedJoinInput {
+  driver : BoundSource
+  right_scans : Map[String, BoundSource]
+}
+
+// Feed the normal join executor one ordered driver row at a time. Stop only
+// after filtering the joined rows, since a driver row can produce any number of hits.
+fn stream_ordered_join[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, tref : TableRef, where_clause : Option[Expr], order_by : Array[OrderByItem],
+  cap : Int64, params : QueryParams, ctx : EvalCtx, visited_views : Array[String],
+  proj_exprs : Array[Expr], aliases : Array[(String, Expr)], output : BoundSource,
+) -> Result[Option[BoundSource], SqlError] {
+  guard tref is RefJoin(_, _, _, _) else { return Ok(None) }
+  let mut driver = tref
+  let mut other_has_rowid = false
+  while driver is RefJoin(left, kind, right, cond) {
+    guard (kind is Inner || kind is Cross || kind is Left) &&
+    right is RefTable(right_db, right_name, _, _) && catalog.get_table(right_name) is Some(right_schema) &&
+    !ext_is_vtab(ctx.ext, right_name) && !(right_db is None && find_cte_in_list(ctx.ctes, right_name) is Some(_)) &&
+    order_by_matches_left(catalog, left, right, order_by, ctx) else { return Ok(None) }
+    if cond is JoinOn(on) && !predicate_is_pure_infallible_no_ext(on) { return Ok(None) }
+    if !right_schema.without_rowid { other_has_rowid = true }
+    driver = left
+  }
+  guard driver is RefTable(db, name, alias_opt, hint) && !(hint is NotIndexed) &&
+  catalog.get_table(name) is Some(schema) && !ext_is_vtab(ctx.ext, name) &&
+  !(db is None && find_cte_in_list(ctx.ctes, name) is Some(_)) else { return Ok(None) }
+  let counts : Map[String, Int] = Map::new()
+  count_from_aliases(tref, counts)
+  for key in counts.keys() {
+    if !(counts.get(key) is Some(1)) { return Ok(None) }
+  }
+  let alias = alias_opt.unwrap_or(schema.name)
+  let cols = table_bound_cols(schema, alias)
+  let seek_where = ordered_join_predicate(
+    where_clause, alias, output.cols, ctx,
+    has_rid=!schema.without_rowid, unique_rowid_driver=!schema.without_rowid && !other_has_rowid,
+  )
+  if seek_where is None && reorder_inner_join_chain(catalog, tref, where_clause, params, ctx) is Some(_) {
+    return Ok(None)
+  }
+  guard validate_index_hint(catalog, schema, alias, hint, collapse_parse_false_opt(seek_where), cols) is Ok(forced) else { return Ok(None) }
+  let name_hint = match forced { Some(ix) => Some(ix.name); None => None }
+  guard plan_secondary_index_access(catalog, schema, alias, seek_where, cols, params, ctx,
+    forced_index=name_hint, order_by=order_by, has_limit=true, select_for_covering=Some(stmt)) is Some(plan) &&
+  plan.order_by_satisfied &&
+  (!(plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)) || ctx.ext.seek_index_tuple_range is Some(_)) &&
+  (!plan.reverse || ctx.ext.seek_index_range_reverse is Some(_)) else { return Ok(None) }
+
+  let partial = selected_partial_predicate(catalog, schema, plan.index_name)
+  let residual = residual_index_where(where_clause, partial, alias, cols, join_scope=Some(output.cols))
+  let proj_map = build_select_table_projections(catalog, SelectStmt::{ ..stmt, order_by: [] }, tref,
+    output.cols, proj_exprs, aliases, residual, [], None)
+  let project_probe = join_probe_projection(catalog, SelectStmt::{ ..stmt, order_by: [] }, tref, output.cols,
+    proj_exprs, aliases, residual, [], None)
+  let needed = match proj_map { Some(map) => map.get(ascii_lower_string(alias)); None => None }
+  let right_scans : Map[String, BoundSource] = Map::new()
+  let has_rid = !schema.without_rowid
+  let predicate = match residual {
+    Some(expr) => Some(WhereFilter::new(prebind_expr_slots(expr, output.cols), output.cols))
+    None => None
+  }
+  if cap > 0L {
+    let visit_driver_eval = fn(er : EvalRow) -> Result[Bool, SqlError] {
+      let left = BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: [er], row_subtypes: [] }
+      let input = OrderedJoinInput::{ driver: left, right_scans }
+      let (joined, _) = eval_from_ctx(catalog, tref, residual, None, params, ctx, visited_views,
+        proj_map=proj_map, alias_counts=Some(counts), ordered_join_input=Some(input), probe_projection=Some(project_probe))?
+      if predicate is Some(filter) { filter.cols = joined.cols }
+      for i, result in joined.rows {
+        let subtypes = if i < joined.row_subtypes.length() { joined.row_subtypes[i] } else { [] }
+        if predicate is Some(filter) && !filter.test(catalog, result, params, ctx.with_row_subtypes(subtypes))? {
+          continue
+        }
+        output.rows.push(result)
+        output.row_subtypes.push(subtypes)
+        if output.rows.length().to_int64() >= cap { return Ok(false) }
+      }
+      Ok(true)
+    }
+    let visit_driver = fn(row : Row) -> Result[Bool, SqlError] {
+      tick_vm_step(ctx.ext)?
+      visit_driver_eval(EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] })
+    }
+    let has_tuple = plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)
+    let eff_lo = match plan.lower_tuple {
+      Some(t) => Some(t)
+      None => match plan.lower { Some((v, incl)) => Some(([v], incl)); None => None }
+    }
+    let eff_hi = match plan.upper_tuple {
+      Some(t) => Some(t)
+      None => match plan.upper { Some((v, incl)) => Some(([v], incl)); None => None }
+    }
+    let needed_mask = deferred_needed_mask(needed, cols.length())
+    let use_deferred = match (ctx.deferred_rows, ctx.ext.seek_index_deferred) {
+      (Some(store), Some(_)) =>
+      store.find_table(alias) is None &&
+      !deferred_index_already_covering(catalog, schema, plan.index_name, cols, needed_mask)
+      _ => false
+    }
+    if use_deferred && ctx.deferred_rows is Some(store) && ctx.ext.seek_index_deferred is Some(seek_def) {
+      let dstate = DeferredScanState::new(store, alias, cols, has_rid)
+      seek_def(plan.index_name, plan.eq_prefix, eff_lo, eff_hi, plan.reverse, needed_mask, fn(row, covered, load) {
+        tick_vm_step(ctx.ext)?
+        let er = dstate.bind_row(row, covered, load)?
+        visit_driver_eval(er)
+      })?
+    } else if !seek_index_prefiltered(
+      catalog, schema, alias, cols, plan.index_name, plan.eq_prefix,
+      eff_lo, eff_hi, plan.reverse, needed, residual, params, ctx, visit_driver,
+      join_scope=Some((output.cols, 0)),
+    )? {
+      if has_tuple && ctx.ext.seek_index_tuple_range is Some(tf) {
+        tf(plan.index_name, plan.eq_prefix, eff_lo, eff_hi, plan.reverse, needed, visit_driver)?
+      } else {
+        seek_scalar_index_plan(catalog, plan, needed, ctx, visit_driver)?
+      }
+    }
+  }
+  Ok(Some(output))
+}
+
+fn json_each_orders_rowid(name : String, alias : String, order_by : Array[OrderByItem]) -> Bool {
+  order_by.length() == 1 && !order_by[0].desc && !(order_by[0].nulls is Some(Last)) &&
+  ascii_eq_ignore_case(name, "json_each") &&
+  order_by[0].expr is Column(Some(table), column) &&
+  ascii_eq_ignore_case(table, alias) && ascii_eq_ignore_case(column, "rowid")
+}
+
+// IS TRUE and IS FALSE have their own AST node and are truth tests.
+fn index_equality_operands(expr : Expr) -> Option[(BinaryOp, Expr, Expr)] {
+  match expr {
+    Binary(op, lhs, rhs) if op is Eq || op is Is => Some((op, lhs, rhs))
+    IsNull(lhs, false) => Some((Is, lhs, NullLit))
+    _ => None
+  }
+}
+
+struct JoinProbeLink {
+  target_key : JoinKey
+  source_key : JoinKey
+  source_aff : Affinity
+  target_aff : Affinity
+  coll : sqlite_verify_core::Collation
+  null_matches : Bool
+}
+
+enum JoinProbeCol {
+  ProbeDriver(JoinKey, Affinity, Affinity, sqlite_verify_core::Collation, Bool)
+  ProbeConst(Value, sqlite_verify_core::Collation, Bool)
+  ProbeIn(Array[Value], sqlite_verify_core::Collation)
+}
+
+fn collect_join_probe_constraints[C : ReadCatalog](
+  catalog : C, conjuncts : Array[Expr], driver : BoundSource, empty : BoundSource,
+  combined : Array[BoundCol], params : QueryParams, ctx : EvalCtx, cache : Array[JoinKeyResult],
+) -> Result[(Array[JoinProbeLink], Array[(Int, Expr, sqlite_verify_core::Collation, Bool)], Array[(Int, Array[Expr], sqlite_verify_core::Collation)]), SqlError] {
+  let eq_links : Array[JoinProbeLink] = []
+  let const_eqs : Array[(Int, Expr, sqlite_verify_core::Collation, Bool)] = []
+  let const_ins : Array[(Int, Array[Expr], sqlite_verify_core::Collation)] = []
+  for conj in conjuncts {
+    let mut key_ready = false
+    match (index_equality_operands(conj), conj) {
+      (Some((op, lhs, rhs)), _) => {
+        match resolve_join_equality(catalog, lhs, rhs, driver, empty, combined, params, ctx, cache)? {
+          Some((source_key, source_aff, target_key, target_aff)) => {
+            key_ready = true
+            if !((source_aff.is_numeric() && !target_aff.is_numeric()) ||
+              (source_aff is AffText && target_aff is AffNone)) {
+              let coll = pick_comparison_collation_ctx(lhs, rhs, combined, ctx)?
+              eq_links.push(JoinProbeLink::{ target_key, source_key, source_aff, target_aff, coll, null_matches: op is Is })
+            }
+          }
+          None => {
+            let target_const_opt =
+            if expr_is_simple_const_or_param(strip_outer_collate(rhs)) {
+              match resolve_join_key(lhs, driver, empty, combined) {
+                Ok(Some((false, JoinColumn(slot), _))) => Some((slot, rhs))
+                _ => None
+              }
+            } else if expr_is_simple_const_or_param(strip_outer_collate(lhs)) {
+              match resolve_join_key(rhs, driver, empty, combined) {
+                Ok(Some((false, JoinColumn(slot), _))) => Some((slot, lhs))
+                _ => None
+              }
+            } else { None }
+            if target_const_opt is Some((slot, rhs_e)) {
+              if pick_comparison_collation_ctx(lhs, rhs, combined, ctx) is Ok(coll) {
+                const_eqs.push((slot, rhs_e, coll, op is Is))
+              }
+            }
+          }
+        }
+      }
+      (_, InList(lhs, items, false)) if items.length() <= 64 => {
+        if resolve_join_key(lhs, driver, empty, combined) is Ok(Some((false, JoinColumn(slot), _))) &&
+        pick_comparison_collation_ctx(lhs, NullLit, combined, ctx) is Ok(coll) {
+          const_ins.push((slot, items, coll))
+        }
+      }
+      _ => ()
+    }
+    if !key_ready && !join_probe_can_pass(catalog, conj, driver, combined, params, ctx, cache)? { break }
+  }
+  Ok((eq_links, const_eqs, const_ins))
+}
+
+fn resolve_join_equality[C : ReadCatalog](
+  catalog : C, lhs : Expr, rhs : Expr, left : BoundSource, right : BoundSource,
+  cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx, cache : Array[JoinKeyResult],
+) -> Result[Option[(JoinKey, Affinity, JoinKey, Affinity)], SqlError] {
+  let lhs_key = resolve_join_key(lhs, left, right, cols)?
+  let rhs_key = resolve_join_key(rhs, left, right, cols)?
+  if lhs_key is Some((true, key, aff)) && rhs_key is Some((false, other, other_aff)) {
+    return Ok(Some((key, aff, other, other_aff)))
+  }
+  if rhs_key is Some((true, key, aff)) && lhs_key is Some((false, other, other_aff)) {
+    return Ok(Some((key, aff, other, other_aff)))
+  }
+  let (expr, target, target_aff) =
+  if lhs_key is Some((false, target, aff)) { (rhs, target, aff) }
+  else if rhs_key is Some((false, target, aff)) { (lhs, target, aff) }
+  else { return Ok(None) }
+  guard join_driver_values(catalog, expr, left, cols, params, ctx, cache)? is Some(values) else { return Ok(None) }
+  Ok(Some((JoinValues(values), expr_affinity_ctx(catalog, expr, cols, ctx), target, target_aff)))
+}
+
+// Prebind local columns against the complete JOIN input before checking which
+// slots are available. Unbound columns may use the enclosing query, but must
+// never resolve to a later JOIN input.
+fn bound_join_driver_expr(
+  expr : Expr,
+  cols : Array[BoundCol],
+  driver_width : Int,
+  ctx : EvalCtx,
+) -> Option[Expr] {
+  let bound = prebind_expr_slots(expr, cols)
+  if predicate_join_driver_expr_safe(bound, driver_width, ctx.ext, allow_fallible_probe=true) {
+    return Some(bound)
+  }
+  guard ctx.outer_scopes.length() > 0 else { return None }
+  let uses_outer = [false]
+  let column_ok = fn(col : Expr) {
+    match col {
+      ColumnSlot(slot, _, _) | BoundColumn(slot) => slot >= 0 && slot < driver_width
+      Column(_, _) => {
+        if bound_outer_column_slot(col, cols, ctx) is Some(_) {
+          uses_outer[0] = true
+          true
+        } else { false }
+      }
+      _ => false
+    }
+  }
+  if predicate_probe_expr_safe(bound, ctx.ext, column_ok, allow_fallible=true) && uses_outer[0] {
+    Some(bound)
+  } else { None }
+}
+
+fn join_driver_values[C : ReadCatalog](
+  catalog : C, expr : Expr, driver : BoundSource, cols : Array[BoundCol],
+  params : QueryParams, ctx : EvalCtx, cache : Array[JoinKeyResult],
+) -> Result[Option[Array[Value]], SqlError] {
+  guard bound_join_driver_expr(expr, cols, driver.cols.length(), ctx) is Some(bound) else { return Ok(None) }
+  let mut cached : Option[JoinKeyResult] = None
+  for entry in cache {
+    if exprs_structurally_eq(expr, entry.expr) { cached = Some(entry); break }
+  }
+  let entry = match cached {
+    Some(entry) => entry
+    None => {
+      let slots : Array[Option[Result[Value, SqlError]]] = []
+      for _ in driver.rows { slots.push(None) }
+      let entry = JoinKeyResult::{ expr, values: slots }
+      cache.push(entry)
+      entry
+    }
+  }
+  let values : Array[Value] = []
+  // Save failures for the residual filter, which evaluates the original
+  // predicate in order. An unreached predicate must not surface a failure.
+  let key_ctx = ctx.with_ext(CatalogExtHooks::{ ..ctx.ext, on_vm_step: None })
+  for index, row in driver.rows {
+    let result = match entry.values[index] {
+      Some(result) => result
+      None => {
+        tick_vm_step(ctx.ext)?
+        let subs = if index < driver.row_subtypes.length() { driver.row_subtypes[index] } else { [] }
+        let result = eval_expr_ctx(catalog, bound, driver.cols, row, None, params, key_ctx.with_row_subtypes(subs))
+        entry.values[index] = Some(result)
+        result
+      }
+    }
+    match result {
+      Ok(value) => values.push(value)
+      Err(_) => return Ok(None)
+    }
+  }
+  Ok(Some(values))
+}
+
+// A deterministic driver-only comparison may fail for particular values
+// (e.g. malformed JSON). Cross it only after checking every driver row.
+fn join_probe_can_pass[C : ReadCatalog](
+  catalog : C, expr : Expr, driver : BoundSource, cols : Array[BoundCol],
+  params : QueryParams, ctx : EvalCtx, cache : Array[JoinKeyResult],
+) -> Result[Bool, SqlError] {
+  if predicate_is_pure_infallible_no_ext(expr) { return Ok(true) }
+  match expr {
+    Binary(op, _, _) if op is Eq || op is Is => Ok(join_driver_values(catalog, expr, driver, cols, params, ctx, cache)? is Some(_))
+    InList(lhs, items, false) if predicate_is_pure_infallible_no_ext(lhs) => {
+      let aff = expr_affinity_ctx(catalog, lhs, cols, ctx)
+      guard pick_comparison_collation_ctx(lhs, NullLit, cols, ctx) is Ok(coll) else { return Ok(false) }
+      Ok(join_probe_in_keys(catalog, items, aff, coll, params, ctx) is Some(_))
+    }
+    _ => Ok(false)
+  }
+}
+
+// A right-only ON can use the single-table access planner. The join still
+// checks ON for matches and emits its own NULL-extended row on a miss.
+fn independent_left_join_where[C : ReadCatalog](
+  catalog : C, left : BoundSource, right : TableRef, on_expr : Option[Expr], ctx : EvalCtx,
+  alias_counts : Map[String, Int],
+) -> Option[Expr] {
+  guard on_expr is Some(predicate) && is_plain_table_ref(catalog, right, ctx) &&
+  right is RefTable(_, name, alias, hint) && !(hint is NotIndexed) &&
+  catalog.get_table(name) is Some(schema) else { return None }
+  let right_alias = alias.unwrap_or(name)
+  guard alias_counts.get(ascii_lower_string(right_alias)) is Some(1) else { return None }
+  let cols : Array[BoundCol] = []
+  for col in left.cols { cols.push(col) }
+  for col in table_bound_cols(schema, right_alias) { cols.push(col) }
+  let flags : Array[(String, Bool)] = []
+  for flag in left.table_rowid_flags { flags.push(flag) }
+  flags.push((right_alias, !schema.without_rowid))
+  let uses_right = [false]
+  let right_slot = fn(expr : Expr) {
+    let slot = match prebind_expr_slots(expr, cols) {
+      ColumnSlot(slot, _, _) | BoundColumn(slot) => slot
+      _ => return false
+    }
+    if slot >= left.cols.length() {
+      uses_right[0] = true
+      return true
+    }
+    false
+  }
+  let terms : Array[Expr] = []
+  collect_and_conjuncts(predicate, terms)
+  if predicate_scalar_seek_conjuncts_safe(catalog, terms, cols, ctx, right_slot, Some(flags), Some(right_alias)) && uses_right[0] {
+    on_expr
+  } else { None }
+}
+
+fn nested_join_probe_where[C : ReadCatalog](
+  catalog : C, tref : TableRef, where_clause : Option[Expr], ctx : EvalCtx, visited_views : Array[String],
+) -> Option[Expr] {
+  guard tref is RefJoin(left, kind, right, cond) &&
+  (kind is Cross || kind is Inner || kind is Left) &&
+  left is RefJoin(_, left_kind, RefTable(_, _, _, _), left_cond) &&
+  (left_kind is Cross || left_kind is Inner || left_kind is Left) &&
+  is_plain_table_ref(catalog, right, ctx) && where_clause is Some(predicate) else {
+    return None
+  }
+  if !(cond is NoJoinCond) && !(cond is JoinOn(on_expr) && predicate_is_pure_infallible(on_expr, ctx.ext)) {
+    return None
+  }
+  // Crossing a LEFT JOIN must preserve evaluation of its ON predicate.
+  let has_left_join = kind is Left || left_kind is Left
+  let local_cross = kind is Left && left_kind is Cross && predicate_is_pure_infallible(predicate, ctx.ext)
+  if has_left_join && ((!local_cross && ctx.outer_scopes.length() == 0) ||
+    (!(left_cond is NoJoinCond) && !(left_cond is JoinOn(on_expr) && predicate_is_pure_infallible(on_expr, ctx.ext)))) {
+    return None
+  }
+  let outer = execution_outer_meta(ctx)
+  guard bind_from_schema_ctx(catalog, Some(tref), outer, ctx.ctes, visited_views, ctx.ext) is Ok((cols, _)) &&
+  bind_from_schema_ctx(catalog, Some(left), outer, ctx.ctes, visited_views, ctx.ext) is Ok((left_cols, _)) else {
+    return None
+  }
+  let terms : Array[Expr] = []
+  collect_and_conjuncts(predicate, terms)
+  let mut forwarded : Option[Expr] = None
+  for term in terms {
+    let pure = predicate_is_pure_infallible_no_ext(term)
+    let left_only = local_cross &&
+    predicate_join_driver_expr_safe(prebind_expr_slots(term, cols), left_cols.length(), ctx.ext)
+    if left_only || ((!has_left_join || pure) && bound_join_driver_expr(term, cols, left_cols.length(), ctx) is Some(_)) {
+      forwarded = combine_opt_and(forwarded, Some(term))
+    } else if !pure && !local_cross {
+      break
+    }
+  }
+  forwarded
+}
+
+// EQP carries the preceding JOIN input as the innermost outer scope.
+fn eqp_join_driver_expr(expr : Expr, cols : Array[BoundCol], ctx : EvalCtx) -> Bool {
+  guard ctx.outer_scopes.length() > 0 else { return false }
+  let driver = ctx.outer_scopes[ctx.outer_scopes.length() - 1].cols
+  let combined : Array[BoundCol] = []
+  for col in driver { combined.push(col) }
+  for col in cols { combined.push(col) }
+  bound_join_driver_expr(expr, combined, driver.length(), ctx) is Some(_)
+}
+
+// Limit the list before evaluation, then cap its distinct values under the
+// index collation. The caller caps the product across all IN keys.
+fn join_probe_in_keys[C : ReadCatalog](
+  catalog : C, items : Array[Expr], affinity : Affinity, coll : sqlite_verify_core::Collation,
+  params : QueryParams, ctx : EvalCtx,
+) -> Option[Array[Value]] {
+  if items.length() > 64 { return None }
+  let probe_ctx = ctx.with_ext(CatalogExtHooks::{ ..ctx.ext, on_vm_step: None })
+  let keys : Array[Value] = []
+  for item in items {
+    if !expr_is_simple_const_or_param(item) { return None }
+    guard eval_expr_ctx(catalog, item, [], EvalRow::empty(), None, params, probe_ctx) is Ok(value) else { return None }
+    if value.is_null() { continue }
+    let compared = apply_comparison_affinities(Null, affinity, value, AffNone).1
+    if !index_seek_preserves_value(compared, affinity, coll) { return None }
+    keys.push(compared)
+  }
+  let distinct = distinct_index_keys(keys, coll, ctx.ext.text_encoding)
+  if distinct.length() <= 32 { Some(distinct) } else { None }
+}
+
+struct JoinScalarBound {
+  expr : Expr
+  affinity : Affinity
+  rhs_affinity : Affinity
+  coll : sqlite_verify_core::Collation
+  lower : Bool
+  inclusive : Bool
+}
+
+fn join_scalar_index_bound[C : ReadCatalog](
+  catalog : C, range : Option[(BinaryOp, Expr, Expr)], key : IndexColumn,
+  alias : String, cols : Array[BoundCol], ctx : EvalCtx,
+) -> Option[JoinScalarBound] {
+  guard range is Some((cmp, lhs, rhs)) && index_order_collation(key, cols) is Some(coll) &&
+  pick_comparison_collation_ctx(lhs, rhs, cols, ctx) is Ok(qcoll) else { return None }
+  let (op, expr) = if expr_matches_index_col(lhs, key.expr, alias) {
+    (cmp, rhs)
+  } else {
+    guard expr_matches_index_col(rhs, key.expr, alias) && flip_cmp_op(cmp) is Some(flipped) else { return None }
+    (flipped, lhs)
+  }
+  let affinity = expr_affinity(key.expr, cols)
+  let rhs_affinity = expr_affinity_ctx(catalog, expr, cols, ctx)
+  if !sqlite_verify_core::index_usable(
+    affinity_to_verify_index_aff(affinity), coll, qcoll, binop_to_index_pred(op),
+    affinity_to_verify_index_aff(rhs_affinity), false, true,
+  ) { return None }
+  Some(JoinScalarBound::{ expr, affinity, rhs_affinity, coll, lower: op is Gt || op is Ge, inclusive: op is Ge || op is Le })
+}
+
+// A one-sided range is the union of probes with the same prefix. Evaluate
+// every driver row first, then keep the widest bound for each equal prefix.
+fn probe_join_scalar_ranges[C : ReadCatalog](
+  catalog : C, schema : TableSchema, ix : IndexMeta, empty : BoundSource,
+  driver : BoundSource, tuples : Array[Array[Value]], sources : Array[Int],
+  key_colls : Array[sqlite_verify_core::Collation], bound : JoinScalarBound,
+  needed : Option[Array[Bool]], params : QueryParams, ctx : EvalCtx,
+) -> Result[Option[BoundSource], SqlError] {
+  let covering = match (needed, ctx.ext.seek_index_covering) {
+    (Some(mask), Some(seek)) if index_covers_needed_cols(schema, ix, empty.cols, mask) => Some((mask, seek))
+    _ => None
+  }
+  if covering is None && ctx.ext.seek_index_range is None { return Ok(None) }
+  let bounds : Array[Value] = []
+  let indices : Array[Int] = []
+  let probe_ctx = ctx.with_ext(CatalogExtHooks::{ ..ctx.ext, on_vm_step: None })
+  let mut previous = -1
+  let mut value = Value::Null
+  for i, source in sources {
+    if source != previous {
+      tick_vm_step(ctx.ext)?
+      let row = driver.rows[source]
+      let subs = if source < driver.row_subtypes.length() { driver.row_subtypes[source] } else { [] }
+      guard eval_expr_ctx(catalog, bound.expr, driver.cols, row, None, params, probe_ctx.with_row_subtypes(subs)) is Ok(raw) &&
+      safe_index_seek_value(raw, bound.affinity) is Some(key) else { return Ok(None) }
+      let compared = apply_comparison_affinities(Null, bound.affinity, raw, bound.rhs_affinity).1
+      if !values_equal(key, compared, bound.coll) { return Ok(None) }
+      value = key
+      previous = source
+    }
+    bounds.push(value)
+    if !value.is_null() { indices.push(i) }
+  }
+  let sorted = merge_sort_by_index(indices, fn(a, b) { compare_value_tuples(tuples[a], tuples[b], key_colls, ctx.ext.text_encoding) })
+  let candidates : Array[Row] = []
+  let mut pos = 0
+  while pos < sorted.length() {
+    let i = sorted[pos]
+    let mut widest = bounds[i]
+    pos = pos + 1
+    while pos < sorted.length() && compare_value_tuples(tuples[i], tuples[sorted[pos]], key_colls, ctx.ext.text_encoding) == 0 {
+      let other = bounds[sorted[pos]]
+      let order = compare_values(other, widest, bound.coll, ctx.ext.text_encoding)
+      if (bound.lower && order < 0) || (!bound.lower && order > 0) { widest = other }
+      pos = pos + 1
+    }
+    let limit = Some((widest, bound.inclusive))
+    let lo = if bound.lower { limit } else { None }
+    let hi = if bound.lower { None } else { limit }
+    let visit = fn(row : Row) -> Result[Bool, SqlError] {
+      tick_vm_step(ctx.ext)?
+      candidates.push(row)
+      Ok(true)
+    }
+    match covering {
+      Some((mask, seek)) => seek(ix.name, tuples[i], lo, hi, mask, visit)?
+      None => {
+        guard ctx.ext.seek_index_range is Some(seek) else { return Ok(None) }
+        seek(ix.name, tuples[i], lo, hi, visit)?
+      }
+    }
+  }
+  let has_rid = !schema.without_rowid
+  let rows : Array[EvalRow] = []
+  for row in rows_in_table_order(schema, candidates, ctx.ext.text_encoding) {
+    rows.push(EvalRow::{ values: row.values, table_rowids: [(empty.cols[0].table_alias, has_rid, row.rowid)] })
+  }
+  Ok(Some(BoundSource::{ ..empty, rows }))
+}
+
+fn join_probe_covering_tie[C : ReadCatalog](
+  catalog : C, schema : TableSchema, ix : IndexMeta, prev : IndexMeta,
+  keys : Array[JoinProbeCol], prev_keys : Array[JoinProbeCol], covering : Bool, prev_covering : Bool,
+) -> Bool {
+  if schema.without_rowid || covering == prev_covering || keys.length() != prev_keys.length() { return false }
+  for probe in [keys, prev_keys] {
+    let mut has_in = false
+    for key in probe {
+      if key is ProbeIn(values, _) {
+        if values.length() == 0 { return false }
+        has_in = true
+      }
+    }
+    if !has_in { return false }
+  }
+  read_stat1_for_index(catalog, schema.name, ix.name) is None &&
+  read_stat1_for_index(catalog, schema.name, prev.name) is None
+}
+
+fn join_key_value_deferred(
+  key : JoinKey,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  index : Int,
+  ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  match key {
+    JoinColumn(slot) => deferred_get_value(ctx.deferred_rows, cols, row, slot)
+    _ => Ok(key.value(row, index))
+  }
+}
+
+fn probe_join_rowid_input[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  name : String,
+  alias : String,
+  empty : BoundSource,
+  driver : BoundSource,
+  eq_links : Array[JoinProbeLink],
+  needed : Option[Array[Bool]],
+  ctx : EvalCtx,
+) -> Result[Option[BoundSource], SqlError] {
+  if schema.without_rowid { return Ok(None) }
+  for link in eq_links {
+    let is_rowid_target = match link.target_key {
+      JoinRowid(_) => true
+      JoinColumn(slot) => schema.rowid_alias_col is Some(pk) && pk == slot
+      _ => false
+    }
+    if !is_rowid_target { continue }
+    let keys : Array[Value] = []
+    for index, row in driver.rows {
+      let raw = join_key_value_deferred(link.source_key, driver.cols, row, index, ctx)?
+      let value = apply_comparison_affinities(Null, link.target_aff, raw, link.source_aff).1
+      if !value.is_null() { keys.push(value) }
+    }
+    let candidates : Array[Row] = []
+    let use_proj = match (ctx.ext.get_row_by_rowid_projected, needed) {
+      (Some(_), Some(mask)) => mask_has_false(mask)
+      _ => false
+    }
+    for key in distinct_index_keys(keys, link.coll, ctx.ext.text_encoding) {
+      let rid_opt = match key {
+        Integer(id) => Some(id)
+        Real(value) => double_to_exact_i64(value)
+        _ => None
+      }
+      if rid_opt is Some(rid) {
+        let row_opt = if use_proj {
+          match (ctx.ext.get_row_by_rowid_projected, needed) {
+            (Some(probe), Some(mask)) => probe(name, rid, mask)?
+            _ => catalog.get_row_by_rowid(name, rid)?
+          }
+        } else {
+          catalog.get_row_by_rowid(name, rid)?
+        }
+        if row_opt is Some(row) {
+          tick_vm_step(ctx.ext)?
+          candidates.push(row)
+        }
+      }
+    }
+    let ordered = if candidates.length() > 1 { rows_in_table_order(schema, candidates, ctx.ext.text_encoding) } else { candidates }
+    let rows : Array[EvalRow] = []
+    for row in ordered {
+      rows.push(EvalRow::{ values: row.values, table_rowids: [(alias, true, row.rowid)] })
+    }
+    return Ok(Some(BoundSource::{ ..empty, rows }))
+  }
+  Ok(None)
+}
+
+struct ReorderedJoinChain {
+  tref : TableRef
+  order : Array[Int]
+  col_widths : Array[Int]
+}
+
+fn flatten_inner_join_chain[C : ReadCatalog](
+  catalog : C, tref : TableRef, ctx : EvalCtx,
+) -> Option[(Array[TableRef], Array[TableSchema], Array[String], Array[Expr])] {
+  let tables : Array[TableRef] = []
+  let on_conjuncts : Array[Expr] = []
+  let mut cur = tref
+  while cur is RefJoin(left, kind, right, cond) {
+    guard kind is Inner && right is RefTable(_, _, _, NoIndexHint) else { return None }
+    match cond {
+      JoinOn(e) => {
+        if !predicate_is_pure_infallible(e, ctx.ext) { return None }
+        collect_and_conjuncts(e, on_conjuncts)
+      }
+      NoJoinCond => ()
+      JoinUsing(_) => return None
+    }
+    tables.push(right)
+    cur = left
+  }
+  guard cur is RefTable(_, _, _, NoIndexHint) else { return None }
+  tables.push(cur)
+  let n = tables.length()
+  if n < 3 || n > 8 { return None }
+  let ordered_tables : Array[TableRef] = []
+  let mut i = n - 1
+  while i >= 0 { ordered_tables.push(tables[i]); i = i - 1 }
+  let schemas : Array[TableSchema] = []
+  let aliases : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for tbl in ordered_tables {
+    guard tbl is RefTable(db, name, alias_opt, _) && catalog.get_table(name) is Some(schema) &&
+    !ext_is_vtab(ctx.ext, name) && !(db is None && find_cte_in_list(ctx.ctes, name) is Some(_)) else { return None }
+    let alias = alias_opt.unwrap_or(schema.name)
+    let key = ascii_lower_string(alias)
+    if seen.contains(key) { return None }
+    seen.set(key, true)
+    schemas.push(schema)
+    aliases.push(alias)
+  }
+  Some((ordered_tables, schemas, aliases, on_conjuncts))
+}
+
+fn join_chain_expr_tables(expr : Expr, schemas : Array[TableSchema], aliases : Array[String]) -> Option[Array[Int]] {
+  let refs : Array[Int] = []
+  let bad = [false]
+  let _ = expr_refs_column(expr, fn(q, name) {
+    let mut found = -1
+    match q {
+      Some(tbl) => { for i, a in aliases { if ascii_eq_ignore_case(a, tbl) { found = i; break } } }
+      None => {
+        if is_rowid_name(name) { bad[0] = true; return true }
+        for i, s in schemas {
+          for col in s.columns {
+            if ascii_eq_ignore_case(col.name, name) {
+              if found >= 0 { bad[0] = true; return true }
+              found = i
+            }
+          }
+        }
+      }
+    }
+    if found < 0 { bad[0] = true; return true }
+    if !refs.contains(found) { refs.push(found) }
+    false
+  })
+  if bad[0] { None } else { Some(refs) }
+}
+
+fn join_chain_col_match(expr : Expr, schema : TableSchema, alias : String) -> Option[(Bool, String)] {
+  guard strip_outer_collate(expr) is Column(q_opt, name) else { return None }
+  if q_opt is Some(q) && !ascii_eq_ignore_case(q, alias) { return None }
+  if !schema.without_rowid && is_rowid_name(name) { return Some((true, name)) }
+  for ci, col in schema.columns {
+    if ascii_eq_ignore_case(col.name, name) {
+      return Some((!schema.without_rowid && schema.rowid_alias_col is Some(pk) && pk == ci, col.name))
+    }
+  }
+  None
+}
+
+fn reorder_inner_join_chain[C : ReadCatalog](
+  catalog : C, tref : TableRef, where_clause : Option[Expr], params : QueryParams, ctx : EvalCtx,
+) -> Option[ReorderedJoinChain] {
+  if where_clause is Some(w) && !predicate_is_pure_infallible(w, ctx.ext) { return None }
+  guard flatten_inner_join_chain(catalog, tref, ctx) is Some((tables, schemas, aliases, on_conjuncts)) else { return None }
+  let n = tables.length()
+  let all_conjuncts : Array[Expr] = []
+  for c in on_conjuncts { all_conjuncts.push(c) }
+  let where_conjuncts : Array[Expr] = []
+  if where_clause is Some(w) { collect_and_conjuncts(w, where_conjuncts) }
+  for c in where_conjuncts { all_conjuncts.push(c) }
+  let table_cols : Array[Array[BoundCol]] = []
+  let local_where : Array[Option[Expr]] = []
+  for i in 0..<n { table_cols.push(table_bound_cols(schemas[i], aliases[i])); local_where.push(None) }
+  for c in where_conjuncts {
+    if join_chain_expr_tables(c, schemas, aliases) is Some(refs) && refs.length() == 1 {
+      local_where[refs[0]] = combine_opt_and(local_where[refs[0]], Some(c))
+    }
+  }
+  let driver_costs : Array[Double] = []
+  for i in 0..<n {
+    let cost = if local_where[i] is None {
+      match read_stat1_for_index(catalog, schemas[i].name, "") {
+        Some(st) if st.length() > 0 && st[0] > 1000L => st[0].to_double()
+        _ => 10000.0
+      }
+    } else if !schemas[i].without_rowid &&
+    (try_extract_rowid_lookup(schemas[i], aliases[i], local_where[i], params) is Some(_) ||
+      has_eqp_rowid_lookup(schemas[i], aliases[i], local_where[i], table_cols[i], [])) { 1.0 }
+    else if plan_secondary_index_access(catalog, schemas[i], aliases[i], local_where[i], table_cols[i], params, ctx, eqp_mode=true) is Some(p) {
+      if p.is_unique_point || p.is_unique_shortcut { 2.0 }
+      else if p.eq_prefix.length() > 0 && !p.is_range { 10.0 / p.eq_prefix.length().to_double() }
+      else if p.is_range { 50.0 }
+      else { 10000.0 }
+    } else if !schemas[i].without_rowid &&
+    plan_rowid_range_access(catalog, schemas[i], aliases[i], local_where[i], table_cols[i], params, ctx, eqp_mode=true) is Some(_) { 50.0 }
+    else { 10000.0 }
+    driver_costs.push(cost)
+  }
+  let step_cost = fn(j : Int, chosen : Array[Bool]) -> Double {
+    let eq_cols : Array[String] = []
+    let mut has_ipk = false
+    let mut has_any_eq = false
+    for c in all_conjuncts {
+      guard c is Binary(Eq, lhs, rhs) else { continue }
+      for pair in [(lhs, rhs), (rhs, lhs)] {
+        guard join_chain_col_match(pair.0, schemas[j], aliases[j]) is Some((is_ipk, cname)) &&
+        join_chain_expr_tables(pair.1, schemas, aliases) is Some(srefs) && srefs.length() > 0 else { continue }
+        let mut ok = true
+        for sr in srefs { if !chosen[sr] { ok = false; break } }
+        if !ok { continue }
+        has_any_eq = true
+        if is_ipk { has_ipk = true }
+        if !str_array_contains_icase(eq_cols, cname) { eq_cols.push(cname) }
+      }
+    }
+    if has_ipk { return 1.5 }
+    let mut best = if has_any_eq { 500.0 } else { 100000.0 }
+    for ix in catalog.list_indexes(schemas[j].name) {
+      if eq_cols.length() == 0 || ix.columns.length() == 0 || ix.where_clause is Some(_) { continue }
+      let mut matched = 0
+      for ic in ix.columns {
+        guard strip_outer_collate(ic.expr) is Column(_, cname) && str_array_contains_icase(eq_cols, cname) else { break }
+        matched = matched + 1
+      }
+      if matched > 0 {
+        let c = if matched == ix.columns.length() && ix.unique { 2.5 } else { 10.0 / matched.to_double() }
+        if c < best { best = c }
+      }
+    }
+    best
+  }
+  let orig_chosen : Array[Bool] = []
+  let orig_order : Array[Int] = []
+  for i in 0..<n { orig_chosen.push(false); orig_order.push(i) }
+  let mut orig_cost = driver_costs[0]
+  orig_chosen[0] = true
+  for k in 1..<n { orig_cost = orig_cost + step_cost(k, orig_chosen); orig_chosen[k] = true }
+  let mut best_order = orig_order
+  let mut best_cost = orig_cost
+  for start in 0..<n {
+    let chosen : Array[Bool] = []
+    for _ in 0..<n { chosen.push(false) }
+    let order : Array[Int] = [start]
+    chosen[start] = true
+    let mut total = driver_costs[start]
+    for _ in 1..<n {
+      let mut pick = -1
+      let mut pick_cost = 1.0e18
+      for j in 0..<n {
+        if !chosen[j] {
+          let c = step_cost(j, chosen)
+          if pick < 0 || c < pick_cost { pick = j; pick_cost = c }
+        }
+      }
+      order.push(pick); chosen[pick] = true; total = total + pick_cost
+    }
+    if total < best_cost { best_cost = total; best_order = order }
+  }
+  let mut is_identity = true
+  for i in 0..<n { if best_order[i] != i { is_identity = false; break } }
+  if is_identity || best_cost >= orig_cost * 0.5 { return None }
+  let used_on : Array[Bool] = []
+  for _ in on_conjuncts { used_on.push(false) }
+  let placed : Array[Bool] = []
+  for _ in 0..<n { placed.push(false) }
+  placed[best_order[0]] = true
+  let mut acc = tables[best_order[0]]
+  for step in 1..<n {
+    placed[best_order[step]] = true
+    let mut step_on : Option[Expr] = None
+    for ci, c in on_conjuncts {
+      if used_on[ci] { continue }
+      let ready = step == n - 1 || match join_chain_expr_tables(c, schemas, aliases) {
+        Some(refs) => {
+          let mut ok = true
+          for r in refs { if !placed[r] { ok = false; break } }
+          ok
+        }
+        None => false
+      }
+      if ready { used_on[ci] = true; step_on = combine_opt_and(step_on, Some(c)) }
+    }
+    acc = RefJoin(acc, Inner, tables[best_order[step]], match step_on { Some(e) => JoinOn(e); None => NoJoinCond })
+  }
+  let col_widths : Array[Int] = []
+  for s in schemas { col_widths.push(s.columns.length()) }
+  Some(ReorderedJoinChain::{ tref: acc, order: best_order, col_widths })
+}
+
+fn eval_reordered_inner_join[C : ReadCatalog](
+  catalog : C, tref : TableRef, where_clause : Option[Expr], params : QueryParams, ctx : EvalCtx,
+  visited_views : Array[String], proj_map : Option[Map[String, Array[Bool]]], alias_counts : Option[Map[String, Int]],
+  hint_predicates : Option[Expr], probe_projection : Option[JoinProbeProjection],
+) -> Result[Option[BoundSource], SqlError] {
+  if ctx.deferred_rows is Some(store) {
+    store.init_from_tref(tref, ctx.ctes)
+  }
+  guard reorder_inner_join_chain(catalog, tref, where_clause, params, ctx) is Some(chain) else { return Ok(None) }
+  let (reordered, _) = eval_from_ctx(catalog, chain.tref, where_clause, None, params, ctx, visited_views,
+    proj_map=proj_map, alias_counts=alias_counts, hint_predicates=hint_predicates,
+    // The caller may still discard this result and join in the written order.
+    probe_projection=match probe_projection { Some(p) => Some(JoinProbeProjection::{ ..p, core: None }); None => None })?
+  let n = chain.order.length()
+  let offsets : Array[Int] = []
+  let pos_of : Array[Int] = []
+  for _ in 0..<n { pos_of.push(0) }
+  let mut off = 0
+  for pos, orig_idx in chain.order { offsets.push(off); pos_of[orig_idx] = pos; off = off + chain.col_widths[orig_idx] }
+  if reordered.cols.length() != off || reordered.table_rowid_flags.length() != n { return Ok(None) }
+  let new_cols : Array[BoundCol] = []
+  let new_flags : Array[(String, Bool)] = []
+  for oi in 0..<n {
+    let pos = pos_of[oi]
+    for k in 0..<chain.col_widths[oi] { new_cols.push(reordered.cols[offsets[pos] + k]) }
+    new_flags.push(reordered.table_rowid_flags[pos])
+  }
+  let new_rows : Array[EvalRow] = []
+  for row in reordered.rows {
+    let vals : Array[Value] = []
+    let rids : Array[(String, Bool, Option[Int64])] = []
+    for oi in 0..<n {
+      let pos = pos_of[oi]
+      for k in 0..<chain.col_widths[oi] { vals.push(row.values[offsets[pos] + k]) }
+      rids.push(row.table_rowids[pos])
+    }
+    new_rows.push(EvalRow::{ values: vals, table_rowids: rids })
+  }
+  let new_subs : Array[Array[Int]] = []
+  for sub in reordered.row_subtypes {
+    if sub.length() == off {
+      let svals : Array[Int] = []
+      for oi in 0..<n {
+        let pos = pos_of[oi]
+        for k in 0..<chain.col_widths[oi] { svals.push(sub[offsets[pos] + k]) }
+      }
+      new_subs.push(svals)
+    } else { new_subs.push(sub) }
+  }
+  Ok(Some(BoundSource::{ cols: new_cols, table_rowid_flags: new_flags, rows: new_rows, row_subtypes: new_subs }))
+}
+
+/// Push terms that constrain just one input. LEFT JOIN never uses a WHERE
+/// predicate to restrict its nullable input, and duplicate aliases across the
+/// join tree never receive pre-pushed predicates.
+fn join_source_where(source : TableRef, where_clause : Option[Expr], ctx : EvalCtx, alias_counts : Map[String, Int]) -> Option[Expr] {
+  guard where_clause is Some(predicate) else { return None }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(predicate, conjuncts)
+  let mut pushed : Option[Expr] = None
+  for term in conjuncts {
+    let alias = match term {
+      MatchRowids(alias, _, false) => alias
+      InSubquery(Column(Some(alias), _), sub, false) if in_cte_column(sub, ctx) is Some(_) => alias
+      Binary(op, Column(Some(alias), _), value)
+      | Binary(op, value, Column(Some(alias), _)) if (match op { Eq | Lt | Le | Gt | Ge => true; _ => false }) && static_match_expr(value) => alias
+      Binary(Or, lhs, rhs) if
+      or_range_operand(lhs) is Some((Column(Some(alias), _), _)) &&
+      or_range_operand(rhs) is Some((Column(Some(other), _), _)) &&
+      ascii_eq_ignore_case(alias, other) && predicate_is_pure_infallible_no_ext(predicate) => alias
+      Between(Column(Some(alias), _), lo, hi, false) if static_match_expr(lo) && static_match_expr(hi) => alias
+      _ => continue
+    }
+    if !(alias_counts.get(ascii_lower_string(alias)) is Some(1)) { continue }
+    if join_source_has_alias(source, alias) {
+      pushed = Some(match pushed { Some(prev) => Binary(And, prev, term); None => term })
+    }
+  }
+  pushed
+}
+
+fn join_left_independent_in[C : ReadCatalog](
+  catalog : C, left : TableRef, right : TableRef, where_clause : Option[Expr],
+  params : QueryParams, ctx : EvalCtx, counts : Map[String, Int],
+) -> Option[Expr] {
+  guard where_clause is Some(predicate) && left is RefTable(_, name, alias_opt, _) &&
+  is_plain_table_ref(catalog, left, ctx) && is_plain_table_ref(catalog, right, ctx) else { return None }
+  let terms : Array[Expr] = []
+  collect_and_conjuncts(predicate, terms)
+  let mut has_subquery = false
+  for term in terms {
+    if term is InSubquery(Column(_, _), _, false) { has_subquery = true; break }
+  }
+  if !has_subquery { return None }
+  let alias = alias_opt.unwrap_or(name)
+  guard counts.get(ascii_lower_string(alias)) is Some(1) &&
+  bind_from_schema_ctx(catalog, Some(left), execution_outer_meta(ctx), ctx.ctes, [], ctx.ext) is Ok((left_cols, left_flags)) &&
+  bind_from_schema_ctx(catalog, Some(right), execution_outer_meta(ctx), ctx.ctes, [], ctx.ext) is Ok((right_cols, right_flags)) else { return None }
+  let cols : Array[BoundCol] = []
+  let flags : Array[(String, Bool)] = []
+  for col in left_cols { cols.push(col) }
+  for col in right_cols { cols.push(col) }
+  for flag in left_flags { flags.push(flag) }
+  for flag in right_flags { flags.push(flag) }
+  let local = fn(q : Option[String], name : String) {
+    resolve_column_index(cols, q, name) is Ok(Some(slot)) && slot < left_cols.length()
+  }
+  let mut pushed : Option[Expr] = None
+  let mut pushed_in = false
+  for term in terms {
+    let candidate = match term {
+      InSubquery(Column(q, n), sub, false) => {
+        if !independent_index_in_rhs(catalog, sub, cols, flags, params, ctx, false) { return None }
+        if local(q, n) {
+          pushed_in = true
+          Some(InSubquery(Column(Some(alias), n), sub, false))
+        } else { None }
+      }
+      InList(Column(q, n), items, false) if local(q, n) => {
+        if !predicate_is_pure_infallible(term, ctx.ext) { return None }
+        let mut static_items = true
+        for item in items {
+          if !predicate_is_simple_in_list_item(item) { static_items = false; break }
+        }
+        if static_items { Some(InList(Column(Some(alias), n), items, false)) } else { None }
+      }
+      Binary(op, Column(q, n), value) if op is Eq && local(q, n) && expr_is_simple_const_or_param(value) =>
+      Some(Binary(op, Column(Some(alias), n), value))
+      Binary(op, value, Column(q, n)) if op is Eq && local(q, n) && expr_is_simple_const_or_param(value) =>
+      Some(Binary(op, value, Column(Some(alias), n)))
+      _ => {
+        if !predicate_is_pure_infallible(term, ctx.ext) { return None }
+        join_source_where(left, Some(term), ctx, counts)
+      }
+    }
+    pushed = combine_opt_and(pushed, candidate)
+  }
+  if pushed_in { pushed } else { None }
+}

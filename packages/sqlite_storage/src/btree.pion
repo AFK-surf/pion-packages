@@ -1,0 +1,1243 @@
+import "sqlite_verify_core"
+
+enum PageKind { TableLeaf, TableInterior, IndexLeaf, IndexInterior }
+
+struct BtreePage {
+  number : UInt
+  bytes : Bytes
+  kind : PageKind
+  count : Int
+  pointer_start : Int
+  content_start : Int
+  right_child : UInt
+  // Fixed by the page's kind and the usable size, and read for every cell visited.
+  child_size : Int // bytes of child page number before a cell's payload length
+  last_cell : Int // the highest offset a cell may start at
+  max_local : Int // the longest payload held without overflow pages, or -1
+}
+
+fn BtreePage::new(
+  number : UInt,
+  bytes : Bytes,
+  kind : PageKind,
+  count : Int,
+  pointer_start : Int,
+  content_start : Int,
+  right_child : UInt,
+  usable : Int,
+) -> BtreePage {
+  let child_size = if kind.interior() { 4 } else { 0 }
+  let last_cell = usable - (if child_size == 0 { 4 } else { 5 })
+  let max_local = if usable < 480 || usable > 65536 { -1 } else if kind is TableLeaf { usable - 35 } else { (usable - 12) * 64 / 255 - 23 }
+  BtreePage::{ number, bytes, kind, count, pointer_start, content_start, right_child, child_size, last_cell, max_local }
+}
+
+fn PageKind::interior(self : PageKind) -> Bool {
+  self is TableInterior || self is IndexInterior
+}
+
+// Clean cached pages are parsed once. Dirty and uncached pages are parsed on every
+// call. `table` and `root` belong to this read, not to the page: a cached parse that
+// does not fit them, or that has no cells, goes through the checks below again.
+fn read_node(pager : Pager, number : UInt, table : Bool, root : Bool) -> Result[BtreePage, StorageError] {
+  if pager.lease is Some(mark) && !mark.open { return Err(Io("SQLite WAL snapshot is closed")) }
+  if number == 0U || number > pager.page_count { return Err(Corrupt) }
+  let mut hit_slot = -2
+  if pager.dirty is None && pager.shm_snap is None {
+    let ways = pager.clean_pages.ways
+    if ways > 0 {
+      hit_slot = -1
+      let want = number.to_uint64()
+      let mut at = (number & pager.clean_pages.set_mask).to_int() * ways
+      let end = at + ways
+      while at < end {
+        let tag = pager.clean_pages.tags[at]
+        if (tag & 0xFFFFFFFFUL) == want {
+          if tag == want { pager.clean_pages.tags[at] = want | 0x100000000UL }
+          // `nodes` only holds pages with `count != 0`.
+          if pager.clean_pages.nodes[at] is Some(page) && page.kind.table() == table {
+            return Ok(page)
+          }
+          hit_slot = at
+          break
+        }
+        at = at + 1
+      }
+    }
+  }
+  read_node_slow(pager, number, table, root, hit_slot)
+}
+
+fn read_node_slow(pager : Pager, number : UInt, table : Bool, root : Bool, hit_slot : Int) -> Result[BtreePage, StorageError] {
+  // Only pages with a valid number are in the cache, so a hit needs no check.
+  // For any valid SQLite page size (512..=65536), the lock-byte page is >= 16385.
+  if number >= 16385U && !valid_page_number(pager.header.page_size, number) {
+    return Err(Corrupt)
+  }
+  let mut entry : Option[CachedPage] = None
+  let mut slot = -1
+  let bytes = if hit_slot == -1 {
+    let clean = pager.load_entry(number, true)?
+    entry = Some(clean)
+    slot = pager.clean_pages.last_slot
+    clean.bytes
+  } else if hit_slot >= 0 {
+    match pager.clean_pages.entries[hit_slot] {
+      Some(clean) => {
+        if clean.node is Some(page) && page.kind.table() == table && page.count != 0 {
+          pager.clean_pages.nodes[hit_slot] = Some(page)
+          return Ok(page)
+        }
+        entry = Some(clean)
+        slot = hit_slot
+        clean.bytes
+      }
+      None => {
+        let clean = pager.load_entry(number, false)?
+        entry = Some(clean)
+        slot = pager.clean_pages.last_slot
+        clean.bytes
+      }
+    }
+  } else if pager.dirty is Some(dirty) && dirty.get(number) is Some(data) {
+    data
+  } else if !pager.uses_clean_cache() {
+    pager.read_clean_page(number)?
+  } else {
+    let mut at = -1
+    if probe_clean_node(pager.clean_pages, number, table, mut at) is Some(page) { return Ok(page) }
+    let clean = if at >= 0 && pager.clean_pages.entries[at] is Some(found) {
+      pager.clean_pages.last_slot = at
+      found
+    } else {
+      pager.load_entry(number, at < 0)?
+    }
+    entry = Some(clean)
+    slot = pager.clean_pages.last_slot
+    clean.bytes
+  }
+  let offset = if number == 1U { 100 } else { 0 }
+  let kind : PageKind = match (bytes[offset].to_int(), table) {
+    (13, true) => TableLeaf
+    (5, true) => TableInterior
+    (10, false) => IndexLeaf
+    (2, false) => IndexInterior
+    _ => return Err(Corrupt)
+  }
+  let count = be16(bytes, offset + 3)
+  let pointers = offset + (if kind.interior() { 12 } else { 8 })
+  let top = be16(bytes, offset + 5)
+  let content = if top == 0 { 65536 } else { top }
+  let usable = pager.header.usable
+  let freeblock = be16(bytes, offset + 1)
+  if content > usable || pointers + 2 * count > content || bytes[offset + 7].to_int() > 60 ||
+  (freeblock != 0 && (freeblock < content || freeblock > usable - 4)) {
+    return Err(Corrupt)
+  }
+  if count == 0 && (!root || (kind.interior() && number != 1U)) { return Err(Corrupt) }
+  let right_child = if kind.interior() { be32(bytes, offset + 8) } else { 0U }
+  let mut child_size = 0
+  let mut last_cell = 0
+  let mut max_local = 0
+  if !table {
+    if kind.interior() { child_size = 4; last_cell = usable - 5 } else { last_cell = usable - 4 }
+    max_local = (usable - 12) * 64 / 255 - 23
+  }
+  let page = BtreePage::{ number, bytes, kind, count, pointer_start: pointers, content_start: content, right_child, child_size, last_cell, max_local }
+  if entry is Some(clean) {
+    clean.node = Some(page)
+    if count != 0 && slot >= 0 { pager.clean_pages.nodes[slot] = Some(page) }
+  }
+  Ok(page)
+}
+
+// The caller has checked the page number, dirty overlay, and snapshot tag.
+fn probe_clean_node(cache : PageCache, number : UInt, table : Bool, mut slot : Int) -> Option[BtreePage] {
+  slot = cache.find(number)
+  if slot >= 0 && cache.nodes[slot] is Some(page) && page.kind.table() == table { return Some(page) }
+  None
+}
+
+fn cell_start(page : BtreePage, slot : Int, usable : Int) -> Result[Int, StorageError] {
+  if slot < 0 || slot >= page.count { return Err(Corrupt) }
+  let at = be16(page.bytes, page.pointer_start + 2 * slot)
+  let minimum = if page.kind.interior() { 5 } else { 4 }
+  if at < page.content_start || at > usable - minimum { return Err(Corrupt) }
+  Ok(at)
+}
+
+// `page` is an interior page, whose cells start with the child's page number.
+// The cell is checked as in `cell_start`.
+fn child_at(page : BtreePage, slot : Int, usable : Int) -> Result[UInt, StorageError] {
+  let count = page.count
+  if slot == count { return Ok(page.right_child) }
+  if slot < 0 || slot > count { return Err(Corrupt) }
+  let bytes = page.bytes
+  let at = be16(bytes, page.pointer_start + 2 * slot)
+  if at < page.content_start || at > usable - 5 { return Err(Corrupt) }
+  Ok(bytes.read_u32_be(at))
+}
+
+fn rowid_at(page : BtreePage, slot : Int, usable : Int) -> Result[Int64, StorageError] {
+  let at = cell_start(page, slot, usable)?
+  let bytes = page.bytes
+  let pos = if page.kind is TableInterior {
+    at + 4
+  } else {
+    if at >= usable { return Err(Corrupt) }
+    if bytes[at].to_int() < 128 {
+      at + 1
+    } else if at + 1 < usable && bytes[at + 1].to_int() < 128 {
+      at + 2
+    } else {
+      let (_, next) = checked(sqlite_verify_core::read_varint(bytes, at, usable))?
+      next
+    }
+  }
+  if pos >= usable { return Err(Corrupt) }
+  let b0 = bytes[pos].to_int()
+  if b0 < 128 { return Ok(b0.to_int64()) }
+  if pos + 1 < usable {
+    let b1 = bytes[pos + 1].to_int()
+    if b1 < 128 {
+      return Ok((((b0 & 0x7F) << 7) | b1).to_int64())
+    }
+  }
+  let (rowid, _) = checked(sqlite_verify_core::read_varint(bytes, pos, usable))?
+  Ok(rowid.to_int64())
+}
+
+pub struct TableRow {
+  pub rowid : Int64
+  pub values : Array[SqlValue]
+}
+
+fn table_row_at(pager : Pager, page : BtreePage, slot : Int) -> Result[TableRow, StorageError] {
+  let usable = pager.header.usable
+  let at = cell_start(page, slot, usable)?
+  let (length, rowid_at) = read_varint_fast(page.bytes, at, usable)?
+  let (rowid, next) = read_varint_fast(page.bytes, rowid_at, usable)?
+  let values = decode_cell_record(pager, page, next, length)?
+  Ok(TableRow::{ rowid: rowid.to_int64(), values })
+}
+
+fn table_row_projected_at(
+  pager : Pager,
+  page : BtreePage,
+  slot : Int,
+  needed_cols : Array[Bool],
+) -> Result[TableRow, StorageError] {
+  let usable = pager.header.usable
+  let at = cell_start(page, slot, usable)?
+  let (length, rowid_at) = read_varint_fast(page.bytes, at, usable)?
+  let (rowid, next) = read_varint_fast(page.bytes, rowid_at, usable)?
+  let values = decode_cell_record_projected(pager, page, next, length, needed_cols)?
+  Ok(TableRow::{ rowid: rowid.to_int64(), values })
+}
+
+fn index_key_at(pager : Pager, page : BtreePage, slot : Int) -> Result[Array[SqlValue], StorageError] {
+  let usable = pager.header.usable
+  let at = cell_start(page, slot, usable)? + (if page.kind.interior() { 4 } else { 0 })
+  let (length, next) = read_varint_fast(page.bytes, at, usable)?
+  decode_cell_record(pager, page, next, length)
+}
+
+fn index_key_projected_at(
+  pager : Pager,
+  page : BtreePage,
+  slot : Int,
+  needed_cols : Array[Bool],
+) -> Result[Array[SqlValue], StorageError] {
+  let usable = pager.header.usable
+  let at = cell_start(page, slot, usable)? + (if page.kind.interior() { 4 } else { 0 })
+  let (length, next) = read_varint_fast(page.bytes, at, usable)?
+  decode_cell_record_projected(pager, page, next, length, needed_cols)
+}
+
+fn compare_index_slot(
+  pager : Pager,
+  page : BtreePage,
+  slot : Int,
+  key : Array[SqlValue],
+  terms : Array[IndexTerm],
+  exact_columns : Bool,
+  mode : Int,
+  probe_cols : Option[Array[Bool]] = None,
+) -> Result[Int, StorageError] {
+  let usable = pager.header.usable
+  if slot < 0 || slot >= page.count { return Err(Corrupt) }
+  let cell = be16(page.bytes, page.pointer_start + 2 * slot)
+  if cell < page.content_start || cell > page.last_cell { return Err(Corrupt) }
+  let at = cell + page.child_size
+  let mut local = page.bytes[at].to_int()
+  let mut start = at + 1
+  if local >= 128 {
+    let low = if start < usable { page.bytes[start].to_int() } else { 128 }
+    if low >= 128 { return compare_long_slot(pager, page, at, key, terms, exact_columns, mode, probe_cols) }
+    local = ((local & 127) << 7) | low
+    start = start + 1
+  }
+  if local <= page.max_local {
+    if local > usable - start { return Err(Corrupt) }
+    if check_probe_compare { check_index_record(page.bytes, start, start + local, pager.header.encoding, key, terms, exact_columns, mode) }
+    return compare_index_record(page.bytes, start, start + local, pager.header.encoding, key, terms, exact_columns, mode)
+  }
+  compare_long_slot(pager, page, at, key, terms, exact_columns, mode, probe_cols)
+}
+
+// The rest of `compare_index_slot`: a payload length of three bytes or more, or overflow pages.
+fn compare_long_slot(
+  pager : Pager,
+  page : BtreePage,
+  at : Int,
+  key : Array[SqlValue],
+  terms : Array[IndexTerm],
+  exact_columns : Bool,
+  mode : Int,
+  probe_cols : Option[Array[Bool]],
+) -> Result[Int, StorageError] {
+  let usable = pager.header.usable
+  let (length, next) = read_varint_fast(page.bytes, at, usable)?
+  if page.max_local < 0 { return Err(Corrupt) }
+  if length <= page.max_local.to_int64().to_uint64() {
+    let local = length.to_int()
+    if next < 0 || next > usable - local { return Err(Corrupt) }
+    if check_probe_compare { check_index_record(page.bytes, next, next + local, pager.header.encoding, key, terms, exact_columns, mode) }
+    compare_index_record(page.bytes, next, next + local, pager.header.encoding, key, terms, exact_columns, mode)
+  } else {
+    let _ = probe_cols
+    let (size, local) = cell_payload_layout(pager, page, next, length)?
+    let first_page = be32(page.bytes, next + local)
+    check_overflow_link(pager, page.number, first_page)?
+    let (header_size, first_type) = read_varint_fast(page.bytes, next, next + local)?
+    if header_size < (first_type - next).to_int64().to_uint64() || header_size > length {
+      return Err(Corrupt)
+    }
+    let header_len = header_size.to_int()
+    let key_cols = key.length()
+    if header_len <= local {
+      let prefix_len = key_prefix_length(page.bytes, next, first_type, header_len, size, key_cols)?
+      if prefix_len <= local {
+        if check_probe_compare {
+          check_index_record(page.bytes, next, next + local, pager.header.encoding, key, terms, exact_columns, mode, record_length=Some(size))
+        }
+        return compare_index_record(page.bytes, next, next + local, pager.header.encoding, key, terms, exact_columns, mode, record_length=Some(size))
+      }
+      let prefix = OverflowPayload::new(pager, page, next, local, size, first_page).read_prefix(prefix_len)?
+      if check_probe_compare {
+        check_index_record(prefix, 0, prefix_len, pager.header.encoding, key, terms, exact_columns, mode, record_length=Some(size))
+      }
+      return compare_index_record(prefix, 0, prefix_len, pager.header.encoding, key, terms, exact_columns, mode, record_length=Some(size))
+    }
+    let overflow = OverflowPayload::new(pager, page, next, local, size, first_page)
+    let header = overflow.read_prefix(header_len)?
+    let prefix_len = key_prefix_length(header, 0, first_type - next, header_len, size, key_cols)?
+    let prefix = if prefix_len == header_len { header } else { overflow.read_prefix(prefix_len)? }
+    if check_probe_compare {
+      check_index_record(prefix, 0, prefix_len, pager.header.encoding, key, terms, exact_columns, mode, record_length=Some(size))
+    }
+    compare_index_record(prefix, 0, prefix_len, pager.header.encoding, key, terms, exact_columns, mode, record_length=Some(size))
+  }
+}
+
+// An interior page's slot is the child traversed. When the last page is an
+// index interior page, its slot instead points at the key just returned.
+//
+// The path from the root is the first `depth` pages and slots. Popping only
+// lowers `depth`: what lies above it belongs to pages the cursor has left, is
+// overwritten by the next push and must never be read.
+struct TreeCursor {
+  pager : Pager
+  mut root : UInt
+  table : Bool
+  mut p0 : Option[BtreePage]
+  mut p1 : Option[BtreePage]
+  mut p2 : Option[BtreePage]
+  mut p3 : Option[BtreePage]
+  mut s0 : Int
+  mut s1 : Int
+  mut s2 : Int
+  mut s3 : Int
+  pages : Array[BtreePage]
+  slots : Array[Int]
+  mut depth : Int
+  mut peak_depth : Int
+}
+
+fn TreeCursor::new(pager : Pager, root : UInt, table : Bool) -> TreeCursor {
+  TreeCursor::{
+    pager, root, table, p0: None, p1: None, p2: None, p3: None,
+    s0: 0, s1: 0, s2: 0, s3: 0, pages: [], slots: [], depth: 0, peak_depth: 0,
+  }
+}
+
+fn tree_page_at(cursor : TreeCursor, level : Int) -> BtreePage {
+  match level {
+    0 => match cursor.p0 { Some(p) => p; None => panic("empty cursor") }
+    1 => match cursor.p1 { Some(p) => p; None => panic("empty cursor") }
+    2 => match cursor.p2 { Some(p) => p; None => panic("empty cursor") }
+    3 => match cursor.p3 { Some(p) => p; None => panic("empty cursor") }
+    _ => cursor.pages[level - 4]
+  }
+}
+
+fn top_page(cursor : TreeCursor) -> BtreePage {
+  tree_page_at(cursor, cursor.depth - 1)
+}
+
+fn top_slot(cursor : TreeCursor) -> Int {
+  match cursor.depth {
+    1 => cursor.s0
+    2 => cursor.s1
+    3 => cursor.s2
+    4 => cursor.s3
+    d => cursor.slots[d - 5]
+  }
+}
+
+fn set_top_slot(cursor : TreeCursor, slot : Int) -> Unit {
+  match cursor.depth {
+    1 => cursor.s0 = slot
+    2 => cursor.s1 = slot
+    3 => cursor.s2 = slot
+    4 => cursor.s3 = slot
+    d => cursor.slots[d - 5] = slot
+  }
+}
+
+fn pop_node(cursor : TreeCursor) -> Unit { cursor.depth = cursor.depth - 1 }
+
+// A page may appear only once on the path from the root.
+fn on_path(cursor : TreeCursor, number : UInt) -> Bool {
+  let d = cursor.depth
+  if d == 0 { return false }
+  if cursor.p0 is Some(p) && p.number == number { return true }
+  if d == 1 { return false }
+  if cursor.p1 is Some(p) && p.number == number { return true }
+  if d == 2 { return false }
+  if cursor.p2 is Some(p) && p.number == number { return true }
+  if d == 3 { return false }
+  if cursor.p3 is Some(p) && p.number == number { return true }
+  for i in 0..<(d - 4) {
+    if cursor.pages[i].number == number { return true }
+  }
+  false
+}
+
+fn place_node(cursor : TreeCursor, page : BtreePage) -> Unit {
+  let depth = cursor.depth
+  match depth {
+    0 => { cursor.p0 = Some(page); cursor.s0 = 0 }
+    1 => { cursor.p1 = Some(page); cursor.s1 = 0 }
+    2 => { cursor.p2 = Some(page); cursor.s2 = 0 }
+    3 => { cursor.p3 = Some(page); cursor.s3 = 0 }
+    _ => {
+      let ov = depth - 4
+      if ov < cursor.pages.length() {
+        cursor.pages[ov] = page
+        cursor.slots[ov] = 0
+      } else {
+        cursor.pages.push(page)
+        cursor.slots.push(0)
+      }
+    }
+  }
+  let next = depth + 1
+  cursor.depth = next
+  if next > cursor.peak_depth { cursor.peak_depth = next }
+}
+
+fn push_node(cursor : TreeCursor, number : UInt) -> Result[BtreePage, StorageError] {
+  if on_path(cursor, number) { return Err(Corrupt) }
+  let page = read_node(cursor.pager, number, cursor.table, cursor.depth == 0)?
+  place_node(cursor, page)
+  Ok(page)
+}
+
+fn root_exists(cursor : TreeCursor) -> Bool {
+  cursor.pager.page_count != 0U || cursor.root != 1U
+}
+
+fn set_slot(cursor : TreeCursor, _page : BtreePage, slot : Int) -> Unit {
+  set_top_slot(cursor, slot)
+}
+
+fn descend(cursor : TreeCursor, start : UInt, reverse : Bool) -> Result[Unit, StorageError] {
+  let usable = cursor.pager.header.usable
+  let mut number = start
+  while true {
+    // `push_node`, written out because this runs on every page change.
+    if on_path(cursor, number) { return Err(Corrupt) }
+    let page = read_node(cursor.pager, number, cursor.table, cursor.depth == 0)?
+    place_node(cursor, page)
+    if !page.kind.interior() {
+      if page.count == 0 {
+        pop_node(cursor)
+      } else if reverse {
+        set_slot(cursor, page, page.count - 1)
+      }
+      return Ok(())
+    }
+    let slot = if reverse { page.count } else { 0 }
+    if reverse { set_slot(cursor, page, slot) }
+    number = child_at(page, slot, usable)?
+  }
+  Ok(())
+}
+
+fn start_at_edge(cursor : TreeCursor, reverse : Bool) -> Result[Unit, StorageError] {
+  cursor.depth = 0
+  if !root_exists(cursor) { return Ok(()) }
+  descend(cursor, cursor.root, reverse)
+}
+
+// On entry the exhausted child page has been popped. For indexes the parent
+// cell is the successor. For tables only leaves hold rows.
+fn advance_parent(cursor : TreeCursor, reverse : Bool) -> Result[Unit, StorageError] {
+  while cursor.depth != 0 {
+    let page = top_page(cursor)
+    let slot = top_slot(cursor)
+    if !cursor.table && slot < page.count { return Ok(()) }
+    let sibling = slot + (if reverse { -1 } else { 1 })
+    if cursor.table && sibling >= 0 && sibling <= page.count {
+      set_slot(cursor, page, sibling)
+      let child = child_at(page, sibling, cursor.pager.header.usable)?
+      return descend(cursor, child, reverse)
+    }
+    pop_node(cursor)
+  }
+  Ok(())
+}
+
+fn step(cursor : TreeCursor, reverse : Bool) -> Result[Unit, StorageError] {
+  if cursor.depth == 0 { return Ok(()) }
+  let page = top_page(cursor)
+  let slot = top_slot(cursor) + (if reverse { -1 } else { 1 })
+  if page.kind.interior() {
+    set_slot(cursor, page, slot)
+    let child = child_at(page, slot, cursor.pager.header.usable)?
+    return descend(cursor, child, reverse)
+  }
+  if slot >= 0 && slot < page.count {
+    set_slot(cursor, page, slot)
+    return Ok(())
+  }
+  pop_node(cursor)
+  advance_parent(cursor, reverse)
+}
+
+pub struct TableCursor { tree : TreeCursor }
+pub struct IndexCursor {
+  tree : TreeCursor
+  priv mut row_cursor : Option[RecordCursor]
+  priv rowid_box : FixedArray[Int64]
+}
+
+pub fn TableCursor::open(pager : Pager, root : UInt) -> Result[TableCursor, StorageError] {
+  if (pager.page_count != 0U || root != 1U) &&
+  (root > pager.page_count || !valid_page_number(pager.header.page_size, root)) {
+    return Err(Corrupt)
+  }
+  Ok(TableCursor::{ tree: TreeCursor::new(pager, root, true) })
+}
+
+pub fn IndexCursor::open(pager : Pager, root : UInt) -> Result[IndexCursor, StorageError] {
+  if root > pager.page_count || !valid_page_number(pager.header.page_size, root) { return Err(Corrupt) }
+  Ok(IndexCursor::{ tree: TreeCursor::new(pager, root, false), row_cursor: None, rowid_box: FixedArray::make(1, 0L) })
+}
+
+pub fn IndexCursor::same_pager(self : IndexCursor, pager : Pager) -> Bool {
+  physical_equal(self.tree.pager, pager)
+}
+
+pub fn IndexCursor::rebind_root(self : IndexCursor, root : UInt) -> Result[Unit, StorageError] {
+  let pager = self.tree.pager
+  if root > pager.page_count || !valid_page_number(pager.header.page_size, root) { return Err(Corrupt) }
+  self.tree.root = root
+  self.tree.depth = 0
+  Ok(())
+}
+
+pub fn IndexCursor::park(self : IndexCursor) -> Unit {
+  let t = self.tree
+  t.depth = 0
+  let peak = t.peak_depth
+  if peak > 0 {
+    t.p0 = None
+    if peak > 1 { t.p1 = None }
+    if peak > 2 { t.p2 = None }
+    if peak > 3 { t.p3 = None }
+    if peak > 4 { t.pages.truncate(0); t.slots.truncate(0) }
+    t.peak_depth = 0
+  }
+  if self.row_cursor is Some(r) { r.clear() }
+}
+
+fn current_row(cursor : TreeCursor) -> Result[Option[TableRow], StorageError] {
+  if cursor.depth == 0 { return Ok(None) }
+  Ok(Some(table_row_at(cursor.pager, top_page(cursor), top_slot(cursor))?))
+}
+
+fn current_row_projected(cursor : TreeCursor, needed_cols : Array[Bool]) -> Result[Option[TableRow], StorageError] {
+  if cursor.depth == 0 { return Ok(None) }
+  Ok(Some(table_row_projected_at(cursor.pager, top_page(cursor), top_slot(cursor), needed_cols)?))
+}
+
+fn current_key(cursor : TreeCursor) -> Result[Option[Array[SqlValue]], StorageError] {
+  if cursor.depth == 0 { return Ok(None) }
+  Ok(Some(index_key_at(cursor.pager, top_page(cursor), top_slot(cursor))?))
+}
+
+fn current_key_projected(cursor : TreeCursor, needed_cols : Array[Bool]) -> Result[Option[Array[SqlValue]], StorageError] {
+  if cursor.depth == 0 { return Ok(None) }
+  Ok(Some(index_key_projected_at(cursor.pager, top_page(cursor), top_slot(cursor), needed_cols)?))
+}
+
+pub fn TableCursor::first(self : TableCursor) -> Result[Option[TableRow], StorageError] {
+  start_at_edge(self.tree, false)?
+  current_row(self.tree)
+}
+
+pub fn TableCursor::first_projected(self : TableCursor, needed_cols : Array[Bool]) -> Result[Option[TableRow], StorageError] {
+  start_at_edge(self.tree, false)?
+  current_row_projected(self.tree, needed_cols)
+}
+
+pub fn TableCursor::last(self : TableCursor) -> Result[Option[TableRow], StorageError] {
+  start_at_edge(self.tree, true)?
+  current_row(self.tree)
+}
+
+pub fn TableCursor::next(self : TableCursor) -> Result[Option[TableRow], StorageError] {
+  step(self.tree, false)?
+  current_row(self.tree)
+}
+
+pub fn TableCursor::next_projected(self : TableCursor, needed_cols : Array[Bool]) -> Result[Option[TableRow], StorageError] {
+  step(self.tree, false)?
+  current_row_projected(self.tree, needed_cols)
+}
+
+pub fn TableCursor::current_projected(self : TableCursor, needed_cols : Array[Bool]) -> Result[Option[TableRow], StorageError] {
+  current_row_projected(self.tree, needed_cols)
+}
+
+pub fn TableCursor::prev(self : TableCursor) -> Result[Option[TableRow], StorageError] {
+  step(self.tree, true)?
+  current_row(self.tree)
+}
+
+/// Returns the largest rowid in a table B-tree by reading only the rightmost
+/// leaf cell's integer key, without decoding row payloads or reading overflow pages.
+/// Still validates in-page cell payload bounds and any first-overflow page link.
+pub fn Pager::last_table_rowid(self : Pager, root : UInt) -> Result[Option[Int64], StorageError] {
+  if self.page_count == 0U && root == 1U { return Ok(None) }
+  if root > self.page_count || !valid_page_number(self.header.page_size, root) { return Err(Corrupt) }
+  let usable = self.header.usable
+  let mut number = root
+  let mut depth = 0
+  while depth < 64 {
+    let page = read_node(self, number, true, depth == 0)?
+    if !page.kind.interior() {
+      if page.count == 0 { return Ok(None) }
+      let at = cell_start(page, page.count - 1, usable)?
+      let (length, rowid_pos) = read_varint_fast(page.bytes, at, usable)?
+      let (rowid, payload_pos) = read_varint_fast(page.bytes, rowid_pos, usable)?
+      let (size, local) = cell_payload_layout(self, page, payload_pos, length)?
+      if size > local {
+        let first_overflow = be32(page.bytes, payload_pos + local)
+        check_overflow_link(self, page.number, first_overflow)?
+      }
+      return Ok(Some(rowid.to_int64()))
+    }
+    let next = child_at(page, page.count, usable)?
+    if next <= 1U || next == number || next > self.page_count || !valid_page_number(self.header.page_size, next) {
+      return Err(Corrupt)
+    }
+    number = next
+    depth = depth + 1
+  }
+  Err(Corrupt)
+}
+
+fn Pager::find_table_row_into_impl(
+  self : Pager,
+  root : UInt,
+  rowid : Int64,
+  needed_cols : Option[Array[Bool]],
+  out_values : Array[SqlValue],
+) -> Result[Bool, StorageError] {
+  if self.page_count == 0U && root == 1U { return Ok(false) }
+  if root > self.page_count || !valid_page_number(self.header.page_size, root) { return Err(Corrupt) }
+  let usable = self.header.usable
+  if usable < 480 || usable > 65536 { return Err(Corrupt) }
+  let max_local = (usable - 35).to_int64().to_uint64()
+  let mut number = root
+  let mut depth = 0
+  while depth < 64 {
+    let bytes = self.read_btree_page(number)?
+    let offset = if number == 1U { 100 } else { 0 }
+    let tag = bytes[offset].to_int()
+    let interior = if tag == 13 { false } else if tag == 5 { true } else { return Err(Corrupt) }
+    let count = be16(bytes, offset + 3)
+    let pointers = offset + (if interior { 12 } else { 8 })
+    let top = be16(bytes, offset + 5)
+    let content = if top == 0 { 65536 } else { top }
+    let freeblock = be16(bytes, offset + 1)
+    if content > usable || pointers + 2 * count > content || bytes[offset + 7].to_int() > 60 ||
+    (freeblock != 0 && (freeblock < content || freeblock > usable - 4)) ||
+    (count == 0 && (depth != 0 || (interior && number != 1U))) { return Err(Corrupt) }
+    let min_cell = if interior { 5 } else { 4 }
+    let mut low = 0; let mut high = count; let mut hit_at = -1; let mut hit_len = 0UL; let mut hit_payload = 0
+    while low < high {
+      let mid = low + (high - low) / 2
+      let at = be16(bytes, pointers + 2 * mid)
+      if at < content || at > usable - min_cell { return Err(Corrupt) }
+      let mut cell_len = 0UL
+      let pos = if interior {
+        at + 4
+      } else {
+        if at >= usable { return Err(Corrupt) }
+        let lb0 = bytes[at].to_int()
+        if lb0 < 128 { cell_len = lb0.to_int64().to_uint64(); at + 1 }
+        else if at + 1 < usable && bytes[at + 1].to_int() < 128 {
+          cell_len = (((lb0 & 0x7F) << 7) | bytes[at + 1].to_int()).to_int64().to_uint64(); at + 2
+        } else {
+          let (lv, next) = checked(sqlite_verify_core::read_varint(bytes, at, usable))?
+          cell_len = lv; next
+        }
+      }
+      if pos >= usable { return Err(Corrupt) }
+      let b0 = bytes[pos].to_int()
+      let mut mid_rowid = 0L
+      let mut payload_pos = pos + 1
+      if b0 < 128 { mid_rowid = b0.to_int64() }
+      else if pos + 1 < usable && bytes[pos + 1].to_int() < 128 {
+        mid_rowid = (((b0 & 0x7F) << 7) | bytes[pos + 1].to_int()).to_int64(); payload_pos = pos + 2
+      } else {
+        let (rv, pnext) = checked(sqlite_verify_core::read_varint(bytes, pos, usable))?
+        mid_rowid = rv.to_int64(); payload_pos = pnext
+      }
+      if mid_rowid < rowid { low = mid + 1 }
+      else {
+        high = mid
+        if !interior && mid_rowid == rowid { hit_at = at; hit_len = cell_len; hit_payload = payload_pos }
+      }
+    }
+    if !interior {
+      if low >= count || hit_at < 0 { return Ok(false) }
+      if hit_len <= max_local {
+        let local = hit_len.to_int()
+        if hit_payload < 0 || hit_payload > usable - local { return Err(Corrupt) }
+        match needed_cols {
+          Some(mask) => decode_record_projected_range_into(bytes, hit_payload, hit_payload + local, self.header.encoding, mask, out_values)?
+          None => decode_record_range_into(bytes, hit_payload, hit_payload + local, self.header.encoding, out_values)?
+        }
+        return Ok(true)
+      }
+      let page = BtreePage::new(number, bytes, TableLeaf, count, pointers, content, 0U, usable)
+      let decoded = match needed_cols {
+        Some(mask) => decode_cell_record_projected(self, page, hit_payload, hit_len, mask)?
+        None => decode_cell_record(self, page, hit_payload, hit_len)?
+      }
+      out_values.truncate(0)
+      for v in decoded { out_values.push(v) }
+      return Ok(true)
+    }
+    let next = if low == count { be32(bytes, offset + 8) } else {
+      let at = be16(bytes, pointers + 2 * low)
+      if at < content || at > usable - 5 { return Err(Corrupt) }
+      be32(bytes, at)
+    }
+    if next <= 1U || next == number || next > self.page_count || !valid_page_number(self.header.page_size, next) { return Err(Corrupt) }
+    number = next
+    depth = depth + 1
+  }
+  Err(Corrupt)
+}
+
+/// Exact projected point lookup into a caller-owned `SqlValue` buffer.
+pub fn Pager::find_table_row_projected_into(
+  self : Pager,
+  root : UInt,
+  rowid : Int64,
+  needed_cols : Array[Bool],
+  out_values : Array[SqlValue],
+) -> Result[Bool, StorageError] {
+  self.find_table_row_into_impl(root, rowid, Some(needed_cols), out_values)
+}
+
+/// Exact point lookup by rowid without allocating a TableCursor or decoding non-matching rows.
+pub fn Pager::find_table_row(self : Pager, root : UInt, rowid : Int64) -> Result[Option[TableRow], StorageError] {
+  let values : Array[SqlValue] = Array::with_capacity(8)
+  if !self.find_table_row_into_impl(root, rowid, None, values)? { return Ok(None) }
+  Ok(Some(TableRow::{ rowid, values }))
+}
+
+/// Exact projected point lookup by rowid, skipping unneeded columns and their overflow pages.
+pub fn Pager::find_table_row_projected(
+  self : Pager,
+  root : UInt,
+  rowid : Int64,
+  needed_cols : Array[Bool],
+) -> Result[Option[TableRow], StorageError] {
+  let values : Array[SqlValue] = Array::with_capacity(needed_cols.length().max(8))
+  if !self.find_table_row_into_impl(root, rowid, Some(needed_cols), values)? { return Ok(None) }
+  Ok(Some(TableRow::{ rowid, values }))
+}
+
+/// Position at the smallest rowid greater than or equal to rowid.
+pub fn TableCursor::seek_rowid(self : TableCursor, rowid : Int64, needed : Option[Array[Bool]] = None) -> Result[Option[TableRow], StorageError] {
+  let tree = self.tree
+  tree.depth = 0
+  if !root_exists(tree) { return Ok(None) }
+  let usable = tree.pager.header.usable
+  let mut number = tree.root
+  while true {
+    let page = push_node(tree, number)?
+    let mut low = 0
+    let mut high = page.count
+    while low < high {
+      let mid = low + (high - low) / 2
+      if rowid_at(page, mid, usable)? < rowid { low = mid + 1 } else { high = mid }
+    }
+    set_slot(tree, page, low)
+    if !page.kind.interior() {
+      if low == page.count {
+        pop_node(tree)
+        advance_parent(tree, false)?
+      }
+      return match needed {
+        Some(mask) => current_row_projected(tree, mask)
+        None => current_row(tree)
+      }
+    }
+    number = child_at(page, low, usable)?
+  }
+  Ok(None)
+}
+
+pub fn IndexCursor::first(self : IndexCursor) -> Result[Option[Array[SqlValue]], StorageError] {
+  start_at_edge(self.tree, false)?
+  current_key(self.tree)
+}
+
+pub fn IndexCursor::first_projected(self : IndexCursor, needed_cols : Array[Bool]) -> Result[Option[Array[SqlValue]], StorageError] {
+  start_at_edge(self.tree, false)?
+  current_key_projected(self.tree, needed_cols)
+}
+
+pub fn IndexCursor::next(self : IndexCursor) -> Result[Option[Array[SqlValue]], StorageError] {
+  step(self.tree, false)?
+  current_key(self.tree)
+}
+
+pub fn IndexCursor::next_projected(self : IndexCursor, needed_cols : Array[Bool]) -> Result[Option[Array[SqlValue]], StorageError] {
+  step(self.tree, false)?
+  current_key_projected(self.tree, needed_cols)
+}
+
+pub fn IndexCursor::current_projected(self : IndexCursor, needed_cols : Array[Bool]) -> Result[Option[Array[SqlValue]], StorageError] {
+  current_key_projected(self.tree, needed_cols)
+}
+
+pub struct IndexTerm {
+  pub collation : sqlite_verify_core::Collation
+  pub descending : Bool
+}
+
+///| Count unchanged leading terms in two records from this index.
+pub fn IndexCursor::common_key_prefix(
+  self : IndexCursor,
+  left : Array[SqlValue],
+  right : Array[SqlValue],
+  terms : Array[IndexTerm],
+) -> Result[Int, StorageError] {
+  if left.length() < terms.length() || right.length() < terms.length() { return Err(Corrupt) }
+  let encoding = match self.tree.pager.header.encoding {
+    Some(enc) => enc
+    None => sqlite_verify_core::TextEnc::Utf8
+  }
+  for i, term in terms {
+    if sqlite_verify_core::compare_values(disk_value(left[i]), disk_value(right[i]), encoding, term.collation) != 0 {
+      return Ok(i)
+    }
+  }
+  Ok(terms.length())
+}
+
+fn compare_key(pager : Pager, record : Array[SqlValue], key : Array[SqlValue], terms : Array[IndexTerm]) -> Result[Int, StorageError] {
+  if record.length() < key.length() { return Err(Corrupt) }
+  let encoding = match pager.header.encoding {
+    Some(encoding) => encoding
+    None => sqlite_verify_core::TextEnc::Utf8
+  }
+  for i in 0..<key.length() {
+    let term = terms[i]
+    let order = sqlite_verify_core::compare_values(disk_value(record[i]), disk_value(key[i]), encoding, term.collation)
+    if order != 0 { return Ok(if term.descending { -order } else { order }) }
+  }
+  Ok(0)
+}
+
+/// Lower bound in the index's on-disk order. Pass a term for each supplied
+/// value. A prefix key positions at its first match, or at its successor.
+pub fn IndexCursor::seek_key(self : IndexCursor, key : Array[SqlValue], terms : Array[IndexTerm], needed : Option[Array[Bool]] = None) -> Result[Option[Array[SqlValue]], StorageError] {
+  let tree = self.tree
+  if terms.length() != key.length() { return Err(Corrupt) }
+  for value in key {
+    if value is Text(_, encoding) {
+      guard tree.pager.header.encoding is Some(actual) else { return Err(Corrupt) }
+      if encoding_tag(encoding) != encoding_tag(actual) { return Err(Corrupt) }
+    }
+  }
+  let probe_cols = if needed is Some(_) {
+    let mask : Array[Bool] = []
+    for _ in key { mask.push(true) }
+    Some(mask)
+  } else { None }
+  let mode = choose_index_compare(key, terms, tree.pager.header.encoding)
+  tree.depth = 0
+  let mut number = tree.root
+  while true {
+    let page = push_node(tree, number)?
+    let mut low = 0
+    let mut high = page.count
+    while low < high {
+      let mid = low + (high - low) / 2
+      let order = compare_index_slot(tree.pager, page, mid, key, terms, false, mode, probe_cols=probe_cols)?
+      if order < 0 { low = mid + 1 } else { high = mid }
+    }
+    set_slot(tree, page, low)
+    if !page.kind.interior() {
+      if low == page.count {
+        pop_node(tree)
+        advance_parent(tree, false)?
+      }
+      return match needed {
+        Some(mask) => current_key_projected(tree, mask)
+        None => current_key(tree)
+      }
+    }
+    number = child_at(page, low, tree.pager.header.usable)?
+  }
+  Ok(None)
+}
+
+/// Seek to the first entry matching `key` as a prefix, returning `None` without
+/// decoding any record when no entry matches the prefix.
+pub fn IndexCursor::seek_prefix(self : IndexCursor, key : Array[SqlValue], terms : Array[IndexTerm]) -> Result[Option[Array[SqlValue]], StorageError] {
+  let tree = self.tree
+  if terms.length() != key.length() { return Err(Corrupt) }
+  for value in key {
+    if value is Text(_, encoding) {
+      guard tree.pager.header.encoding is Some(actual) else { return Err(Corrupt) }
+      if encoding_tag(encoding) != encoding_tag(actual) { return Err(Corrupt) }
+    }
+  }
+  let mode = choose_index_compare(key, terms, tree.pager.header.encoding)
+  tree.depth = 0
+  let mut number = tree.root
+  while true {
+    let page = push_node(tree, number)?
+    let mut low = 0
+    let mut high = page.count
+    while low < high {
+      let mid = low + (high - low) / 2
+      if compare_index_slot(tree.pager, page, mid, key, terms, false, mode)? < 0 { low = mid + 1 } else { high = mid }
+    }
+    set_slot(tree, page, low)
+    if !page.kind.interior() {
+      if low == page.count {
+        pop_node(tree)
+        advance_parent(tree, false)?
+      }
+      if tree.depth == 0 { return Ok(None) }
+      let found = top_page(tree)
+      let slot = top_slot(tree)
+      if compare_index_slot(tree.pager, found, slot, key, terms, false, mode)? != 0 {
+        return Ok(None)
+      }
+      return Ok(Some(index_key_at(tree.pager, found, slot)?))
+    }
+    number = child_at(page, low, tree.pager.header.usable)?
+  }
+  Ok(None)
+}
+
+/// Test equality of a cursor key prefix with the same collation and encoding
+/// used to position the cursor.
+pub fn IndexCursor::matches_prefix(self : IndexCursor, record : Array[SqlValue], key : Array[SqlValue], terms : Array[IndexTerm]) -> Result[Bool, StorageError] {
+  if terms.length() != key.length() { return Err(Corrupt) }
+  Ok(compare_key(self.tree.pager, record, key, terms)? == 0)
+}
+
+fn cmp_enc_col(
+  data : Bytes, body : Int, width : Int, serial : UInt64,
+  encoding : Option[sqlite_verify_core::TextEnc], is_utf8 : Bool,
+  kv : SqlValue, collation : sqlite_verify_core::Collation,
+) -> Int {
+  if (serial >= 1UL && serial <= 6UL) || serial == 8UL || serial == 9UL {
+    let li = if serial == 8UL { 0L } else if serial == 9UL { 1L } else { record_int(data, body, width) }
+    return match kv {
+      Int(b) => compare_i64(li, b)
+      Null => 1
+      Real(b) => if b.is_nan() { 1 } else { sqlite_verify_core::compare_int_double(li, b) }
+      Text(_, _) | Blob(_) => -1
+    }
+  }
+  if serial >= 13UL && (serial & 1UL) == 1UL && is_utf8 && collation is Binary {
+    return match kv {
+      Text(right, _) => compare_bytes_slice_binary(data, body, width, right, right.length())
+      Blob(_) => -1
+      _ => 1
+    }
+  }
+  match compare_encoded_column(data, body, width, serial, encoding, kv, collation) { Ok(c) => c; Err(_) => -99 }
+}
+
+// Returns: 1 = match (writing trailing Int64 rowid to out_rowid[0] when Some),
+//          0 = skip, -1 = stop, -2 = corrupt.
+fn eval_local_index_bounds(
+  data : Bytes, start : Int, end : Int, encoding : Option[sqlite_verify_core::TextEnc],
+  prefix : Array[SqlValue], prefix_terms : Array[IndexTerm], has_range : Bool,
+  range_lower : Option[(SqlValue, Bool)], range_upper : Option[(SqlValue, Bool)],
+  range_term : IndexTerm, out_rowid : Option[FixedArray[Int64]],
+) -> Int {
+  if start < 0 || start >= end || end > data.length() { return -2 }
+  let b0 = data[start].to_int()
+  let (header_size, first_type) = if b0 < 128 { (b0.to_int64().to_uint64(), start + 1) } else {
+    match sqlite_verify_core::read_varint(data, start, end) { Ok(p) => p; Err(_) => return -2 }
+  }
+  if header_size < (first_type - start).to_int64().to_uint64() || header_size > (end - start).to_int64().to_uint64() { return -2 }
+  let header_end = start + header_size.to_int()
+  let mut offset = first_type
+  let mut body = header_end
+  let mut col = 0
+  let plen = prefix.length()
+  let has_encoding = encoding is Some(_)
+  let is_utf8 = encoding is Some(Utf8)
+  let mut status = 1
+  let mut last_is_int = false
+  while offset < header_end {
+    let sb = data[offset].to_int()
+    let mut serial = sb.to_int64().to_uint64()
+    let mut next = offset + 1
+    let mut width = 0
+    if sb < 128 {
+      width = if sb <= 11 {
+        if sb == 0 || sb == 8 || sb == 9 { 0 } else if sb <= 4 { sb } else if sb == 5 { 6 } else if sb <= 7 { 8 } else { return -2 }
+      } else { (sb - 12) >> 1 }
+    } else {
+      guard sqlite_verify_core::read_varint(data, offset, header_end) is Ok((s, n)) else { return -2 }
+      guard serial_body_length(s) is Ok(w) && w <= (end - body).to_int64().to_uint64() else { return -2 }
+      serial = s; next = n; width = w.to_int()
+    }
+    if width > end - body { return -2 }
+    if !has_encoding && serial >= 13UL && (serial & 1UL) == 1UL { return -2 }
+    if status == 1 {
+      if col < plen {
+        let cmp = cmp_enc_col(data, body, width, serial, encoding, is_utf8, prefix[col], prefix_terms[col].collation)
+        if cmp == -99 { return -2 }
+        if cmp != 0 { status = -1 }
+      } else if has_range && col == plen {
+        if serial == 0UL || (serial == 7UL && Double::from_bits(record_int(data, body, 8)).is_nan()) {
+          status = 0
+        } else {
+          if range_lower is Some((lv, incl)) {
+            let ord = cmp_enc_col(data, body, width, serial, encoding, is_utf8, lv, range_term.collation)
+            if ord == -99 { return -2 }
+            if if incl { ord < 0 } else { ord <= 0 } { status = if range_term.descending { -1 } else { 0 } }
+          }
+          if status == 1 && range_upper is Some((uv, incl)) {
+            let ord = cmp_enc_col(data, body, width, serial, encoding, is_utf8, uv, range_term.collation)
+            if ord == -99 { return -2 }
+            if if incl { ord > 0 } else { ord >= 0 } { status = if !range_term.descending { -1 } else { 0 } }
+          }
+        }
+      }
+      if next == header_end && status == 1 && out_rowid is Some(arr) {
+        if (serial >= 1UL && serial <= 6UL) || serial == 8UL || serial == 9UL {
+          arr[0] = if serial == 8UL { 0L } else if serial == 9UL { 1L } else { record_int(data, body, width) }
+          last_is_int = true
+        } else { last_is_int = false }
+      }
+    }
+    offset = next
+    body = body + width
+    col = col + 1
+  }
+  if body != end || col < plen || (has_range && col <= plen) { return -2 }
+  if status == 1 && out_rowid is Some(_) && !last_is_int { return -2 }
+  status
+}
+
+fn IndexCursor::seek_start(self : IndexCursor, seek_keys : Array[SqlValue], seek_terms : Array[IndexTerm]) -> Result[Unit, StorageError] {
+  let tree = self.tree
+  if seek_keys.length() == 0 { return start_at_edge(tree, false) }
+  if seek_terms.length() != seek_keys.length() { return Err(Corrupt) }
+  for value in seek_keys {
+    if value is Text(_, encoding) {
+      guard tree.pager.header.encoding is Some(actual) else { return Err(Corrupt) }
+      if encoding_tag(encoding) != encoding_tag(actual) { return Err(Corrupt) }
+    }
+  }
+  let mode = choose_index_compare(seek_keys, seek_terms, tree.pager.header.encoding)
+  tree.depth = 0
+  let mut number = tree.root
+  while true {
+    let page = push_node(tree, number)?
+    let mut low = 0
+    let mut high = page.count
+    while low < high {
+      let mid = low + (high - low) / 2
+      if compare_index_slot(tree.pager, page, mid, seek_keys, seek_terms, false, mode)? < 0 { low = mid + 1 } else { high = mid }
+    }
+    set_slot(tree, page, low)
+    if !page.kind.interior() {
+      if low == page.count { pop_node(tree); advance_parent(tree, false)? }
+      return Ok(())
+    }
+    number = child_at(page, low, tree.pager.header.usable)?
+  }
+  Ok(())
+}
+
+fn eval_decoded_index_bounds(
+  pager : Pager, record : Array[SqlValue], prefix : Array[SqlValue], prefix_terms : Array[IndexTerm],
+  has_range : Bool, range_lower : Option[(SqlValue, Bool)], range_upper : Option[(SqlValue, Bool)],
+  range_term : IndexTerm,
+) -> Result[Int, StorageError] {
+  let plen = prefix.length()
+  if plen > 0 && compare_key(pager, record, prefix, prefix_terms)? != 0 { return Ok(-1) }
+  if has_range {
+    if plen >= record.length() { return Err(Corrupt) }
+    let rv = record[plen]
+    if rv is Null { return Ok(0) }
+    let enc = match pager.header.encoding { Some(e) => e; None => sqlite_verify_core::TextEnc::Utf8 }
+    if range_lower is Some((lv, incl)) {
+      let ord = sqlite_verify_core::compare_values(disk_value(rv), disk_value(lv), enc, range_term.collation)
+      if if incl { ord < 0 } else { ord <= 0 } { return Ok(if range_term.descending { -1 } else { 0 }) }
+    }
+    if range_upper is Some((uv, incl)) {
+      let ord = sqlite_verify_core::compare_values(disk_value(rv), disk_value(uv), enc, range_term.collation)
+      if if incl { ord > 0 } else { ord >= 0 } { return Ok(if !range_term.descending { -1 } else { 0 }) }
+    }
+  }
+  Ok(1)
+}
+
+fn IndexCursor::scan_range_impl[E](
+  self : IndexCursor, seek_keys : Array[SqlValue], seek_terms : Array[IndexTerm],
+  prefix : Array[SqlValue], prefix_terms : Array[IndexTerm], has_range : Bool,
+  range_lower : Option[(SqlValue, Bool)], range_upper : Option[(SqlValue, Bool)],
+  range_term : IndexTerm, rowid_only : Bool, driver_mask : Option[Array[Bool]],
+  map_storage : (StorageError) -> E,
+  visit_rowid : Option[(Int64) -> Result[Bool, E]],
+  visit_entry : Option[(Array[SqlValue]) -> Result[Bool, E]],
+) -> Result[Unit, E] {
+  let tree = self.tree
+  let pager = tree.pager
+  let usable = pager.header.usable
+  if usable < 480 || usable > 65536 { return Err(map_storage(Corrupt)) }
+  let max_local = ((usable - 12) * 64 / 255 - 23).to_int64().to_uint64()
+  let enc = pager.header.encoding
+  map_se(self.seek_start(seek_keys, seek_terms), map_storage)?
+  let out_rowid = FixedArray::make(1, 0L)
+  let out_opt = if rowid_only { Some(out_rowid) } else { None }
+  let scratch : Array[SqlValue] = Array::with_capacity(8)
+  while tree.depth != 0 {
+    let page = top_page(tree)
+    let interior = page.kind.interior()
+    let bytes = page.bytes
+    let pstart = page.pointer_start
+    let cstart = page.content_start
+    let min_cell = if interior { 5 } else { 4 }
+    let mut slot = top_slot(tree)
+    let limit = if interior { slot + 1 } else { page.count }
+    while slot < limit {
+      let at_raw = be16(bytes, pstart + 2 * slot)
+      if at_raw < cstart || at_raw > usable - min_cell { return Err(map_storage(Corrupt)) }
+      let at = if interior { at_raw + 4 } else { at_raw }
+      if at >= usable { return Err(map_storage(Corrupt)) }
+      let b0 = bytes[at].to_int()
+      let (length, next) = if b0 < 128 {
+        (b0.to_int64().to_uint64(), at + 1)
+      } else if at + 1 < usable && bytes[at + 1].to_int() < 128 {
+        ((((b0 & 0x7F) << 7) | bytes[at + 1].to_int()).to_int64().to_uint64(), at + 2)
+      } else { map_se(read_varint_fast(bytes, at, usable), map_storage)? }
+      if length <= max_local {
+        let local = length.to_int()
+        if next < 0 || next > usable - local { return Err(map_storage(Corrupt)) }
+        let st = eval_local_index_bounds(bytes, next, next + local, enc, prefix, prefix_terms, has_range, range_lower, range_upper, range_term, out_opt)
+        if st == -2 { return Err(map_storage(Corrupt)) }
+        if st == -1 { return Ok(()) }
+        if st == 1 {
+          if visit_rowid is Some(vr) {
+            if !vr(out_rowid[0])? { return Ok(()) }
+          } else if visit_entry is Some(ve) {
+            match driver_mask {
+              Some(mask) => map_se(decode_record_projected_range_into(bytes, next, next + local, enc, mask, scratch), map_storage)?
+              None => map_se(decode_record_range_into(bytes, next, next + local, enc, scratch), map_storage)?
+            }
+            if !ve(scratch)? { return Ok(()) }
+          }
+        }
+      } else {
+        let bcols = prefix.length() + (if has_range { 1 } else { 0 })
+        let record = match driver_mask {
+          Some(mask) if !rowid_only => {
+            let em : Array[Bool] = []
+            for i in 0..<mask.length().max(bcols) { em.push(i < bcols || (i < mask.length() && mask[i])) }
+            map_se(decode_cell_record_projected(pager, page, next, length, em), map_storage)?
+          }
+          _ => map_se(decode_cell_record(pager, page, next, length), map_storage)?
+        }
+        let st = map_se(eval_decoded_index_bounds(pager, record, prefix, prefix_terms, has_range, range_lower, range_upper, range_term), map_storage)?
+        if st == -1 { return Ok(()) }
+        if st == 1 {
+          if visit_rowid is Some(vr) {
+            guard record.length() > 0 && record[record.length() - 1] is Int(id) else { return Err(map_storage(Corrupt)) }
+            if !vr(id)? { return Ok(()) }
+          } else if visit_entry is Some(ve) {
+            if !ve(record)? { return Ok(()) }
+          }
+        }
+      }
+      slot = slot + 1
+    }
+    if interior {
+      // `slot` has moved past this page's one entry to the child on its right.
+      set_slot(tree, page, slot)
+      let child = map_se(child_at(page, slot, usable), map_storage)?
+      map_se(descend(tree, child, false), map_storage)?
+    } else {
+      pop_node(tree)
+      map_se(advance_parent(tree, false), map_storage)?
+    }
+  }
+  Ok(())
+}
+
+/// Push-based index range scan yielding trailing rowids directly from raw leaf bytes.
+pub fn IndexCursor::scan_range_rowids[E](
+  self : IndexCursor, seek_keys : Array[SqlValue], seek_terms : Array[IndexTerm],
+  prefix : Array[SqlValue], prefix_terms : Array[IndexTerm], has_range : Bool,
+  range_lower : Option[(SqlValue, Bool)], range_upper : Option[(SqlValue, Bool)],
+  range_term : IndexTerm, map_storage : (StorageError) -> E, visit : (Int64) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  let res = self.scan_range_impl(seek_keys, seek_terms, prefix, prefix_terms, has_range, range_lower, range_upper, range_term, true, None, map_storage, Some(visit), None)
+  if self.row_cursor is Some(r) { r.clear() }
+  res
+}
+
+/// Push-based index range scan yielding decoded (or projected) index entries.
+pub fn IndexCursor::scan_range_entries[E](
+  self : IndexCursor, seek_keys : Array[SqlValue], seek_terms : Array[IndexTerm],
+  prefix : Array[SqlValue], prefix_terms : Array[IndexTerm], has_range : Bool,
+  range_lower : Option[(SqlValue, Bool)], range_upper : Option[(SqlValue, Bool)],
+  range_term : IndexTerm, driver_mask : Option[Array[Bool]],
+  map_storage : (StorageError) -> E, visit : (Array[SqlValue]) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  self.scan_range_impl(seek_keys, seek_terms, prefix, prefix_terms, has_range, range_lower, range_upper, range_term, false, driver_mask, map_storage, None, Some(visit))
+}

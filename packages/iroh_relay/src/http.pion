@@ -1,0 +1,258 @@
+///| The HTTP/1.1 WebSocket upgrade that opens a relay connection (`http.rs`,
+///| `client.rs`, `server/http_server.rs::handle_relay_ws_upgrade`). The
+///| client offers every protocol version in `Sec-WebSocket-Protocol`; the
+///| relay picks the newest one it knows and echoes it.
+import "base64"
+import "http1"
+import "websocket"
+
+///| ASCII lower case.
+fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s[i].to_int()
+    sb.write_byte((if c >= 65 && c <= 90 { c + 32 } else { c }).to_byte())
+  }
+  sb.to_string()
+}
+
+/// Whether the comma-separated header value has `token` (case-insensitive).
+pub fn header_has_token(value : String, token : String) -> Bool {
+  let want = ascii_lower(token)
+  for part in value.split(",") {
+    if ascii_lower(part.trim()) == want {
+      return true
+    }
+  }
+  false
+}
+
+/// A `Sec-WebSocket-Key`: canonical base64 of exactly 16 bytes (24 chars).
+pub fn is_valid_ws_key(key : String) -> Bool {
+  if key.length() != 24 {
+    return false
+  }
+  match base64::decode(key) {
+    Ok(b) => b.length() == 16 && base64::encode(b) == key
+    Err(_) => false
+  }
+}
+
+/// What a client puts in its upgrade request.
+pub struct UpgradeRequest {
+  /// `Host` header (authority of the relay URL).
+  pub host : String
+  /// Base64 of 16 random bytes (`Sec-WebSocket-Key`).
+  pub ws_key : String
+  /// Value of the `x-iroh-relay-client-auth-v1` header, if any.
+  pub client_auth : Option[String]
+  /// `Authorization: Bearer <token>`, if any.
+  pub bearer_token : Option[String]
+  /// Ask for the UDP datagram way (`x-iroh-relay-udp: 1`).
+  pub want_udp : Bool
+}
+
+///|
+pub fn UpgradeRequest::new(host : String, ws_key : String) -> UpgradeRequest {
+  UpgradeRequest::{ host: host, ws_key: ws_key, client_auth: None, bearer_token: None, want_udp: false }
+}
+
+/// Encodes the `GET /relay HTTP/1.1` upgrade request.
+pub fn build_upgrade_request(req : UpgradeRequest) -> Result[Bytes, RelayError] {
+  let headers : Array[http1::Header] = [
+    http1::Header::new("Host", req.host),
+    http1::Header::new("Upgrade", "websocket"),
+    http1::Header::new("Connection", "Upgrade"),
+    http1::Header::new("Sec-WebSocket-Key", req.ws_key),
+    http1::Header::new("Sec-WebSocket-Version", "13"),
+    http1::Header::new("Sec-WebSocket-Protocol", all_protocol_versions_header()),
+  ]
+  match req.bearer_token {
+    Some(t) => headers.push(http1::Header::new("Authorization", "Bearer " + t))
+    None => ()
+  }
+  if req.want_udp {
+    headers.push(http1::Header::new(udp_header(), "1"))
+  }
+  match req.client_auth {
+    Some(v) => headers.push(http1::Header::new(client_auth_header(), v))
+    None => ()
+  }
+  match http1::encode_request("GET", relay_path(), http1::Version::Http11, headers) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(RelayError::InvalidUpgrade(http1::http_error_string(e)))
+  }
+}
+
+/// A validated upgrade request, as the relay sees it.
+pub struct ParsedUpgrade {
+  pub ws_key : String
+  pub version : ProtocolVersion
+  pub client_auth : Option[String]
+  pub bearer_token : Option[String]
+  pub want_udp : Bool
+  /// Bytes of the request head (anything after it is WebSocket data).
+  pub consumed : Int
+}
+
+/// Outcome of feeding request bytes.
+pub enum UpgradeParse {
+  Complete(ParsedUpgrade)
+  Partial
+}
+
+/// Parses and validates an upgrade request (`handle_relay_ws_upgrade`):
+/// `GET /relay`, `Upgrade: websocket`, a `Sec-WebSocket-Key`,
+/// `Sec-WebSocket-Version: 13` and a supported relay protocol version.
+pub fn parse_upgrade_request(raw : Bytes) -> Result[UpgradeParse, RelayError] {
+  let req = match http1::parse_request(raw) {
+    Ok(http1::ParseStatus::Complete(r, n)) => (r, n)
+    Ok(http1::ParseStatus::Partial) => return Ok(UpgradeParse::Partial)
+    Err(e) => return Err(RelayError::InvalidUpgrade(http1::http_error_string(e)))
+  }
+  let (r, n) = req
+  if r.method != "GET" {
+    return Err(RelayError::InvalidUpgrade("method must be GET"))
+  }
+  if r.version != http1::Version::Http11 {
+    return Err(RelayError::InvalidUpgrade("upgrade needs HTTP/1.1"))
+  }
+  // An upgrade request has no body: refuse framing headers that would let
+  // bytes after the head be read as something else (request smuggling).
+  if r.header("content-length") != None || r.header("transfer-encoding") != None {
+    return Err(RelayError::InvalidUpgrade("upgrade request with a body"))
+  }
+  match r.header("connection") {
+    Some(v) =>
+    if !header_has_token(v, "upgrade") {
+      return Err(RelayError::InvalidUpgrade("connection must include upgrade"))
+    }
+    None => return Err(RelayError::InvalidUpgrade("missing header connection"))
+  }
+  let path = match r.path.index_of("?") {
+    -1 => r.path
+    q => r.path.slice(0, q)
+  }
+  if path != relay_path() {
+    return Err(RelayError::InvalidUpgrade("path must be /relay"))
+  }
+  match r.header("upgrade") {
+    Some(v) =>
+    if ascii_lower(v) != "websocket" {
+      return Err(RelayError::InvalidUpgrade("upgrade value must be websocket"))
+    }
+    None => return Err(RelayError::InvalidUpgrade("missing header upgrade"))
+  }
+  let key = match r.header("sec-websocket-key") {
+    Some(v) => if is_valid_ws_key(v) { v } else { return Err(RelayError::InvalidUpgrade("invalid sec-websocket-key")) }
+    None => return Err(RelayError::InvalidUpgrade("missing header sec-websocket-key"))
+  }
+  match r.header("sec-websocket-version") {
+    Some(v) =>
+    if v != "13" {
+      return Err(RelayError::InvalidUpgrade("unsupported websocket version"))
+    }
+    None => return Err(RelayError::InvalidUpgrade("missing header sec-websocket-version"))
+  }
+  let protos = match r.header("sec-websocket-protocol") {
+    Some(v) => v
+    None => return Err(RelayError::InvalidUpgrade("missing header sec-websocket-protocol"))
+  }
+  let version = match negotiate_protocol_version(protos) {
+    Some(v) => v
+    None => return Err(RelayError::UnsupportedRelayVersion(protos))
+  }
+  let bearer = match r.header("authorization") {
+    Some(v) => if v.starts_with("Bearer ") { Some(v.slice(7, v.length())) } else { None }
+    None => None
+  }
+  let udp = match r.header(udp_header()) {
+    Some(v) => v == "1"
+    None => false
+  }
+  Ok(
+    UpgradeParse::Complete(ParsedUpgrade::{
+      ws_key: key,
+      version: version,
+      client_auth: r.header(client_auth_header()),
+      bearer_token: bearer,
+      want_udp: udp,
+      consumed: n,
+    }),
+  )
+}
+
+/// The relay's `101 Switching Protocols` answer, with an optional UDP offer
+/// (port, 16-byte token).
+pub fn build_upgrade_response(ws_key : String, version : ProtocolVersion, udp_offer : Option[(Int, Bytes)]) -> Result[Bytes, RelayError] {
+  let headers : Array[http1::Header] = []
+  match udp_offer {
+    Some((port, token)) => headers.push(http1::Header::new(udp_header(), udp_offer_value(port, token)))
+    None => ()
+  }
+  headers.push(http1::Header::new("upgrade", "websocket"))
+  headers.push(http1::Header::new("sec-websocket-accept", websocket::compute_accept_key(ws_key)))
+  headers.push(http1::Header::new("sec-websocket-protocol", version.to_str()))
+  headers.push(http1::Header::new("connection", "upgrade"))
+  match http1::encode_response(http1::Version::Http11, 101, "Switching Protocols", headers) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(RelayError::InvalidUpgrade(http1::http_error_string(e)))
+  }
+}
+
+/// What the client learns from the relay's answer.
+pub struct UpgradeAccepted {
+  pub version : ProtocolVersion
+  pub udp_offer : Option[(Int, Bytes)]
+  pub consumed : Int
+}
+
+/// Outcome of feeding response bytes.
+pub enum UpgradeResponseParse {
+  Complete(UpgradeAccepted)
+  Partial
+}
+
+/// Checks the relay's answer: status 101, the accept key for `ws_key` and a
+/// known `Sec-WebSocket-Protocol` version (`BadVersionHeader` otherwise).
+pub fn parse_upgrade_response(raw : Bytes, ws_key : String) -> Result[UpgradeResponseParse, RelayError] {
+  let (r, n) = match http1::parse_response(raw) {
+    Ok(http1::ParseStatus::Complete(r, n)) => (r, n)
+    Ok(http1::ParseStatus::Partial) => return Ok(UpgradeResponseParse::Partial)
+    Err(e) => return Err(RelayError::InvalidUpgrade(http1::http_error_string(e)))
+  }
+  if r.status != 101 {
+    return Err(RelayError::InvalidUpgrade("unexpected status " + r.status.to_string()))
+  }
+  if r.version != http1::Version::Http11 {
+    return Err(RelayError::InvalidUpgrade("upgrade needs HTTP/1.1"))
+  }
+  match r.header("upgrade") {
+    Some(v) => if ascii_lower(v) != "websocket" { return Err(RelayError::InvalidUpgrade("upgrade value must be websocket")) }
+    None => return Err(RelayError::InvalidUpgrade("missing header upgrade"))
+  }
+  match r.header("connection") {
+    Some(v) => if !header_has_token(v, "upgrade") { return Err(RelayError::InvalidUpgrade("connection must include upgrade")) }
+    None => return Err(RelayError::InvalidUpgrade("missing header connection"))
+  }
+  match r.header("sec-websocket-accept") {
+    Some(v) =>
+    if v != websocket::compute_accept_key(ws_key) {
+      return Err(RelayError::InvalidUpgrade("bad sec-websocket-accept"))
+    }
+    None => return Err(RelayError::InvalidUpgrade("missing sec-websocket-accept"))
+  }
+  let version = match r.header("sec-websocket-protocol") {
+    Some(v) =>
+    match protocol_version_from_str(v) {
+      Some(p) => p
+      None => return Err(RelayError::UnsupportedRelayVersion(v))
+    }
+    None => return Err(RelayError::UnsupportedRelayVersion(""))
+  }
+  let offer = match r.header(udp_header()) {
+    Some(v) => parse_udp_offer(v)
+    None => None
+  }
+  Ok(UpgradeResponseParse::Complete(UpgradeAccepted::{ version: version, udp_offer: offer, consumed: n }))
+}

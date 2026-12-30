@@ -1,0 +1,254 @@
+///| Congestion control over whole connections: a virtual clock in microseconds, in memory, with no sleep. Every datagram,
+///| those of the handshake included, crosses one simulated bottleneck.
+
+///| Datagrams on their way, in the order of their arrival times.
+struct GateFifo {
+  mut items : Array[(Int64, Bytes)]
+  mut head : Int
+}
+
+fn GateFifo::new() -> GateFifo {
+  GateFifo::{ items: [], head: 0 }
+}
+
+fn GateFifo::push(self : GateFifo, at : Int64, data : Bytes) -> Unit {
+  if self.head == self.items.length() {
+    self.items.clear()
+    self.head = 0
+  }
+  self.items.push((at, data))
+}
+
+fn GateFifo::due(self : GateFifo) -> Int64 {
+  if self.head == self.items.length() { return recovery_time_max }
+  let (at, _) = self.items[self.head]
+  at
+}
+
+///| The next datagram that arrived by `now`.
+fn GateFifo::take(self : GateFifo, now : Int64) -> Option[Bytes] {
+  if self.due() > now { return None }
+  let (_, data) = self.items[self.head]
+  self.head += 1
+  if self.head >= 1024 {
+    let rest : Array[(Int64, Bytes)] = []
+    for i in self.head..<self.items.length() { rest.push(self.items[i]) }
+    self.items = rest
+    self.head = 0
+  }
+  Some(data)
+}
+
+///| A sending client and its server, one way through the shared bottleneck and back over a free path.
+struct GateFlow {
+  net : Net
+  up : GateFifo
+  ///| Datagrams the path holds back, which later ones overtake.
+  late : GateFifo
+  down : GateFifo
+  start_us : Int64
+  mut started : Bool
+  mut stream : UInt64
+  mut open : Bool
+  ///| Stream bytes delivered in all, and when the measurement began.
+  mut delivered : Int64
+  mut mark : Int64
+  mut offered : Int
+  mut dropped : Int
+  mut delayed : Int
+}
+
+///| 20 Mbit/s is 400 ns per byte. The queue is a drop-tail FIFO of `queue` bytes, shared by all flows.
+struct GateLink {
+  flows : Array[GateFlow]
+  ns_per_byte : Int64
+  queue : Int64
+  one_way_us : Int64
+  mut free_ns : Int64
+  mut now : Int64
+  mut peak : Int64
+  ///| Random loss and delay, in basis points of the datagrams of established flows.
+  mut loss_bps : Int
+  mut delay_bps : Int
+  mut delay_us : Int64
+  mut seed : Int64
+  chunk : Bytes
+}
+
+fn GateFlow::new(client : QuicClient, start_us : Int64) -> GateFlow {
+  GateFlow::{
+    net: h_net_with(client, h_endpoint_config()), up: GateFifo::new(), late: GateFifo::new(), down: GateFifo::new(), start_us, started: false, stream: 0UL, open: false,
+    delivered: 0L, mark: 0L, offered: 0, dropped: 0, delayed: 0,
+  }
+}
+
+fn GateLink::new(flows : Array[GateFlow], queue : Int64, mbit : Int64 = 20L) -> GateLink {
+  GateLink::{
+    flows, ns_per_byte: 8000L / mbit, queue, one_way_us: 20000L, free_ns: 0L, now: 1000000L, peak: 0L,
+    loss_bps: 0, delay_bps: 0, delay_us: 0L, seed: 20011L, chunk: Bytes::new(65536),
+  }
+}
+
+fn GateLink::draw(self : GateLink) -> Int {
+  self.seed = self.seed * 48271L % 2147483647L
+  (self.seed / 16L % 10000L).to_int()
+}
+
+///| Put what the client just sent into the queue, or drop it.
+fn GateLink::send_up(self : GateLink, flow : GateFlow) -> Unit {
+  for w in flow.net.to_server {
+    flow.offered += 1
+    let size = w.data.length().to_int64()
+    let free = max_i64(self.free_ns, self.now * 1000L)
+    let waiting = (free - self.now * 1000L) / self.ns_per_byte
+    if waiting + size > self.queue {
+      flow.dropped += 1
+      continue
+    }
+    self.peak = max_i64(self.peak, waiting + size)
+    self.free_ns = free + size * self.ns_per_byte
+    let at = (self.free_ns + 999L) / 1000L + self.one_way_us
+    if flow.open {
+      if self.draw() < self.loss_bps {
+        flow.dropped += 1
+        continue
+      }
+      if self.draw() < self.delay_bps {
+        flow.delayed += 1
+        flow.late.push(at + self.delay_us, w.data)
+        continue
+      }
+    }
+    flow.up.push(at, w.data)
+  }
+  flow.net.to_server = []
+}
+
+fn GateLink::send_down(self : GateLink, flow : GateFlow) -> Unit {
+  for w in flow.net.to_client { flow.down.push(self.now + self.one_way_us, w.data) }
+  flow.net.to_client = []
+}
+
+///| Everything of one flow that is due now.
+fn GateLink::serve(self : GateLink, flow : GateFlow) -> Unit {
+  let net = flow.net
+  let now = self.now
+  if !flow.started {
+    if now < flow.start_us { return }
+    flow.started = true
+    net.take_client(net.client.start_us(now))
+  }
+  let to_client = PathAddr::new(net.client_local, qhx(server_addr))
+  while flow.down.take(now) is Some(data) {
+    net.take_client(net.client.receive_with_meta_us(data, to_client, EcnCodepoint::NotEct, now))
+  }
+  if !flow.open && net.client.is_confirmed() {
+    flow.stream = require_ok(net.client.open_stream(false))
+    flow.open = true
+  }
+  if flow.open {
+    while net.client.write_stream(flow.stream, self.chunk, false) is Ok(taken) && taken == self.chunk.length() { () }
+  }
+  net.take_client(net.client.poll_us(now))
+  self.send_up(flow)
+  let to_server = PathAddr::new(qhx(server_addr), net.client_local)
+  for queue in [flow.up, flow.late] {
+    while queue.take(now) is Some(data) { net.take_server(net.ep.receive_us(data, to_server, EcnCodepoint::NotEct, now)) }
+  }
+  net.take_server(net.ep.poll_us(now))
+  self.send_down(flow)
+  for entry in net.server_events {
+    let (_, e) = entry
+    if e is QuicEvent::StreamData(_, data, _) { flow.delivered += data.length().to_int64() }
+  }
+  net.server_events.clear()
+  net.client_events.clear()
+}
+
+///| Run until the clock is `until`, from event to event.
+fn GateLink::run(self : GateLink, until : Int64) -> Unit {
+  while self.now < until {
+    let mut due = until
+    for flow in self.flows {
+      if !flow.started {
+        due = min_i64(due, flow.start_us)
+        continue
+      }
+      due = min_i64(min_i64(due, flow.up.due()), min_i64(flow.late.due(), flow.down.due()))
+      if flow.net.client.next_timeout_us(self.now) is Some(t) { due = min_i64(due, t) }
+      if flow.net.ep.next_timeout_us(self.now) is Some(t) { due = min_i64(due, t) }
+    }
+    self.now = max_i64(self.now + 1L, due)
+    for flow in self.flows { self.serve(flow) }
+  }
+}
+
+fn gate_bbr3(tag : Int) -> QuicClient {
+  bbr3_client(Bbr3Config::default(), TransportExtensions::default(), tag)
+}
+
+///| Gate A: a path of 20 ms each way that really loses 1% of the datagrams and delivers 2% of them 8 ms late.
+test "gate: BBRv3 keeps its rate on a path that reorders by 8 ms and loses 1%" {
+  let mut report = ""
+  for mbit in [20L, 50L, 100L] {
+    let flow = GateFlow::new(gate_bbr3(10), 1000001L)
+    let link = GateLink::new([flow], 10000L * mbit, mbit)
+    link.loss_bps = 100
+    link.delay_bps = 200
+    link.delay_us = 8000L
+    link.run(11000000L)
+    let conn = flow.net.client.conn
+    let declared = conn.stat_packets_lost.to_int64()
+    let real = flow.dropped.to_int64()
+    let rate = flow.delivered / 10000L
+    report = report + mbit.to_string() + " Mbit/s: " + rate.to_string() + " kB/s, " + flow.offered.to_string() + " sent, " + real.to_string() + " dropped, " +
+    flow.delayed.to_string() + " delayed, " + declared.to_string() + " declared lost, " + conn.loss_log.late.to_string() + " of them late, packet threshold " +
+    conn.loss_log.packet_threshold.to_string() + ", time threshold " + (8L + conn.loss_log.reorder_eighths).to_string() + "/8, " +
+    require_some(require_some(conn.bbr).v3).undone.to_string() + " responses undone\n"
+    // 8 ms is 0.83 packets of 1200 bytes per Mbit/s.
+    if !(conn.loss_log.packet_threshold.to_int64() >= min_i64(mbit / 2L, 64L) && conn.loss_log.packet_threshold <= max_packet_threshold) { panic("the packet threshold adapts\n" + report) }
+    if !(conn.loss_log.reorder_eighths > 1L && conn.loss_log.reorder_eighths <= max_reorder_eighths) { panic("the time threshold adapts\n" + report) }
+    if !(conn.loss_log.late > 0L) { panic("late packets are told from lost ones\n" + report) }
+    // At 100 Mbit/s 8 ms are more packets than the threshold may learn: there the undo has to hold the rate.
+    if mbit != 50L && require_some(require_some(conn.bbr).v3).undone == 0L { panic("a response to a spurious loss is undone\n" + report) }
+    // 125 kB/s per Mbit/s with headers: stream data at 80% of it, at 70% where the undo works alone.
+    if !(rate * 10L >= mbit * (if mbit == 100L { 875L } else { 1000L })) { panic("the rate does not collapse\n" + report) }
+    if mbit == 100L { continue }
+    // At most a tenth of the delayed packets are ever taken for lost: the first ones, which teach the path.
+    if !(conn.loss_log.late * 10L <= flow.delayed.to_int64()) { panic("few late packets are declared lost\n" + report) }
+    if !(declared * 1000L <= flow.offered.to_int64() * 15L) { panic("the declared loss stays near the real 1%\n" + report) }
+  }
+}
+
+///| Gate B: one BBRv3 and one CUBIC flow share 20 Mbit/s at 40 ms, with a drop-tail queue of 1 to 2 bandwidth-delay
+///| products (100 kB). The count starts at 5 s and takes 20 s: more than 160 round trips, even with the queue full.
+test "gate: BBRv3 and CUBIC share a bounded bottleneck queue" {
+  let mut report = ""
+  // Queue bytes, and the starts of the BBRv3 and the CUBIC flow in ms.
+  for setup in [(100000L, 1000L, 1000L), (150000L, 1000L, 1000L), (200000L, 1000L, 1000L), (100000L, 3000L, 1000L), (100000L, 1000L, 3000L)] {
+    let (queue, bbr3_start, cubic_start) = setup
+    let bbr3 = GateFlow::new(gate_bbr3(10), bbr3_start * 1000L + 1L)
+    let cubic = GateFlow::new(h_client(11), cubic_start * 1000L + 1L)
+    let link = GateLink::new([bbr3, cubic], queue)
+    link.run(5000000L)
+    bbr3.mark = bbr3.delivered
+    cubic.mark = cubic.delivered
+    link.run(25000000L)
+    let a = bbr3.delivered - bbr3.mark
+    let b = cubic.delivered - cubic.mark
+    let total = a + b
+    // Jain's index (a + b)^2 / (2 (a^2 + b^2)), in ten-thousandths, over kB.
+    let ka = a / 1000L
+    let kb = b / 1000L
+    let jain = (ka + kb) * (ka + kb) * 5000L / (ka * ka + kb * kb)
+    report = report + "queue " + queue.to_string() + ", starts " + bbr3_start.to_string() + "/" + cubic_start.to_string() + " ms: BBRv3 " +
+    (a / 2500L).to_string() + " kbit/s (" + (a * 10000L / total).to_string() + " bp), CUBIC " + (b / 2500L).to_string() + " kbit/s (" +
+    (b * 10000L / total).to_string() + " bp), Jain " + jain.to_string() + " bp, dropped " + bbr3.dropped.to_string() + "/" + bbr3.offered.to_string() + " and " +
+    cubic.dropped.to_string() + "/" + cubic.offered.to_string() + ", peak queue " + link.peak.to_string() + "\n"
+    if !(link.peak <= queue && link.peak * 10L > queue * 9L && bbr3.dropped > 0 && cubic.dropped > 0) { panic("the queue is bounded and overflows\n" + report) }
+    if !(a * 10L >= total * 3L && b * 10L >= total * 3L) { panic("neither flow starves\n" + report) }
+    if !(jain >= 8500L) { panic("fair shares\n" + report) }
+    // 2500 kB/s with headers.
+    if !(total >= 42000000L) { panic("the link is used\n" + report) }
+  }
+}

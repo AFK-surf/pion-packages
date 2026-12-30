@@ -1,0 +1,167 @@
+///| Inbound dispatch (UDP and DERP), disco path probing and per-peer statistics.
+
+import "disco"
+import "netaddr"
+import "wireguard"
+
+///| A datagram from the direct UDP socket.
+pub fn Engine::on_udp(self : Engine, from : netaddr::SocketAddr, data : Bytes, now_ms : Int64) -> Unit {
+  if disco::looks_like_disco(data) {
+    if self.cfg.allow_direct { self.on_disco(from, 0, -1, data, now_ms) }
+    return
+  }
+  if !self.cfg.allow_direct { return }
+  self.on_wireguard(from, -1, data, now_ms)
+}
+
+///| A packet relayed by DERP region `region` from the peer holding `src_key`. The relay
+///| authenticated `src_key`, so it must be a NetMap peer and must match the inner identity.
+pub fn Engine::on_derp(self : Engine, region : Int, src_key : Bytes, data : Bytes, now_ms : Int64) -> Unit {
+  let expected = self.peer_index_by_key(src_key)
+  if expected < 0 {
+    self.counters.relay_mismatch += 1L
+    return
+  }
+  if disco::looks_like_disco(data) {
+    self.on_disco(derp_endpoint(region), region, expected, data, now_ms)
+    return
+  }
+  self.on_wireguard(derp_endpoint(region), expected, data, now_ms)
+}
+
+///| Whether peer `i` may own a packet whose relay sender resolved to `expected` (-1 for UDP).
+fn Engine::sender_matches(self : Engine, i : Int, expected : Int) -> Bool {
+  if i < 0 { return false }
+  if expected >= 0 && i != expected {
+    self.counters.relay_mismatch += 1L
+    return false
+  }
+  true
+}
+
+fn Engine::on_wireguard(self : Engine, from : netaddr::SocketAddr, expected : Int, data : Bytes, now_ms : Int64) -> Unit {
+  if data.length() < 4 { return }
+  let kind = data[0].to_int()
+  if kind == 1 {
+    match wireguard::inspect_initiation(self.identity.node.private_key, self.identity.node.public_key, data, from, None) {
+      Ok(wireguard::InitiationInspection::Identified(decoded)) => {
+        let i = self.peer_index_by_key(decoded.peer_static())
+        if !self.sender_matches(i, expected) { return }
+        let peer = self.peers[i]
+        let mut effects : Array[wireguard::Effect] = []
+        let mut wg = peer.wg
+        let accepted = wg.accept_decoded_initiation(decoded, self.fresh_ephemeral(peer.node.hybrid_wireguard()), now_ms, mut effects)
+        peer.wg = wg
+        self.refresh_indices(i)
+        match accepted {
+          Ok(_) => self.note_rx_path(i, from, now_ms)
+          Err(_) => self.counters.wg_errors += 1L
+        }
+        // A marked (retried) initiation gets a marked response, mirrored like it (`Engine::transmit`).
+        self.handle_wg_effects(i, effects, now_ms)
+      }
+      _ => ()
+    }
+    return
+  }
+  if data.length() < 12 { return }
+  // Responses carry (sender, receiver); cookie replies and data carry the receiver first.
+  let receiver = le32(data, if kind == 2 { 8 } else { 4 })
+  match self.by_index.get(receiver) {
+    Some(i) => {
+      if !self.sender_matches(i, expected) { return }
+      let inbound = wireguard::Inbound::{ datagram: data, from, response_entropy: None, under_load: None }
+      // Only an authenticated packet may refresh the peer's path.
+      match self.run_wg(i, wireguard::Event::Receive(inbound), now_ms) {
+        Ok(_) => self.note_rx_path(i, from, now_ms)
+        Err(_) => ()
+      }
+    }
+    None => ()
+  }
+}
+
+fn Engine::note_rx_path(self : Engine, i : Int, from : netaddr::SocketAddr, now_ms : Int64) -> Unit {
+  if self.cfg.allow_direct && derp_region_of(from) == 0 {
+    self.path_event(i, disco::PathEvent::RxWireGuardData(from), now_ms)
+  }
+}
+
+pub struct PeerStats {
+  pub node : TailNode
+  pub direct : Option[netaddr::SocketAddr]
+  pub rtt_ms : Int
+  pub derp_region : Int
+  pub tx_bytes : Int64
+  pub rx_bytes : Int64
+  pub has_session : Bool
+  pub last_handshake_ms : Int64
+  ///| No confirmed direct path, but a live WireGuard session: its traffic is relayed.
+  pub relay_active : Bool
+  ///| The last round trip measured to the peer (`-1`: none), when (Unix ms) and whether over the direct path.
+  pub measured_rtt_ms : Int
+  pub measured_unix_ms : Int64
+  pub measured_direct : Bool
+  ///| When this node's last echo probe of the peer went unanswered (Unix ms, `0`: none since the last round trip or
+  ///| while the peer is offline).
+  pub probe_lost_unix_ms : Int64
+}
+
+pub fn Engine::peer_stats(self : Engine, now_ms : Int64) -> Array[PeerStats] {
+  let out : Array[PeerStats] = []
+  for p in self.peers {
+    let st = p.wg.status(now_ms)
+    let path = p.path.status()
+    out.push(PeerStats::{
+      node: p.node, direct: path.direct_endpoint, rtt_ms: path.rtt_ms, derp_region: path.derp_region_id,
+      tx_bytes: p.tx_bytes, rx_bytes: p.rx_bytes,
+      has_session: st.has_live_session, last_handshake_ms: st.last_handshake_ms.unwrap_or(-1L),
+      relay_active: path.direct_endpoint.is_none() && st.has_live_session,
+      measured_rtt_ms: p.rtt_ms,
+      measured_unix_ms: if p.rtt_at_ms < 0L { 0L } else { p.rtt_at_ms + self.unix_offset_ms },
+      measured_direct: p.rtt_direct,
+      probe_lost_unix_ms: if p.probe_lost_ms < 0L || !p.node.online { 0L } else { lost_unix_ms(p.probe_lost_ms + self.unix_offset_ms) },
+    })
+  }
+  out
+}
+
+///| The online peer that owns `dst` now (`mesh_routes`), as a probe binds it: `None` for an address no online peer owns.
+pub fn Engine::ping_peer(self : Engine, dst : netaddr::IpAddr) -> Option[PingPeer] {
+  let i = self.ping_peer_index(dst)
+  if i < 0 { None } else { Some(PingPeer::{ id: self.peers[i].node.id, key: self.peers[i].node.node_key }) }
+}
+
+fn Engine::ping_peer_index(self : Engine, dst : netaddr::IpAddr) -> Int {
+  let owner = match self.mesh_routes.lookup(dst) { Some(o) => o; None => return -1 }
+  let i = self.peer_index_by_owner(owner)
+  if i < 0 || !self.peers[i].node.online { -1 } else { i }
+}
+
+///| Whether `dst` still belongs to the online device `peer` a probe was asked for: an answer or a loss lands only then.
+fn Engine::ping_peer_holds(self : Engine, dst : netaddr::IpAddr, peer : PingPeer) -> Int {
+  let i = self.ping_peer_index(dst)
+  if i >= 0 && self.peers[i].node.id == peer.id && bytes_eq(self.peers[i].node.node_key, peer.key) { i } else { -1 }
+}
+
+///| An echo reply of a probe asked for `peer`: the round trip over whatever path carried it (direct or relayed).
+pub fn Engine::note_echo_rtt(self : Engine, from : netaddr::IpAddr, peer_id : PingPeer, rtt_ms : Int, now_ms : Int64) -> Unit {
+  let i = self.ping_peer_holds(from, peer_id)
+  if i < 0 { return }
+  let peer = self.peers[i]
+  peer.rtt_ms = rtt_ms
+  peer.rtt_at_ms = now_ms
+  peer.rtt_direct = peer.path.status().direct_endpoint.is_some()
+  peer.probe_lost_ms = -1L
+}
+
+///| An echo probe asked for `peer` went unanswered (or could not be sent) while `dst` was still that online device's.
+pub fn Engine::note_probe_lost(self : Engine, dst : netaddr::IpAddr, peer : PingPeer, now_ms : Int64) -> Unit {
+  let i = self.ping_peer_holds(dst, peer)
+  if i >= 0 { self.peers[i].probe_lost_ms = now_ms }
+}
+
+///| A loss is a positive Unix time on the wire (IPC v25 refuses a negative one), even under a clock before 1970.
+fn lost_unix_ms(unix_ms : Int64) -> Int64 {
+  if unix_ms > 0L { unix_ms } else { 1L }
+}

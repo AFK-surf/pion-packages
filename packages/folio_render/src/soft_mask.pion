@@ -1,0 +1,329 @@
+///| Offscreen soft mask rendering. Based on hayro 0.9.0's `mask.rs` and
+///| vello_common 0.3.0's luminance mask conversion, Apache-2.0 OR MIT.
+///| See THIRD_PARTY_NOTICES.md.
+
+import "folio_interpret"
+import "folio_syntax"
+import "sparse_strip"
+
+fn Renderer::child(
+  self : Renderer, width : Int, height : Int, inside_pattern : Bool, stencil : Option[folio_interpret::Paint],
+) -> Result[Renderer, RenderError] {
+  let l = self.limits.interpret
+  if l.max_form_depth <= 0 { return Err(RenderError::LimitExceeded) }
+  let ctx = match sparse_strip::RenderContext::new(width, height, sparse_strip::Limits::{ max_pixels: self.limits.max_pixels }) {
+    Ok(ctx) => ctx
+    Err(e) => return Err(RenderError::Raster(e))
+  }
+  let interpret = folio_interpret::Limits::{
+    max_operators: l.max_operators, max_form_depth: l.max_form_depth - 1, max_state_depth: l.max_state_depth,
+  }
+  let child_flags = (if inside_pattern { 1 } else { 0 }) | (if self.is_in_soft_mask() || !inside_pattern { 2 } else { 0 })
+  Ok(Renderer::{
+    ctx, width, height, document: self.document, unsupported: self.unsupported,
+    limits: Limits::{ max_pixels: self.limits.max_pixels, interpret }, render_flags: child_flags, stencil_color: stencil,
+    fonts: self.fonts, cmyk: self.cmyk, image_icc: self.image_icc, type3: [], glyphs: self.glyphs, colors: self.colors,
+    color_scratch: self.color_scratch,
+    masks: [],
+    clip_bounds: [],
+    shading_scratch: self.shading_scratch,
+    scratch_bez: sparse_strip::KBezPath::new(),
+    empty_dashes: [],
+    cancel: self.cancel,
+  })
+}
+
+///| The backdrop of a luminosity mask as RGBA8, or `None` when hayro's `SoftMask::new` has no mask because
+///| `ColorSpace::new` rejects the array in the group's `/CS` (the interpreter already dropped rejected names).
+fn mask_backdrop(doc : folio_syntax::Document, cmyk : DeviceCmyk, image_icc : Option[ImageIccCache], mask : folio_interpret::GraphicsMask) -> Result[Option[UInt], RenderError] {
+  if !mask.luminosity { return Ok(Some(0U)) }
+  let group = mask.group.dict().get_dict("Group").unwrap_or(folio_syntax::Dict::empty())
+  let object = match group.get("CS") {
+    Some(obj) => obj
+    None => return Err(RenderError::Unsupported("soft-mask-color-space"))
+  }
+  if object is folio_syntax::Object::Array(_) {
+    // The port of `ColorSpace::new` for vector paints: `Ok(None)` is hayro's rejection. A space it cannot
+    // reproduce is only needed for `/BC`, below.
+    match parse_vector_space(doc, cmyk, object, 0) {
+      Ok(None) => return Ok(None)
+      Ok(Some(_)) | Err(RenderError::Unsupported(_)) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  if mask.backdrop.is_empty() { return Ok(Some(0U)) }
+  let cs = parse_image_space(doc, cmyk, image_icc, mask.resources.color_spaces, object, 0)?
+  if cs.components() != mask.backdrop.length() { return Err(RenderError::Unsupported("soft-mask-backdrop")) }
+  let (r, g, b) = cs.to_rgb(mask.backdrop)?
+  if cs.trapped() { return Err(RenderError::Unsupported(function_trap)) }
+  let rgb = r.to_int().to_uint() | (g.to_int().to_uint() << 8) | (b.to_int().to_uint() << 16)
+  if rgb == 0U { Ok(Some(0U)) } else { Ok(Some(rgb | 0xFF000000U)) }
+}
+
+///| `(byte / 255) * weight` for every byte value: the three terms of vello_common's luminance
+///| of an RGBA8 pixel: each term is the product the per-pixel formula computes (no FMA), summed R + G + B in that order.
+struct LuminanceTerms {
+  r : FixedArray[Float]
+  g : FixedArray[Float]
+  b : FixedArray[Float]
+}
+
+fn LuminanceTerms::new() -> LuminanceTerms {
+  let r : FixedArray[Float] = FixedArray::make(256, sample_zero)
+  let g : FixedArray[Float] = FixedArray::make(256, sample_zero)
+  let b : FixedArray[Float] = FixedArray::make(256, sample_zero)
+  for v in 0..<256 {
+    let x = v.to_float() / sample_255
+    r[v] = x * Float::from_bits(0x3E59B3D0)
+    g[v] = x * Float::from_bits(0x3F371759)
+    b[v] = x * Float::from_bits(0x3D93DD98)
+  }
+  LuminanceTerms::{ r, g, b }
+}
+
+///| The luminance plane of the RGBA8 pixels `bytes` (at least `4 * alpha.length()` bytes) into `alpha`, each value
+///| computed once per run of equal colours: the result depends on R, G and B only. Every 4-byte load at
+///| `pixel * 4` is inside `bytes`; the little-endian load puts R in bits 0..8, G in 8..16 and B in 16..24 (all
+///| targets are little-endian).
+fn fill_luminance(terms : LuminanceTerms, bytes : Bytes, alpha : Bytes) -> Unit {
+  let n = alpha.length()
+  if n <= 0 { return }
+  if bytes.length() / 4 < n || terms.r.length() < 256 || terms.g.length() < 256 || terms.b.length() < 256 {
+    // Not produced by `draw_soft_mask`; the checked loads below report it.
+    for pixel in 0..<n {
+      alpha[pixel] = sample_byte(terms.r[bytes[pixel * 4].to_int()] + terms.g[bytes[pixel * 4 + 1].to_int()] + terms.b[bytes[pixel * 4 + 2].to_int()])
+    }
+    return
+  }
+  let sp = unsafe { bytes_data_ptr(bytes) }
+  let ap = unsafe { bytes_data_ptr(alpha) }
+  let rp = unsafe { fixed_array_data_ptr(terms.r) }
+  let gp = unsafe { fixed_array_data_ptr(terms.g) }
+  let bp = unsafe { fixed_array_data_ptr(terms.b) }
+  let rgb_mask = 0x00FFFFFF00FFFFFFL
+  let broadcast = 0x0101010101010101L
+  let mut prev = -1
+  let mut prev64 = -1L
+  let mut lum = 0
+  let mut lum8 = 0L
+  let mut pixel = 0
+  while pixel + 8 <= n {
+    let p4 = (pixel << 2).to_int64()
+    let w0 = unsafe { ptr_read_i64(sp, p4) }
+    let w1 = unsafe { ptr_read_i64(sp, p4 + 8L) }
+    let w2 = unsafe { ptr_read_i64(sp, p4 + 16L) }
+    let w3 = unsafe { ptr_read_i64(sp, p4 + 24L) }
+    if prev >= 0 && (((w0 ^ prev64) | (w1 ^ prev64) | (w2 ^ prev64) | (w3 ^ prev64)) & rgb_mask) == 0L {
+      unsafe { ptr_write_i64(ap, pixel.to_int64(), lum8) }
+      pixel = pixel + 8
+      continue
+    }
+    let rgb0 = w0.to_int() & 0xFFFFFF
+    if rgb0 != prev {
+      prev = rgb0
+      let sum = Float::from_bits(unsafe { ptr_read_i32(rp, ((rgb0 & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(gp, (((rgb0 >> 8) & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(bp, ((rgb0 >> 16) << 2).to_int64()) })
+      lum = sample_byte(sum).to_int()
+    }
+    let l0 = lum
+    let rgb1 = ((w0 >> 32) & 0xFFFFFFL).to_int()
+    if rgb1 != prev {
+      prev = rgb1
+      let sum = Float::from_bits(unsafe { ptr_read_i32(rp, ((rgb1 & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(gp, (((rgb1 >> 8) & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(bp, ((rgb1 >> 16) << 2).to_int64()) })
+      lum = sample_byte(sum).to_int()
+    }
+    let l1 = lum
+    let rgb2 = w1.to_int() & 0xFFFFFF
+    if rgb2 != prev {
+      prev = rgb2
+      let sum = Float::from_bits(unsafe { ptr_read_i32(rp, ((rgb2 & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(gp, (((rgb2 >> 8) & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(bp, ((rgb2 >> 16) << 2).to_int64()) })
+      lum = sample_byte(sum).to_int()
+    }
+    let l2 = lum
+    let rgb3 = ((w1 >> 32) & 0xFFFFFFL).to_int()
+    if rgb3 != prev {
+      prev = rgb3
+      let sum = Float::from_bits(unsafe { ptr_read_i32(rp, ((rgb3 & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(gp, (((rgb3 >> 8) & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(bp, ((rgb3 >> 16) << 2).to_int64()) })
+      lum = sample_byte(sum).to_int()
+    }
+    let l3 = lum
+    let rgb4 = w2.to_int() & 0xFFFFFF
+    if rgb4 != prev {
+      prev = rgb4
+      let sum = Float::from_bits(unsafe { ptr_read_i32(rp, ((rgb4 & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(gp, (((rgb4 >> 8) & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(bp, ((rgb4 >> 16) << 2).to_int64()) })
+      lum = sample_byte(sum).to_int()
+    }
+    let l4 = lum
+    let rgb5 = ((w2 >> 32) & 0xFFFFFFL).to_int()
+    if rgb5 != prev {
+      prev = rgb5
+      let sum = Float::from_bits(unsafe { ptr_read_i32(rp, ((rgb5 & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(gp, (((rgb5 >> 8) & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(bp, ((rgb5 >> 16) << 2).to_int64()) })
+      lum = sample_byte(sum).to_int()
+    }
+    let l5 = lum
+    let rgb6 = w3.to_int() & 0xFFFFFF
+    if rgb6 != prev {
+      prev = rgb6
+      let sum = Float::from_bits(unsafe { ptr_read_i32(rp, ((rgb6 & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(gp, (((rgb6 >> 8) & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(bp, ((rgb6 >> 16) << 2).to_int64()) })
+      lum = sample_byte(sum).to_int()
+    }
+    let l6 = lum
+    let rgb7 = ((w3 >> 32) & 0xFFFFFFL).to_int()
+    if rgb7 != prev {
+      prev = rgb7
+      let sum = Float::from_bits(unsafe { ptr_read_i32(rp, ((rgb7 & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(gp, (((rgb7 >> 8) & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(bp, ((rgb7 >> 16) << 2).to_int64()) })
+      lum = sample_byte(sum).to_int()
+    }
+    let l7 = lum
+    let lo4 = l0 | (l1 << 8) | (l2 << 16) | (l3 << 24)
+    let hi4 = l4 | (l5 << 8) | (l6 << 16) | (l7 << 24)
+    let ao = pixel.to_int64()
+    unsafe { ptr_write_i32(ap, ao, lo4) }
+    unsafe { ptr_write_i32(ap, ao + 4L, hi4) }
+    prev64 = (prev.to_int64() << 32) | prev.to_int64()
+    lum8 = lum.to_int64() * broadcast
+    pixel = pixel + 8
+  }
+  while pixel < n {
+    let rgb = unsafe { ptr_read_i32(sp, (pixel << 2).to_int64()) } & 0xFFFFFF
+    if rgb != prev {
+      prev = rgb
+      let sum = Float::from_bits(unsafe { ptr_read_i32(rp, ((rgb & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(gp, (((rgb >> 8) & 0xFF) << 2).to_int64()) }) +
+      Float::from_bits(unsafe { ptr_read_i32(bp, ((rgb >> 16) << 2).to_int64()) })
+      lum = sample_byte(sum).to_int()
+    }
+    unsafe { ptr_write_u8(ap, pixel.to_int64(), lum) }
+    pixel = pixel + 1
+  }
+  let _ = bytes
+  let _ = alpha
+  let _ = terms.r
+  let _ = terms.g
+  let _ = terms.b
+}
+
+///| A soft mask drawn on a canvas and its alpha plane (`None`: hayro has no mask).
+struct SoftMaskEntry {
+  mask : folio_interpret::GraphicsMask
+  alpha : Option[Bytes]
+}
+
+fn same_affine(a : folio_interpret::Affine, b : folio_interpret::Affine) -> Bool {
+  a.a.to_bits() == b.a.to_bits() && a.b.to_bits() == b.b.to_bits() && a.c.to_bits() == b.c.to_bits() &&
+  a.d.to_bits() == b.d.to_bits() && a.e.to_bits() == b.e.to_bits() && a.f.to_bits() == b.f.to_bits()
+}
+
+fn same_rect(a : folio_syntax::Rect, b : folio_syntax::Rect) -> Bool {
+  a.x0.to_bits() == b.x0.to_bits() && a.y0.to_bits() == b.y0.to_bits() && a.x1.to_bits() == b.x1.to_bits() &&
+  a.y1.to_bits() == b.y1.to_bits()
+}
+
+///| Two masks that draw the same alpha plane: the same group stream with the same resources, transform, bounds,
+///| type, backdrop and nesting, and no transfer function. hayro's key (`SoftMask::cache_key`: the dictionary, the
+///| parent resources, the CTM and the bounding box) is coarser, so every hit here is a hit there too.
+fn same_soft_mask(a : folio_interpret::GraphicsMask, b : folio_interpret::GraphicsMask) -> Bool {
+  if !(a.transfer is None) || !(b.transfer is None) || a.luminosity != b.luminosity || a.nesting != b.nesting { return false }
+  let same_group = match (a.group.obj_ref(), b.group.obj_ref()) {
+    (Some(x), Some(y)) => x.num == y.num && x.gen == y.gen
+    _ => physical_equal(a.group, b.group)
+  }
+  if !same_group || !physical_equal(a.resources, b.resources) || !same_affine(a.transform, b.transform) ||
+  !same_rect(a.bounds, b.bounds) || a.backdrop.length() != b.backdrop.length() {
+    return false
+  }
+  for i in 0..<a.backdrop.length() {
+    if a.backdrop[i].to_bits() != b.backdrop[i].to_bits() { return false }
+  }
+  true
+}
+
+///| The alpha plane of `mask`, or `None` when hayro builds no mask for it. A mask drawn before on this canvas is
+///| reused, as hayro's `soft_mask_cache` does: drawing it again would give the same plane.
+fn Renderer::soft_mask_pixels(self : Renderer, mask : folio_interpret::GraphicsMask) -> Result[Option[Bytes], RenderError] {
+  for entry in self.masks {
+    if same_soft_mask(entry.mask, mask) { return Ok(entry.alpha) }
+  }
+  let alpha = self.draw_soft_mask(mask)?
+  self.masks.push(SoftMaskEntry::{ mask, alpha })
+  Ok(alpha)
+}
+
+fn Renderer::draw_soft_mask(self : Renderer, mask : folio_interpret::GraphicsMask) -> Result[Option[Bytes], RenderError] {
+  if self.check_cancelled() { return Err(RenderError::Cancelled) }
+  let bg = match mask_backdrop(self.document, self.cmyk, self.image_icc, mask)? {
+    Some(bg) => bg
+    None => return Ok(None)
+  }
+  let lut = match mask.transfer {
+    Some(value) => {
+      let function = match parse_function(self.document, value, 0) {
+        Ok(f) if f.domain.length() == 2 && f.outputs == 1 => f
+        Ok(_) | Err(RenderError::Unsupported(_)) => return Err(RenderError::Unsupported("soft-mask-transfer-function"))
+        Err(e) => return Err(e)
+      }
+      let lut = Bytes::new(256)
+      for i in 0..<256 {
+        match function.evaluate([byte_sample(i.to_byte())]) {
+          Some(out) => lut[i] = sample_byte(out[0])
+          None => return Err(RenderError::Unsupported("soft-mask-transfer-function"))
+        }
+      }
+      Some(lut)
+    }
+    None => None
+  }
+  let terms : Option[LuminanceTerms] = if mask.luminosity { Some(LuminanceTerms::new()) } else { None }
+  let bytes = {
+    let child = self.child(self.width, self.height, false, None)?
+    let interpreted = folio_interpret::interpret_soft_mask_with_glyph_sink(self.document, mask, child, child, child.limits.interpret, self.fonts)
+    if child.is_cancelled() || self.check_cancelled() {
+      child.masks.clear()
+      return Err(RenderError::Cancelled)
+    }
+    match interpreted {
+      Ok(_) => ()
+      Err(folio_interpret::InterpretError::LimitExceeded) => return Err(RenderError::LimitExceeded)
+      Err(e) => return Err(RenderError::Interpret(e))
+    }
+    if child.is_limit_exceeded() { return Err(RenderError::LimitExceeded) }
+    child.masks.clear()
+    match child.ctx.render_to_rgba8_with_background(bg) {
+      Ok(data) => data
+      Err(e) => return Err(RenderError::Raster(e))
+    }
+  }
+  let alpha = Bytes::new(bytes.length() / 4)
+  match terms {
+    Some(t) => fill_luminance(t, bytes, alpha)
+    None => {
+      for pixel in 0..<alpha.length() {
+        alpha[pixel] = bytes[pixel * 4 + 3]
+      }
+    }
+  }
+  match lut {
+    Some(table) => {
+      for pixel in 0..<alpha.length() {
+        alpha[pixel] = table[alpha[pixel].to_int()]
+      }
+    }
+    None => ()
+  }
+  Ok(Some(alpha))
+}

@@ -1,0 +1,498 @@
+///| End-to-end tests for pushing safe index-only residual WHERE filters ahead of
+///| table lookups (`SeekRowid` / PK seek) on non-covering secondary index scans
+///| across single-table scans, JOIN inner probes, ordered joins, IN/OR scans,
+///| DELETE & WAL journal modes, ordinary & WITHOUT ROWID tables, and safety
+///| boundaries (`abs(MIN_INT)`, invalid JSON path, volatile `tick()`).
+
+import "fs"
+import "sqlite_storage"
+
+fn ixres_make_payload(idx : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"idx\":")
+  sb.write_string(idx.to_string())
+  sb.write_string(",\"body\":\"")
+  let chunk = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ01"
+  let mut i = 0
+  while i < 48 {
+    sb.write_string(chunk)
+    i = i + 1
+  }
+  sb.write_string("\"}")
+  sb.to_string()
+}
+
+fn ixres_cleanup(world : World, dir : String, path : String) -> Unit {
+  for suffix in ["", "-journal", "-wal", "-shm"] {
+    let _ = fs::remove_file(world, path + suffix)
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+fn run_cold_page_reduction_check(world : World, wal_mode : Bool, without_rowid : Bool) -> Unit {
+  let tag = (if wal_mode { "wal-" } else { "del-" }) + (if without_rowid { "wr-" } else { "rid-" })
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-ixres-" + tag) is Ok(dir) else {
+    panic(tag + "create temp dir")
+  }
+  let db_path = dir + "/bench.db"
+  let w = must_db(Db::open(world, db_path))
+  let items_ddl = if without_rowid {
+    "CREATE TABLE items(id TEXT PRIMARY KEY, grp TEXT, archived INT, k1 INT, k2 INT, ref_id TEXT, payload TEXT) WITHOUT ROWID;"
+  } else {
+    "CREATE TABLE items(id TEXT, grp TEXT, archived INT, k1 INT, k2 INT, ref_id TEXT, payload TEXT);"
+  }
+  must_db(w.exec_all(
+    "PRAGMA page_size = 4096;" +
+    (if wal_mode { "PRAGMA journal_mode = WAL;" } else { "PRAGMA journal_mode = DELETE;" }) +
+    "CREATE TABLE groups(grp TEXT PRIMARY KEY);" +
+    "INSERT INTO groups VALUES ('g0'), ('g1');" +
+    items_ddl +
+    "CREATE INDEX ix_list ON items(grp, archived, k1, k2, id, ref_id) WHERE archived = 0;",
+  ))
+  must_db(w.exec("BEGIN"))
+  let ins = must_db(w.prepare("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?)"))
+  let mut i = 0
+  while i < 1500 {
+    let id = "id-" + i.to_string()
+    let ref_id = if i % 3 == 0 { "ref-" + i.to_string() } else { id }
+    must_db(ins.bind_text(1, id))
+    must_db(ins.bind_text(2, "g0"))
+    must_db(ins.bind_int64(3, 0L))
+    must_db(ins.bind_int64(4, (i / 10).to_int64()))
+    must_db(ins.bind_int64(5, i.to_int64()))
+    must_db(ins.bind_text(6, ref_id))
+    must_db(ins.bind_text(7, ixres_make_payload(i)))
+    guard must_db(ins.step()) is Done else { panic(tag + "insert active") }
+    must_db(ins.reset())
+    i = i + 1
+  }
+  let mut j = 0
+  while j < 3000 {
+    let id = "arch-" + j.to_string()
+    must_db(ins.bind_text(1, id))
+    must_db(ins.bind_text(2, "g0"))
+    must_db(ins.bind_int64(3, 1L))
+    must_db(ins.bind_int64(4, 0L))
+    must_db(ins.bind_int64(5, j.to_int64()))
+    must_db(ins.bind_text(6, id))
+    must_db(ins.bind_text(7, ixres_make_payload(10000 + j)))
+    guard must_db(ins.step()) is Done else { panic(tag + "insert archived") }
+    must_db(ins.reset())
+    j = j + 1
+  }
+  must_db(ins.finalize())
+  must_db(w.exec("COMMIT"))
+  if wal_mode {
+    let _ = must_db(w.wal_checkpoint(mode=CKPT_TRUNCATE))
+  }
+  must_db(w.close())
+
+  let wanted_json = "[\"id-10\",\"id-200\",\"id-400\",\"id-600\",\"id-800\",\"ref-30\",\"ref-300\",\"ref-900\",\"ref-1200\",\"id-1450\"]"
+  let expected_ids = ["id-10", "id-30", "id-200", "id-300", "id-400", "id-600", "id-800", "id-900", "id-1200", "id-1450"]
+
+  let check_query = fn(label : String, sql : String, max_misses : Int64, max_reads : Int64) {
+    let r = must_db(Db::open(world, db_path))
+    guard query_int(r, "SELECT count(*) FROM items INDEXED BY ix_list WHERE grp = 'g0' AND archived = 0") == 1500L else {
+      panic(tag + label + " warm")
+    }
+    let _ = r.cache_misses(reset=true)
+    let _ = r.io_stats(reset=true)
+    let rows = must_db(proj_query_rows(r, sql))
+    let misses = r.cache_misses()
+    let io = r.io_stats()
+    must_db(r.close())
+    guard rows.length() == 10 else {
+      panic(tag + label + " expected 10 rows, got " + rows.length().to_string())
+    }
+    let mut k = 0
+    while k < 10 {
+      guard rows[k][0] is Text(got_id) && got_id == expected_ids[k] else {
+        panic(tag + label + " row " + k.to_string() + " id mismatch")
+      }
+      guard rows[k][1] is Text(body) && body.length() > 3000 else {
+        panic(tag + label + " row " + k.to_string() + " payload mismatch")
+      }
+      k = k + 1
+    }
+    guard misses <= max_misses else {
+      panic(tag + label + " cache_misses=" + misses.to_string() + " exceeded " + max_misses.to_string())
+    }
+    guard io.read_ops <= max_reads else {
+      panic(tag + label + " read_ops=" + io.read_ops.to_string() + " exceeded " + max_reads.to_string())
+    }
+  }
+
+  let base_misses = if without_rowid { 150L } else { 40L }
+  let base_reads = if without_rowid { 160L } else { 45L }
+
+  // 1. Single-table INDEXED BY ix_list with WITH MATERIALIZED + OR + IN (SELECT ...)
+  check_query(
+    "single",
+    "WITH wanted(v) AS MATERIALIZED (SELECT value FROM json_each('" + wanted_json + "')) " +
+    "SELECT id, payload FROM items INDEXED BY ix_list " +
+    "WHERE grp = 'g0' AND archived = 0 " +
+    "AND (id IN (SELECT v FROM wanted) OR (ref_id <> id AND ref_id IN (SELECT v FROM wanted))) " +
+    "ORDER BY k1, k2",
+    base_misses,
+    base_reads,
+  )
+
+  // 2. CROSS JOIN json_each -> items INDEXED BY ix_list (JOIN inner table probe)
+  check_query(
+    "cross_join_inner",
+    "WITH wanted(v) AS MATERIALIZED (SELECT value FROM json_each('" + wanted_json + "')) " +
+    "SELECT i.id, i.payload FROM json_each('[\"g0\"]') AS j " +
+    "CROSS JOIN items AS i INDEXED BY ix_list " +
+    "WHERE i.grp = j.value AND i.archived = 0 " +
+    "AND (i.id IN (SELECT v FROM wanted) OR (i.ref_id <> i.id AND i.ref_id IN (SELECT v FROM wanted))) " +
+    "ORDER BY i.k1, i.k2",
+    base_misses,
+    base_reads,
+  )
+
+  // 3. JOIN groups -> items (JOIN inner table probe)
+  check_query(
+    "join_groups_inner",
+    "WITH wanted(v) AS MATERIALIZED (SELECT value FROM json_each('" + wanted_json + "')) " +
+    "SELECT i.id, i.payload FROM groups g " +
+    "JOIN items i ON i.grp = g.grp AND i.archived = 0 " +
+    "WHERE g.grp = 'g0' " +
+    "AND (i.id IN (SELECT v FROM wanted) OR (i.ref_id <> i.id AND i.ref_id IN (SELECT v FROM wanted))) " +
+    "ORDER BY i.k1, i.k2",
+    base_misses + 5L,
+    base_reads + 5L,
+  )
+
+  // 4. INDEXED BY ix_list fallback (no leading grp equality -> full partial-index scan)
+  check_query(
+    "forced_fallback",
+    "WITH wanted(v) AS MATERIALIZED (SELECT value FROM json_each('" + wanted_json + "')) " +
+    "SELECT id, payload FROM items INDEXED BY ix_list " +
+    "WHERE archived = 0 " +
+    "AND (id IN (SELECT v FROM wanted) OR (ref_id <> id AND ref_id IN (SELECT v FROM wanted))) " +
+    "ORDER BY k1, k2",
+    base_misses,
+    base_reads,
+  )
+
+  // 5. Ordered join with LIMIT (stream_ordered_join)
+  let r5 = must_db(Db::open(world, db_path))
+  guard query_int(r5, "SELECT count(*) FROM items INDEXED BY ix_list WHERE grp = 'g0' AND archived = 0") == 1500L else {
+    panic(tag + "warm5")
+  }
+  let _ = r5.cache_misses(reset=true)
+  let rows5 = must_db(proj_query_rows(
+    r5,
+    "WITH wanted(v) AS MATERIALIZED (SELECT value FROM json_each('" + wanted_json + "')) " +
+    "SELECT i.id, i.payload FROM items AS i INDEXED BY ix_list " +
+    "JOIN groups AS g ON g.grp = i.grp " +
+    "WHERE i.grp = 'g0' AND i.archived = 0 " +
+    "AND (i.id IN (SELECT v FROM wanted) OR (i.ref_id <> i.id AND i.ref_id IN (SELECT v FROM wanted))) " +
+    "ORDER BY i.k1, i.k2 LIMIT 5",
+  ))
+  let m5 = r5.cache_misses()
+  must_db(r5.close())
+  let max_m5 = if without_rowid { 100L } else { 35L }
+  guard rows5.length() == 5 && m5 <= max_m5 else {
+    panic(tag + "ordered_join rows=" + rows5.length().to_string() + " misses=" + m5.to_string())
+  }
+
+  ixres_cleanup(world, dir, db_path)
+}
+
+test "index-only residual filter drops cold cache_misses and read_ops in DELETE and WAL modes" (world : World) {
+  run_cold_page_reduction_check(world, false, false)
+  run_cold_page_reduction_check(world, true, false)
+  run_cold_page_reduction_check(world, false, true)
+  run_cold_page_reduction_check(world, true, true)
+}
+
+test "index-only residual filter semantics: NULL, COLLATE NOCASE, INTEGER PRIMARY KEY, expr index, multi-table JOIN, OR NULL" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE groups(grp TEXT COLLATE NOCASE PRIMARY KEY);" +
+    "INSERT INTO groups VALUES ('G0'), ('G1');" +
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, grp TEXT COLLATE NOCASE, code TEXT COLLATE NOCASE, ref_id INT, payload TEXT);" +
+    "CREATE INDEX ix_nocase ON items(grp COLLATE NOCASE, code COLLATE NOCASE, ref_id);" +
+    "CREATE INDEX ix_expr ON items(grp COLLATE NOCASE, lower(code), ref_id);" +
+    "INSERT INTO items VALUES (1, 'g0', 'Alpha', 10, 'p1');" +
+    "INSERT INTO items VALUES (2, 'G0', 'beta', NULL, 'p2');" +
+    "INSERT INTO items VALUES (3, 'g0', NULL, 30, 'p3');" +
+    "INSERT INTO items VALUES (4, 'g0', 'ALPHA', 40, 'p4');" +
+    "INSERT INTO items VALUES (5, 'g1', 'alpha', 50, 'p5');" +
+    "CREATE TABLE tags(item_id INT PRIMARY KEY, label TEXT);" +
+    "INSERT INTO tags VALUES (1, 't1'), (4, 't4');" +
+    "CREATE TABLE or_t(a INT, b INT, payload TEXT);" +
+    "CREATE INDEX ix_or_a ON or_t(a);" +
+    "CREATE INDEX ix_or_b ON or_t(b);" +
+    "INSERT INTO or_t VALUES (NULL, 2, 'null_a'), (1, 2, 'both'), (3, 2, 'only_b');",
+  ))
+
+  // 1. COLLATE NOCASE + INTEGER PRIMARY KEY (id) + NULL in JOIN inner probe
+  let r1 = must_db(proj_query_rows(
+    db,
+    "SELECT i.id, i.payload FROM groups g " +
+    "JOIN items i INDEXED BY ix_nocase ON i.grp = g.grp " +
+    "WHERE g.grp = 'g0' AND i.code = 'alpha' AND i.id IN (1, 4) ORDER BY i.id",
+  ))
+  guard r1.length() == 2 && r1[0][0] is Integer(1L) && r1[0][1] is Text("p1") &&
+  r1[1][0] is Integer(4L) && r1[1][1] is Text("p4") else {
+    panic("nocase + ipk join mismatch")
+  }
+
+  // 2. NULL handling: IS NULL and ref_id <> 10
+  let r2 = must_db(proj_query_rows(
+    db,
+    "SELECT i.id, i.payload FROM groups g " +
+    "JOIN items i INDEXED BY ix_nocase ON i.grp = g.grp " +
+    "WHERE g.grp = 'g0' AND (i.code IS NULL OR i.ref_id IS NULL) ORDER BY i.id",
+  ))
+  guard r2.length() == 2 && r2[0][0] is Integer(2L) && r2[1][0] is Integer(3L) else {
+    panic("NULL predicate join mismatch")
+  }
+
+  // 3. Expression index: covered column `id` + uncovered expression `lower(code)`
+  let r3 = must_db(proj_query_rows(
+    db,
+    "SELECT i.id, i.payload FROM groups g " +
+    "JOIN items i INDEXED BY ix_expr ON i.grp = g.grp " +
+    "WHERE g.grp = 'g0' AND i.ref_id >= 10 AND lower(i.code) = 'alpha' ORDER BY i.id",
+  ))
+  guard r3.length() == 2 && r3[0][0] is Integer(1L) && r3[1][0] is Integer(4L) else {
+    panic("expr index join mismatch")
+  }
+
+  // 4. 3-table JOIN
+  let r4 = must_db(proj_query_rows(
+    db,
+    "SELECT i.id, t.label, i.payload FROM groups g " +
+    "JOIN items i INDEXED BY ix_nocase ON i.grp = g.grp " +
+    "JOIN tags t ON t.item_id = i.id " +
+    "WHERE g.grp = 'g0' AND i.ref_id IN (10, 40) ORDER BY i.id",
+  ))
+  guard r4.length() == 2 && r4[0][0] is Integer(1L) && r4[0][1] is Text("t1") &&
+  r4[1][0] is Integer(4L) && r4[1][1] is Text("t4") else {
+    panic("3-table join mismatch")
+  }
+
+  // 5. Multi-index OR where first branch evaluates to NULL on row (NULL, 2, 'null_a')
+  let r5 = must_db(proj_query_rows(
+    db,
+    "SELECT payload FROM or_t WHERE a = 1 OR b = 2 ORDER BY payload",
+  ))
+  guard r5.length() == 3 && r5[0][0] is Text("both") &&
+  r5[1][0] is Text("null_a") && r5[2][0] is Text("only_b") else {
+    panic("multi-index OR NULL branch mismatch")
+  }
+
+  must_db(db.close())
+}
+
+fn run_safety_boundary_check(world : World, wal_mode : Bool) -> Unit {
+  let tag = if wal_mode { "wal-safety-" } else { "del-safety-" }
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-ixres-" + tag) is Ok(dir) else {
+    panic(tag + "create temp dir")
+  }
+  let db_path = dir + "/safety.db"
+  let db = must_db(Db::open(world, db_path))
+  if wal_mode { must_db(db.exec("PRAGMA journal_mode = WAL")) }
+  let ticks = [0]
+  must_db(db.register_scalar(TickFunc::{ calls: ticks }))
+  must_db(db.exec_all(
+    "CREATE TABLE groups(grp TEXT PRIMARY KEY);" +
+    "INSERT INTO groups VALUES ('g0');" +
+    "CREATE TABLE items(id TEXT, grp TEXT, k INT, payload TEXT);" +
+    "CREATE INDEX ix_items ON items(grp, k, id);" +
+    "INSERT INTO items VALUES ('a', 'g0', 1, '{\"ok\":1}'), ('b', 'g0', 2, '{\"ok\":2}'), ('c', 'g0', 3, '{\"ok\":3}');",
+  ))
+
+  // 1. Preceding abs(MIN_INT) MUST error even though trailing `i.id = 'none'` matches 0 rows
+  guard proj_query_rows(
+    db,
+    "SELECT i.id, i.payload FROM groups g JOIN items i INDEXED BY ix_items ON i.grp = g.grp " +
+    "WHERE g.grp = 'g0' AND abs(-9223372036854775808) > 0 AND i.id = 'none'",
+  ) is Err(_) else {
+    panic(tag + "abs(MIN_INT) error was swallowed in join probe")
+  }
+
+  guard proj_query_rows(
+    db,
+    "SELECT id, payload FROM items INDEXED BY ix_items " +
+    "WHERE abs(-9223372036854775808) > 0 AND id = 'none'",
+  ) is Err(_) else {
+    panic(tag + "abs(MIN_INT) error was swallowed in forced fallback")
+  }
+
+  // 2. Preceding invalid json_extract(payload, 'bad') MUST error even though trailing `i.id = 'none'` matches 0 rows
+  guard proj_query_rows(
+    db,
+    "SELECT i.id, i.payload FROM groups g JOIN items i INDEXED BY ix_items ON i.grp = g.grp " +
+    "WHERE g.grp = 'g0' AND json_extract(i.payload, 'bad') IS NOT NULL AND i.id = 'none'",
+  ) is Err(_) else {
+    panic(tag + "json_extract bad path error was swallowed in join probe")
+  }
+
+  guard proj_query_rows(
+    db,
+    "SELECT id, payload FROM items INDEXED BY ix_items " +
+    "WHERE json_extract(payload, 'bad') IS NOT NULL AND id = 'none'",
+  ) is Err(_) else {
+    panic(tag + "json_extract bad path error was swallowed in forced fallback")
+  }
+
+  // 3. Preceding volatile tick(0) MUST be called for all 3 rows (not skipped by trailing `i.id = 'a'`)
+  ticks[0] = 0
+  let r_tick_pre = must_db(proj_query_rows(
+    db,
+    "SELECT i.id, i.payload FROM groups g JOIN items i INDEXED BY ix_items ON i.grp = g.grp " +
+    "WHERE g.grp = 'g0' AND tick(0) > 0 AND i.id = 'a'",
+  ))
+  guard r_tick_pre.length() == 1 && ticks[0] == 3 else {
+    panic(tag + "preceding tick(0) expected 3 calls, got " + ticks[0].to_string())
+  }
+
+  ticks[0] = 0
+  let r_tick_fb = must_db(proj_query_rows(
+    db,
+    "SELECT id, payload FROM items INDEXED BY ix_items " +
+    "WHERE tick(0) > 0 AND id = 'a'",
+  ))
+  guard r_tick_fb.length() == 1 && ticks[0] == 3 else {
+    panic(tag + "fallback preceding tick(0) expected 3 calls, got " + ticks[0].to_string())
+  }
+
+  // 4. Trailing volatile tick(0) AFTER index-only predicate MUST only run for matching row (1 call)
+  ticks[0] = 0
+  let r_tick_post = must_db(proj_query_rows(
+    db,
+    "SELECT i.id, i.payload FROM groups g JOIN items i INDEXED BY ix_items ON i.grp = g.grp " +
+    "WHERE g.grp = 'g0' AND i.id = 'a' AND tick(0) > 0",
+  ))
+  guard r_tick_post.length() == 1 && ticks[0] == 1 else {
+    panic(tag + "trailing tick(0) expected 1 call, got " + ticks[0].to_string())
+  }
+
+  must_db(db.close())
+  ixres_cleanup(world, dir, db_path)
+}
+
+test "index-only residual filter safety boundaries in DELETE and WAL modes" (world : World) {
+  run_safety_boundary_check(world, false)
+  run_safety_boundary_check(world, true)
+}
+
+fn run_correlated_in_subquery_join_regression(world : World, wal_mode : Bool, without_rowid : Bool) -> Unit {
+  let tag = (if wal_mode { "wal-" } else { "del-" }) + (if without_rowid { "wr-" } else { "rid-" })
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-ixres-corr-" + tag) is Ok(dir) else {
+    panic(tag + "create temp dir")
+  }
+  let db_path = dir + "/corr_join.db"
+  let db = must_db(Db::open(world, db_path))
+  let t_ddl = if without_rowid {
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT, z INT, payload TEXT) WITHOUT ROWID;"
+  } else {
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT, z INT, payload TEXT);"
+  }
+  must_db(db.exec_all(
+    (if wal_mode { "PRAGMA journal_mode = WAL;" } else { "PRAGMA journal_mode = DELETE;" }) +
+    "CREATE TABLE p(i INTEGER PRIMARY KEY, g TEXT, j INT);" +
+    "INSERT INTO p VALUES (1, 'x', 1);" +
+    t_ddl +
+    "CREATE INDEX ix ON t(g, z);" +
+    "INSERT INTO t VALUES (1, 'x', 1, 'ok'), (2, 'x', 2, 'other');" +
+    "CREATE TABLE outer_t(j INT);" +
+    "INSERT INTO outer_t VALUES (2);" +
+    "CREATE TABLE sink(k TEXT, x TEXT);",
+  ))
+
+  // 1. Standalone JOIN + INDEXED BY with qualified p.j and unqualified j
+  let r_qual = must_db(proj_query_rows(
+    db,
+    "SELECT t.payload FROM p CROSS JOIN t INDEXED BY ix ON t.g = p.g AND t.z IN (SELECT p.j)",
+  ))
+  guard r_qual.length() == 1 && r_qual[0][0] is Text("ok") else {
+    panic(tag + "qualified IN (SELECT p.j) mismatch")
+  }
+
+  let r_unqual = must_db(proj_query_rows(
+    db,
+    "SELECT t.payload FROM p JOIN t ON t.g = p.g AND t.z IN (SELECT j)",
+  ))
+  guard r_unqual.length() == 1 && r_unqual[0][0] is Text("ok") else {
+    panic(tag + "unqualified IN (SELECT j) mismatch")
+  }
+
+  // 2. NOT IN (SELECT p.j) and NOT IN (SELECT j)
+  let r_notin = must_db(proj_query_rows(
+    db,
+    "SELECT t.payload FROM p CROSS JOIN t INDEXED BY ix ON t.g = p.g AND t.z NOT IN (SELECT p.j)",
+  ))
+  guard r_notin.length() == 1 && r_notin[0][0] is Text("other") else {
+    panic(tag + "NOT IN (SELECT p.j) mismatch")
+  }
+
+  // 3. LEFT JOIN with correlated IN (SELECT p.j)
+  let r_left = must_db(proj_query_rows(
+    db,
+    "SELECT t.payload FROM p LEFT JOIN t INDEXED BY ix ON t.g = p.g AND t.z IN (SELECT p.j)",
+  ))
+  guard r_left.length() == 1 && r_left[0][0] is Text("ok") else {
+    panic(tag + "LEFT JOIN IN (SELECT p.j) mismatch")
+  }
+
+  // 4. Compound subquery and nested subquery referencing JOIN left table p
+  let r_comp = must_db(proj_query_rows(
+    db,
+    "SELECT t.payload FROM p CROSS JOIN t INDEXED BY ix ON t.g = p.g AND t.z IN (SELECT -1 UNION SELECT p.j)",
+  ))
+  guard r_comp.length() == 1 && r_comp[0][0] is Text("ok") else {
+    panic(tag + "compound IN (SELECT -1 UNION SELECT p.j) mismatch")
+  }
+
+  let r_nest = must_db(proj_query_rows(
+    db,
+    "SELECT t.payload FROM p CROSS JOIN t INDEXED BY ix ON t.g = p.g AND t.z IN (SELECT (SELECT p.j))",
+  ))
+  guard r_nest.length() == 1 && r_nest[0][0] is Text("ok") else {
+    panic(tag + "nested IN (SELECT (SELECT p.j)) mismatch")
+  }
+
+  // 5. Outer same-name table shadowing `outer_t AS p` + INSERT INTO sink persistence
+  must_db(db.exec(
+    "INSERT INTO sink SELECT 'qual', (SELECT t.payload FROM p CROSS JOIN t INDEXED BY ix ON t.g = p.g AND t.z IN (SELECT p.j)) FROM outer_t AS p",
+  ))
+  must_db(db.exec(
+    "INSERT INTO sink SELECT 'unqual', (SELECT t.payload FROM p CROSS JOIN t INDEXED BY ix ON t.g = p.g AND t.z IN (SELECT j)) FROM outer_t AS p",
+  ))
+  must_db(db.exec(
+    "INSERT INTO sink SELECT 'left', (SELECT t.payload FROM p LEFT JOIN t INDEXED BY ix ON t.g = p.g AND t.z IN (SELECT p.j)) FROM outer_t AS p",
+  ))
+  must_db(db.exec(
+    "INSERT INTO sink SELECT 'notin', (SELECT t.payload FROM p CROSS JOIN t INDEXED BY ix ON t.g = p.g AND t.z NOT IN (SELECT p.j)) FROM outer_t AS p",
+  ))
+  must_db(db.exec(
+    "INSERT INTO sink SELECT 'union', (SELECT t.payload FROM p CROSS JOIN t INDEXED BY ix ON t.g = p.g AND t.z IN (SELECT -1 UNION SELECT p.j)) FROM outer_t AS p",
+  ))
+  must_db(db.close())
+
+  // Reopen from disk and verify persisted sink rows
+  let rd = must_db(Db::open(world, db_path))
+  let persisted = must_db(proj_query_rows(rd, "SELECT k, x FROM sink ORDER BY k"))
+  must_db(rd.close())
+  guard persisted.length() == 5 else { panic(tag + "expected 5 sink rows") }
+  guard persisted[0][0] is Text("left") && persisted[0][1] is Text("ok") else { panic(tag + "sink left mismatch") }
+  guard persisted[1][0] is Text("notin") && persisted[1][1] is Text("other") else { panic(tag + "sink notin mismatch") }
+  guard persisted[2][0] is Text("qual") && persisted[2][1] is Text("ok") else { panic(tag + "sink qual mismatch") }
+  guard persisted[3][0] is Text("union") && persisted[3][1] is Text("ok") else { panic(tag + "sink union mismatch") }
+  guard persisted[4][0] is Text("unqual") && persisted[4][1] is Text("ok") else { panic(tag + "sink unqual mismatch") }
+
+  ixres_cleanup(world, dir, db_path)
+}
+
+test "correlated IN/NOT IN subqueries referencing JOIN left side never misbind or error across DELETE/WAL and WITHOUT ROWID" (world : World) {
+  for wal_mode in [false, true] {
+    for without_rowid in [false, true] {
+      run_correlated_in_subquery_join_regression(world, wal_mode, without_rowid)
+    }
+  }
+}

@@ -1,0 +1,474 @@
+///| Sans-IO relay client (`client.rs`, `client/conn.rs`, `client/udp.rs`):
+///| the authentication handshake, keep-alive pings with timeout detection,
+///| the home ("preferred") relay mark, a bounded send queue for
+///| backpressure, and safe rejection of malformed frames.
+///|
+///| The caller moves bytes: it feeds every received WebSocket binary message
+///| to `handle_message`, sends whatever `poll_transmit` returns as binary
+///| messages, calls `handle_timeout` at `poll_timeout`, and reads
+///| `poll_event`. Time is an explicit millisecond clock.
+
+/// A FIFO over an `Array` with a moving head (amortised O(1) pops).
+pub struct Fifo[T] {
+  mut items : Array[T]
+  mut head : Int
+}
+
+///|
+pub fn Fifo::new[T]() -> Fifo[T] {
+  Fifo::{ items: [], head: 0 }
+}
+
+///|
+pub fn Fifo::length[T](self : Fifo[T]) -> Int {
+  self.items.length() - self.head
+}
+
+///|
+pub fn Fifo::push[T](self : Fifo[T], v : T) -> Unit {
+  self.items.push(v)
+}
+
+///|
+pub fn Fifo::pop[T](self : Fifo[T]) -> Option[T] {
+  if self.head >= self.items.length() {
+    return None
+  }
+  let v = self.items[self.head]
+  self.head = self.head + 1
+  if self.head == self.items.length() {
+    self.items.clear()
+    self.head = 0
+  } else if self.head >= 1024 && self.head * 2 >= self.items.length() {
+    let rest : Array[T] = Array::with_capacity(self.items.length() - self.head)
+    for i in self.head..<self.items.length() {
+      rest.push(self.items[i])
+    }
+    self.items = rest
+    self.head = 0
+  }
+  Some(v)
+}
+
+///| Removes the front item; the queue must not be empty (check `length`).
+pub fn Fifo::take_front[T](self : Fifo[T]) -> T {
+  let v = self.items[self.head]
+  self.head = self.head + 1
+  if self.head == self.items.length() {
+    self.items.clear()
+    self.head = 0
+  }
+  v
+}
+
+///|
+pub fn Fifo::clear[T](self : Fifo[T]) -> Unit {
+  self.items.clear()
+  self.head = 0
+}
+
+/// Client connection states.
+#derive(Eq)
+pub enum ClientState {
+  /// Waiting for `ServerChallenge`, `ServerConfirmsAuth` or a denial.
+  AwaitChallenge
+  /// `ClientAuth` sent, waiting for the verdict.
+  AwaitVerdict
+  /// Authenticated: relaying.
+  Ready
+  /// Closed; no more frames are accepted.
+  Closed
+}
+
+/// What the client tells its owner.
+#derive(Eq)
+pub enum ClientEvent {
+  /// The relay confirmed the authentication.
+  Connected
+  /// Datagrams from a remote endpoint.
+  Received(EndpointId, Datagrams)
+  /// A remote that sent to us disconnected from the relay.
+  PeerGone(EndpointId)
+  /// v2 health of the connection.
+  Health(Status)
+  /// v1 health text.
+  HealthText(String)
+  /// The relay restarts: reconnect after / try for (ms).
+  Restarting(Int64, Int64)
+  /// A pong answered our ping after `rtt` ms.
+  PongReceived(UInt64, Int64)
+  /// The connection closed with this reason.
+  Closed(RelayError)
+}
+
+/// Client tunables.
+pub val struct ClientConfig {
+  /// Frames waiting in `poll_transmit` before `send_datagrams` reports
+  /// `QueueFull`.
+  pub max_send_queue : Int
+  /// Idle time after which a keep-alive ping is sent (ms).
+  pub ping_interval_ms : Int64
+  /// Upper bound of the pong timeout (ms).
+  pub ping_timeout_ms : Int64
+  /// Capacity of the key cache used to parse source ids.
+  pub key_cache_capacity : Int
+}
+
+///|
+pub fn ClientConfig::default() -> ClientConfig {
+  ClientConfig::{
+    max_send_queue: per_client_send_queue_depth(),
+    ping_interval_ms: ping_interval_ms(),
+    ping_timeout_ms: ping_timeout_ms(),
+    key_cache_capacity: 128,
+  }
+}
+
+/// The relay client state machine.
+pub struct RelayClient {
+  secret : Bytes
+  id : EndpointId
+  config : ClientConfig
+  mut version : ProtocolVersion
+  mut state : ClientState
+  mut preferred : Bool
+  out : Fifo[ImmBytes]
+  events : Fifo[ClientEvent]
+  cache : KeyCache
+  ping : PingTracker
+  mut last_rx : Int64
+  mut last_tx : Int64
+  mut rng : UInt64
+  mut udp_token : Option[Bytes]
+  mut udp_heard : Int64
+  mut udp_last_hello : Int64
+}
+
+/// A client for the 32-byte secret seed, after the upgrade was accepted
+/// with `version`. `seed` drives ping payloads.
+pub fn RelayClient::new(
+  secret_seed : Bytes,
+  version : ProtocolVersion,
+  config : ClientConfig,
+  now : Int64,
+  seed : UInt64,
+) -> Result[RelayClient, RelayError] {
+  let id = match endpoint_id_from_secret(secret_seed) {
+    Ok(i) => i
+    Err(e) => return Err(e)
+  }
+  Ok(RelayClient::{
+    secret: secret_seed.slice(0, 32),
+    id: id,
+    config: config,
+    version: version,
+    state: ClientState::AwaitChallenge,
+    preferred: false,
+    out: Fifo::new(),
+    events: Fifo::new(),
+    cache: KeyCache::new(config.key_cache_capacity),
+    ping: PingTracker::new(config.ping_timeout_ms),
+    last_rx: now,
+    last_tx: now,
+    rng: seed,
+    udp_token: None,
+    udp_heard: -1L,
+    udp_last_hello: -1L,
+  })
+}
+
+///|
+pub fn RelayClient::endpoint_id(self : RelayClient) -> EndpointId {
+  self.id
+}
+
+///|
+pub fn RelayClient::state(self : RelayClient) -> ClientState {
+  self.state
+}
+
+///|
+pub fn RelayClient::version(self : RelayClient) -> ProtocolVersion {
+  self.version
+}
+
+///|
+pub fn RelayClient::is_ready(self : RelayClient) -> Bool {
+  self.state == ClientState::Ready
+}
+
+/// Marks this relay as the client's home relay (`NotePreferred` in the
+/// legacy DERP protocol). The 1.3.0 wire protocol has no frame for it: the
+/// mark is kept by the client, which pings its home relay first.
+pub fn RelayClient::set_preferred(self : RelayClient, preferred : Bool) -> Unit {
+  self.preferred = preferred
+}
+
+///|
+pub fn RelayClient::is_preferred(self : RelayClient) -> Bool {
+  self.preferred
+}
+
+///| Frames waiting to be sent.
+pub fn RelayClient::queued(self : RelayClient) -> Int {
+  self.out.length()
+}
+
+///|
+fn RelayClient::fail(self : RelayClient, e : RelayError) -> RelayError {
+  if self.state != ClientState::Closed {
+    self.state = ClientState::Closed
+    self.out.clear()
+    self.ping.clear()
+    self.events.push(ClientEvent::Closed(e))
+  }
+  e
+}
+
+/// Feeds one received WebSocket binary message. An error closes the
+/// connection (malformed, oversized, unknown or truncated frames, a denial,
+/// a bad handshake frame).
+pub fn RelayClient::handle_message(self : RelayClient, now : Int64, msg : ImmBytes) -> Result[Unit, RelayError] {
+  self.last_rx = now
+  match self.state {
+    ClientState::Closed => Err(RelayError::NotConnected)
+    ClientState::AwaitChallenge =>
+    match
+    decode_handshake_frame(msg, [
+      FrameType::ServerChallenge,
+      FrameType::ServerConfirmsAuth,
+      FrameType::ServerDeniesAuth,
+    ]) {
+      Ok(HandshakeFrame::ServerChallenge(ch)) =>
+      match sign_challenge(self.secret, ch.to_bytes()) {
+        Ok((pk, sig)) => {
+          self.out.push(encode_client_auth(pk, sig).take_imm())
+          self.state = ClientState::AwaitVerdict
+          Ok(())
+        }
+        Err(e) => Err(self.fail(e))
+      }
+      Ok(HandshakeFrame::ServerConfirmsAuth) => self.confirm(now)
+      Ok(HandshakeFrame::ServerDeniesAuth(r)) => Err(self.fail(RelayError::ServerDeniedAuth(r)))
+      Ok(_) => Err(self.fail(RelayError::InvalidFrame))
+      Err(e) => Err(self.fail(e))
+    }
+    ClientState::AwaitVerdict =>
+    match decode_handshake_frame(msg, [FrameType::ServerConfirmsAuth, FrameType::ServerDeniesAuth]) {
+      Ok(HandshakeFrame::ServerConfirmsAuth) => self.confirm(now)
+      Ok(HandshakeFrame::ServerDeniesAuth(r)) => Err(self.fail(RelayError::ServerDeniedAuth(r)))
+      Ok(_) => Err(self.fail(RelayError::InvalidFrame))
+      Err(e) => Err(self.fail(e))
+    }
+    ClientState::Ready => {
+      let n = msg.length()
+      if n >= 34 && n - 1 <= max_packet_size() {
+        let t = msg[0].to_int()
+        if t == 6 || (t == 7 && n >= 36) {
+          match self.cache.id_at(msg, 1) {
+            Some(id) => {
+              let d = if t == 7 {
+                Datagrams::{
+                  ecn_bits: msg[33].to_int() & 3,
+                  segment_size: (msg[34].to_int() << 8) | msg[35].to_int(),
+                  contents: msg.view(36, n),
+                }
+              } else {
+                Datagrams::{ ecn_bits: msg[33].to_int() & 3, segment_size: 0, contents: msg.view(34, n) }
+              }
+              self.events.push(ClientEvent::Received(id, d))
+              return Ok(())
+            }
+            None => ()
+          }
+        }
+      }
+      match decode_relay_to_client(msg, self.cache, self.version) {
+        Ok(m) => {
+          self.on_relay_msg(now, m)
+          Ok(())
+        }
+        Err(e) => Err(self.fail(e))
+      }
+    }
+  }
+}
+
+///|
+fn RelayClient::confirm(self : RelayClient, now : Int64) -> Result[Unit, RelayError] {
+  self.state = ClientState::Ready
+  self.last_rx = now
+  self.events.push(ClientEvent::Connected)
+  Ok(())
+}
+
+///|
+fn RelayClient::on_relay_msg(self : RelayClient, now : Int64, m : RelayToClientMsg) -> Unit {
+  match m {
+    RelayToClientMsg::Datagrams(src, d) => self.events.push(ClientEvent::Received(src, d))
+    RelayToClientMsg::EndpointGone(id) => self.events.push(ClientEvent::PeerGone(id))
+    RelayToClientMsg::Ping(data) =>
+    // Pongs share the bounded send queue: a ping flood cannot grow it.
+    if self.out.length() < self.config.max_send_queue {
+      self.push_out(ClientToRelayMsg::Pong(data).encode(), now)
+    }
+    RelayToClientMsg::Pong(data) => {
+      let rtt = self.ping.pong_received(now, data)
+      if rtt >= 0L {
+        self.events.push(ClientEvent::PongReceived(data, rtt))
+      }
+    }
+    RelayToClientMsg::Status(s) => self.events.push(ClientEvent::Health(s))
+    RelayToClientMsg::Health(p) => self.events.push(ClientEvent::HealthText(p))
+    RelayToClientMsg::Restarting(a, b) => self.events.push(ClientEvent::Restarting(a, b))
+  }
+}
+
+///|
+fn RelayClient::push_out(self : RelayClient, frame : Bytes, now : Int64) -> Unit {
+  self.out.push(frame.take_imm())
+  self.last_tx = now
+}
+
+/// Queues datagrams for `dst` (SendPacket). Fails with `QueueFull` when the
+/// queue is at its bound, `FrameTooLarge` above `MAX_PACKET_SIZE` and
+/// `NotConnected` before the handshake completes.
+pub fn RelayClient::send_datagrams(self : RelayClient, now : Int64, dst : EndpointId, d : Datagrams) -> Result[Unit, RelayError] {
+  if self.state != ClientState::Ready {
+    return Err(RelayError::NotConnected)
+  }
+  let len = 32 + d.encoded_len()
+  if len > max_packet_size() {
+    return Err(RelayError::FrameTooLarge(len))
+  }
+  if self.out.length() >= self.config.max_send_queue {
+    return Err(RelayError::QueueFull)
+  }
+  self.push_out(encode_datagram_frame(4, dst, d), now)
+  Ok(())
+}
+
+/// Sends a ping now and returns its payload.
+pub fn RelayClient::send_ping(self : RelayClient, now : Int64) -> Result[UInt64, RelayError] {
+  if self.state != ClientState::Ready {
+    return Err(RelayError::NotConnected)
+  }
+  let (s, data) = splitmix64(self.rng)
+  self.rng = s
+  self.ping.start(now, data)
+  self.push_out(ClientToRelayMsg::Ping(data).encode(), now)
+  Ok(data)
+}
+
+/// Next WebSocket binary message to send.
+pub fn RelayClient::poll_transmit(self : RelayClient) -> Option[ImmBytes] {
+  self.out.pop()
+}
+
+///| Next event for the owner.
+pub fn RelayClient::poll_event(self : RelayClient) -> Option[ClientEvent] {
+  self.events.pop()
+}
+
+/// The next instant `handle_timeout` must run: the pong deadline or the
+/// keep-alive instant.
+pub fn RelayClient::poll_timeout(self : RelayClient) -> Option[Int64] {
+  if self.state != ClientState::Ready {
+    return None
+  }
+  let idle = (if self.last_rx > self.last_tx { self.last_rx } else { self.last_tx }) + self.config.ping_interval_ms
+  match self.ping.deadline() {
+    Some(d) => Some(if d < idle { d } else { idle })
+    None => Some(idle)
+  }
+}
+
+/// Runs timers: closes on a missed pong, sends a keep-alive ping when idle.
+pub fn RelayClient::handle_timeout(self : RelayClient, now : Int64) -> Unit {
+  if self.state != ClientState::Ready {
+    return
+  }
+  if self.ping.is_expired(now) {
+    let _ = self.fail(RelayError::PingTimeout)
+    return
+  }
+  let last = if self.last_rx > self.last_tx { self.last_rx } else { self.last_tx }
+  if now >= last + self.config.ping_interval_ms && self.ping.deadline() == None {
+    let _ = self.send_ping(now)
+  }
+}
+
+/// Closes the connection locally.
+pub fn RelayClient::close(self : RelayClient) -> Unit {
+  let _ = self.fail(RelayError::NotConnected)
+}
+
+/// Takes the relay's UDP offer (`x-iroh-relay-udp`) token: from now on the
+/// owner sends `udp_hello` and `udp_datagrams` packets to the relay's UDP
+/// port.
+pub fn RelayClient::enable_udp(self : RelayClient, token : Bytes) -> Result[Unit, RelayError] {
+  if token.length() != udp_token_len() {
+    return Err(RelayError::InvalidArgument("UDP token must be 16 bytes"))
+  }
+  self.udp_token = Some(token.slice(0, 16))
+  Ok(())
+}
+
+/// A hello packet when one is due (every `UDP_HELLO`), flagged as hearing
+/// when the relay was heard within two intervals.
+pub fn RelayClient::udp_hello(self : RelayClient, now : Int64) -> Option[Bytes] {
+  match self.udp_token {
+    None => None
+    Some(t) => {
+      if self.udp_last_hello >= 0L && now < self.udp_last_hello + udp_hello_interval_ms() {
+        return None
+      }
+      self.udp_last_hello = now
+      let hearing = self.udp_heard >= 0L && now - self.udp_heard < udp_hello_interval_ms() * 2L
+      Some(encode_udp_hello(t, if hearing { udp_flag_hearing() } else { 0 }))
+    }
+  }
+}
+
+/// The UDP packets for datagrams to `dst` (one per segment; a segment above
+/// `MAX_UDP_DATAGRAM` is dropped, as a link with that MTU would).
+pub fn RelayClient::udp_datagrams(self : RelayClient, dst : EndpointId, d : Datagrams) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  match self.udp_token {
+    None => out
+    Some(t) => {
+      let ecn = d.ecn_bits
+      for i in 0..<d.segment_count() {
+        let seg = d.segment(i)
+        if seg.length() <= max_udp_datagram() {
+          out.push(encode_udp_to_relay(t, dst, ecn, seg))
+        }
+      }
+      out
+    }
+  }
+}
+
+/// Feeds a UDP packet from the relay: a datagram becomes a `Received`
+/// event; a hello ack marks the relay as heard. Anything else is ignored.
+pub fn RelayClient::handle_udp(self : RelayClient, now : Int64, packet : ImmBytes) -> Bool {
+  if self.state != ClientState::Ready {
+    return false
+  }
+  match read_udp_from_relay(packet) {
+    Some(UdpPacket::HelloAck) => {
+      self.udp_heard = now
+      true
+    }
+    Some(UdpPacket::FromRelay(src, ecn, contents)) => {
+      match self.cache.check(src) {
+        Ok(_) => ()
+        Err(_) => return false
+      }
+      self.udp_heard = now
+      self.events.push(ClientEvent::Received(src, Datagrams::new(ecn_from_bits(ecn), 0, contents)))
+      true
+    }
+    _ => false
+  }
+}

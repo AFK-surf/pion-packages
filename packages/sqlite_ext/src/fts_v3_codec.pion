@@ -1,0 +1,225 @@
+import "sqlite_sql"
+import "sqlite_verify_core"
+
+pub val struct FtsV3Pos {
+  col : Int
+  pos : Int
+}
+
+pub struct FtsV3DocPosting {
+  doc_id : Int64
+  positions : Array[FtsV3Pos]
+}
+
+pub enum FtsV3DataKey {
+  Metadata(Int64)
+  SegmentLeaf(Int64, Int64)
+  SegmentSkip(Int64, Int64)
+  SegmentTombstone(Int64, Int64)
+}
+
+fn fts_v3_error() -> sqlite_sql::SqlError { sqlite_sql::SqlError::Runtime("invalid FTS v3 encoding") }
+
+pub fn fts_v3_put_varint(buf : Array[Byte], value : UInt64) -> Unit {
+  if value >= (1UL << 56) {
+    for i in 0..<8 {
+      buf.push((((value >> (57 - 7 * i)).to_int() & 127) | 128).to_byte())
+    }
+    buf.push(value.to_int().to_byte())
+    return
+  }
+  let mut shift = 0
+  let mut rest = value
+  while rest >= 128UL {
+    shift = shift + 7
+    rest = rest >> 7
+  }
+  while shift > 0 {
+    buf.push((((value >> shift).to_int() & 127) | 128).to_byte())
+    shift = shift - 7
+  }
+  buf.push((value.to_int() & 127).to_byte())
+}
+
+pub fn fts_v3_get_varint(data : Bytes, pos : Int) -> Result[(UInt64, Int), sqlite_sql::SqlError] {
+  match sqlite_verify_core::read_varint(data, pos, data.length()) {
+    Ok((value, end)) => {
+      let width = end - pos
+      // A canonical nine-byte value may have a zero first group: the last byte carries eight bits.
+      if width == 9 {
+        if value < (1UL << 56) { return Err(fts_v3_error()) }
+      } else if width > 1 && data[pos].to_int() == 128 {
+        return Err(fts_v3_error())
+      }
+      Ok((value, end))
+    }
+    Err(_) => Err(fts_v3_error())
+  }
+}
+
+pub fn fts_v3_zigzag_encode(v : Int64) -> UInt64 {
+  (v.reinterpret_as_uint64() << 1) ^ (0UL - (v.reinterpret_as_uint64() >> 63))
+}
+
+pub fn fts_v3_zigzag_decode(u : UInt64) -> Int64 {
+  ((u >> 1) ^ (0UL - (u & 1UL))).reinterpret_as_int64()
+}
+
+fn fts_v3_write_doc(buf : Array[Byte], doc : FtsV3DocPosting, prev : Option[Int64]) -> Result[Unit, sqlite_sql::SqlError] {
+  let head = match prev {
+    None => fts_v3_zigzag_encode(doc.doc_id)
+    Some(id) => {
+      if doc.doc_id <= id { return Err(fts_v3_error()) }
+      doc.doc_id.reinterpret_as_uint64() - id.reinterpret_as_uint64()
+    }
+  }
+  if doc.positions.length() == 0 { return Err(fts_v3_error()) }
+  fts_v3_put_varint(buf, head)
+  let mut col = 0
+  let mut pos = -1
+  for point in doc.positions {
+    if point.col < col || point.pos < 0 { return Err(fts_v3_error()) }
+    if point.col > col {
+      col = point.col
+      pos = -1
+      fts_v3_put_varint(buf, 1UL)
+      fts_v3_put_varint(buf, col.to_int64().to_uint64())
+    }
+    if point.pos <= pos { return Err(fts_v3_error()) }
+    let value = point.pos.to_int64() - pos.to_int64() + 1L
+    fts_v3_put_varint(buf, value.to_uint64())
+    pos = point.pos
+  }
+  fts_v3_put_varint(buf, 0UL)
+  Ok(())
+}
+
+///| Reads one document at a byte offset. Pass None for a block's first docid,
+///| or the previous signed docid to resume decoding a delta-coded document.
+pub fn fts_v3_decode_doc(data : Bytes, start : Int, prev : Option[Int64]) -> Result[(FtsV3DocPosting, Int), sqlite_sql::SqlError] {
+  let (head, positions_start) = fts_v3_get_varint(data, start)?
+  let doc_id = match prev {
+    None => fts_v3_zigzag_decode(head)
+    Some(id) => {
+      let next = (id.reinterpret_as_uint64() + head).reinterpret_as_int64()
+      if next <= id { return Err(fts_v3_error()) }
+      next
+    }
+  }
+  let positions : Array[FtsV3Pos] = []
+  let mut col = 0
+  let mut pos = -1
+  let mut cursor = positions_start
+  while cursor < data.length() {
+    let (value, end) = fts_v3_get_varint(data, cursor)?
+    cursor = end
+    if value == 0UL {
+      if pos < 0 { return Err(fts_v3_error()) }
+      return Ok(({ doc_id: doc_id, positions: positions }, cursor))
+    }
+    if value == 1UL {
+      // Column zero can be implicit and empty; an explicit column must have positions.
+      if col != 0 && pos < 0 { return Err(fts_v3_error()) }
+      let (next_col, next_cursor) = fts_v3_get_varint(data, cursor)?
+      if next_col > 2147483647UL || next_col <= col.to_int64().to_uint64() { return Err(fts_v3_error()) }
+      col = next_col.to_int()
+      pos = -1
+      cursor = next_cursor
+    } else {
+      // Bound the unsigned delta before narrowing or accumulating.
+      let room = (2147483648L - pos.to_int64()).to_uint64()
+      if value > room { return Err(fts_v3_error()) }
+      pos = (pos.to_int64() + (value - 1UL).reinterpret_as_int64()).to_int()
+      positions.push({ col: col, pos: pos })
+    }
+  }
+  Err(fts_v3_error())
+}
+
+fn fts_v3_bytes(buf : Array[Byte]) -> Bytes {
+  let out = Bytes::new(buf.length())
+  for i, byte in buf { out[i] = byte }
+  out
+}
+
+///| A canonical uvarint document count precedes the document stream.
+pub fn fts_v3_encode_postings(docs : Array[FtsV3DocPosting]) -> Result[Bytes, sqlite_sql::SqlError] {
+  let buf : Array[Byte] = []
+  fts_v3_put_varint(buf, docs.length().to_int64().to_uint64())
+  let mut prev = None
+  for doc in docs {
+    fts_v3_write_doc(buf, doc, prev)?
+    prev = Some(doc.doc_id)
+  }
+  Ok(fts_v3_bytes(buf))
+}
+
+pub fn fts_v3_decode_postings(data : Bytes) -> Result[Array[FtsV3DocPosting], sqlite_sql::SqlError] {
+  let (count, start) = fts_v3_get_varint(data, 0)?
+  // Each document needs at least a rowid, a position and an end marker.
+  if count > ((data.length() - start) / 3).to_int64().to_uint64() { return Err(fts_v3_error()) }
+  let docs : Array[FtsV3DocPosting] = []
+  let mut cursor = start
+  let mut prev = None
+  for _ in 0..<count.to_int() {
+    let (doc, end) = fts_v3_decode_doc(data, cursor, prev)?
+    docs.push(doc)
+    prev = Some(doc.doc_id)
+    cursor = end
+  }
+  if cursor != data.length() { return Err(fts_v3_error()) }
+  Ok(docs)
+}
+
+///| Encodes the column count followed by that many unsigned column lengths.
+pub fn fts_v3_encode_docsize(sizes : Array[Int]) -> Result[Bytes, sqlite_sql::SqlError] {
+  let buf : Array[Byte] = []
+  fts_v3_put_varint(buf, sizes.length().to_int64().to_uint64())
+  for size in sizes {
+    if size < 0 { return Err(fts_v3_error()) }
+    fts_v3_put_varint(buf, size.to_int64().to_uint64())
+  }
+  Ok(fts_v3_bytes(buf))
+}
+
+pub fn fts_v3_decode_docsize(data : Bytes) -> Result[Array[Int], sqlite_sql::SqlError] {
+  let (count, start) = fts_v3_get_varint(data, 0)?
+  if count > (data.length() - start).to_int64().to_uint64() { return Err(fts_v3_error()) }
+  let sizes : Array[Int] = []
+  let mut cursor = start
+  for _ in 0..<count.to_int() {
+    let (size, end) = fts_v3_get_varint(data, cursor)?
+    if size > 2147483647UL { return Err(fts_v3_error()) }
+    sizes.push(size.to_int())
+    cursor = end
+  }
+  if cursor != data.length() { return Err(fts_v3_error()) }
+  Ok(sizes)
+}
+
+pub fn fts_v3_encode_data_key(key : FtsV3DataKey) -> Result[Int64, sqlite_sql::SqlError] {
+  let (tag, segment, page) = match key {
+    FtsV3DataKey::Metadata(id) => {
+      if id < 0L || id > 255L { return Err(fts_v3_error()) }
+      return Ok(id)
+    }
+    FtsV3DataKey::SegmentLeaf(s, p) => (1L, s, p)
+    FtsV3DataKey::SegmentSkip(s, p) => (2L, s, p)
+    FtsV3DataKey::SegmentTombstone(s, p) => (3L, s, p)
+  }
+  if segment < 0L || segment >= (1L << 28) || page < 0L || page >= (1L << 32) { return Err(fts_v3_error()) }
+  Ok((tag << 60) | (segment << 32) | page)
+}
+
+pub fn fts_v3_decode_data_key(key : Int64) -> Result[FtsV3DataKey, sqlite_sql::SqlError] {
+  if key < 0L { return Err(fts_v3_error()) }
+  let segment = (key >> 32) & 0xfffffffL
+  let page = key & 0xffffffffL
+  match key >> 60 {
+    0L => if key <= 255L { Ok(FtsV3DataKey::Metadata(key)) } else { Err(fts_v3_error()) }
+    1L => Ok(FtsV3DataKey::SegmentLeaf(segment, page))
+    2L => Ok(FtsV3DataKey::SegmentSkip(segment, page))
+    3L => Ok(FtsV3DataKey::SegmentTombstone(segment, page))
+    _ => Err(fts_v3_error())
+  }
+}

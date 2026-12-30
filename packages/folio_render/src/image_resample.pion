@@ -1,0 +1,1324 @@
+///| Separable Hermite image resampling, following pic-scale 0.7.14's
+///| `math/{weights,bc_spline}.rs` and `filter_weights.rs`. BSD-3-Clause.
+///| See THIRD_PARTY_NOTICES.md.
+
+///| The Q15 filters of one axis, at `base` in the buffer `table` of a `HermitePlan`: filter `i` reads
+///| `table[base + 3 * i + 1]` source samples from index `table[base + 3 * i]`, with the weights at
+///| `table[table[base + 3 * i + 2]..]`. A filter that pic-scale replays shares the weights of the one before it.
+struct FilterBank {
+  priv uniform_blocks : Bool
+  table : FixedArray[Int]
+  base : Int
+  sums : FixedArray[Int]
+  max_stop : Int
+  valid : Bool
+  nonneg : Bool
+  exact_sum : Bool
+}
+
+struct BankMeta {
+  mut max_stop : Int
+  mut valid : Bool
+  mut nonneg : Bool
+  mut exact_sum : Bool
+}
+
+fn hermite_weight(x : Float) -> Float {
+  if x >= sample_one { return sample_zero }
+  let square = x * x
+  let cube = square * x
+  let twelve = Float::from_bits(0x41400000) // 12
+  let eighteen = Float::from_bits(0x41900000) // 18
+  let six = Float::from_bits(0x40C00000) // 6
+  let sixth = Float::from_bits(0x3E2AAAAB) // 1/6
+  (twelve * cube - eighteen * square + six) * sixth
+}
+
+///| Rust's `sort_unstable_by` for at most 20 elements (`insertion_sort_shift_left`, as `rust_sort_unstable` runs it)
+///| ordering the tap indices in `order[0..n]` by descending magnitude of `w[off + i]`, without a comparison closure.
+fn sort_taps_small(order : Array[Int], w : FixedArray[Int], off : Int, n : Int) -> Unit {
+  for tail in 1..<n {
+    let tmp = order[tail]
+    let key = w[off + tmp].abs()
+    let mut sift = tail - 1
+    if !(w[off + order[sift]].abs() < key) { continue }
+    let mut dst = tail
+    while true {
+      order[dst] = order[sift]
+      dst = sift
+      if sift == 0 { break }
+      sift = sift - 1
+      if !(w[off + order[sift]].abs() < key) { break }
+    }
+    order[dst] = tmp
+  }
+}
+
+///| `v.round().to_int()` (half away from zero) without the libm call when `|v| < 2^30`: the truncation `t` and the
+///| distance `|v - t|` are then exact, and the result moves one step away from zero when that distance is at least
+///| one half.
+fn round_to_int(v : Double) -> Int {
+  let limit = Double::from_bits(0x41D0000000000000L) // 2^30
+  let half = Double::from_bits(0x3FE0000000000000L) // 0.5
+  if !(v > -limit && v < limit) { return v.round().to_int() }
+  let t = v.to_int()
+  if v >= d_zero {
+    if v - t.to_double() >= half { t + 1 } else { t }
+  } else if t.to_double() - v >= half {
+    t - 1
+  } else {
+    t
+  }
+}
+
+///| pic-scale's normalisation and `quantize_kernel` of the `n` raw taps in `raw`, written to `w[off..off + n]`.
+///| Returns the exact integer sum of the quantized taps; `order` is scratch.
+fn normalize_hermite_into(raw : FixedArray[Float], n : Int, sum : Double, w : FixedArray[Int], off : Int, order : Array[Int]) -> Int {
+  let factor = Double::from_bits(0x40E0000000000000L) // Q15 scale, 32768
+  let recip = if sum == d_zero { d_zero } else { d_one / sum }
+  let mut total = 0
+  for i in 0..<n {
+    let normalized = (raw[i].to_double() * recip).to_float()
+    let fixed = round_to_int(normalized.to_double() * factor)
+    let value = if fixed > 32767 { 32767 } else if fixed < -32768 { -32768 } else { fixed }
+    w[off + i] = value
+    total = total + value
+  }
+  // `quantize_kernel`: spread the Q15 residual over the taps in the order of
+  // Rust's `sort_unstable_by` on descending magnitude, which breaks the ties of
+  // symmetric kernels in its own way.
+  let mut residual = 32768 - total
+  if residual == 0 || n == 0 { return total }
+  // When one tap has the largest magnitude and takes the whole residual, every order the sort can produce starts
+  // with it and the loop below stops after it: no sort is needed.
+  let mut top = 0
+  let mut ties = 0
+  for i in 1..<n {
+    let m = w[off + i].abs()
+    let best = w[off + top].abs()
+    if m > best {
+      top = i
+      ties = 0
+    } else if m == best {
+      ties = ties + 1
+    }
+  }
+  let q = w[off + top]
+  if ties == 0 && (if residual > 0 { residual < 32767 - q } else { residual > -32768 - q }) {
+    w[off + top] = q + residual
+    return 32768
+  }
+  order.clear()
+  for i in 0..<n {
+    order.push(i)
+  }
+  if n <= 20 {
+    sort_taps_small(order, w, off, n)
+  } else {
+    rust_sort_unstable(order, fn(a : Int, b : Int) -> Bool { w[off + b].abs() < w[off + a].abs() })
+  }
+  for i in order {
+    let q = w[off + i]
+    let delta = if residual > 0 {
+      if residual < 32767 - q { residual } else { 32767 - q }
+    } else if residual > -32768 - q {
+      residual
+    } else {
+      -32768 - q
+    }
+    w[off + i] = q + delta
+    residual = residual - delta
+    if residual == 0 { break }
+  }
+  32768 - residual
+}
+
+///| `clamp_sample(x.floor(), 0, source_float).to_int()` without the libm call: for a finite `|x| < 2^30` and
+///| `source < 2^24` (so `source_float` is exact), truncation gives the floor exactly.
+fn clamped_floor(x : Float, source : Int, source_float : Float) -> Int {
+  if source >= 16777216 || !(x > -sample_limit && x < sample_limit) {
+    return clamp_sample(x.floor(), sample_zero, source_float).to_int()
+  }
+  let t = x.to_int()
+  let f = if t.to_float() > x { t - 1 } else { t }
+  if f < 0 { 0 } else if f > source { source } else { f }
+}
+
+///| `clamp_sample(x.ceil(), 0, source_float).to_int()`, as `clamped_floor`.
+fn clamped_ceil(x : Float, source : Int, source_float : Float) -> Int {
+  if source >= 16777216 || !(x > -sample_limit && x < sample_limit) {
+    return clamp_sample(x.ceil(), sample_zero, source_float).to_int()
+  }
+  let t = x.to_int()
+  let f = if t.to_float() < x { t + 1 } else { t }
+  if f < 0 { 0 } else if f > source { source } else { f }
+}
+
+///| 2^30, below which a `Float` converts to `Int` exactly by truncation.
+let sample_limit : Float = Float::from_bits(0x4E800000)
+
+///| The Hermite filters resizing `source` samples to `target`, laid out from `table[base]`: returns the number of
+///| entries they take. Without `fill` nothing is written, so the size of a plan's buffer is known before it is
+///| allocated.
+fn hermite_bank_into(
+  source : Int,
+  target : Int,
+  table : FixedArray[Int],
+  base : Int,
+  sums : FixedArray[Int],
+  meta : BankMeta,
+  fill : Bool,
+) -> Int {
+  let scale = source.to_float() / target.to_float()
+  let cutoff = if scale > sample_one { scale } else { sample_one }
+  let kernel_size = (Float::from_bits(0x40800000) * cutoff).round().to_int() // 4 * cutoff
+  let half = Float::from_bits(0x3F000000)
+  let radius = kernel_size.to_float() * half
+  let filter_scale = sample_one / cutoff
+  let source_float = source.to_float()
+  // pic-scale replays a filter whose phase (`start - center`, tap count) repeats the previous one at integral
+  // scales instead of recomputing it; the recomputed taps can differ in the last bit.
+  let replay = kernel_size >= 8 && source <= 4194304 && source % target == 0
+  // A filter has at most `kernel_size` taps.
+  let raw : FixedArray[Float] = FixedArray::make(if fill { kernel_size } else { 0 }, sample_zero)
+  let order : Array[Int] = []
+  let mut previous_offset = sample_zero
+  let mut previous_taps = -1
+  let mut previous_lead = 0
+  let mut previous_trimmed = 0
+  let mut next = base + 3 * target
+  for i in 0..<target {
+    let center_x = (i.to_float() + half) * scale
+    let center_x = if center_x < source_float { center_x } else { source_float }
+    let first = clamped_floor(center_x - radius, source, source_float)
+    let max_end = first.to_int64() + kernel_size.to_int64()
+    let end = clamped_ceil(center_x + radius, source, source_float)
+    let stop = if end.to_int64() > max_end { max_end.to_int() } else { end }
+    let taps = stop - first
+    let center = center_x - half
+    let mut replayed = false
+    if replay {
+      let offset = first.to_float() - center
+      replayed = i > 0 && previous_taps == taps && previous_offset == offset
+      previous_offset = offset
+      previous_taps = taps
+    }
+    if !fill {
+      if !replayed { next = next + taps }
+      continue
+    }
+    if first < 0 || taps <= 0 || next < 0 { meta.valid = false }
+    let e = base + 3 * i
+    if replayed {
+      table[e] = first + previous_lead
+      table[e + 1] = previous_trimmed
+      table[e + 2] = table[e - 1]
+      let trimmed_stop = first + previous_lead + previous_trimmed
+      if trimmed_stop > meta.max_stop { meta.max_stop = trimmed_stop }
+      sums[i] = sums[i - 1]
+      continue
+    }
+    let mut sum = d_zero
+    for k in 0..<taps {
+      let x = ((first + k).to_float() - center).abs() * filter_scale
+      let weight = hermite_weight(x)
+      raw[k] = weight
+      sum = sum + weight.to_double()
+    }
+    let qsum = normalize_hermite_into(raw, taps, sum, table, next, order)
+    sums[i] = qsum
+    if qsum != 32768 { meta.exact_sum = false }
+    if meta.nonneg {
+      for k in 0..<taps {
+        if table[next + k] < 0 {
+          meta.nonneg = false
+          break
+        }
+      }
+    }
+    // Trim leading/trailing zero Q15 weights (keeping at least 1 tap) so both vertical and horizontal
+    // passes skip outer zero-support Hermite taps while preserving identical integer arithmetic.
+    let mut lead = 0
+    while lead + 1 < taps && table[next + lead] == 0 {
+      lead = lead + 1
+    }
+    let mut end_tap = taps
+    while end_tap > lead + 1 && table[next + end_tap - 1] == 0 {
+      end_tap = end_tap - 1
+    }
+    let trimmed = end_tap - lead
+    table[e] = first + lead
+    table[e + 1] = trimmed
+    table[e + 2] = next + lead
+    let trimmed_stop = first + end_tap
+    if trimmed_stop > meta.max_stop { meta.max_stop = trimmed_stop }
+    previous_lead = lead
+    previous_trimmed = trimmed
+    next = next + taps
+  }
+  if fill {
+    // A later filter can start earlier than an earlier one once leading zero taps are trimmed (a rounding residual
+    // at the bottom edge of an enlargement can keep tap 0 non-zero). Widen earlier filters back over their own
+    // leading zeros so `first` stays monotonically non-decreasing for single-pass sliding-window consumers.
+    let mut floor_first = 2147483647
+    let mut i = target - 1
+    while i >= 0 {
+      let e = base + 3 * i
+      let f = table[e]
+      if table[e + 1] > 0 {
+        if f > floor_first {
+          let d = f - floor_first
+          table[e] = f - d
+          table[e + 1] = table[e + 1] + d
+          table[e + 2] = table[e + 2] - d
+        } else {
+          floor_first = f
+        }
+      }
+      i = i - 1
+    }
+  }
+  next - base
+}
+
+fn q15_byte(v : Int) -> Byte {
+  let q = v >> 15
+  (if q < 0 { 0 } else if q > 255 { 255 } else { q }).to_byte()
+}
+
+///| The size checks of `resample_hermite`, made before anything is allocated.
+fn check_hermite(
+  data : Bytes,
+  width : Int,
+  height : Int,
+  new_width : Int,
+  new_height : Int,
+  channels : Int,
+  limits : Limits,
+) -> Result[Unit, RenderError] {
+  if width <= 0 || height <= 0 || new_width <= 0 || new_height <= 0 || channels <= 0 || channels > 4 {
+    return Err(RenderError::InvalidSize)
+  }
+  let pixel_limit = limits.max_pixels.to_int64()
+  let byte_limit = 2147483647L / channels.to_int64()
+  let limit = if byte_limit < pixel_limit { byte_limit } else { pixel_limit }
+  let input = width.to_int64() * height.to_int64()
+  let scratch = width.to_int64() * new_height.to_int64()
+  let output = new_width.to_int64() * new_height.to_int64()
+  if input > limit || scratch > limit || output > limit { return Err(RenderError::LimitExceeded) }
+  if input * channels.to_int64() != data.length().to_int64() {
+    return Err(RenderError::Image(ImageError::MalformedSamples))
+  }
+  Ok(())
+}
+
+///| The filters of a `width` by `height` to `new_width` by `new_height` resize, shared by the colour and the
+///| opacity plane of one image.
+struct HermitePlan {
+  width : Int
+  height : Int
+  new_width : Int
+  new_height : Int
+  vertical : FilterBank
+  horizontal : FilterBank
+}
+
+fn HermitePlan::new(width : Int, height : Int, new_width : Int, new_height : Int) -> HermitePlan {
+  // Both axes share one buffer: one allocation per image.
+  let none : FixedArray[Int] = FixedArray::make(0, 0)
+  let dummy = BankMeta::{ max_stop: 0, valid: false, nonneg: false, exact_sum: false }
+  let vsize = if height != new_height { hermite_bank_into(height, new_height, none, 0, none, dummy, false) } else { 0 }
+  let hsize = if width != new_width { hermite_bank_into(width, new_width, none, vsize, none, dummy, false) } else { 0 }
+  let table : FixedArray[Int] = FixedArray::make(vsize + hsize, 0)
+  let vsums : FixedArray[Int] = FixedArray::make(if vsize > 0 { new_height } else { 0 }, 0)
+  let hsums : FixedArray[Int] = FixedArray::make(if hsize > 0 { new_width } else { 0 }, 0)
+  let vmeta = BankMeta::{ max_stop: 0, valid: vsize > 0, nonneg: true, exact_sum: true }
+  let hmeta = BankMeta::{ max_stop: 0, valid: hsize > 0, nonneg: true, exact_sum: true }
+  if vsize > 0 { let _ = hermite_bank_into(height, new_height, table, 0, vsums, vmeta, true) }
+  if hsize > 0 { let _ = hermite_bank_into(width, new_width, table, vsize, hsums, hmeta, true) }
+  // Scanned bilevel pages often have long runs of identical samples.
+  // Prove once per plan that each eight-output window fits in 32 bytes
+  // from its first tap. No assumption about monotone trimmed supports.
+  let mut uniform_blocks = hmeta.valid && hmeta.exact_sum && hmeta.nonneg && new_width >= 8
+  let mut x = 0
+  while uniform_blocks && x + 8 <= new_width {
+    let start = table[vsize + x * 3]
+    for i in x..<(x + 8) {
+      let e = vsize + i * 3
+      if table[e] < start || table[e] + table[e + 1] - start > 32 {
+        uniform_blocks = false
+        break
+      }
+    }
+    x += 8
+  }
+  HermitePlan::{
+    width, height, new_width, new_height,
+    vertical: FilterBank::{ uniform_blocks: false, table, base: 0, sums: vsums, max_stop: vmeta.max_stop, valid: vmeta.valid, nonneg: vmeta.nonneg, exact_sum: vmeta.exact_sum },
+    horizontal: FilterBank::{ uniform_blocks, table, base: vsize, sums: hsums, max_stop: hmeta.max_stop, valid: hmeta.valid, nonneg: hmeta.nonneg, exact_sum: hmeta.exact_sum },
+  }
+}
+
+///| How `horizontal_row` stores a sample of a one-channel row: the byte itself, the byte as gray RGB, the byte as
+///| opaque gray RGBA, or the RGBA word `lut[byte]`.
+let out_plain : Int = 0
+
+let out_gray : Int = 1
+
+let out_gray_opaque : Int = 2
+
+let out_lut : Int = 3
+
+///| The `lut` argument of the modes that do not use one.
+///| pic-scale's vertical pass for output row `y`: every sample of the `stride`-byte rows of `data`, filtered down
+///| the column, into `row`.
+fn vertical_row(bank : FilterBank, y : Int, data : Bytes, window_start : Int, stride : Int, row : Bytes) -> Unit {
+  let w = bank.table
+  let e = bank.base + 3 * y
+  let first = w[e] - window_start
+  let n = w[e + 1]
+  let off = w[e + 2]
+  let st = stride.to_int64()
+  let top = first.to_int64() * st
+  if first < 0 || n <= 0 || stride <= 0 || off < 0 || off.to_int64() + n.to_int64() > w.length().to_int64() ||
+  top + n.to_int64() * st > data.length().to_int64() || stride > row.length() {
+    vertical_row_checked(w, first, n, off, data, stride, row)
+    return
+  }
+  // Checked above: the `n` source rows `[top, top + n * stride)` lie inside `data`, the weights `w[off..off + n)`
+  // inside `w` (4-byte `Int` slots) and the `stride` output bytes inside `row`.
+  let dp = unsafe { bytes_data_ptr(data) }
+  let rp = unsafe { bytes_data_ptr(row) }
+  let wp = unsafe { fixed_array_data_ptr(w) }
+  let wq = off.to_int64() * 4L
+  let total = if bank.exact_sum {
+    32768
+  } else if bank.sums.length() > y {
+    bank.sums[y]
+  } else {
+    unsafe { weight_sum(wp, wq, n) }
+  }
+  // This interval preserves every constant byte under Q15 rounding. With nonnegative weights
+  // the same bound makes the largest possible result 255, so the SWAR path needs no clamp.
+  let identity_sum = total >= 32704 && total <= 32832
+  let swar_safe = bank.nonneg && identity_sum
+  let mut x = 0
+  while x + 8 <= stride {
+    let at = top + x.to_int64()
+    let word = unsafe { ptr_read_i64(dp, at) }
+    let mut k = 1
+    let mut p = at + st
+    while k < n && (unsafe { ptr_read_i64(dp, p) }) == word {
+      k += 1
+      p = p + st
+    }
+    if k == n {
+      if identity_sum {
+        unsafe { ptr_write_i64(rp, x.to_int64(), word) }
+      } else {
+        // These 8 columns are constant over the taps: `sum(d * w) == d * total` in integer arithmetic.
+        let d0 = word & 0xFFL
+        if word == d0 * 0x0101010101010101L {
+          let b = q15_byte(16384 + d0.to_int() * total).to_int().to_int64()
+          // All 8 bytes are equal, so this store does not depend on byte order.
+          unsafe { ptr_write_i64(rp, x.to_int64(), b * 0x0101010101010101L) }
+        } else {
+          // Byte `j` of the little-endian load is column `x + j` (wasm32, x86-64 and arm64 are little-endian).
+          for j in 0..<8 {
+            let d = ((word >> (8 * j).to_int64()) & 0xFFL).to_int()
+            unsafe { ptr_write_u8(rp, (x + j).to_int64(), q15_byte(16384 + d * total).to_int()) }
+          }
+        }
+      }
+    } else if swar_safe {
+      unsafe { vertical_col8_swar(dp, at, st, wp, wq, n, rp, x) }
+    } else {
+      unsafe { vertical_columns(dp, at, st, wp, wq, n, rp, x, 8) }
+    }
+    x += 8
+  }
+  if x < stride { unsafe { vertical_columns(dp, top + x.to_int64(), st, wp, wq, n, rp, x, stride - x) } }
+  let _ = (data, row, w)
+}
+
+///| 8 output bytes of the vertical pass using 2-lane 32-bit SWAR in 64-bit accumulators when all weights are
+///| non-negative and sum to 32704..32832. No lane exceeds `16384 + 255 * 32832 < 2^23`,
+///| so both 32-bit lanes stay independent and their rounded values fit in bytes.
+unsafe fn vertical_col8_swar(dp : Ptr, at : Int64, st : Int64, wp : Ptr, wq : Int64, n : Int, rp : Ptr, x : Int) -> Unit {
+  let mask = 0x000000FF_000000FFL
+  let mut a04 = 0x00004000_00004000L
+  let mut a15 = 0x00004000_00004000L
+  let mut a26 = 0x00004000_00004000L
+  let mut a37 = 0x00004000_00004000L
+  let mut p = at
+  let mut q = wq
+  for _ in 0..<n {
+    let weight = ptr_read_i32(wp, q).to_int64()
+    let w64 = ptr_read_i64(dp, p)
+    a04 = a04 + (w64 & mask) * weight
+    a15 = a15 + ((w64 >> 8) & mask) * weight
+    a26 = a26 + ((w64 >> 16) & mask) * weight
+    a37 = a37 + ((w64 >> 24) & mask) * weight
+    p = p + st
+    q = q + 4L
+  }
+  let out64 = ((a04 >> 15) & mask) |
+  ((a15 >> 7) & 0x0000FF00_0000FF00L) |
+  ((a26 << 1) & 0x00FF0000_00FF0000L) |
+  ((a37 << 9) & 0xFF000000_FF000000L)
+  ptr_write_i64(rp, x.to_int64(), out64)
+}
+
+///| The sum of the `n` weights at byte `wq` of `wp` (4-byte `Int` slots). The caller checked every address.
+unsafe fn weight_sum(wp : Ptr, wq : Int64, n : Int) -> Int {
+  let mut total = 0
+  let mut q = wq
+  for _ in 0..<n {
+    total = total + ptr_read_i32(wp, q)
+    q = q + 4L
+  }
+  total
+}
+
+///| `count` output bytes of the vertical pass from column `x`: tap `k` of column `x + j` reads `dp[at + k * st + j]`
+///| with the weight at byte `wq + 4 * k` of `wp`. The caller checked every address.
+unsafe fn vertical_columns(dp : Ptr, at : Int64, st : Int64, wp : Ptr, wq : Int64, n : Int, rp : Ptr, x : Int, count : Int) -> Unit {
+  let mut j = 0
+  while j + 4 <= count {
+    let mut v0 = 16384
+    let mut v1 = 16384
+    let mut v2 = 16384
+    let mut v3 = 16384
+    let mut p = at + j.to_int64()
+    let mut q = wq
+    for _ in 0..<n {
+      let weight = ptr_read_i32(wp, q)
+      v0 = v0 + ptr_read_u8(dp, p) * weight
+      v1 = v1 + ptr_read_u8(dp, p + 1L) * weight
+      v2 = v2 + ptr_read_u8(dp, p + 2L) * weight
+      v3 = v3 + ptr_read_u8(dp, p + 3L) * weight
+      p = p + st
+      q = q + 4L
+    }
+    let o = (x + j).to_int64()
+    ptr_write_u8(rp, o, q15_byte(v0).to_int())
+    ptr_write_u8(rp, o + 1L, q15_byte(v1).to_int())
+    ptr_write_u8(rp, o + 2L, q15_byte(v2).to_int())
+    ptr_write_u8(rp, o + 3L, q15_byte(v3).to_int())
+    j += 4
+  }
+  while j < count {
+    let mut v = 16384
+    let mut p = at + j.to_int64()
+    let mut q = wq
+    for _ in 0..<n {
+      v = v + ptr_read_u8(dp, p) * ptr_read_i32(wp, q)
+      p = p + st
+      q = q + 4L
+    }
+    ptr_write_u8(rp, (x + j).to_int64(), q15_byte(v).to_int())
+    j += 1
+  }
+}
+
+///| `vertical_row` with every access bounds-checked, for filters the raw-pointer path does not take.
+fn vertical_row_checked(w : FixedArray[Int], first : Int, n : Int, off : Int, data : Bytes, stride : Int, row : Bytes) -> Unit {
+  let top = first * stride
+  for x in 0..<stride {
+    let mut v = 16384
+    let mut i = top + x
+    for k in 0..<n {
+      v = v + data[i].to_int() * w[off + k]
+      i = i + stride
+    }
+    row[x] = q15_byte(v)
+  }
+}
+
+///| Vertical Hermite filter directly on packed 1-bit MSB-first rows (`data`), bounds-checked fallback.
+fn vertical_1bit_checked(
+  w : FixedArray[Int],
+  first : Int,
+  n : Int,
+  off : Int,
+  data : Bytes,
+  img_stride : Int,
+  width : Int,
+  v0 : Int,
+  v1 : Int,
+  row : Bytes,
+) -> Unit {
+  let mut total = 0
+  for k in 0..<n {
+    total = total + w[off + k]
+  }
+  let base = 16384 + v0 * total
+  let dv = v1 - v0
+  for x in 0..<width {
+    let byte_idx = x >> 3
+    let shift = 7 - (x & 7)
+    let mut s = 0
+    for k in 0..<n {
+      let bit = (data[(first + k) * img_stride + byte_idx].to_int() >> shift) & 1
+      s = s + bit * w[off + k]
+    }
+    row[x] = q15_byte(base + dv * s)
+  }
+}
+
+///| 8 output bytes of `vertical_1bit_row` at one packed byte column `p_col` via two 4-lane 16-bit SWAR accumulators.
+///| `meta` packs `n` (0..15), `mul_dv` (16..23), `flip` (24), `base_val` (25..32), and `total` (33..48) so all
+///| parameters pass in six ABI integer registers with zero stack pushes.
+unsafe fn vertical_1bit_byte_swar(
+  dp : Ptr,
+  p_col : Int64,
+  st : Int64,
+  wp : Ptr,
+  wq : Int64,
+  meta : Int64,
+) -> Int64 {
+  let n = (meta & 0xFFFFL).to_int()
+  let mut acc_hi = 0L
+  let mut acc_lo = 0L
+  let mut p = p_col
+  let mut q = wq
+  for _ in 0..<n {
+    let m = ptr_read_u8(dp, p).to_int64()
+    let wt = ptr_read_i32(wp, q).to_int64()
+    let m_hi = (((m >> 4) * 0x0008000400020001L) >> 3) & 0x0001000100010001L
+    let m_lo = (((m & 15L) * 0x0008000400020001L) >> 3) & 0x0001000100010001L
+    acc_hi = acc_hi + m_hi * wt
+    acc_lo = acc_lo + m_lo * wt
+    p = p + st
+    q = q + 4L
+  }
+  let mul_dv = (meta >> 16) & 255L
+  let total = (meta >> 33) & 0xFFFFL
+  if ((meta >> 24) & 1L) != 0L {
+    let total_x4 = total * 0x00010001_00010001L
+    acc_hi = total_x4 - acc_hi
+    acc_lo = total_x4 - acc_lo
+  }
+  let base_val = (meta >> 25) & 255L
+  let base_x2 = (16384L + base_val * total) * 0x00000001_00000001L
+  let h02 = (acc_hi & 0x0000FFFF_0000FFFFL) * mul_dv + base_x2
+  let h13 = ((acc_hi >> 16) & 0x0000FFFF_0000FFFFL) * mul_dv + base_x2
+  let l02 = (acc_lo & 0x0000FFFF_0000FFFFL) * mul_dv + base_x2
+  let l13 = ((acc_lo >> 16) & 0x0000FFFF_0000FFFFL) * mul_dv + base_x2
+  let hi32 = ((h02 >> 15) & 0xFFL) |
+  ((h13 >> 7) & 0xFF00L) |
+  ((h02 >> 31) & 0xFF0000L) |
+  ((h13 >> 23) & 0xFF000000L)
+  let lo32 = ((l02 >> 15) & 0xFFL) |
+  ((l13 >> 7) & 0xFF00L) |
+  ((l02 >> 31) & 0xFF0000L) |
+  ((l13 >> 23) & 0xFF000000L)
+  hi32 | (lo32 << 32)
+}
+
+///| Vertical Hermite pass directly from packed 1-bit MSB-first rows into `row[0..width)`, skipping 64 constant
+///| columns at once and evaluating varying 8-column blocks in 4-lane 16-bit SWAR without unpacking a sliding window.
+fn vertical_1bit_row(
+  bank : FilterBank,
+  y : Int,
+  data : Bytes,
+  img_stride : Int,
+  width : Int,
+  v0 : Int,
+  v1 : Int,
+  pack8 : Bytes,
+  row : Bytes,
+) -> Unit {
+  let w = bank.table
+  let e = bank.base + 3 * y
+  if e < 0 || e + 2 >= w.length() {
+    return
+  }
+  let first = w[e]
+  let n = w[e + 1]
+  let off = w[e + 2]
+  let whole = width >> 3
+  let bytes_needed = (width + 7) >> 3
+  let st = img_stride.to_int64()
+  let top = first.to_int64() * st
+  if first < 0 || n <= 0 || width <= 0 || img_stride < bytes_needed || off < 0 ||
+  off.to_int64() + n.to_int64() > w.length().to_int64() ||
+  top + (n.to_int64() - 1L) * st + bytes_needed.to_int64() > data.length().to_int64() ||
+  width > row.length() || pack8.length() < 2048 || !bank.nonneg {
+    vertical_1bit_checked(w, first, n, off, data, img_stride, width, v0, v1, row)
+    return
+  }
+  let wp = unsafe { fixed_array_data_ptr(w) }
+  let wq = off.to_int64() * 4L
+  let total = if bank.exact_sum {
+    32768
+  } else if bank.sums.length() > y {
+    bank.sums[y]
+  } else {
+    unsafe { weight_sum(wp, wq, n) }
+  }
+  if total < 32704 || total > 32832 || n > 65535 || v0 < 0 || v0 > 255 || v1 < 0 || v1 > 255 {
+    vertical_1bit_checked(w, first, n, off, data, img_stride, width, v0, v1, row)
+    return
+  }
+  // Checked above: taps `first..first + n` read `bytes_needed` bytes per row inside `data`, `w[off..off + n)`
+  // inside `w`, `pack8[0..2048)` inside `pack8`, and `row[0..width)` inside `row`.
+  let dp = unsafe { bytes_data_ptr(data) }
+  let rp = unsafe { bytes_data_ptr(row) }
+  let tp = unsafe { bytes_data_ptr(pack8) }
+  let c0_x8 = v0.to_int64() * 0x0101010101010101L
+  let c1_x8 = v1.to_int64() * 0x0101010101010101L
+  let flip = v1 < v0
+  let mul_dv = (if flip { v0 - v1 } else { v1 - v0 }).to_int64()
+  let base_val = (if flip { v1 } else { v0 }).to_int64()
+  let meta = n.to_int64() |
+  (mul_dv << 16) |
+  ((if flip { 1L } else { 0L }) << 24) |
+  (base_val << 25) |
+  (total.to_int64() << 33)
+  let mut byte_x = 0
+  while byte_x + 8 <= whole {
+    let mut any1 = 0L
+    let mut all1 = -1L
+    let mut p = top + byte_x.to_int64()
+    for _ in 0..<n {
+      let w64 = unsafe { ptr_read_i64(dp, p) }
+      any1 = any1 | w64
+      all1 = all1 & w64
+      p = p + st
+    }
+    let dst = (byte_x * 8).to_int64()
+    if any1 == 0L {
+      unsafe { ptr_write_i64(rp, dst, c0_x8) }
+      unsafe { ptr_write_i64(rp, dst + 8L, c0_x8) }
+      unsafe { ptr_write_i64(rp, dst + 16L, c0_x8) }
+      unsafe { ptr_write_i64(rp, dst + 24L, c0_x8) }
+      unsafe { ptr_write_i64(rp, dst + 32L, c0_x8) }
+      unsafe { ptr_write_i64(rp, dst + 40L, c0_x8) }
+      unsafe { ptr_write_i64(rp, dst + 48L, c0_x8) }
+      unsafe { ptr_write_i64(rp, dst + 56L, c0_x8) }
+    } else if all1 == -1L {
+      unsafe { ptr_write_i64(rp, dst, c1_x8) }
+      unsafe { ptr_write_i64(rp, dst + 8L, c1_x8) }
+      unsafe { ptr_write_i64(rp, dst + 16L, c1_x8) }
+      unsafe { ptr_write_i64(rp, dst + 24L, c1_x8) }
+      unsafe { ptr_write_i64(rp, dst + 32L, c1_x8) }
+      unsafe { ptr_write_i64(rp, dst + 40L, c1_x8) }
+      unsafe { ptr_write_i64(rp, dst + 48L, c1_x8) }
+      unsafe { ptr_write_i64(rp, dst + 56L, c1_x8) }
+    } else {
+      let diff = any1 ^ all1
+      for j in 0..<8 {
+        let shift = (j * 8).to_int64()
+        let dj = (diff >> shift) & 0xFFL
+        let d_off = dst + shift
+        if dj == 0L {
+          let bj = (any1 >> shift) & 0xFFL
+          unsafe { ptr_write_i64(rp, d_off, ptr_read_i64(tp, bj * 8L)) }
+        } else {
+          let out64 = unsafe { vertical_1bit_byte_swar(dp, top + (byte_x + j).to_int64(), st, wp, wq, meta) }
+          unsafe { ptr_write_i64(rp, d_off, out64) }
+        }
+      }
+    }
+    byte_x += 8
+  }
+  while byte_x < whole {
+    let mut any1 = 0
+    let mut all1 = 255
+    let mut p = top + byte_x.to_int64()
+    for _ in 0..<n {
+      let b = unsafe { ptr_read_u8(dp, p) }
+      any1 = any1 | b
+      all1 = all1 & b
+      p = p + st
+    }
+    let d_off = (byte_x * 8).to_int64()
+    if any1 == all1 {
+      unsafe { ptr_write_i64(rp, d_off, ptr_read_i64(tp, any1.to_int64() * 8L)) }
+    } else {
+      let out64 = unsafe { vertical_1bit_byte_swar(dp, top + byte_x.to_int64(), st, wp, wq, meta) }
+      unsafe { ptr_write_i64(rp, d_off, out64) }
+    }
+    byte_x += 1
+  }
+  if whole * 8 < width {
+    let out64 = unsafe { vertical_1bit_byte_swar(dp, top + whole.to_int64(), st, wp, wq, meta) }
+    let rem = width - whole * 8
+    let base_dst = (whole * 8).to_int64()
+    for k in 0..<rem {
+      unsafe { ptr_write_u8(rp, base_dst + k.to_int64(), ((out64 >> (k * 8).to_int64()) & 0xFFL).to_int()) }
+    }
+  }
+  let _ = (data, row, w, pack8)
+}
+
+///| One sample of a one-channel row stored the way `mode` says (see `out_plain`).
+fn put_gray(out : Bytes, p : Int, b : Byte, mode : Int, lut : FixedArray[UInt]) -> Unit {
+  if mode == out_lut {
+    write_rgba(out, p, lut[b.to_int()])
+    return
+  }
+  out[p] = b
+  if mode != out_plain {
+    out[p + 1] = b
+    out[p + 2] = b
+    if mode == out_gray_opaque { out[p + 3] = 255.to_byte() }
+  }
+}
+
+///| Rare tap-count fallback (`n < 4` or `n >= 8`) shared by exact nonnegative horizontal gray loops so the
+///| common `4 <= n <= 7` hot loops stay spill-free.
+unsafe fn horizontal_gray_exact_other(
+  sp : Ptr,
+  s : Int64,
+  wp : Ptr,
+  q : Int64,
+  n : Int,
+) -> Int {
+  if n >= 8 {
+    let w0 = ptr_read_i64(sp, s)
+    if ((w0 ^ (w0 << 8)) & -256L) == 0L {
+      let end = s + n.to_int64() - 8L
+      let mut qs = s + 8L
+      let mut same = true
+      while same && qs < end {
+        same = ptr_read_i64(sp, qs) == w0
+        qs = qs + 8L
+      }
+      if same && ptr_read_i64(sp, end) == w0 {
+        return (w0 & 0xFFL).to_int()
+      }
+    }
+    let off = ptr_read_i32(wp, q + 8L)
+    let mut v = 16384
+    let mut ts = s
+    let mut kw = off.to_int64() * 4L
+    let mut rem = n
+    while rem >= 4 {
+      let b4 = ptr_read_i32(sp, ts)
+      v = v + (b4 & 255) * ptr_read_i32(wp, kw) +
+      ((b4 >> 8) & 255) * ptr_read_i32(wp, kw + 4L) +
+      ((b4 >> 16) & 255) * ptr_read_i32(wp, kw + 8L) +
+      ((b4 >> 24) & 255) * ptr_read_i32(wp, kw + 12L)
+      ts = ts + 4L
+      kw = kw + 16L
+      rem -= 4
+    }
+    while rem > 0 {
+      v = v + ptr_read_u8(sp, ts) * ptr_read_i32(wp, kw)
+      ts = ts + 1L
+      kw = kw + 4L
+      rem -= 1
+    }
+    return v >> 15
+  }
+  let off = ptr_read_i32(wp, q + 8L)
+  let kw = off.to_int64() * 4L
+  let mut v = 16384 + ptr_read_u8(sp, s) * ptr_read_i32(wp, kw)
+  if n >= 2 { v = v + ptr_read_u8(sp, s + 1L) * ptr_read_i32(wp, kw + 4L) }
+  if n >= 3 { v = v + ptr_read_u8(sp, s + 2L) * ptr_read_i32(wp, kw + 8L) }
+  v >> 15
+}
+
+///| Specialized exact nonnegative opaque-gray or LUT `horizontal_gray_row` loop (`base == 0`, `step == 4`).
+unsafe fn horizontal_gray_exact_rgba(
+  new_width : Int,
+  wp : Ptr,
+  f : Int,
+  sp : Ptr,
+  op : Ptr,
+  o : Int,
+  lp : Ptr,
+  block_limit : Int,
+  opaque : Bool,
+) -> Unit {
+  let mut q = f.to_int64() * 4L
+  let q_end = q + new_width.to_int64() * 12L
+  let mut p = o.to_int64()
+  let mut block = q
+  while q < q_end {
+    if q == block && block_limit >= 0 && q + 96L <= q_end {
+      block += 96L
+      let start = ptr_read_i32(wp, q)
+      if start <= block_limit {
+        // All 32 bytes are within src. Constant input and exact Q15
+        // weight sums imply the same lookup index for all eight outputs.
+        let at = start.to_int64()
+        let word = ptr_read_i64(sp, at)
+        let gray = word & 255L
+        if word == gray * 0x0101010101010101L && ptr_read_i64(sp, at + 8L) == word &&
+        ptr_read_i64(sp, at + 16L) == word && ptr_read_i64(sp, at + 24L) == word {
+          let rgba = if opaque { gray * 0x010101L | 0xFF000000L } else { ptr_read_i32(lp, gray * 4L).to_int64() & 0xFFFFFFFFL }
+          let pair = rgba | (rgba << 32)
+          ptr_write_i64(op, p, pair)
+          ptr_write_i64(op, p + 8L, pair)
+          ptr_write_i64(op, p + 16L, pair)
+          ptr_write_i64(op, p + 24L, pair)
+          p += 32L
+          q = block
+          continue
+        }
+      }
+    }
+    let first = ptr_read_i32(wp, q)
+    let n = ptr_read_i32(wp, q + 4L)
+    let s = first.to_int64()
+    let g = if (n - 4).reinterpret_as_uint() <= 3U {
+      let a = ptr_read_i32(sp, s)
+      let b = ptr_read_i32(sp, s + n.to_int64() - 4L)
+      if a == b && ((a ^ (a << 8)) & -256) == 0 {
+        a & 255
+      } else {
+        let kw = ptr_read_i32(wp, q + 8L).to_int64() * 4L
+        let mut v = 16384 +
+        (a & 255) * ptr_read_i32(wp, kw) +
+        ((a >> 8) & 255) * ptr_read_i32(wp, kw + 4L) +
+        ((a >> 16) & 255) * ptr_read_i32(wp, kw + 8L) +
+        ((a >> 24) & 255) * ptr_read_i32(wp, kw + 12L)
+        if n == 5 {
+          v = v + ((b >> 24) & 255) * ptr_read_i32(wp, kw + 16L)
+        } else if n == 6 {
+          v = v + ((b >> 16) & 255) * ptr_read_i32(wp, kw + 16L) +
+          ((b >> 24) & 255) * ptr_read_i32(wp, kw + 20L)
+        } else if n == 7 {
+          v = v + ((b >> 8) & 255) * ptr_read_i32(wp, kw + 16L) +
+          ((b >> 16) & 255) * ptr_read_i32(wp, kw + 20L) +
+          ((b >> 24) & 255) * ptr_read_i32(wp, kw + 24L)
+        }
+        v >> 15
+      }
+    } else {
+      horizontal_gray_exact_other(sp, s, wp, q, n)
+    }
+    ptr_write_i32(op, p, if opaque { g * 0x010101 | -16777216 } else { ptr_read_i32(lp, (g * 4).to_int64()) })
+    p = p + 4L
+    q = q + 12L
+  }
+}
+
+///| `horizontal_row` for one channel with a horizontal resize, through raw pointers. Returns false, having written
+///| nothing, when an address cannot be proven inside its buffer up front.
+fn horizontal_gray_row(
+  bank : FilterBank,
+  src : Bytes,
+  base : Int,
+  new_width : Int,
+  out : Bytes,
+  o : Int,
+  step : Int,
+  mode : Int,
+  lut : FixedArray[UInt],
+) -> Bool {
+  let w = bank.table
+  let f = bank.base
+  // The store below picks its branch from `mode`, and anything other than the four modes would take the `lut`
+  // branch: refuse it before any address is formed.
+  if mode != out_plain && mode != out_gray && mode != out_gray_opaque && mode != out_lut {
+    return false
+  }
+  let size = if mode == out_plain { 1 } else if mode == out_gray { 3 } else { 4 }
+  let last = o.to_int64() + (new_width - 1).to_int64() * step.to_int64() + size.to_int64()
+  if new_width <= 0 || f < 0 || f.to_int64() + 3L * new_width.to_int64() > w.length().to_int64() || o < 0 ||
+  step < size || last > out.length().to_int64() || base < 0 || (mode == out_lut && lut.length() < 256) {
+    return false
+  }
+  // Checked above: the `new_width` filter entries `w[f..f + 3 * new_width)` lie inside `w`, every store
+  // `out[o + x * step..+size)` inside `out`, and `lut` has an entry for every byte.
+  let wp = unsafe { fixed_array_data_ptr(w) }
+  let sp = unsafe { bytes_data_ptr(src) }
+  let op = unsafe { bytes_data_ptr(out) }
+  let lp = unsafe { fixed_array_data_ptr(lut) }
+  let slen = src.length().to_int64()
+  let sums = bank.sums
+  let exact_sum = bank.exact_sum
+  if !bank.valid || (!exact_sum && sums.length() < new_width) || base.to_int64() + bank.max_stop.to_int64() > slen {
+    return false
+  }
+  let nonneg = bank.nonneg
+  let exact_nonneg = nonneg && exact_sum
+  if exact_nonneg && base == 0 && step == 4 {
+    if mode == out_lut || mode == out_gray_opaque {
+      let limit = if bank.uniform_blocks { src.length() - 32 } else { -1 }
+      unsafe { horizontal_gray_exact_rgba(new_width, wp, f, sp, op, o, lp, limit, mode == out_gray_opaque) }
+      let _ = (w, src, out, lut)
+      return true
+    }
+  }
+  let b64 = base.to_int64()
+  let mut q = f.to_int64() * 4L
+  let mut p = o.to_int64()
+  let smp = unsafe { fixed_array_data_ptr(sums) }
+  for x in 0..<new_width {
+    let first = unsafe { ptr_read_i32(wp, q) }
+    let n = unsafe { ptr_read_i32(wp, q + 4L) }
+    let off = unsafe { ptr_read_i32(wp, q + 8L) }
+    let s = b64 + first.to_int64()
+    let mut g = 0
+    let mut done = false
+    if n >= 8 {
+      let w0 = unsafe { ptr_read_i64(sp, s) }
+      let b0 = w0 & 0xFFL
+      let pattern = b0 * 0x0101010101010101L
+      if w0 == pattern {
+        let end = s + n.to_int64() - 8L
+        let mut qs = s + 8L
+        let mut same = true
+        while same && qs < end {
+          same = unsafe { ptr_read_i64(sp, qs) } == pattern
+          qs = qs + 8L
+        }
+        if same && (unsafe { ptr_read_i64(sp, end) }) == pattern {
+          g = b0.to_int()
+          if !exact_sum {
+            let sum = unsafe { ptr_read_i32(smp, x.to_int64() * 4L) }
+            if sum != 32768 { g = q15_byte(16384 + g * sum).to_int() }
+          }
+          done = true
+        }
+      }
+    }
+    if !done {
+      let mut v = 16384
+      let mut ts = s
+      let mut kw = off.to_int64() * 4L
+      let mut rem = n
+      while rem >= 4 {
+        let b4 = unsafe { ptr_read_i32(sp, ts) }
+        v = v + (b4 & 255) * unsafe { ptr_read_i32(wp, kw) } +
+        ((b4 >> 8) & 255) * unsafe { ptr_read_i32(wp, kw + 4L) } +
+        ((b4 >> 16) & 255) * unsafe { ptr_read_i32(wp, kw + 8L) } +
+        ((b4 >> 24) & 255) * unsafe { ptr_read_i32(wp, kw + 12L) }
+        ts = ts + 4L
+        kw = kw + 16L
+        rem -= 4
+      }
+      while rem > 0 {
+        v = v + unsafe { ptr_read_u8(sp, ts) } * unsafe { ptr_read_i32(wp, kw) }
+        ts = ts + 1L
+        kw = kw + 4L
+        rem -= 1
+      }
+      g = if exact_nonneg || (nonneg && unsafe { ptr_read_i32(smp, x.to_int64() * 4L) } == 32768) {
+        v >> 15
+      } else {
+        q15_byte(v).to_int()
+      }
+    }
+    if mode == out_plain {
+      unsafe { ptr_write_u8(op, p, g) }
+    } else if mode == out_gray {
+      unsafe { ptr_write_u8(op, p, g) }
+      unsafe { ptr_write_u8(op, p + 1L, g) }
+      unsafe { ptr_write_u8(op, p + 2L, g) }
+    } else if mode == out_gray_opaque {
+      unsafe { ptr_write_i32(op, p, g | (g << 8) | (g << 16) | (255 << 24)) }
+    } else {
+      unsafe { ptr_write_i32(op, p, ptr_read_i32(lp, (g * 4).to_int64())) }
+    }
+    p = p + step.to_int64()
+    q = q + 12L
+  }
+  let _ = (w, src, out, lut, sums)
+  true
+}
+
+///| `horizontal_row` for three channels with a horizontal resize, through raw pointers. Returns false, having
+///| written nothing, when an address cannot be proven inside its buffer up front.
+fn horizontal_rgb_row(bank : FilterBank, src : Bytes, base : Int, new_width : Int, out : Bytes, o : Int, step : Int) -> Bool {
+  let w = bank.table
+  let f = bank.base
+  let last = o.to_int64() + (new_width - 1).to_int64() * step.to_int64() + 3L
+  if new_width <= 0 || f < 0 || f.to_int64() + 3L * new_width.to_int64() > w.length().to_int64() || o < 0 ||
+  step < 3 || last > out.length().to_int64() || base < 0 {
+    return false
+  }
+  // Checked above: the filter entries `w[f..f + 3 * new_width)` lie inside `w` and every store
+  // `out[o + x * step..+3)` inside `out`. Each filter's source and weight ranges are checked before they are read.
+  let wp = unsafe { fixed_array_data_ptr(w) }
+  let sp = unsafe { bytes_data_ptr(src) }
+  let op = unsafe { bytes_data_ptr(out) }
+  let slen = src.length().to_int64()
+  let sums = bank.sums
+  let exact_sum = bank.exact_sum
+  if !bank.valid || (!exact_sum && sums.length() < new_width) || base.to_int64() + bank.max_stop.to_int64() * 3L > slen {
+    return false
+  }
+  let nonneg = bank.nonneg
+  let exact_nonneg = nonneg && exact_sum
+  let mut q = f.to_int64() * 4L
+  let mut p = o.to_int64()
+  let smp = unsafe { fixed_array_data_ptr(sums) }
+  let b64 = base.to_int64()
+  for x in 0..<new_width {
+    let first = unsafe { ptr_read_i32(wp, q) }
+    let n = unsafe { ptr_read_i32(wp, q + 4L) }
+    let off = unsafe { ptr_read_i32(wp, q + 8L) }
+    let s = b64 + first.to_int64() * 3L
+    let r = unsafe { ptr_read_u8(sp, s) }
+    let g = unsafe { ptr_read_u8(sp, s + 1L) }
+    let b = unsafe { ptr_read_u8(sp, s + 2L) }
+    let mut same = n >= 4
+    if same {
+      let end = s + 3L * n.to_int64() - 11L
+      let mut t = s
+      while same && t < end {
+        same = unsafe { ptr_read_i64(sp, t) } == unsafe { ptr_read_i64(sp, t + 3L) }
+        t = t + 8L
+      }
+      same = same && unsafe { ptr_read_i64(sp, end) } == unsafe { ptr_read_i64(sp, end + 3L) }
+    }
+    if same {
+      let sum = if exact_sum { 32768 } else { unsafe { ptr_read_i32(smp, x.to_int64() * 4L) } }
+      if sum == 32768 {
+        unsafe { ptr_write_u8(op, p, r) }
+        unsafe { ptr_write_u8(op, p + 1L, g) }
+        unsafe { ptr_write_u8(op, p + 2L, b) }
+      } else {
+        unsafe { ptr_write_u8(op, p, q15_byte(16384 + r * sum).to_int()) }
+        unsafe { ptr_write_u8(op, p + 1L, q15_byte(16384 + g * sum).to_int()) }
+        unsafe { ptr_write_u8(op, p + 2L, q15_byte(16384 + b * sum).to_int()) }
+      }
+    } else if exact_nonneg {
+      // Nonnegative Q15 weights summing to 32768 keep each accumulator
+      // below 2^24. Pack R and B in separate 32-bit lanes. The final
+      // tap reads exactly three bytes, including at the image edge.
+      let mut rb = 0x00004000_00004000L
+      let mut green = 16384
+      let mut t = s
+      let mut k = off.to_int64() * 4L
+      for _ in 0..<(n - 1) {
+        let weight = unsafe { ptr_read_i32(wp, k) }
+        let px = unsafe { ptr_read_i32(sp, t) }
+        let pair = (px & 255).to_int64() | ((px & 0xFF0000).to_int64() << 16)
+        rb += pair * weight.to_int64()
+        green += ((px >> 8) & 255) * weight
+        t += 3L
+        k += 4L
+      }
+      let weight = unsafe { ptr_read_i32(wp, k) }
+      let pair = unsafe { ptr_read_u8(sp, t) }.to_int64() | (unsafe { ptr_read_u8(sp, t + 2L) }.to_int64() << 32)
+      rb += pair * weight.to_int64()
+      green += unsafe { ptr_read_u8(sp, t + 1L) } * weight
+      unsafe { ptr_write_u8(op, p, (rb >> 15).to_int() & 255) }
+      unsafe { ptr_write_u8(op, p + 1L, green >> 15) }
+      unsafe { ptr_write_u8(op, p + 2L, (rb >> 47).to_int()) }
+    } else {
+      let mut v0 = 16384
+      let mut v1 = 16384
+      let mut v2 = 16384
+      let mut t = s
+      let mut k = off.to_int64() * 4L
+      // First `n - 1` taps always have at least 4 bytes ahead of `t` within `[s, s + 3 * n)`.
+      for _ in 0..<(n - 1) {
+        let weight = unsafe { ptr_read_i32(wp, k) }
+        let px = unsafe { ptr_read_i32(sp, t) }
+        v0 = v0 + (px & 255) * weight
+        v1 = v1 + ((px >> 8) & 255) * weight
+        v2 = v2 + ((px >> 16) & 255) * weight
+        t = t + 3L
+        k = k + 4L
+      }
+      let weight = unsafe { ptr_read_i32(wp, k) }
+      v0 = v0 + unsafe { ptr_read_u8(sp, t) } * weight
+      v1 = v1 + unsafe { ptr_read_u8(sp, t + 1L) } * weight
+      v2 = v2 + unsafe { ptr_read_u8(sp, t + 2L) } * weight
+      if nonneg && (unsafe { ptr_read_i32(smp, x.to_int64() * 4L) }) == 32768 { unsafe {
+        ptr_write_u8(op, p, v0 >> 15) }
+      unsafe { ptr_write_u8(op, p + 1L, v1 >> 15) }
+      unsafe { ptr_write_u8(op, p + 2L, v2 >> 15) }
+      } else {
+        unsafe { ptr_write_u8(op, p, q15_byte(v0).to_int()) }
+        unsafe { ptr_write_u8(op, p + 1L, q15_byte(v1).to_int()) }
+        unsafe { ptr_write_u8(op, p + 2L, q15_byte(v2).to_int()) }
+      }
+    }
+    p = p + step.to_int64()
+    q = q + 12L
+  }
+  let _ = (w, src, out, sums)
+  true
+}
+
+///| pic-scale's horizontal pass over the source row at `src[base..]` (or a copy of it without a horizontal resize),
+///| writing channel `c` of output pixel `i` to `out[o + i * step + c]`; a single channel is stored at
+///| `out[o + i * step]` as `mode` says (see `out_plain`).
+fn horizontal_row(
+  bank : FilterBank,
+  resize : Bool,
+  src : Bytes,
+  base : Int,
+  channels : Int,
+  new_width : Int,
+  out : Bytes,
+  o : Int,
+  step : Int,
+  mode : Int,
+  lut : FixedArray[UInt],
+) -> Unit {
+  let mut p = o
+  if !resize {
+    if channels == 1 {
+      for x in 0..<new_width {
+        put_gray(out, p, src[base + x], mode, lut)
+        p = p + step
+      }
+    } else {
+      let mut s = base
+      for _ in 0..<new_width {
+        for c in 0..<channels {
+          out[p + c] = src[s + c]
+        }
+        s = s + channels
+        p = p + step
+      }
+    }
+    return
+  }
+  let w = bank.table
+  let f = bank.base
+  if channels == 1 {
+    if horizontal_gray_row(bank, src, base, new_width, out, o, step, mode, lut) { return }
+    for x in 0..<new_width {
+      let s = base + w[f + 3 * x]
+      let off = w[f + 3 * x + 2]
+      let mut v = 16384
+      for k in 0..<w[f + 3 * x + 1] {
+        v = v + src[s + k].to_int() * w[off + k]
+      }
+      put_gray(out, p, q15_byte(v), mode, lut)
+      p = p + step
+    }
+  } else if channels == 3 {
+    if horizontal_rgb_row(bank, src, base, new_width, out, o, step) { return }
+    for x in 0..<new_width {
+      let mut s = base + w[f + 3 * x] * 3
+      let off = w[f + 3 * x + 2]
+      let mut v0 = 16384
+      let mut v1 = 16384
+      let mut v2 = 16384
+      for k in 0..<w[f + 3 * x + 1] {
+        let weight = w[off + k]
+        v0 = v0 + src[s].to_int() * weight
+        v1 = v1 + src[s + 1].to_int() * weight
+        v2 = v2 + src[s + 2].to_int() * weight
+        s = s + 3
+      }
+      out[p] = q15_byte(v0)
+      out[p + 1] = q15_byte(v1)
+      out[p + 2] = q15_byte(v2)
+      p = p + step
+    }
+  } else {
+    for x in 0..<new_width {
+      let s = base + w[f + 3 * x] * channels
+      let off = w[f + 3 * x + 2]
+      let n = w[f + 3 * x + 1]
+      for c in 0..<channels {
+        let mut v = 16384
+        for k in 0..<n {
+          v = v + src[s + k * channels + c].to_int() * w[off + k]
+        }
+        out[p + c] = q15_byte(v)
+      }
+      p = p + step
+    }
+  }
+}
+
+///| A vertically repeated soft mask needs just one horizontal pass.
+fn repeated_mask_rows(plan : HermitePlan, data : Bytes) -> Bool {
+  let w = plan.width
+  let h = plan.height
+  if w <= 0 || h < 2 || w > data.length() / h { return false }
+  if h != plan.new_height {
+    let bank = plan.vertical
+    if !bank.valid || !bank.nonneg || bank.sums.length() < plan.new_height { return false }
+    // Same Q15 identity interval as vertical_row, for every output row.
+    for y in 0..<plan.new_height {
+      if bank.sums[y] < 32704 || bank.sums[y] > 32832 { return false }
+    }
+  }
+  // Compare the plane against itself shifted by one row, including
+  // the tail. Both spans fit because w*h <= data.length().
+  let ptr = unsafe { bytes_data_ptr(data) }
+  let step = w.to_int64()
+  let end = (h - 1).to_int64() * step
+  let mut i = 0L
+  while i + 8L <= end {
+    if (unsafe { ptr_read_i64(ptr, i) }) != (unsafe { ptr_read_i64(ptr, i + step) }) { return false }
+    i += 8L
+  }
+  while i < end {
+    if (unsafe { ptr_read_u8(ptr, i) }) != (unsafe { ptr_read_u8(ptr, i + step) }) { return false }
+    i += 1L
+  }
+  let _ = data
+  true
+}
+
+///| pic-scale's vertical pass followed by its horizontal pass, one output row at a time: the vertical pass fills a
+///| one-row buffer from which the horizontal pass writes the row, so no `width * new_height` intermediate plane is
+///| alive (the arithmetic is the two passes'). Channel `c` of output pixel `i` goes to `out[i * step + first + c]`;
+///| a single channel is stored at `out[i * step + first]` as `mode` says (see `out_plain`).
+fn resample_rows_into(
+  plan : HermitePlan,
+  data : Bytes,
+  channels : Int,
+  row : Bytes,
+  out : Bytes,
+  step : Int,
+  first : Int,
+  mode : Int,
+  lut : FixedArray[UInt],
+) -> Unit {
+  let new_width = plan.new_width
+  let stride = plan.width * channels
+  let vertical = plan.height != plan.new_height
+  let resize = plan.width != new_width
+  if channels == 1 && mode == out_plain && step == 4 && first == 3 &&
+  plan.new_height > 1 && new_width > 0 && new_width <= out.length() / 4 / plan.new_height &&
+  repeated_mask_rows(plan, data) {
+    horizontal_row(plan.horizontal, resize, data, 0, 1, new_width, out, first, step, mode, lut)
+    // Only alpha belongs to this pass. Leave the already resized RGB intact.
+    let dp = unsafe { bytes_data_ptr(out) }
+    let stride64 = new_width.to_int64() * 4L
+    for y in 1..<plan.new_height {
+      let dst = y.to_int64() * stride64
+      let mut x = 3L
+      while x < stride64 {
+        unsafe { ptr_write_u8(dp, dst + x, ptr_read_u8(dp, x)) }
+        x += 4L
+      }
+    }
+    let _ = out
+    return
+  }
+  for y in 0..<plan.new_height {
+    let o = y * new_width * step + first
+    if vertical {
+      vertical_row(plan.vertical, y, data, 0, stride, row)
+      horizontal_row(plan.horizontal, resize, row, 0, channels, new_width, out, o, step, mode, lut)
+    } else {
+      horizontal_row(plan.horizontal, resize, data, y * stride, channels, new_width, out, o, step, mode, lut)
+    }
+  }
+}
+
+fn resample_hermite(
+  data : Bytes,
+  width : Int,
+  height : Int,
+  new_width : Int,
+  new_height : Int,
+  channels : Int,
+  limits : Limits,
+) -> Result[Bytes, RenderError] {
+  check_hermite(data, width, height, new_width, new_height, channels, limits)?
+  if width == new_width && height == new_height { return Ok(data) }
+  let plan = HermitePlan::new(width, height, new_width, new_height)
+  let row = Bytes::new(if height != new_height { width * channels } else { 0 })
+  let out = Bytes::new(new_width * new_height * channels)
+  resample_rows_into(plan, data, channels, row, out, channels, 0, out_plain, [])
+  Ok(out)
+}

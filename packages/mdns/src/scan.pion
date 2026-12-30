@@ -1,0 +1,412 @@
+///| Zero-copy reading of mDNS datagrams: names are walked in place
+///| (compression pointers only backwards, at most 255 bytes and 128 jumps)
+///| and flattened, lower-cased, into a scratch buffer only where compared;
+///| only what a discovery needs is materialised. Same result as
+///| `parse_inbound_reference` (tested differentially) without allocating
+///| a record tree per packet.
+import "dns"
+import "netaddr"
+
+/// Flattens the (possibly compressed) name at `pos` into `out` (lower-cased
+/// wire form, root byte included) and returns `(length, offset after the
+/// name in place)`, or `(-1, -1)` if malformed.
+fn flatten(buf : Bytes, pos : Int, mut out : Bytes) -> (Int, Int) {
+  flatten_at(buf, pos, mut out, 0)
+}
+
+/// `flatten` writing at `base` in `out` (which must have 255 bytes there).
+fn flatten_at(buf : Bytes, pos : Int, mut out : Bytes, base : Int) -> (Int, Int) {
+  let n = buf.length()
+  let mut cur = pos
+  let mut len = 0
+  let mut after = -1
+  let mut ceiling = pos
+  let mut jumps = 0
+  while true {
+    if cur >= n {
+      return (-1, -1)
+    }
+    let b = buf[cur].to_int()
+    if b == 0 {
+      if len + 1 > 255 {
+        return (-1, -1)
+      }
+      out[base + len] = (0).to_byte()
+      len = len + 1
+      if after < 0 {
+        after = cur + 1
+      }
+      return (len, after)
+    }
+    let tag = b & 0xC0
+    if tag == 0xC0 {
+      if cur + 1 >= n {
+        return (-1, -1)
+      }
+      let target = ((b & 0x3F) << 8) | buf[cur + 1].to_int()
+      if after < 0 {
+        after = cur + 2
+      }
+      // only backwards, strictly decreasing, past the header: no loops
+      if target < 12 || target >= ceiling {
+        return (-1, -1)
+      }
+      jumps = jumps + 1
+      if jumps > 128 {
+        return (-1, -1)
+      }
+      ceiling = target
+      cur = target
+    } else if tag == 0 {
+      if cur + 1 + b > n || len + 1 + b >= 255 {
+        return (-1, -1)
+      }
+      out[base + len] = b.to_byte()
+      let o = base + len + 1
+      let src = cur + 1
+      for k in 0..<b {
+        let c = buf[src + k]
+        out[o + k] = if c >= b'A' && c <= b'Z' { (c.to_int() + 32).to_byte() } else { c }
+      }
+      len = len + 1 + b
+      cur = cur + 1 + b
+    } else {
+      return (-1, -1)
+    }
+  }
+  (-1, -1)
+}
+
+fn region_eq(a : Bytes, a_off : Int, b : Bytes, b_off : Int, len : Int) -> Bool {
+  for i in 0..<len {
+    if a[a_off + i] != b[b_off + i] {
+      return false
+    }
+  }
+  true
+}
+
+fn u16_at(b : Bytes, p : Int) -> Int {
+  (b[p].to_int() << 8) | b[p + 1].to_int()
+}
+
+/// The offset after the name at `pos`, checked as `flatten` does but
+/// without copying it; -1 if malformed.
+fn name_end(buf : Bytes, pos : Int) -> Int {
+  let n = buf.length()
+  let mut cur = pos
+  let mut len = 0
+  let mut after = -1
+  let mut ceiling = pos
+  let mut jumps = 0
+  while true {
+    if cur >= n {
+      return -1
+    }
+    let b = buf[cur].to_int()
+    if b == 0 {
+      if len + 1 > 255 {
+        return -1
+      }
+      return if after < 0 { cur + 1 } else { after }
+    }
+    let tag = b & 0xC0
+    if tag == 0xC0 {
+      if cur + 1 >= n {
+        return -1
+      }
+      let target = ((b & 0x3F) << 8) | buf[cur + 1].to_int()
+      if after < 0 {
+        after = cur + 2
+      }
+      if target < 12 || target >= ceiling {
+        return -1
+      }
+      jumps = jumps + 1
+      if jumps > 128 {
+        return -1
+      }
+      ceiling = target
+      cur = target
+    } else if tag == 0 {
+      if cur + 1 + b > n || len + 1 + b >= 255 {
+        return -1
+      }
+      len = len + 1 + b
+      cur = cur + 1 + b
+    } else {
+      return -1
+    }
+  }
+  -1
+}
+
+/// Skips an already validated name in place.
+fn skip_name(buf : Bytes, pos : Int) -> Int {
+  let mut p = pos
+  while true {
+    let b = buf[p].to_int()
+    if b == 0 {
+      return p + 1
+    }
+    if (b & 0xC0) == 0xC0 {
+      return p + 2
+    }
+    p = p + 1 + b
+  }
+  p
+}
+
+fn region_eq_sw(w : Bytes, off : Int, len : Int, sw : Bytes, sw_off : Int, sw_len : Int) -> Bool {
+  if len != sw_len {
+    return false
+  }
+  for i in 0..<len {
+    if w[off + i] != sw[sw_off + i] {
+      return false
+    }
+  }
+  true
+}
+
+/// The zero-copy `handle_msg` (see `parse_inbound_reference` for the rules):
+/// one validating walk over every record that also reads the SRV and TXT
+/// answers, then one walk for the A/AAAA records.
+pub fn parse_inbound(buf : Bytes, service : dns::Name) -> Inbound {
+  let mut arena = Bytes::new(1024)
+  scan_inbound(buf, service.to_lowercase().wire, mut arena)
+}
+
+/// `parse_inbound` with the service's lower-cased wire name and a reusable
+/// scratch buffer (at least 512 bytes; replaced if it must grow).
+pub fn scan_inbound(buf : Bytes, sw : Bytes, mut arena : Bytes) -> Inbound {
+  let n = buf.length()
+  if n < 12 {
+    return Inbound::Ignored
+  }
+  if arena.length() < 512 {
+    arena = Bytes::new(1024)
+  }
+  let qd = u16_at(buf, 4)
+  let an = u16_at(buf, 6)
+  let ns = u16_at(buf, 8)
+  let ar = u16_at(buf, 10)
+  if an + ns + ar > max_records {
+    return Inbound::Ignored
+  }
+  let swl = sw.length()
+  // scratch at 0..256, SRV targets from 256 on
+  let mut arena_used = 256
+  let mut pos = 12
+  let mut is_query = false
+  for _ in 0..<qd {
+    let (len, after) = flatten_at(buf, pos, mut arena, 0)
+    if len < 0 || after + 4 > n {
+      return Inbound::Ignored
+    }
+    let qtype = u16_at(buf, after)
+    let qclass = u16_at(buf, after + 2)
+    if !is_query && is_class_in(qclass) && qtype == dns::type_ptr && region_eq_sw(arena, 0, len, sw, 0, swl) {
+      is_query = true
+    }
+    pos = after + 4
+  }
+  let records_at = pos
+  let total = an + ns + ar
+  // (target offset in arena, target length, port, peer id)
+  let mut ports : Array[(Int, Int, Int, String)] = []
+  let mut txts : Array[(String, Array[TxtAttr])] = []
+  let mut ttls : Array[(String, Int64)] = []
+  for r in 0..<total {
+    let owner = pos
+    let after = name_end(buf, pos)
+    if after < 0 || after + 10 > n {
+      return Inbound::Ignored
+    }
+    let rtype = u16_at(buf, after)
+    let rclass = u16_at(buf, after + 2)
+    let rdlen = u16_at(buf, after + 8)
+    let rdata = after + 10
+    if rdata + rdlen > n {
+      return Inbound::Ignored
+    }
+    pos = rdata + rdlen
+    if is_query || r >= an || !(rtype == dns::type_srv || rtype == dns::type_txt) || !is_class_in(rclass) {
+      continue
+    }
+    let (len, _) = flatten_at(buf, owner, mut arena, 0)
+    let l0 = arena[0].to_int()
+    if l0 == 0 || !region_eq_sw(arena, 1 + l0, len - 1 - l0, sw, 0, swl) {
+      continue
+    }
+    let peer_id = match first_label_in_place(buf, owner) {
+      Some(p) => p
+      None => continue
+    }
+    if rtype == dns::type_srv {
+      if rdlen < 7 {
+        return Inbound::Ignored
+      }
+      let ttl = (buf[after + 4].to_int().to_int64() << 24) | (u16_at(buf, after + 5).to_int64() << 8) | buf[after + 7].to_int().to_int64()
+      let port = u16_at(buf, rdata + 4)
+      if arena_used + 256 > arena.length() {
+        let mut bigger = Bytes::new(arena.length() * 2)
+        arena.blit_to(bigger, 0, 0, arena_used)
+        arena = bigger
+      }
+      let (tl, tafter) = flatten_at(buf, rdata + 6, mut arena, arena_used)
+      if tl < 0 || tafter != rdata + rdlen {
+        return Inbound::Ignored
+      }
+      ports.push((arena_used, tl, port, peer_id))
+      arena_used = arena_used + tl
+      let mut found = false
+      for i in 0..<ttls.length() {
+        if ttls[i].0 == peer_id {
+          found = true
+          if ttl < ttls[i].1 {
+            ttls[i] = (peer_id, ttl)
+          }
+        }
+      }
+      if !found {
+        ttls.push((peer_id, ttl))
+      }
+    } else {
+      let mut idx = -1
+      for i in 0..<txts.length() {
+        if txts[i].0 == peer_id {
+          idx = i
+        }
+      }
+      if idx < 0 {
+        txts.push((peer_id, []))
+        idx = txts.length() - 1
+      }
+      let mut map = txts[idx].1
+      let end = rdata + rdlen
+      let mut p = rdata
+      while p < end {
+        let sl = buf[p].to_int()
+        if p + 1 + sl > end {
+          return Inbound::Ignored
+        }
+        let s = buf.slice(p + 1, p + 1 + sl)
+        p = p + 1 + sl
+        if sl == 0 || !valid_utf8(s) {
+          continue
+        }
+        let mut eq = -1
+        for q in 0..<sl {
+          if s[q].to_int() == 61 {
+            eq = q
+            break
+          }
+        }
+        if eq < 0 {
+          txt_set(mut map, s.to_string(), None, true)
+        } else {
+          txt_set(mut map, s.slice(0, eq).to_string(), Some(s.slice(eq + 1, sl).to_string()), true)
+        }
+      }
+    }
+  }
+  if is_query {
+    return Inbound::Query
+  }
+  let mut out : Array[Announced] = []
+  if ports.length() == 0 {
+    append_goodbyes(mut out, ttls, txts)
+    return Inbound::Response(out)
+  }
+  // addresses: additionals first, then A/AAAA answers
+  for pass in 0..<2 {
+    pos = records_at
+    for r in 0..<total {
+      let owner = pos
+      let after = skip_name(buf, pos)
+      let rtype = u16_at(buf, after)
+      let rclass = u16_at(buf, after + 2)
+      let rdlen = u16_at(buf, after + 8)
+      let rdata = after + 10
+      pos = rdata + rdlen
+      let in_section = if pass == 0 { r >= an + ns } else { r < an }
+      if !in_section || !(rtype == dns::type_a || rtype == dns::type_aaaa) || !is_class_in(rclass) {
+        continue
+      }
+      let (len, _) = flatten_at(buf, owner, mut arena, 0)
+      let l0 = arena[0].to_int()
+      // `x.local.`
+      if l0 == 0 || len != 1 + l0 + 7 || !is_local_suffix(arena, 1 + l0) {
+        continue
+      }
+      let ip = if rtype == dns::type_a {
+        if rdlen != 4 {
+          return Inbound::Ignored
+        }
+        netaddr::IpAddr::V4(netaddr::Ipv4Addr::{ bits: (buf[rdata].to_int().to_uint() << 24) | (buf[rdata + 1].to_int().to_uint() << 16) | (buf[rdata + 2].to_int().to_uint() << 8) | buf[rdata + 3].to_int().to_uint() })
+      } else {
+        if rdlen != 16 {
+          return Inbound::Ignored
+        }
+        let mut hi = 0UL
+        let mut lo = 0UL
+        for q in 0..<8 {
+          hi = (hi << 8) | buf[rdata + q].to_int().to_int64().to_uint64()
+          lo = (lo << 8) | buf[rdata + 8 + q].to_int().to_int64().to_uint64()
+        }
+        netaddr::IpAddr::V6(netaddr::Ipv6Addr::{ high: hi, low: lo })
+      }
+      for p in ports {
+        if !region_eq_sw(arena, 0, len, arena, p.0, p.1) {
+          continue
+        }
+        let mut idx = -1
+        for i in 0..<out.length() {
+          if out[i].peer_id == p.3 {
+            idx = i
+          }
+        }
+        if idx < 0 {
+          let mut ttl = 0L
+          for t in ttls {
+            if t.0 == p.3 {
+              ttl = t.1
+            }
+          }
+          let mut txt : Array[TxtAttr] = []
+          for t in txts {
+            if t.0 == p.3 {
+              txt = t.1
+            }
+          }
+          out.push(Announced::{ peer_id: p.3, addrs: [], txt: txt, ttl: ttl })
+          idx = out.length() - 1
+        }
+        let mut addrs = out[idx].addrs
+        insert_addr(mut addrs, (ip, p.2))
+      }
+    }
+  }
+  append_goodbyes(mut out, ttls, txts)
+  Inbound::Response(out)
+}
+
+fn is_local_suffix(w : Bytes, off : Int) -> Bool {
+  w[off].to_int() == 5 && w[off + 1].to_int() == 108 && w[off + 2].to_int() == 111 && w[off + 3].to_int() == 99 && w[off + 4].to_int() == 97 && w[off + 5].to_int() == 108 && w[off + 6].to_int() == 0
+}
+
+/// The first label of the (already validated) name at `pos`, with its
+/// original case, if it is UTF-8.
+fn first_label_in_place(buf : Bytes, pos : Int) -> Option[String] {
+  let mut p = pos
+  while (buf[p].to_int() & 0xC0) == 0xC0 {
+    p = ((buf[p].to_int() & 0x3F) << 8) | buf[p + 1].to_int()
+  }
+  let l = buf[p].to_int()
+  let label = buf.slice(p + 1, p + 1 + l)
+  if !valid_utf8(label) {
+    return None
+  }
+  Some(label.to_string())
+}

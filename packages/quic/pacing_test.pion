@@ -1,0 +1,1089 @@
+///| A client with a NewReno window of `window` bytes on a path of `rtt_us` (one RTT sample).
+fn paced_client(window : Int64, rtt_us : Int64) -> QuicClient {
+  let tp = TransportParams::{ ..TransportParams::default(), max_datagram_frame_size: Some(1500UL) }
+  let cc = NewReno::new(1200L)
+  cc.window = window
+  let c = fixture_app_with_mtu(tp, tp, 1200, cc)
+  c.conn.rtt = RttState::initial()
+  c.conn.rtt.sample(rtt_us, 0L)
+  c.conn.first_rtt_at = Some(0L)
+  c
+}
+
+///| Queue 1000-byte DATAGRAMs up to `n` and poll at `now_us`: (packets, bytes) sent.
+fn paced_poll(c : QuicClient, n : Int, now_us : Int64) -> (Int, Int) {
+  let mut queued = 0
+  while queued < n && c.datagram_room() > 0 {
+    require_ok(c.send_datagram(Bytes::new(1000)))
+    queued += 1
+  }
+  let mut packets = 0
+  let mut bytes = 0
+  for ev in c.poll_us(now_us) {
+    if ev is QuicEvent::SendDatagram(data) {
+      packets += 1
+      bytes += data.length()
+    }
+  }
+  (packets, bytes)
+}
+
+test "pacing holds a 50 Mbit/s, 40 ms path to its rate in bursts of at most ten packets" {
+  // 1.25 x 200 kB per 40 ms = 6.25 MB/s (50 Mbit/s); a 1 ms quantum (6.25 kB) is below ten packets.
+  let c = paced_client(200000L, 40000L)
+  let start = 10000000L
+  let mut total = 0
+  let mut most = 0
+  for step in 0..<20 {
+    let now = start + step.to_int64() * 1000L
+    let (packets, bytes) = paced_poll(c, 64, now)
+    total += bytes
+    if packets > most { most = packets }
+    if !(c.conn.pace_at > now) { panic("a backlogged WAN sender waits for its rate after every burst") }
+  }
+  if !(most <= 10) { panic("no burst exceeds ten packets on a WAN path") }
+  // 19 ms at 6.25 MB/s plus one ten-packet burst, within the rounding of the last packet.
+  let paced = 19L * 6250L
+  if !(total.to_int64() >= paced * 9L / 10L) { panic("the pacer keeps the rate") }
+  if !(total.to_int64() <= paced + 11L * 1200L) { panic("the pacer never exceeds rate plus one burst") }
+  c.abort()
+}
+
+test "pacing never holds back a loopback path whose window drains faster than one quantum" {
+  // 1.25 x 128 kB per 200 us = 800 MB/s: 64 packets of 1 kB take 80 us of the rate.
+  let c = paced_client(128000L, 200L)
+  let start = 10000000L
+  let (first, _) = paced_poll(c, 1, start)
+  if !(first == 1) { panic("one packet opens the flight") }
+  let (burst, _) = paced_poll(c, 63, start + 100L)
+  if !(burst == 63) { panic("a 63-packet burst goes out in one instant") }
+  // The previous pacer put the release time 1 to 5 us ahead after 25 packets, which an event loop
+  // with 1 ms timers turned into a 1 ms sleep.
+  if !(c.conn.pace_at <= start + 100L) { panic("the release time stays at or before now") }
+  if !(c.conn.spaces[2].peek() is None) { panic("nothing waits for a timer") }
+  c.abort()
+}
+
+test "empty application send clears stale pacing deferral without consuming a future ACK" {
+  let c = paced_client(128000L, 200L)
+  let conn = c.conn
+  let history = conn.spaces[2].history
+  conn.pace_deferred = true
+  let later = conn.now + 100L
+  history.deadline = later
+  if !(conn.make_packet_raw(2, 1200).length() == 0) { panic("empty send") }
+  if !(!conn.pace_deferred && history.deadline == later) { panic("preserve delayed ACK") }
+  c.abort()
+}
+
+///| What `coarse_run` saw.
+struct CoarseRun {
+  mut done : Bool
+  mut ms : Int64
+  mut most : Int64
+  ///| The event loop found data that only pacing held back.
+  mut held : Bool
+}
+
+///| A path from the client to the server whose two ends wake every `tick` ms only: a datagram arrives at the first
+///| wakeup at least `delay` ms after it left.
+struct CoarseLink {
+  net : Net
+  tick : Int64
+  delay : Int64
+  ///| Bytes per ms the path carries to the server (0: no limit), and the bytes that may wait for it.
+  rate : Int64
+  queue : Int64
+  ///| Drop every so many datagrams to the server (0: none).
+  drop_every : Int
+  mut drop_next : Bool
+  mut count : Int
+  mut free_at : Int64
+  up : Array[(Int64, Bytes)]
+  down : Array[(Int64, Bytes)]
+  sink : Sink
+}
+
+fn CoarseLink::new(tag : Int, tick : Int64, delay : Int64) -> CoarseLink {
+  CoarseLink::with_net(h_net(tag), tick, delay)
+}
+
+fn CoarseLink::with_net(net : Net, tick : Int64, delay : Int64) -> CoarseLink {
+  net.start()
+  net.client.conn.rtt = RttState::initial()
+  net.client.conn.rtt.sample(max_i64(tick, 2L * delay) * 1000L, 0L)
+  CoarseLink::{
+    net, tick, delay, rate: 0L, queue: 0L, drop_every: 0, drop_next: false, count: 0, free_at: 0L, up: [], down: [],
+    sink: Sink::new(),
+  }
+}
+
+fn CoarseLink::cubic(self : CoarseLink) -> Cubic {
+  match self.net.client.conn.cubic { Some(c) => c; None => panic("CUBIC is the default") }
+}
+
+fn CoarseLink::send_up(self : CoarseLink) -> Unit {
+  for w in self.net.to_server {
+    self.count += 1
+    if self.drop_next || self.drop_every > 0 && self.count % self.drop_every == 0 {
+      self.drop_next = false
+      continue
+    }
+    let mut at = self.net.now
+    if self.rate > 0L {
+      // `free_at` counts bytes, so that small packets do not round up to a whole millisecond.
+      let free = max_i64(self.free_at, at * self.rate)
+      if free - at * self.rate > self.queue { continue }
+      self.free_at = free + w.data.length().to_int64()
+      at = self.free_at / self.rate
+    }
+    self.up.push((at + self.delay, w.data))
+  }
+  self.net.to_server = []
+}
+
+///| The datagrams of `queue` that arrived by `now`, taken out of it.
+fn coarse_arrived(queue : Array[(Int64, Bytes)], now : Int64) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  let kept : Array[(Int64, Bytes)] = []
+  for entry in queue {
+    let (at, data) = entry
+    if at <= now { out.push(data) } else { kept.push(entry) }
+  }
+  queue.clear()
+  for entry in kept { queue.push(entry) }
+  out
+}
+
+///| One wakeup of both ends, the sender first.
+fn CoarseLink::step(self : CoarseLink, src : Source, run : CoarseRun) -> Unit {
+  let net = self.net
+  net.now = net.now + self.tick
+  let to_client = PathAddr::new(net.client_local, qhx(server_addr))
+  for data in coarse_arrived(self.down, net.now) {
+    net.take_client(net.client.receive_with_meta(data, to_client, EcnCodepoint::NotEct, net.now))
+  }
+  src.pump_client(net.client)
+  net.take_client(net.client.poll(net.now))
+  let conn = net.client.conn
+  if conn.pace_at > conn.now && conn.spaces[2].has_pending() { run.held = true }
+  self.send_up()
+  let to_server = PathAddr::new(qhx(server_addr), net.client_seen(net.client_local))
+  for data in coarse_arrived(self.up, net.now) { net.take_server(net.ep.receive(data, to_server, EcnCodepoint::NotEct, net.now)) }
+  net.take_server(net.ep.poll(net.now))
+  for w in net.to_client { self.down.push((net.now + self.delay, w.data)) }
+  net.to_client = []
+  while net.seen_s < net.server_events.length() {
+    let (_, e) = net.server_events[net.seen_s]
+    self.sink.absorb(e)
+    net.seen_s = net.seen_s + 1
+  }
+  run.ms = run.ms + self.tick
+  run.most = max_i64(run.most, conn.cc.cwnd_bytes())
+  if src.sent == src.total && self.sink.finished(src.id) { run.done = true }
+}
+
+fn CoarseLink::run(self : CoarseLink, src : Source, budget_ms : Int64) -> CoarseRun {
+  let run = CoarseRun::{ done: false, ms: 0L, most: 0L, held: false }
+  while run.ms < budget_ms && !run.done { self.step(src, run) }
+  if self.sink.corrupt { panic("the data arrives as it was sent") }
+  run
+}
+
+test "a sender whose event loop wakes every 33 ms leaves the initial window, and stops near its send buffer" {
+  let link = CoarseLink::new(120, 33L, 0L)
+  let buffer = 262144L
+  require_ok(link.net.client.set_send_buffer_limit(262144))
+  if !(link.cubic().cwnd_bytes() < 20000L) { panic("the default window: a precondition") }
+  let run = link.run(Source::{ id: open_bidi(link.net.client), total: 4000000, sent: 0 }, 8000L)
+  if !run.held { panic("pacing holds data back: a precondition") }
+  if !run.done { panic("4 MB in 8 s: " + link.sink.got(0UL).to_string() + " bytes, window " + run.most.to_string()) }
+  if !(run.most > 120000L) { panic("the window grows well past its start: " + run.most.to_string()) }
+  // Growth ends once the window is twice the demand. The acknowledgements of one wakeup all count at one instant,
+  // and so does the flight that leaves then: at most two flights more.
+  if !(run.most <= 4L * buffer) { panic("a window that the send buffer cannot fill does not grow: " + run.most.to_string()) }
+}
+
+test "a sender whose event loop wakes every 33 ms grows its window again after a loss" {
+  let link = CoarseLink::new(121, 33L, 0L)
+  let src = Source::{ id: open_bidi(link.net.client), total: 16000000, sent: 0 }
+  let run = CoarseRun::{ done: false, ms: 0L, most: 0L, held: false }
+  let cubic = link.cubic()
+  cubic.window = 60000L
+  link.step(src, run)
+  link.drop_next = true
+  while cubic.window < cubic.threshold && run.ms < 3000L { link.step(src, run) }
+  let reduced = cubic.cwnd_bytes()
+  if !(cubic.threshold == reduced && reduced < run.most) { panic("one loss ends slow start") }
+  run.held = false
+  let until = run.ms + 6000L
+  let mut window_limited = false
+  let conn = link.net.client.conn
+  while run.ms < until && !run.done {
+    link.step(src, run)
+    if conn.spaces[2].has_pending() && !conn.cc.can_send(conn.space_send_mtu(2).to_int64()) { window_limited = true }
+  }
+  if !(run.held || window_limited) { panic("the sender stays backlogged during recovery") }
+  if !(cubic.threshold == reduced) { panic("no other loss") }
+  if !(cubic.cwnd_bytes() >= reduced * 5L / 4L) { panic("congestion avoidance grows: " + reduced.to_string() + " to " + cubic.cwnd_bytes().to_string()) }
+}
+
+test "small writes that pacing spreads out do not grow a large window" {
+  let link = CoarseLink::new(122, 5L, 50L)
+  let cubic = link.cubic()
+  cubic.window = 120000L
+  let run = CoarseRun::{ done: false, ms: 0L, most: 0L, held: false }
+  let src = Source::{ id: open_bidi(link.net.client), total: 4000000, sent: 0 }
+  // 20 kB every 300 ms: more than one burst, a sixth of the window.
+  for _ in 0..<20 {
+    let _ = require_ok(link.net.client.write_stream(src.id, pattern(src.id, src.sent, 20000), false))
+    src.sent = src.sent + 20000
+    let idle = Source::{ id: src.id, total: src.sent, sent: src.sent }
+    for _ in 0..<60 { link.step(idle, run) }
+  }
+  if !run.held { panic("pacing holds data back: a precondition") }
+  if !(link.sink.got(src.id) == 400000) { panic("all of it arrives") }
+  if !(cubic.cwnd_bytes() == 120000L) { panic("an application-limited window stays: " + cubic.cwnd_bytes().to_string()) }
+}
+
+test "a lossy 5 Mbit/s, 40 ms path completes with a window that its losses keep down" {
+  let link = CoarseLink::{ ..CoarseLink::new(123, 5L, 20L), rate: 625L, queue: 50000L, drop_every: 150 }
+  let run = link.run(Source::{ id: open_bidi(link.net.client), total: 2000000, sent: 0 }, 12000L)
+  if !run.done { panic("2 MB in 12 s: " + link.sink.got(0UL).to_string()) }
+  let cubic = link.cubic()
+  if !(cubic.recovery_start > 0L && cubic.threshold < run.most) { panic("losses reduce the window") }
+  // The path holds 25 kB and its queue 50 kB; the window never runs far beyond them.
+  if !(run.most <= 200000L && cubic.cwnd_bytes() < run.most) { panic("bounded by losses: " + run.most.to_string()) }
+}
+
+fn CoarseLink::bbr3(tag : Int, tick : Int64, delay : Int64) -> CoarseLink {
+  let client = bbr3_client(Bbr3Config::default(), TransportExtensions::default(), tag)
+  require_ok(client.set_max_send_udp_payload_size(1452))
+  CoarseLink::with_net(h_net_with(client, h_endpoint_config()), tick, delay)
+}
+
+test "BBRv3 reaches line rate when its host polls every 33 ms" (world : World) {
+  let total = 5300000
+  let mut passed = true
+  for setup in [(124, 0L, 0L, 0L), (125, 20L, 0L, 0L), (126, 20L, 2500L, 100000L)] {
+    let (tag, delay, rate, queue) = setup
+    let link = CoarseLink::{ ..CoarseLink::bbr3(tag, 33L, delay), rate, queue }
+    let src = Source::{ id: open_bidi(link.net.client), total, sent: 0 }
+    let run = link.run(src, 16000L)
+    let received = link.sink.got(src.id).to_int64()
+    let throughput = received * 1000L / run.ms
+    io_println(world, "33 ms polling, delay " + delay.to_string() + " ms, rate " + rate.to_string() + " B/ms: " +
+      run.ms.to_string() + " ms, " + throughput.to_string() + " B/s, peak cwnd " + run.most.to_string() + " B")
+    if rate == 0L {
+      passed = passed && run.done && run.held && run.ms <= 2000L && run.most > 200000L
+    } else {
+      passed = passed && run.done && received * 4L >= run.ms * rate * 3L
+    }
+  }
+  if !passed { panic("BBRv3 must sustain throughput on coarse hosts") }
+}
+
+test "pacing quantum adapts to coarse wakeups and decays once wakeups are timely" {
+  let client = paced_client(200000L, 400000L)
+  let start = 10000000L
+  let _ = paced_poll(client, 64, start)
+  let (coarse, _) = paced_poll(client, 64, start + 33000L)
+  if !(client.conn.pace_quantum_ps > pacing_max_burst_ps && coarse > 12) { panic("late wakeup grows the pacing quantum") }
+  let mut most = 0
+  for step in 1..=16 {
+    let (packets, _) = paced_poll(client, 64, start + 33000L + step.to_int64() * 1000L)
+    if packets > most { most = packets }
+  }
+  if !(client.conn.pace_quantum_ps == pacing_max_burst_ps && most <= 10) { panic("only a coarse wakeup warrants a larger burst: " + coarse.to_string() + "/" + most.to_string()) }
+  client.abort()
+}
+
+test "BBRv1 timely loop caps LAN (min_rtt < 10 ms) at 96 pkts / 2 ms and WAN (min_rtt >= 10 ms) at 32 pkts / 1.25 ms while coarse loops and BBRv3 keep 256" {
+  let tp = TransportParams::{ ..TransportParams::default(), max_datagram_frame_size: Some(1500UL) }
+  // 1. Sub-10ms LAN path (min_rtt = 500 us) keeps 96-packet timely burst cap even when queueing raises smoothed_rtt above 10 ms.
+  let c_lan = fixture_bbr_client(tp, tp, 1200)
+  let conn_lan = c_lan.conn
+  let bbr_lan = require_some(conn_lan.bbr)
+  conn_lan.rtt = RttState::initial()
+  conn_lan.rtt.sample(500L, 0L)
+  for _ in 0..<16 {
+    conn_lan.rtt.sample(15000L, 0L)
+  }
+  if !(conn_lan.rtt.min_rtt_us == 500L && conn_lan.rtt.smoothed_rtt_us > 10000L) {
+    panic("LAN precondition: min_rtt_us must stay 500 us while smoothed_rtt_us exceeds 10 ms")
+  }
+  conn_lan.first_rtt_at = Some(0L)
+  bbr_lan.on_delivery_sample(100000000L, 0L, 100000000L, 100000000L, 100000L, 500L, 100000L, false, false)
+  conn_lan.now = 10000000L
+  conn_lan.pace_quantum_ps = pacing_max_burst_ps
+  conn_lan.pace_at = conn_lan.now - 100000L
+  conn_lan.pace_frac_ps = 0L
+  let mut lan_fast = 0
+  while conn_lan.pace_at <= conn_lan.now && lan_fast < 300 {
+    conn_lan.pace_sent(1200L, 1200L, true)
+    lan_fast += 1
+  }
+  if !(lan_fast == 96) {
+    panic("timely LAN BBR packet burst cap must stay 96 under queueing jitter, got " + lan_fast.to_string())
+  }
+
+  // 1b. Exact min_rtt threshold boundary: 9999 us -> 96 packets (LAN), 10000 us -> 32 packets (WAN).
+  conn_lan.rtt = RttState::initial()
+  conn_lan.rtt.sample(9999L, 0L)
+  conn_lan.pace_quantum_ps = pacing_max_burst_ps
+  conn_lan.pace_at = conn_lan.now - 100000L
+  conn_lan.pace_frac_ps = 0L
+  let mut edge_lan = 0
+  while conn_lan.pace_at <= conn_lan.now && edge_lan < 300 {
+    conn_lan.pace_sent(1200L, 1200L, true)
+    edge_lan += 1
+  }
+  if !(edge_lan == 96) {
+    panic("min_rtt = 9999 us must stay on LAN 96-packet cap, got " + edge_lan.to_string())
+  }
+  conn_lan.rtt = RttState::initial()
+  conn_lan.rtt.sample(10000L, 0L)
+  conn_lan.pace_quantum_ps = pacing_max_burst_ps
+  conn_lan.pace_at = conn_lan.now - 100000L
+  conn_lan.pace_frac_ps = 0L
+  let mut edge_wan = 0
+  while conn_lan.pace_at <= conn_lan.now && edge_wan < 300 {
+    conn_lan.pace_sent(1200L, 1200L, true)
+    edge_wan += 1
+  }
+  if !(edge_wan == 32) {
+    panic("min_rtt = 10000 us must switch to WAN 32-packet cap, got " + edge_wan.to_string())
+  }
+
+  // 2. 40 ms physical WAN path (min_rtt >= 10 ms): caps single-wakeup micro-burst at 32 packets (high bw) and 1.25 ms (~26 packets at 25 MB/s).
+  let c = fixture_bbr_client(tp, tp, 1200)
+  let conn = c.conn
+  let bbr = require_some(conn.bbr)
+  conn.rtt = RttState::initial()
+  conn.rtt.sample(40000L, 0L)
+  conn.first_rtt_at = Some(0L)
+  bbr.on_delivery_sample(100000000L, 0L, 100000000L, 100000000L, 100000L, 40000L, 100000L, false, false)
+  conn.now = 10000000L
+  conn.pace_quantum_ps = pacing_max_burst_ps
+  conn.pace_at = conn.now - 100000L
+  conn.pace_frac_ps = 0L
+  let mut timely_fast = 0
+  while conn.pace_at <= conn.now && timely_fast < 300 {
+    conn.pace_sent(1200L, 1200L, true)
+    timely_fast += 1
+  }
+  if !(timely_fast == 32) {
+    panic("timely WAN BBR packet burst cap must be 32, got " + timely_fast.to_string())
+  }
+
+  let c_mid = fixture_bbr_client(tp, tp, 1200)
+  let conn_mid = c_mid.conn
+  let bbr_mid = require_some(conn_mid.bbr)
+  conn_mid.rtt = RttState::initial()
+  conn_mid.rtt.sample(40000L, 0L)
+  conn_mid.first_rtt_at = Some(0L)
+  bbr_mid.on_delivery_sample(1000000L, 0L, 1000000L, 1000000L, 40000L, 40000L, 40000L, false, false)
+  bbr_mid.filled_pipe = true
+  bbr_mid.mode = BbrMode::ProbeBw
+  bbr_mid.cycle_index = 2
+  conn_mid.now = 10000000L
+  conn_mid.pace_quantum_ps = pacing_max_burst_ps
+  conn_mid.pace_at = conn_mid.now - 100000L
+  conn_mid.pace_frac_ps = 0L
+  let mut timely_mid = 0
+  while conn_mid.pace_at <= conn_mid.now && timely_mid < 300 {
+    conn_mid.pace_sent(1200L, 1200L, true)
+    timely_mid += 1
+  }
+  if !(timely_mid >= 25 && timely_mid <= 27) {
+    panic("timely WAN BBR 1.25 ms bucket depth at 25 MB/s must allow ~26 packets, got " + timely_mid.to_string())
+  }
+
+  // 3. Coarse host wakeup (> 10 ms quantum) and BBRv3 keep the 256-packet cap.
+  conn.pace_quantum_ps = 33000000000L
+  conn.pace_at = conn.now - 100000L
+  conn.pace_frac_ps = 0L
+  let mut coarse_fast = 0
+  while conn.pace_at <= conn.now && coarse_fast < 300 {
+    conn.pace_sent(1200L, 1200L, true)
+    coarse_fast += 1
+  }
+  if !(coarse_fast == 256) {
+    panic("coarse wakeup BBR must keep 256-packet cap, got " + coarse_fast.to_string())
+  }
+
+  bbr.v3 = Some(Bbr3::new(Bbr3Config::default(), 1L))
+  require_some(bbr.v3).pacing_rate = 1000000000L
+  conn.pace_quantum_ps = pacing_max_burst_ps
+  conn.pace_at = conn.now - 100000L
+  conn.pace_frac_ps = 0L
+  let mut v3_fast = 0
+  while conn.pace_at <= conn.now && v3_fast < 300 {
+    conn.pace_sent(1200L, 1200L, true)
+    v3_fast += 1
+  }
+  if !(v3_fast == 256) {
+    panic("timely WAN BBRv3 expected 256, got " + v3_fast.to_string())
+  }
+  c_lan.abort()
+  c.abort()
+  c_mid.abort()
+}
+
+test "QuicClient send_buffer_limit and send_buffered_bytes reflect config and stream backlog" {
+  let link = CoarseLink::new(122, 33L, 0L)
+  let client = link.net.client
+  if !(client.send_buffered_bytes() == 0 && client.conn.send_buffered_bytes() == 0) {
+    panic("initial send_buffered_bytes must be 0")
+  }
+  require_ok(client.set_send_buffer_limit(262144))
+  if !(client.send_buffer_limit() == 262144 && client.conn.send_buffer_limit() == 262144) {
+    panic("send_buffer_limit must reflect set_send_buffer_limit")
+  }
+  let sid = open_bidi(client)
+  let src = Source::{ id: sid, total: 4096, sent: 0 }
+  src.pump_client(client)
+  if !(src.sent == 4096) {
+    panic("expected 4096 bytes written, got " + src.sent.to_string())
+  }
+  if !(client.send_buffered_bytes() == 4096 && client.conn.send_buffered_bytes() == 4096) {
+    panic("send_buffered_bytes must track queued bytes, got " + client.send_buffered_bytes().to_string())
+  }
+  let run = link.run(src, 2000L)
+  if !run.done {
+    panic("stream delivery must complete")
+  }
+  // Drive one more step so peer ACK drains in-flight accounting.
+  link.step(src, run)
+  if !(client.send_buffered_bytes() == 0 && client.conn.send_buffered_bytes() == 0) {
+    panic("acknowledged stream must drain send_buffered_bytes to 0, got " + client.send_buffered_bytes().to_string())
+  }
+}
+
+test "set_pacing_granularity_us coalesces sub-millisecond BBRv1 pacing deferrals without starving ACKs, inflating quantum, or delaying idle sends" {
+  let tp = TransportParams::{
+    ..TransportParams::default(),
+    initial_max_data: 8388608UL,
+    initial_max_stream_data_bidi_local: 8388608UL,
+    initial_max_stream_data_bidi_remote: 8388608UL,
+    initial_max_streams_bidi: 32UL,
+    max_datagram_frame_size: Some(1500UL),
+  }
+  let c = fixture_bbr_client(tp, tp, 1200)
+  let conn = c.conn
+  let bbr = require_some(conn.bbr)
+
+  // 1. Bounds and default checks.
+  if !(c.pacing_granularity_us() == 0L && conn.pacing_granularity_us() == 0L) {
+    panic("default pacing_granularity_us must be 0")
+  }
+  if !(c.set_pacing_granularity_us(-1L) is Err(QuicClientError::InvalidConfig)) {
+    panic("negative pacing_granularity_us must fail with InvalidConfig")
+  }
+  if !(c.set_pacing_granularity_us(20001L) is Err(QuicClientError::InvalidConfig)) {
+    panic("pacing_granularity_us > 20 ms must fail with InvalidConfig")
+  }
+  require_ok(c.set_pacing_granularity_us(20000L))
+  if !(c.pacing_granularity_us() == 20000L) { panic("20 ms pacing granularity must be accepted") }
+  require_ok(c.set_pacing_granularity_us(1000L))
+  if !(c.pacing_granularity_us() == 1000L) {
+    panic("pacing_granularity_us must reflect 1000 us")
+  }
+
+  // 2. Configure 40 ms WAN BBRv1 ProbeBw at 60 MB/s (~20 us per 1200 B packet).
+  conn.rtt = RttState::initial()
+  conn.rtt.sample(40000L, 0L)
+  conn.first_rtt_at = Some(0L)
+  bbr.on_delivery_sample(2400000L, 0L, 2400000L, 2400000L, 40000L, 40000L, 40000L, false, false)
+  bbr.filled_pipe = true
+  bbr.mode = BbrMode::ProbeBw
+  bbr.cycle_index = 2
+
+  let sid = open_bidi(c)
+  let wrote = require_ok(c.write_stream(sid, Bytes::new(240000), false))
+  if !(wrote == 240000) {
+    panic("expected full 240000 B stream enqueue")
+  }
+
+  let t0 = 10000000L
+  let mut initial_pkts = 0
+  for ev in c.poll_us(t0) {
+    if ev is QuicEvent::SendDatagram(_) { initial_pkts += 1 }
+  }
+  if !(initial_pkts == 10) {
+    panic("initial idle burst must send 10 packets, got " + initial_pkts.to_string())
+  }
+  if !(conn.pace_at > t0 && conn.pace_at < t0 + 100L) {
+    panic("GCRA pace_at must be sub-100us ahead, got delta " + (conn.pace_at - t0).to_string())
+  }
+  if !(c.next_timeout_us(t0) == Some(t0 + 1000L) && c.next_timeout_us(t0 + 80L) == Some(t0 + 1000L)) {
+    panic("next_timeout_us must coalesce sub-ms pace_at up to t0 + 1000 us instead of spinning at 0 ms")
+  }
+
+  // 3. Intermediate polls before t0 + 1000 us hold stream data without pushing the gate deadline forward,
+  //    while an overdue ACK still leaves immediately.
+  let mut early_pkts = 0
+  for ev in c.poll_us(t0 + 80L) {
+    if ev is QuicEvent::SendDatagram(_) { early_pkts += 1 }
+  }
+  for ev in c.poll_us(t0 + 400L) {
+    if ev is QuicEvent::SendDatagram(_) { early_pkts += 1 }
+  }
+  if !(early_pkts == 0 && c.next_timeout_us(t0 + 400L) == Some(t0 + 1000L)) {
+    panic("intermediate polls before gate must emit 0 packets and keep fixed t0 + 1000 us deadline")
+  }
+  conn.spaces[2].history.record(0UL, t0 + 500L, true, 0L)
+  conn.spaces[2].history.deadline = t0 + 600L
+  let mut ack_pkts = 0
+  let mut ack_bytes = 0
+  for ev in c.poll_us(t0 + 600L) {
+    if ev is QuicEvent::SendDatagram(d) {
+      ack_pkts += 1
+      ack_bytes += d.length()
+    }
+  }
+  if !(ack_pkts == 1 && ack_bytes < 200 && conn.spaces[2].has_pending()) {
+    panic("overdue ACK must bypass pace_gate_at immediately without flushing gated stream packets")
+  }
+
+  // 3b. A concurrent new short/interactive stream's <= 2048 B initial frame (Tier 2) ALSO bypasses
+  //     pace_gate_at immediately once raw pace_at has elapsed, without releasing the gated Tier 3 bulk stream!
+  let sid_short = open_bidi(c)
+  let short_wrote = require_ok(c.write_stream(sid_short, Bytes::new(64), true))
+  if !(short_wrote == 64 && c.next_timeout_us(t0 + 650L) == Some(t0 + 650L)) {
+    panic("Tier 2 short initial frame must report immediate due timeout despite bulk pace_gate_at")
+  }
+  let mut short_pkts = 0
+  for ev in c.poll_us(t0 + 650L) {
+    if ev is QuicEvent::SendDatagram(_) { short_pkts += 1 }
+  }
+  if !(short_pkts == 1 && c.next_timeout_us(t0 + 650L) == Some(t0 + 1000L)) {
+    panic("Tier 2 short initial frame must send immediately (1 pkt) while preserving bulk t0 + 1000 us gate, got " + short_pkts.to_string())
+  }
+
+  // 4. Waking from epoll_wait(1) at t0 + 1800 us redeems full 1.8 ms WAN credit (within 2.5 ms / 96-packet cap,
+  //    vs 32 without granularity) without inflating pace_quantum_ps or losing timer-slack credit.
+  let t1 = t0 + 1800L
+  let mut wake_pkts = 0
+  for ev in c.poll_us(t1) {
+    if ev is QuicEvent::SendDatagram(_) { wake_pkts += 1 }
+  }
+  if !(wake_pkts >= 72 && wake_pkts <= 96) {
+    panic("1.8 ms WAN wakeup at 60 MB/s must redeem 72..96 packets, got " + wake_pkts.to_string())
+  }
+  if !(conn.pace_quantum_ps == pacing_max_burst_ps) {
+    panic("timely wakeup past pace_gate_at must not falsely inflate pace_quantum_ps: " + conn.pace_quantum_ps.to_string())
+  }
+
+  // 5. Resetting granularity to 0 clears pace_gate_at immediately; re-enabling and draining queue clears gate
+  //    so a subsequent interactive write leaves with 0 us gate delay.
+  if !(conn.pace_gate_at == t1 + 1000L) {
+    panic("remaining backlog after t1 burst must arm next 1 ms gate")
+  }
+  require_ok(c.set_pacing_granularity_us(0L))
+  if !(conn.pace_gate_at == 0L) {
+    panic("setting pacing_granularity_us(0) must clear pace_gate_at")
+  }
+  require_ok(c.set_pacing_granularity_us(1000L))
+  let mut cur = t1
+  for _ in 0..<20 {
+    cur += 1000L
+    let _ = c.poll_us(cur)
+    if !conn.spaces[2].has_pending() { break }
+  }
+  if conn.spaces[2].has_pending() {
+    panic("240 KiB backlog must finish draining")
+  }
+  if !(conn.pace_gate_at == 0L) {
+    panic("empty send queue must clear pace_gate_at")
+  }
+  let t_interactive = cur + 2000L
+  let _ = require_ok(c.write_stream(sid, Bytes::new(32), false))
+  let mut interactive_pkts = 0
+  for ev in c.poll_us(t_interactive) {
+    if ev is QuicEvent::SendDatagram(_) { interactive_pkts += 1 }
+  }
+  if !(interactive_pkts == 1 && conn.pace_gate_at == 0L) {
+    panic("interactive 1-packet write after empty queue must leave immediately with zero gate")
+  }
+
+  // 6. LAN path (min_rtt < 4 * granularity) scales backlogged burst cap to 256 packets / 3 ms while
+  //    bypassing pace_gate_at so sub-4ms LAN wakeups never stall for a full 1 ms RTT.
+  conn.rtt = RttState::initial()
+  conn.rtt.sample(1800L, 0L)
+  bbr.on_delivery_sample(400000L, 0L, 400000L, 400000L, 1800L, 1800L, 1800L, false, false)
+  conn.now = t_interactive + 10000L
+  conn.pace_quantum_ps = pacing_max_burst_ps
+  conn.pace_at = conn.now - 1500L
+  conn.pace_frac_ps = 0L
+  let mut lan_gran_pkts = 0
+  while conn.pace_at <= conn.now && lan_gran_pkts < 300 {
+    conn.pace_sent(1200L, 1200L, true)
+    lan_gran_pkts += 1
+  }
+  if !(lan_gran_pkts > 96 && lan_gran_pkts <= 256) {
+    panic("1.5 ms LAN sleep at >200 MB/s with 1 ms granularity must redeem > 96 packets, got " + lan_gran_pkts.to_string())
+  }
+  let t_lan_gate = conn.now + 5000L
+  let _ = require_ok(c.write_stream(sid, Bytes::new(48000), false))
+  let _ = c.poll_us(t_lan_gate)
+  if !(conn.pace_gate_at == 0L && conn.spaces[2].has_pending()) {
+    panic("sub-4ms LAN bulk stream deferral must keep pace_gate_at == 0 so free ACK wakeups never stall 1 ms")
+  }
+  for _ in 0..<20 {
+    let _ = c.poll_us(conn.now + 200L)
+    if !conn.spaces[2].has_pending() { break }
+  }
+
+  // 7. With pacing_granularity_us > 0, multiple sub-512B 1-RTT frames (concurrent short stream requests +
+  //    STOP_SENDING / RESET_STREAM) coalesce into a single 1-RTT UDP datagram, and loss/delivery tracks all slot.extra items.
+  conn.rtt = RttState::initial()
+  conn.rtt.sample(40000L, 0L)
+  let t_pack = conn.now + 20000L
+  let short_ids : Array[UInt64] = []
+  for _ in 0..<12 {
+    let s_i = open_bidi(c)
+    short_ids.push(s_i)
+    let n_i = require_ok(c.write_stream(s_i, Bytes::new(24), false))
+    if !(n_i == 24) { panic("expected 24B short request enqueue") }
+  }
+  require_ok(c.stop_sending(short_ids[0], 0x10cUL))
+  require_ok(c.reset_stream(short_ids[1], 0x10cUL))
+  let packed_dgrams : Array[Bytes] = []
+  for ev in c.poll_us(t_pack) {
+    if ev is QuicEvent::SendDatagram(d) { packed_dgrams.push(d) }
+  }
+  if !(packed_dgrams.length() == 1) {
+    panic("expected 12 short stream frames + STOP_SENDING + RESET_STREAM to pack into 1 UDP datagram, got " + packed_dgrams.length().to_string())
+  }
+  let last_sent = conn.spaces[2].sent.get(conn.spaces[2].sent.len - 1)
+  if !(last_sent.item is Some(_) && (last_sent.extra is Some(extra) && extra.length() >= 12)) {
+    panic("SentPacket must retain primary item + coalesced extra items for loss/delivery tracking")
+  }
+  let decoded = decode_sent_frames(c, packed_dgrams[0])
+  if !(decoded.length() >= 13) {
+    panic("coalesced 1-RTT packet must decode all packed frames, got " + decoded.length().to_string())
+  }
+  if !last_sent.is_app_limited {
+    panic("underfilled short/control multi-frame packet must be tagged is_app_limited so btl_bw never collapses")
+  }
+  c.abort()
+}
+
+fn packed_stream_client() -> QuicClient {
+  let tp = TransportParams::{
+    ..TransportParams::default(),
+    initial_max_data: 65536UL,
+    initial_max_stream_data_bidi_remote: 65536UL,
+    initial_max_streams_bidi: 4UL,
+  }
+  fixture_app_with_mtu(tp, tp, 1200, NewReno::new(1200L))
+}
+
+fn queue_packed_streams(c : QuicClient) -> Array[UInt64] {
+  // A reliable non-STREAM primary lets the ACK test observe Writable from extras alone.
+  c.conn.spaces[2].enqueue(Frame::Ping, true, 0)
+  let ids : Array[UInt64] = []
+  for n in [24, 32, 48] {
+    let id = open_bidi(c)
+    if require_ok(c.write_stream(id, Bytes::new(n), false)) != n { panic("short stream write") }
+    ids.push(id)
+  }
+  ids
+}
+
+fn packed_stream_flight(c : QuicClient) -> SentPacket {
+  require_ok(c.set_pacing_granularity_us(1000L))
+  let conn = c.conn
+  conn.now = 1000000L
+  let space = conn.spaces[2]
+  if conn.make_packet_raw(2, 1200).length() == 0 { panic("packed packet did not send") }
+  if !(space.sent.len == 1 && !space.has_pending()) { panic("all four frames must occupy one packet") }
+  let packet = space.sent.get(0)
+  let primary = require_some(packet.item)
+  if !(primary.frame is Frame::Ping && require_some(packet.extra).length() == 3) {
+    panic("expected a primary PING and three STREAM extras")
+  }
+  packet
+}
+
+fn expect_requeued_streams(space : PacketSpace, expected : Array[UInt64]) -> Unit {
+  let primary = require_some(space.peek())
+  if !(primary.frame is Frame::Ping) { panic("primary PING must be requeued") }
+  space.take()
+  let ids : Array[UInt64] = []
+  while space.peek() is Some(item) {
+    if item.lazy { ids.push(item.stream_id) }
+    space.take()
+  }
+  if ids != expected { panic("wrong STREAM retry set or order") }
+}
+
+test "packed 1-RTT loss requeues primary and all extras" {
+  let c = packed_stream_client()
+  let ids = queue_packed_streams(c)
+  let packet = packed_stream_flight(c)
+  let space = c.conn.spaces[2]
+  space.largest_acked = Some(packet.number + 3UL)
+  c.conn.detect_loss(2, None, [])
+  if !(space.sent.len == 0 && packet.extra is None && c.conn.stat_packets_lost == 1UL) {
+    panic("lost packet must release its sent record")
+  }
+  expect_requeued_streams(space, ids)
+}
+
+test "packed 1-RTT ACK delivers every extra and emits Writable" {
+  let c = packed_stream_client()
+  let _ = queue_packed_streams(c)
+  let packet = packed_stream_flight(c)
+  let extras = require_some(packet.extra)
+  let out : Array[QuicEvent] = []
+  c.conn.now += 10000L
+  require_ok(c.conn.acknowledge(2, ack_ranges(packet.number, 0UL, []), out))
+  let mut writable = 0
+  for ev in out { if ev is QuicEvent::Writable { writable += 1 } }
+  if !(writable == 1 && c.send_buffered_bytes() == 0 && packet.extra is None && c.conn.spaces[2].sent.len == 0) {
+    panic("one ACK must release all bytes and emit one Writable")
+  }
+  for item in extras { if !item.delivered { panic("ACK missed a STREAM extra") } }
+}
+
+test "packed 1-RTT PTO retries an extra within its two-frame limit" {
+  let c = packed_stream_client()
+  let ids = queue_packed_streams(c)
+  let packet = packed_stream_flight(c)
+  c.conn.queue_probe(2)
+  if !(c.conn.probes == 2 && require_some(packet.extra).length() == 3) {
+    panic("PTO must arm two probes and keep in-flight ownership")
+  }
+  expect_requeued_streams(c.conn.spaces[2], [ids[0]])
+}
+
+test "resetting one stream cancels only its packed extras" {
+  let c = packed_stream_client()
+  let ids = queue_packed_streams(c)
+  let packet = packed_stream_flight(c)
+  require_ok(c.reset_stream(ids[1], 1UL))
+  for extra in require_some(packet.extra) {
+    if extra.delivered != (extra.stream_id == ids[1]) { panic("wrong packed stream cancelled") }
+  }
+  if c.send_buffered_bytes() != 72 { panic("reset must release only the cancelled stream bytes") }
+}
+
+test "abandoning a multipath slot requeues the full packed flight" {
+  let c = packed_stream_client()
+  let conn = c.conn
+  conn.mp.slots.push(conn.new_slot(0UL, conn.active))
+  conn.mp.slots.push(conn.new_slot(1UL, conn.active))
+  conn.store_slot(conn.mp.slots[0])
+  conn.use_slot(1)
+  let ids = queue_packed_streams(c)
+  let packet = packed_stream_flight(c)
+  conn.use_slot(0)
+  conn.abandon_slot(1, 0UL, [])
+  if !(conn.mp.slots[1].s_sent.len == 0 && packet.extra is None) {
+    panic("abandoned path must release packed sent records")
+  }
+  expect_requeued_streams(conn.spaces[2], ids)
+}
+
+test "zero granularity keeps sent slots empty of extra frames and clears all path gates" {
+  let c = packed_stream_client()
+  let conn = c.conn
+  let space = conn.spaces[2]
+  let _ = queue_packed_streams(c)
+  for i in 1..=4 {
+    conn.now = i.to_int64() * 1000000L
+    if conn.make_packet_raw(2, 1200).length() == 0 { panic("unpacked packet did not send") }
+  }
+  if !(space.sent.len == 4 && !space.has_pending()) { panic("default path sends each frame separately") }
+  for slot in space.sent.slots {
+    if !(slot.extra is None) { panic("default path must not allocate extra frame arrays") }
+  }
+  require_ok(c.set_pacing_granularity_us(1000L))
+  conn.pace_gate_at = conn.now + 1000L
+  for id in [0UL, 1UL, 2UL] {
+    let slot = conn.new_slot(id, conn.active)
+    slot.s_pace_gate_at = conn.pace_gate_at
+    conn.mp.slots.push(slot)
+  }
+  require_ok(c.set_pacing_granularity_us(0L))
+  if conn.pace_gate_at != 0L { panic("active path gate must clear") }
+  for slot in conn.mp.slots {
+    if slot.s_pace_gate_at != 0L { panic("saved path gate must clear") }
+  }
+}
+
+test "external send saturation protects the flight until ACK-before-refill drains its horizon" {
+  let tp = TransportParams::{ ..TransportParams::default(), initial_max_data: 65536UL, initial_max_stream_data_bidi_remote: 65536UL, initial_max_streams_bidi: 4UL }
+  let c = fixture_bbr_client(tp, tp, 1200)
+  let conn = c.conn
+  let ids = queue_packed_streams(c)
+  if !(ids.length() == 3 && c.send_buffered_bytes() == 104 && c.send_buffered_bytes() < c.send_buffer_limit()) {
+    panic("external budget must be below the connection's buffer limit")
+  }
+  c.note_send_saturated()
+  if conn.streams.saturated_remaining != 104 { panic("external backpressure must arm the buffered byte horizon") }
+  let space = conn.spaces[2]
+  for i in 1..=4 {
+    conn.now = i.to_int64() * 1000L
+    if conn.make_packet_raw(2, 1200).length() == 0 { panic("saturated flight did not send") }
+  }
+  let first_data = space.sent.get(1).number
+  conn.now += 1000L
+  require_ok(conn.acknowledge(2, ack_ranges(first_data, 1UL, []), []))
+  let _ = conn.make_packet_raw(2, 1200)
+  if !(conn.streams.saturated_remaining == 80 && conn.app_limited_until == 0L) {
+    panic("an ACK before refill must not mark the remaining saturated flight app-limited")
+  }
+  for i in 0..<space.sent.len {
+    if space.sent.get(i).is_app_limited { panic("saturated in-flight packet must still be eligible for sampling") }
+  }
+  conn.now += 1000L
+  require_ok(conn.acknowledge(2, ack_ranges(first_data + 2UL, 1UL, []), []))
+  if !(c.send_buffered_bytes() == 0 && conn.streams.saturated_remaining == 0) {
+    panic("full ACK must exhaust the external horizon")
+  }
+}
+
+fn pacing_bbr_fixture() -> QuicClient {
+  let tp = TransportParams::{
+    ..TransportParams::default(),
+    initial_max_data: 65536UL,
+    initial_max_stream_data_bidi_remote: 65536UL,
+    initial_max_streams_bidi: 8UL,
+  }
+  fixture_bbr_client(tp, tp, 1200)
+}
+
+fn expect_bbr_full_short_flight(regular : Int, regular_count : Int, tail : Array[Int]) -> Unit {
+  for granularity in [0L, 1000L] {
+    let c = pacing_bbr_fixture()
+    let conn = c.conn
+    let bbr = require_some(conn.bbr)
+    let space = conn.spaces[2]
+    require_ok(c.set_pacing_granularity_us(granularity))
+    let sid = open_bidi(c)
+    for _ in 0..<regular_count {
+      if require_ok(c.write_stream(sid, Bytes::new(regular), false)) != regular { panic("full flight write") }
+    }
+    for n in tail {
+      if require_ok(c.write_stream(sid, Bytes::new(n), false)) != n { panic("full flight tail write") }
+    }
+    if !(space.unsent_stream_bytes() == 11330 && space.unsent_stream_chunks() == 21) { panic("queued flight counts") }
+    conn.now = 1000000L
+    let mut wire = 0
+    for _ in 0..<21 {
+      conn.now = max_i64(conn.now + 1000L, conn.paced_release_at())
+      wire += conn.make_packet_raw(2, 1200).length()
+    }
+    if !(wire == 12000 && space.sent.len == 21 && space.unsent_stream_bytes() == 0 && space.unsent_stream_chunks() == 0) {
+      panic("short frames must exactly fill the window at granularity " + granularity.to_string() +
+        ": wire=" + wire.to_string() + ", sent=" + space.sent.len.to_string() + ", unsent=" + space.unsent_stream_bytes().to_string())
+    }
+    for i in 0..<space.sent.len {
+      if space.sent.get(i).is_app_limited { panic("full window must not mark a packet app-limited") }
+    }
+    conn.now += 40000L
+    require_ok(conn.acknowledge(2, ack_ranges(space.sent.get(20).number, 20UL, []), []))
+    if !(bbr.full_bw > 0L && bbr.full_bw == bbr.btl_bw) { panic("full flight ACK must advance Startup sampling") }
+  }
+}
+
+test "BBRv1 short packets filling the window remain eligible for Startup sampling" {
+  expect_bbr_full_short_flight(542, 20, [490])
+}
+
+test "BBRv1 counts framing when less than one MTU of pending payload completes a full flight" {
+  expect_bbr_full_short_flight(535, 19, [582, 583])
+}
+
+test "BBRv1 mixed reset and STREAM packets that fill the window remain sample eligible" {
+  let tp = TransportParams::{
+    ..TransportParams::default(),
+    initial_max_data: 65536UL,
+    initial_max_stream_data_bidi_remote: 65536UL,
+    initial_max_streams_bidi: 9UL,
+  }
+  let c = fixture_bbr_client(tp, tp, 1200)
+  let conn = c.conn
+  let bbr = require_some(conn.bbr)
+  let space = conn.spaces[2]
+  let sid = open_bidi(c)
+  for n in [1170, 1168, 1168, 1168, 1168, 1168, 1168, 1168, 1050, 1046] {
+    if require_ok(c.write_stream(sid, Bytes::new(n), false)) != n { panic("queue mixed full flight STREAM bytes") }
+  }
+  conn.now = 1000000L
+  let mut wire = 0
+  for _ in 0..<8 {
+    conn.now = max_i64(conn.now + 1000L, conn.paced_release_at())
+    wire += conn.make_packet_raw(2, 1200).length()
+  }
+  if !(wire == 9600 && space.sent.len == 8) { panic("first eight STREAM packets must each fill the MTU") }
+  for _ in 0..<8 {
+    let id = open_bidi(c)
+    require_ok(c.reset_stream(id, 1UL))
+  }
+  if space.unsent_non_stream_slots() != 8 { panic("all RESET_STREAM frames must contribute to the queue bound") }
+  for _ in 0..<10 {
+    conn.now = max_i64(conn.now + 1000L, conn.paced_release_at())
+    wire += conn.make_packet_raw(2, 1200).length()
+  }
+  if !(wire == 12000 && space.sent.len == 18 && !space.has_pending()) {
+    panic("mixed traffic must fill the window in 18 packets: wire=" + wire.to_string() + ", sent=" + space.sent.len.to_string())
+  }
+  for i in 0..<space.sent.len {
+    if space.sent.get(i).is_app_limited { panic("mixed full flight must not be tagged app-limited") }
+  }
+  conn.now += 40000L
+  require_ok(conn.acknowledge(2, ack_ranges(space.sent.get(17).number, 17UL, []), []))
+  if !(bbr.full_bw > 0L && bbr.full_bw == bbr.btl_bw) { panic("mixed full flight ACK must update Startup sampling") }
+}
+
+test "ACK of an original packed flight removes queued PTO repair bytes and chunks" {
+  let c = packed_stream_client()
+  let conn = c.conn
+  let space = conn.spaces[2]
+  let _ = queue_packed_streams(c)
+  let packet = packed_stream_flight(c)
+  if !(space.unsent_stream_bytes() == 0 && space.unsent_stream_chunks() == 0) { panic("sent flight must leave both counts at zero") }
+  conn.queue_probe(2)
+  if !(space.unsent_stream_bytes() == 24 && space.unsent_stream_chunks() == 1) { panic("PTO must count the single STREAM repair") }
+  conn.now += 10000L
+  require_ok(conn.acknowledge(2, ack_ranges(packet.number, 0UL, []), []))
+  if !(space.unsent_stream_bytes() == 0 && space.unsent_stream_chunks() == 0 && !space.has_pending()) {
+    panic("original ACK must remove the pending repair exactly once")
+  }
+}
+
+test "BBRv1 marks an underfilled flight before its queued tail drains" {
+  let c = pacing_bbr_fixture()
+  let conn = c.conn
+  let bbr = require_some(conn.bbr)
+  let space = conn.spaces[2]
+  let sid = open_bidi(c)
+  require_ok(c.set_pacing_granularity_us(1000L))
+  space.enqueue(Frame::Ping, true, 0)
+  for n in [542, 542, 490] {
+    if require_ok(c.write_stream(sid, Bytes::new(n), false)) != n { panic("underfilled flight write") }
+  }
+  let bulk = open_bidi(c)
+  if require_ok(c.write_stream(bulk, Bytes::new(12000), false)) != 12000 { panic("queue bulk before older PING") }
+  conn.now = 1000000L
+  if conn.make_packet_raw(2, 1200).length() == 0 { panic("send older PING") }
+  let older = space.sent.get(0)
+  if older.is_app_limited { panic("older packet must remain unmarked while enough stream bytes are queued") }
+  require_ok(c.reset_stream(bulk, 1UL))
+  conn.now = max_i64(conn.now + 1000L, conn.pace_at)
+  if conn.make_packet_raw(2, 1200).length() == 0 { panic("send RESET_STREAM ahead of the queued tail") }
+  let last = space.sent.get(1)
+  if !(space.has_pending() && space.unsent_stream_bytes() == 1574 && space.unsent_stream_chunks() == 3 && last.is_app_limited && older.is_app_limited) {
+    panic("underfilled send must mark both packets with a tail still queued")
+  }
+  conn.now += 40000L
+  require_ok(conn.acknowledge(2, ack_ranges(last.number, 1UL, []), []))
+  if !(bbr.btl_bw > 0L && bbr.full_bw == 0L && bbr.full_bw_cnt == 0) {
+    panic("valid app-limited ACK sample must leave Startup's full-bandwidth check untouched")
+  }
+}
+
+fn queue_gated_bulk(c : QuicClient) -> Unit {
+  let conn = c.conn
+  let space = conn.spaces[2]
+  let id = open_bidi(c)
+  conn.rtt.sample(40000L, 0L)
+  conn.now = 1000000L
+  // Put the bulk head beyond the initial-stream lane and make it fit the MTU
+  // so the deadline check can price the actual head without splitting it.
+  for _ in 0..<2 {
+    if require_ok(c.write_stream(id, Bytes::new(1100), false)) != 1100 { panic("prime bulk stream") }
+    conn.now = max_i64(conn.now + 10000L, conn.pace_at)
+    if conn.make_packet_raw(2, 1200).length() == 0 { panic("send initial bulk bytes") }
+  }
+  for n in [1100, 22900] {
+    if require_ok(c.write_stream(id, Bytes::new(n), false)) != n { panic("queue bulk continuation") }
+  }
+  let head = require_some(space.peek())
+  if !(head.stream_offset == 2200UL && conn.can_gate_item(head)) { panic("fixture must put bulk behind the pacing gate") }
+}
+
+test "five Tier 2 writes bypass gated bulk past the fairness quota" {
+  let c = pacing_bbr_fixture()
+  let conn = c.conn
+  let space = conn.spaces[2]
+  require_ok(c.set_pacing_granularity_us(1000L))
+  queue_gated_bulk(c)
+  conn.pace_at = conn.now
+  conn.pace_gate_at = conn.now + 1000L
+  for _ in 0..<5 {
+    let id = open_bidi(c)
+    if require_ok(c.write_stream(id, Bytes::new(64), false)) != 64 { panic("queue initial stream frame") }
+  }
+  if c.next_timeout_us(conn.now) != Some(conn.now) { panic("short stream must wake immediately") }
+  let sent = conn.make_packet_raw(2, 1200)
+  if sent.length() == 0 { panic("send queued short streams") }
+  let frames = decode_sent_frames(c, sent)
+  if !(frames.length() == 5 && space.unsent_stream_bytes() == 24000) {
+    panic("five Tier 2 frames must leave without releasing the gated bulk stream")
+  }
+  if c.next_timeout_us(conn.now) != Some(conn.pace_gate_at) { panic("next wakeup must still respect the bulk gate") }
+}
+
+test "multipath own PING uses raw pacing deadline ahead of gated bulk" {
+  let c = pacing_bbr_fixture()
+  let conn = c.conn
+  let space = conn.spaces[2]
+  require_ok(c.set_pacing_granularity_us(1000L))
+  let slot = conn.new_slot(0UL, conn.active)
+  conn.mp.slots.push(slot)
+  queue_gated_bulk(c)
+  conn.pace_at = conn.now + 100L
+  conn.pace_gate_at = conn.now + 1000L
+  let own = PacketSpace::new()
+  own.enqueue(Frame::Ping, false, 0)
+  slot.own.push(require_some(own.peek()))
+  let bbr = require_some(conn.bbr)
+  bbr.window = bbr.in_flight + 1150L
+  if c.next_timeout_us(conn.now) != Some(conn.pace_at) { panic("own PING must use raw path pacing") }
+  conn.now = conn.pace_at
+  let packet = conn.make_packet_raw(2, 1200)
+  if !(packet.length() == 29 && slot.own.length() == 0 && space.unsent_stream_bytes() == 24000) {
+    panic("own PING must leave with bulk still gated")
+  }
+}
+
+test "abort releases packed sent records on an inactive path" {
+  let c = packed_stream_client()
+  let conn = c.conn
+  conn.mp.slots.push(conn.new_slot(0UL, conn.active))
+  let other = conn.new_slot(1UL, conn.active)
+  conn.mp.slots.push(other)
+  conn.use_slot(1)
+  let _ = queue_packed_streams(c)
+  let packet = packed_stream_flight(c)
+  conn.use_slot(0)
+  if !(other.s_sent.len == 1 && packet.extra is Some(_)) { panic("inactive path must contain a packed record") }
+  c.abort()
+  if !(other.s_sent.len == 0 && other.s_sent.head == 0 && packet.item is None && packet.extra is None) {
+    panic("abort must release the inactive path's packed references")
+  }
+}
+
+test "lowering pacing granularity shortens active and saved path gates" {
+  let c = packed_stream_client()
+  let conn = c.conn
+  require_ok(c.set_pacing_granularity_us(20000L))
+  conn.now = 1000000L
+  conn.pace_at = conn.now + 100L
+  conn.pace_gate_at = conn.now + 20000L
+  let empty_gate = conn.new_slot(0UL, conn.active)
+  let later_paced = conn.new_slot(1UL, conn.active)
+  later_paced.s_pace_at = conn.now + 2000L
+  later_paced.s_pace_gate_at = conn.now + 20000L
+  conn.mp.slots.push(empty_gate)
+  conn.mp.slots.push(later_paced)
+  require_ok(c.set_pacing_granularity_us(1000L))
+  if !(conn.pace_gate_at == conn.now + 1000L && later_paced.s_pace_gate_at == later_paced.s_pace_at && empty_gate.s_pace_gate_at == 0L) {
+    panic("lower granularity must shorten only armed gates and respect raw pacing")
+  }
+}
