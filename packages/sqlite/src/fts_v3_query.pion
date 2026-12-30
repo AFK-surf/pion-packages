@@ -1,0 +1,275 @@
+import "slices"
+import "sqlite_ext"
+import "sqlite_sql"
+
+let fts_v3_min_id : Int64 = -9223372036854775807L - 1L
+let fts_v3_max_id : Int64 = 9223372036854775807L
+
+struct FtsV3QueryStream[T] {
+  find : (Int64) -> Result[Option[(Int64, T)], SqliteError]
+  mut current : Option[(Int64, T)]
+  mut exhausted : Bool
+}
+fn FtsV3QueryStream::new[T](find : (Int64) -> Result[Option[(Int64, T)], SqliteError]) -> FtsV3QueryStream[T] {
+  { find: find, current: None, exhausted: false }
+}
+fn FtsV3QueryStream::seek_ge[T](self : FtsV3QueryStream[T], target : Int64) -> Result[Option[(Int64, T)], SqliteError] {
+  if self.exhausted { return Ok(None) }
+  if self.current is Some(row) && row.0 >= target { return Ok(Some(row)) }
+  let row = self.find(target)?
+  self.current = row
+  self.exhausted = row is None
+  Ok(row)
+}
+fn FtsV3QueryStream::next[T](self : FtsV3QueryStream[T]) -> Result[Option[(Int64, T)], SqliteError] {
+  if self.current is Some(row) {
+    if row.0 < fts_v3_max_id { return self.seek_ge(row.0 + 1L) }
+    self.exhausted = true
+    return Ok(None)
+  }
+  self.seek_ge(fts_v3_min_id)
+}
+
+struct FtsV3TermCursor { stream : FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]] }
+struct FtsV3PhraseCursor {
+  stream : FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]]
+  span : Int
+}
+struct FtsV3PhraseMatch { doc_id : Int64; hits : Array[sqlite_ext::FtsV3Pos] }
+struct FtsV3AndCursor { stream : FtsV3QueryStream[Array[Array[sqlite_ext::FtsV3Pos]]] }
+struct FtsV3AndMatch { doc_id : Int64; hits : Array[Array[sqlite_ext::FtsV3Pos]] }
+
+fn fts_v3_prefix_eq(p : FtsV3Pending, entry : FtsV3PendingEntry, key : Bytes, prefix : Bool) -> Bool {
+  if key.length() > entry.term_len || (!prefix && key.length() != entry.term_len) { return false }
+  for i in 0..<key.length() { if p.pool[entry.term_off + i] != key[i] { return false } }
+  true
+}
+fn fts_v3_memory_stream(pending : FtsV3Pending, key : Bytes, prefix : Bool)
+-> FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]] {
+  let matches : Array[FtsV3PendingEntry] = []
+  for entry in pending.entries { if fts_v3_prefix_eq(pending, entry, key, prefix) { matches.push(entry) } }
+  let posts = fts_v3_pending_postings(matches)
+  let offset : Array[Int] = [0]
+  FtsV3QueryStream::new(fn(target) {
+    let mut lo = offset[0]
+    let mut hi = posts.length()
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      if posts[mid].doc_id < target { lo = mid + 1 } else { hi = mid }
+    }
+    offset[0] = lo
+    if lo == posts.length() { Ok(None) } else { Ok(Some((posts[lo].doc_id, posts[lo].positions))) }
+  })
+}
+fn fts_v3_disk_stream(cursor : FtsV3SegmentCursor) -> FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]] {
+  FtsV3QueryStream::new(fn(target) {
+    guard fts_v3_read_result(cursor.posting.seek_ge(target), errors=cursor.errors)? is Some(doc) else { return Ok(None) }
+    Ok(Some((doc.doc_id, doc.positions)))
+  })
+}
+fn fts_v3_prefix_streams(
+  tables : FtsV3Tables, id : Int64, key : Bytes, on_leaf : (UInt) -> Unit,
+  streams : Array[FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]]],
+) -> Result[Unit, SqliteError] {
+  let dir = tables.read_dir(id)?
+  let fetch = fn(pg : UInt) {
+    on_leaf(pg)
+    tables.get_block(sqlite_ext::FtsV3DataKey::SegmentLeaf(id, pg.to_int64()))
+  }
+  let errors : Array[SqliteError] = []
+  let read = fn(pg : UInt) {
+    match fetch(pg) {
+      Ok(data) => Ok(data)
+      Err(error) => { errors.push(error); Err(sqlite_sql::SqlError::Runtime(error.message)) }
+    }
+  }
+  let scan = sqlite_ext::fts_v3_scan_prefix(dir, read, key, fn(pg, entry) {
+    match tables.open_segment_posting(id, pg, entry, fetch) {
+      Ok(cursor) => { streams.push(fts_v3_disk_stream(cursor)); Ok(true) }
+      Err(error) => { errors.push(error); Err(sqlite_sql::SqlError::Runtime(error.message)) }
+    }
+  })
+  fts_v3_read_result(scan, errors=errors)
+}
+fn fts_v3_cmp_pos(a : sqlite_ext::FtsV3Pos, b : sqlite_ext::FtsV3Pos) -> Int {
+  if a.col != b.col { a.col - b.col } else { a.pos - b.pos }
+}
+fn fts_v3_merge_doc(streams : Array[FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]]], target : Int64)
+-> Result[Option[(Int64, Array[sqlite_ext::FtsV3Pos])], SqliteError] {
+  let mut min_id = fts_v3_max_id
+  let parts : Array[Array[sqlite_ext::FtsV3Pos]] = []
+  for stream in streams {
+    guard stream.seek_ge(target)? is Some((id, positions)) else { continue }
+    if id < min_id { min_id = id; parts.clear() }
+    if id == min_id { parts.push(positions) }
+  }
+  if parts.length() == 0 { return Ok(None) }
+  if parts.length() == 1 { return Ok(Some((min_id, parts[0]))) }
+  let merged : Array[sqlite_ext::FtsV3Pos] = []
+  let points : Array[sqlite_ext::FtsV3Pos] = []
+  for part in parts { for pos in part { points.push(pos) } }
+  slices::sort_unstable_by(points, fts_v3_cmp_pos)
+  for i, pos in points {
+    if i == 0 || fts_v3_cmp_pos(points[i - 1], pos) != 0 { merged.push(pos) }
+  }
+  Ok(Some((min_id, merged)))
+}
+fn fts_v3_open_term(
+  tables : FtsV3Tables, manifest : Array[FtsV3SegmentMeta], pending : Option[FtsV3Pending], key : Bytes,
+  prefix : Bool, on_leaf : (UInt) -> Unit,
+) -> Result[FtsV3TermCursor, SqliteError] {
+  if key.length() == 0 { return Err(sqlite_error(SQLITE_MISMATCH, "empty FTS v3 term")) }
+  if key.length() > sqlite_ext::fts_v3_max_term_bytes {
+    return Ok({ stream: FtsV3QueryStream::new(fn(_) { Ok(None) }) })
+  }
+  let streams : Array[FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]]] = []
+  if pending is Some(p) { streams.push(fts_v3_memory_stream(p, key, prefix)) }
+  for segment in manifest {
+    if prefix { fts_v3_prefix_streams(tables, segment.seg_id, key, on_leaf, streams)? }
+    else if tables.open_segment_cursor(segment.seg_id, key, on_leaf=on_leaf)? is Some(cursor) {
+      streams.push(fts_v3_disk_stream(cursor))
+    }
+  }
+  Ok({ stream: FtsV3QueryStream::new(fn(target) { fts_v3_merge_doc(streams, target) }) })
+}
+/// Capture the manifest and matching pending entries together. The captured segment
+/// blocks are immutable under writer append/flush. Consume cursors within their
+/// enclosing transaction if the transaction can roll back captured segments.
+fn fts_v3_term_snapshot(
+  tables : FtsV3Tables, pending : Option[FtsV3Pending], key : Bytes, prefix : Bool, on_leaf : (UInt) -> Unit,
+) -> Result[FtsV3TermCursor, SqliteError] {
+  tables.db.savepoint("pion_fts5_v3_query", fn(_) { fts_v3_open_term(tables, tables.manifest()?, pending, key, prefix, on_leaf) })
+}
+fn FtsV3Tables::open_term(self : FtsV3Tables, key : Bytes, on_leaf~ : (UInt) -> Unit = fn(_) { () })
+-> Result[FtsV3TermCursor, SqliteError] { fts_v3_term_snapshot(self, None, key, false, on_leaf) }
+
+fn FtsV3Tables::open_prefix(self : FtsV3Tables, key : Bytes, on_leaf~ : (UInt) -> Unit = fn(_) { () })
+-> Result[FtsV3TermCursor, SqliteError] { fts_v3_term_snapshot(self, None, key, true, on_leaf) }
+
+fn FtsV3Writer::open_term(self : FtsV3Writer, key : Bytes, on_leaf~ : (UInt) -> Unit = fn(_) { () })
+-> Result[FtsV3TermCursor, SqliteError] { fts_v3_term_snapshot(self.tables, Some(self.pending), key, false, on_leaf) }
+
+fn FtsV3Writer::open_prefix(self : FtsV3Writer, key : Bytes, on_leaf~ : (UInt) -> Unit = fn(_) { () })
+-> Result[FtsV3TermCursor, SqliteError] { fts_v3_term_snapshot(self.tables, Some(self.pending), key, true, on_leaf) }
+
+fn fts_v3_term_row(row : Option[(Int64, Array[sqlite_ext::FtsV3Pos])]) -> Option[sqlite_ext::FtsV3DocPosting] {
+  if row is Some((id, positions)) { Some({ doc_id: id, positions: positions }) } else { None }
+}
+fn FtsV3TermCursor::next(self : FtsV3TermCursor) -> Result[Option[sqlite_ext::FtsV3DocPosting], SqliteError] {
+  Ok(fts_v3_term_row(self.stream.next()?))
+}
+fn FtsV3TermCursor::seek_ge(self : FtsV3TermCursor, target : Int64) -> Result[Option[sqlite_ext::FtsV3DocPosting], SqliteError] {
+  Ok(fts_v3_term_row(self.stream.seek_ge(target)?))
+}
+
+// On a miss, restart at the first larger rowid encountered. The streams
+// already aligned with that row retain their current posting.
+fn fts_v3_intersect[T](streams : Array[FtsV3QueryStream[T]], target : Int64) -> Result[Option[(Int64, Array[T])], SqliteError] {
+  if streams.length() == 0 { return Ok(None) }
+  let mut id = target
+  while true {
+    let rows : Array[T] = []
+    for stream in streams {
+      guard stream.seek_ge(id)? is Some((found, data)) else { return Ok(None) }
+      if found > id { id = found; break }
+      rows.push(data)
+    }
+    if rows.length() == streams.length() { return Ok(Some((id, rows))) }
+  }
+  Ok(None)
+}
+
+fn fts_v3_phrase_hits(
+  points : Array[Array[sqlite_ext::FtsV3Pos]], offsets : Array[Int], filter : Option[Int],
+) -> Array[sqlite_ext::FtsV3Pos] {
+  let hits : Array[sqlite_ext::FtsV3Pos] = []
+  let at = Array::make(offsets.length(), 0)
+  for pos in points[0] {
+    if filter is Some(col) && col != pos.col { continue }
+    let start = pos.pos - offsets[0]
+    if start < 0 { continue }
+    let mut found = true
+    for i in 1..<offsets.length() {
+      let want = start.to_int64() + offsets[i].to_int64()
+      let xs = points[i]
+      while at[i] < xs.length() {
+        let x = xs[at[i]]
+        if x.col > pos.col || (x.col == pos.col && x.pos.to_int64() >= want) { break }
+        at[i] = at[i] + 1
+      }
+      if at[i] == xs.length() || xs[at[i]].col != pos.col || xs[at[i]].pos.to_int64() != want { found = false; break }
+    }
+    if found { hits.push({ col: pos.col, pos: start }) }
+  }
+  hits
+}
+fn fts_v3_find_phrase(
+  streams : Array[FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]]], offsets : Array[Int], filter : Option[Int], target : Int64,
+) -> Result[Option[(Int64, Array[sqlite_ext::FtsV3Pos])], SqliteError] {
+  let mut id = target
+  while fts_v3_intersect(streams, id)? is Some((found, positions)) {
+    let hits = fts_v3_phrase_hits(positions, offsets, filter)
+    if hits.length() > 0 { return Ok(Some((found, hits))) }
+    if found == fts_v3_max_id { break }
+    id = found + 1L
+  }
+  Ok(None)
+}
+fn fts_v3_open_phrase(
+  tables : FtsV3Tables, pending : Option[FtsV3Pending], query : sqlite_ext::CjkQueryTokens,
+  filter : Option[Int], on_leaf : (UInt) -> Unit,
+) -> Result[FtsV3PhraseCursor, SqliteError] {
+  let streams : Array[FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]]] = []
+  let offsets : Array[Int] = []
+  if query.tokens.length() > 0 {
+    tables.db.savepoint("pion_fts5_v3_query", fn(_) {
+      let manifest = tables.manifest()?
+      for token in query.tokens {
+        if token.optional_trailing_u { continue }
+        let term = fts_v3_open_term(tables, manifest, pending, token.key.to_bytes(), token.prefix, on_leaf)?
+        streams.push(term.stream)
+        offsets.push(token.rel_pos)
+      }
+      Ok(())
+    })?
+  }
+  Ok({ span: query.span, stream: FtsV3QueryStream::new(fn(target) { fts_v3_find_phrase(streams, offsets, filter, target) }) })
+}
+fn FtsV3Tables::open_phrase(
+  self : FtsV3Tables, tokenizer : sqlite_ext::CjkU61, text : String, prefix~ : Bool = false,
+  col_filter~ : Option[Int] = None, on_leaf~ : (UInt) -> Unit = fn(_) { () },
+) -> Result[FtsV3PhraseCursor, SqliteError] {
+  fts_v3_open_phrase(self, None, tokenizer.tokenize_query(text, prefix), col_filter, on_leaf)
+}
+fn FtsV3Writer::open_phrase(
+  self : FtsV3Writer, tokenizer : sqlite_ext::CjkU61, text : String, prefix~ : Bool = false,
+  col_filter~ : Option[Int] = None, on_leaf~ : (UInt) -> Unit = fn(_) { () },
+) -> Result[FtsV3PhraseCursor, SqliteError] {
+  let query = tokenizer.tokenize_query(text, prefix)
+  let pending = if query.tokens.length() == 0 { None } else { Some(self.pending) }
+  fts_v3_open_phrase(self.tables, pending, query, col_filter, on_leaf)
+}
+fn fts_v3_phrase_row(row : Option[(Int64, Array[sqlite_ext::FtsV3Pos])]) -> Option[FtsV3PhraseMatch] {
+  if row is Some((id, hits)) { Some({ doc_id: id, hits: hits }) } else { None }
+}
+fn FtsV3PhraseCursor::next(self : FtsV3PhraseCursor) -> Result[Option[FtsV3PhraseMatch], SqliteError] {
+  Ok(fts_v3_phrase_row(self.stream.next()?))
+}
+fn FtsV3PhraseCursor::seek_ge(self : FtsV3PhraseCursor, target : Int64) -> Result[Option[FtsV3PhraseMatch], SqliteError] {
+  Ok(fts_v3_phrase_row(self.stream.seek_ge(target)?))
+}
+
+fn FtsV3AndCursor::new(phrases : Array[FtsV3PhraseCursor]) -> FtsV3AndCursor {
+  let streams : Array[FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]]] = []
+  for phrase in phrases { streams.push(phrase.stream) }
+  { stream: FtsV3QueryStream::new(fn(target) { fts_v3_intersect(streams, target) }) }
+}
+fn fts_v3_and_row(row : Option[(Int64, Array[Array[sqlite_ext::FtsV3Pos]])]) -> Option[FtsV3AndMatch] {
+  if row is Some((id, hits)) { Some({ doc_id: id, hits: hits }) } else { None }
+}
+fn FtsV3AndCursor::next(self : FtsV3AndCursor) -> Result[Option[FtsV3AndMatch], SqliteError] {
+  Ok(fts_v3_and_row(self.stream.next()?))
+}
+fn FtsV3AndCursor::seek_ge(self : FtsV3AndCursor, target : Int64) -> Result[Option[FtsV3AndMatch], SqliteError] {
+  Ok(fts_v3_and_row(self.stream.seek_ge(target)?))
+}
