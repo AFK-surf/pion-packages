@@ -66,12 +66,13 @@ struct UniqueJoinProbePlan {
   mut scratch : Option[UniqueProbeScratch]
   mut full_probe : Option[IndexProbeHandle]; mut res_probe : Option[IndexProbeHandle]
   mut split_probe : Option[(Option[SplitIndexProbe], CatalogExtHooks)]
+  mut stream_pure : Option[(Bool, CatalogExtHooks)]
 }
 
 fn UniqueJoinProbePlan::clone_fresh_runtime(self : UniqueJoinProbePlan) -> UniqueJoinProbePlan {
   UniqueJoinProbePlan::{
     ..self, res_right_prog: ProgSlot::new(), res_combined_prog: ProgSlot::new(),
-    scratch: None, full_probe: None, res_probe: None, split_probe: None,
+    scratch: None, full_probe: None, res_probe: None, split_probe: None, stream_pure: None,
   }
 }
 
@@ -191,8 +192,70 @@ fn build_unique_join_probe_plan[C : ReadCatalog](
     has_rid: !rschema.without_rowid, cols: ucols, full_needed,
     res_right_expr: bind_opt_expr(res_right_raw, right_cols), res_right_prog: ProgSlot::new(), res_right_needed,
     res_combined_expr: bind_opt_expr(res_combined_raw, combined_cols), res_combined_prog: ProgSlot::new(),
-    scratch: None, full_probe: None, res_probe: None, split_probe: None,
+    scratch: None, full_probe: None, res_probe: None, split_probe: None, stream_pure: None,
   })
+}
+
+fn unique_eval_const_key[C : ReadCatalog](cat : C, c : UniqueProbeConstCol, ps : QueryParams, ctx : EvalCtx) -> Option[Value] {
+  let rv = match eval_expr_ctx(cat, c.expr, [], EvalRow::empty(), None, ps, ctx) { Ok(v) => v; Err(_e) => return None }
+  if rv.is_null() { return Some(Null) }
+  guard safe_index_seek_value(rv, c.col_aff) is Some(sv) else { return None }
+  if values_equal(sv, apply_unique_key_coerce(rv, c.coerce), c.qcoll) { Some(sv) } else { None }
+}
+
+fn unique_open_step(
+  s : PreparedJoinStep, u : UniqueJoinProbePlan, ix : String, nd : Int, nr : (String, Bool, Option[Int64]), ctx : EvalCtx,
+) -> (Bool, Option[Array[Bool]], Option[SplitIndexProbe], Option[WhereFilter], Option[WhereFilter], UniqueProbeScratch, EvalCtx) {
+  let x = ctx.ext; let two = u.res_right_needed is Some(_) && nd >= 4; let pn = if two { u.res_right_needed } else { u.full_needed }
+  let sp = if two && nd >= 16 && x.prepare_index_probe_split is Some(prep) && pn is Some(f) {
+    match u.split_probe {
+      Some((pr, p)) if physical_equal(p.prepare_index_probe_split, x.prepare_index_probe_split) &&
+      physical_equal(p.prepare_index_probe, x.prepare_index_probe) && physical_equal(p.seek_index_covering, x.seek_index_covering) &&
+      physical_equal(p.seek_index_range, x.seek_index_range) && physical_equal(p.seek_index_range_reverse, x.seek_index_range_reverse) &&
+      physical_equal(p.get_row_by_rowid_projected, x.get_row_by_rowid_projected) => pr
+      _ => {
+        let pr = prep(x, ix, f, u.full_needed)
+        u.split_probe = Some((pr, CatalogExtHooks::{
+          ..CatalogExtHooks::none(), prepare_index_probe_split: x.prepare_index_probe_split, prepare_index_probe: x.prepare_index_probe,
+          seek_index_covering: x.seek_index_covering, seek_index_range: x.seek_index_range,
+          seek_index_range_reverse: x.seek_index_range_reverse, get_row_by_rowid_projected: x.get_row_by_rowid_projected,
+        })); pr
+      }
+    }
+  } else { None }
+  let rr = match u.res_right_expr { Some(e) => Some(WhereFilter::new(e, s.right_cols, slot=Some(u.res_right_prog))); None => None }
+  let rc = match u.res_combined_expr { Some(e) => Some(WhereFilter::new(e, s.combined_cols, slot=Some(u.res_combined_prog))); None => None }
+  let prev = u.scratch; u.scratch = None; let nc = u.cols.length()
+  let sc = match prev {
+    Some(k) if k.key_buf.length() == nc && (rr is None || k.right_rid_slot is Some(_)) => k
+    _ => UniqueProbeScratch::new(nc, rr is Some(_), nr)
+  }
+  (two, pn, sp, rr, rc, sc, if rr is Some(_) && ctx.deferred_rows is Some(_) { EvalCtx::{ ..ctx, deferred_rows: None } } else { ctx })
+}
+
+fn unique_run_probe[C : ReadCatalog](
+  cat : C, u : UniqueJoinProbePlan, tn : String, ix : String, kb : Array[Value], sc : UniqueProbeScratch,
+  two : Bool, pn : Option[Array[Bool]], ho : Option[IndexProbeHandle], sp : Option[(Array[Value]) -> Result[Bool, SqlError]],
+  vis : (Row) -> Result[Bool, SqlError], x : CatalogExtHooks,
+) -> Result[Option[Row], SqlError] {
+  sc.hit_seen = false; sc.hit_right_ok = false
+  let (h, vf, ft) = match sp {
+    None => (ho, vis, two)
+    Some(r) => if r(kb)? { (None, vis, false) } else {
+      (unique_get_or_open_probe(false, u, ix, pn, x), fn(w : Row) { let _ = vis(w)?; Ok(false) }, true)
+    }
+  }
+  if sp is None || ft {
+    match (h, x.seek_index_covering, pn) {
+      (Some(p), _, _) => (p.run)(kb, None, None, vf)?
+      (None, Some(cf), Some(m)) => cf(ix, kb, None, None, m, vf)?
+      _ => cat.seek_index(ix, kb, vf)?
+    }
+  }
+  if !sc.hit_seen { tick_vm_step(x)? }
+  if !sc.hit_right_ok || !ft { return Ok(None) }
+  if sc.hit_rowid is Some(rid) && fetch_row_by_rowid(cat, tn, rid, u.full_needed, x)? is Some(fr) { return Ok(Some(fr)) }
+  Err(SqlError::Runtime("database disk image is malformed"))
 }
 
 fn unique_get_or_open_probe(slot_full : Bool, uplan : UniqueJoinProbePlan, ix_name : String, needed : Option[Array[Bool]], ext : CatalogExtHooks) -> Option[IndexProbeHandle] {
@@ -305,13 +368,10 @@ fn execute_unique_join_probe_loop[C : ReadCatalog](
   driver_keys : Array[Option[(JoinKey, UniqueKeyCoerce)]], sc : UniqueProbeScratch,
   use_two_stage : Bool, probe_needed : Option[Array[Bool]],
   res_right_filter : Option[WhereFilter], res_combined_filter : Option[WhereFilter], split_probe : Option[SplitIndexProbe],
-  left_cols_len : Int, left_rids_len : Int, total_cols : Int, null_rid_entry : (String, Bool, Option[Int64]),
+  rrc : EvalCtx, left_cols_len : Int, left_rids_len : Int, total_cols : Int, null_rid_entry : (String, Bool, Option[Int64]),
 ) -> Result[BoundSource, SqlError] {
   let n_driver = driver.rows.length(); let ncols = driver_keys.length(); let key_buf = sc.key_buf
   let has_res_comb = res_combined_filter is Some(_); let total_rids = left_rids_len + 1
-  let res_right_ctx = if res_right_filter is Some(_) && ctx.deferred_rows is Some(_) {
-    EvalCtx::{ ..ctx, deferred_rows: None }
-  } else { ctx }
   let mut out_rows : Array[EvalRow] = if driver_owned { driver.rows }
   else if is_left { Array::with_capacity(n_driver) } else { [] }
   let mut out_subs : Array[Array[Int]] = if is_left && has_subs { Array::with_capacity(n_driver) } else { [] }
@@ -321,11 +381,9 @@ fn execute_unique_join_probe_loop[C : ReadCatalog](
     if sc.hit_seen { return Ok(false) }
     sc.hit_seen = true
     tick_vm_step(ctx.ext)?
-    if res_right_filter is Some(rf) && sc.right_rid_slot is Some(rslot) {
-      if uplan.has_rid && rf.needs_row_ctx() { rslot[0] = (ralias, true, raw_row.rowid) }
-      if !rf.test(catalog, EvalRow::{ values: raw_row.values, table_rowids: rslot }, params, res_right_ctx)? {
-        return Ok(false)
-      }
+    if res_right_filter is Some(rf) && sc.right_rid_slot is Some(rs) {
+      if uplan.has_rid && rf.needs_row_ctx() { rs[0] = (ralias, true, raw_row.rowid) }
+      if !rf.test(catalog, EvalRow::{ values: raw_row.values, table_rowids: rs }, params, rrc)? { return Ok(false) }
     }
     sc.hit_right_ok = true; sc.hit_rowid = raw_row.rowid
     if use_two_stage { return Ok(split_path) }
@@ -345,13 +403,10 @@ fn execute_unique_join_probe_loop[C : ReadCatalog](
     Some(probe) => (None, Some((probe.bind)(visitor, fn(row) {
       if sc.cur_lr is Some(lr) {
         if driver_owned && lr.values.length() == left_cols_len && lr.table_rowids.length() == left_rids_len {
-          unique_extend_row_inplace(lr, row.values, null_rid_entry, ralias, uplan.has_rid, row.rowid)
-          sc.hit_inplace = true
+          unique_extend_row_inplace(lr, row.values, null_rid_entry, ralias, uplan.has_rid, row.rowid); sc.hit_inplace = true
         } else if has_res_comb {
           unique_store_merged(sc, lr, row, ralias, uplan.has_rid, left_cols_len, left_rids_len, total_rids, null_rid_entry)
-        } else {
-          sc.hit_merged = Some(unique_alloc_merged_row(lr, row.values, null_rid_entry, ralias, uplan.has_rid, row.rowid))
-        }
+        } else { sc.hit_merged = Some(unique_alloc_merged_row(lr, row.values, null_rid_entry, ralias, uplan.has_rid, row.rowid)) }
       }
       Ok(())
     })))
@@ -382,44 +437,22 @@ fn execute_unique_join_probe_loop[C : ReadCatalog](
         }
       }
     } else {
-      sc.cur_lr = Some(lr); sc.hit_seen = false; sc.hit_right_ok = false; sc.hit_inplace = false
-      let needs_row_fetch = match dispatch {
-        (handle, None) => {
-          match (handle, ctx.ext.seek_index_covering, probe_needed) {
-            (Some(h), _, _) => (h.run)(key_buf, None, None, visitor)?
-            (None, Some(cf), Some(mask)) => cf(ix.name, key_buf, None, None, mask, visitor)?
-            _ => catalog.seek_index(ix.name, key_buf, visitor)?
-          }
-          use_two_stage
-        }
-        (_, Some(run)) => if run(key_buf)? { false } else {
-          let stop_after_one = fn(row : Row) -> Result[Bool, SqlError] { let _ = visitor(row)?; Ok(false) }
-          match (unique_get_or_open_probe(false, uplan, ix.name, probe_needed, ctx.ext), ctx.ext.seek_index_covering, probe_needed) {
-            (Some(h), _, _) => (h.run)(key_buf, None, None, stop_after_one)?
-            (None, Some(cf), Some(mask)) => cf(ix.name, key_buf, None, None, mask, stop_after_one)?
-            _ => catalog.seek_index(ix.name, key_buf, stop_after_one)?
-          }
-          true
-        }
+      sc.cur_lr = Some(lr); sc.hit_inplace = false
+      let fo = if dispatch.1 is None && dispatch.0 is Some(h) && !use_two_stage {
+        sc.hit_seen = false; sc.hit_right_ok = false
+        (h.run)(key_buf, None, None, visitor)?; if !sc.hit_seen { tick_vm_step(ctx.ext)? }; None
+      } else {
+        unique_run_probe(
+          catalog, uplan, tname, ix.name, key_buf, sc, use_two_stage, probe_needed, dispatch.0, dispatch.1, visitor, ctx.ext,
+        )?
       }
-      if !sc.hit_seen { tick_vm_step(ctx.ext)? }
       if sc.hit_right_ok {
-        if needs_row_fetch {
-          let full_row = match sc.hit_rowid {
-            Some(rid) => match fetch_row_by_rowid(catalog, tname, rid, uplan.full_needed, ctx.ext)? {
-              Some(fr) => fr
-              None => return Err(SqlError::Runtime("database disk image is malformed"))
-            }
-            None => return Err(SqlError::Runtime("database disk image is malformed"))
-          }
+        if fo is Some(fr) {
           if row_inplace {
-            unique_extend_row_inplace(lr, full_row.values, null_rid_entry, ralias, uplan.has_rid, full_row.rowid)
-            sc.hit_inplace = true
+            unique_extend_row_inplace(lr, fr.values, null_rid_entry, ralias, uplan.has_rid, fr.rowid); sc.hit_inplace = true
           } else if has_res_comb {
-            unique_store_merged(sc, lr, full_row, ralias, uplan.has_rid, left_cols_len, left_rids_len, total_rids, null_rid_entry)
-          } else {
-            emit_row = Some(unique_alloc_merged_row(lr, full_row.values, null_rid_entry, ralias, uplan.has_rid, full_row.rowid))
-          }
+            unique_store_merged(sc, lr, fr, ralias, uplan.has_rid, left_cols_len, left_rids_len, total_rids, null_rid_entry)
+          } else { emit_row = Some(unique_alloc_merged_row(lr, fr.values, null_rid_entry, ralias, uplan.has_rid, fr.rowid)) }
         }
         match res_combined_filter {
           Some(cf) => {
@@ -514,13 +547,9 @@ fn execute_unique_join_probe[C : ReadCatalog](
         driver_keys.push(Some((jk, coerce))); const_vals.push(None)
       }
       UConst(c) => {
-        let raw_v = match eval_expr_ctx(catalog, c.expr, [], EvalRow::empty(), None, params, ctx) { Ok(v) => v; Err(_e) => return Ok(ProbeFallback) }
-        if raw_v.is_null() { const_null = true; driver_keys.push(None); const_vals.push(Some(Null)) }
-        else {
-          guard safe_index_seek_value(raw_v, c.col_aff) is Some(sv) else { return Ok(ProbeFallback) }
-          if !values_equal(sv, apply_unique_key_coerce(raw_v, c.coerce), c.qcoll) { return Ok(ProbeFallback) }
-          driver_keys.push(None); const_vals.push(Some(sv))
-        }
+        guard unique_eval_const_key(catalog, c, params, ctx) is Some(sv) else { return Ok(ProbeFallback) }
+        if sv.is_null() { const_null = true }
+        driver_keys.push(None); const_vals.push(Some(sv))
       }
     }
   }
@@ -557,43 +586,12 @@ fn execute_unique_join_probe[C : ReadCatalog](
     }
     return Ok(ProbeJoined(BoundSource::{ cols: step.combined_cols, table_rowid_flags: step.combined_flags, rows: out_rows, row_subtypes: out_subs }))
   }
-  let use_two_stage = uplan.res_right_needed is Some(_) && n_driver >= 4
-  let probe_needed = if use_two_stage { uplan.res_right_needed } else { uplan.full_needed }
-  let split_probe = if use_two_stage && n_driver >= 16 && ctx.ext.prepare_index_probe_split is Some(prepare) && probe_needed is Some(first) {
-    let cur = ctx.ext
-    match uplan.split_probe {
-      Some((probe, prev)) if
-      physical_equal(prev.prepare_index_probe_split, cur.prepare_index_probe_split) &&
-      physical_equal(prev.prepare_index_probe, cur.prepare_index_probe) &&
-      physical_equal(prev.seek_index_covering, cur.seek_index_covering) &&
-      physical_equal(prev.seek_index_range, cur.seek_index_range) &&
-      physical_equal(prev.seek_index_range_reverse, cur.seek_index_range_reverse) &&
-      physical_equal(prev.get_row_by_rowid_projected, cur.get_row_by_rowid_projected) => probe
-      _ => {
-        let probe = prepare(cur, ix.name, first, uplan.full_needed)
-        // Keep only the hooks that define the probe identity.
-        uplan.split_probe = Some((probe, CatalogExtHooks::{
-          ..CatalogExtHooks::none(),
-          prepare_index_probe_split: cur.prepare_index_probe_split, prepare_index_probe: cur.prepare_index_probe,
-          seek_index_covering: cur.seek_index_covering, seek_index_range: cur.seek_index_range,
-          seek_index_range_reverse: cur.seek_index_range_reverse, get_row_by_rowid_projected: cur.get_row_by_rowid_projected,
-        }))
-        probe
-      }
-    }
-  } else { None }
-  let res_right_filter = match uplan.res_right_expr { Some(re) => Some(WhereFilter::new(re, step.right_cols, slot=Some(uplan.res_right_prog))); None => None }
-  let res_combined_filter = match uplan.res_combined_expr { Some(ce) => Some(WhereFilter::new(ce, step.combined_cols, slot=Some(uplan.res_combined_prog))); None => None }
-  let has_res_right = res_right_filter is Some(_)
-  let prev_sc = uplan.scratch; uplan.scratch = None
-  let sc = match prev_sc {
-    Some(prev) if prev.key_buf.length() == ncols && (!has_res_right || prev.right_rid_slot is Some(_)) => prev
-    _ => UniqueProbeScratch::new(ncols, has_res_right, null_rid_entry)
-  }
+  let (use_two_stage, probe_needed, split_probe, res_right_filter, res_combined_filter, sc, rrc) =
+  unique_open_step(step, uplan, ix.name, n_driver, null_rid_entry, ctx)
   for ci in 0..<ncols { if const_vals[ci] is Some(cv) { sc.key_buf[ci] = cv } }
   let res = execute_unique_join_probe_loop(
     catalog, step, uplan, tname, ralias, ix, is_left, has_subs, driver, driver_owned, params, ctx, driver_keys, sc,
-    use_two_stage, probe_needed, res_right_filter, res_combined_filter, split_probe,
+    use_two_stage, probe_needed, res_right_filter, res_combined_filter, split_probe, rrc,
     left_cols_len, left_rids_len, total_cols, null_rid_entry,
   )
   sc.clear_refs(null_rid_entry); uplan.scratch = Some(sc)
