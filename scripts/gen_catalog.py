@@ -61,6 +61,8 @@ PACKAGE_META = {
                ["base64", "base64url", "base32", "hex", "base16", "encoding", "rfc4648", "编码"]),
     "bigint": ("core-utils", "Arbitrary-precision signed integers (Knuth Alg D, bitwise, gcd, pow, radix 2..36, BigIntBuf)",
                ["bigint", "bignum", "arbitrary-precision", "integer", "knuth", "gcd", "pidigits", "大整数"]),
+    "bplist": ("data-formats", "Strict bounded Apple Binary Property List (bplist00) codec with cycle/DAG DoS limits and UTF-16BE validation",
+               ["bplist", "bplist00", "plist", "apple", "airdrop", "binary", "serialization", "序列化"]),
     "brotli": ("compression-archive", "RFC 7932 Brotli decompressor with static dictionary and decompression-bomb limits",
                ["brotli", "decompress", "rfc7932", "compression", "br", "content-encoding", "解压"]),
     "bson": ("data-formats", "BSON 1.1 codec with ObjectId, Decimal128 and MongoDB Extended JSON v2",
