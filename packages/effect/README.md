@@ -23,6 +23,23 @@ Deterministic, single-threaded cooperative structured-concurrency runtime, virtu
   - `CrashFs` (`CrashOp`, `CrashOpKind`, `CutMode`, `CutPoint`, `CutSweepReport`, `CutSweepFailure`, `cut_sweep`, `cut_sweep_from`) deterministic durable-vs-pending filesystem model and exhaustive cut-point / torn-write scanner.
   - `host_call_k` callback bridge with cancellation hook and `for_seeds` / `for_seeds_with` deterministic replay runner.
 
+## Waiting with `.await`
+
+`Exit` is a `#try` enum, and the callback of every `*_k` function is `async` (both need `pionc` from `AFK-surf/pion` `e8f2fbdb` or later). An `async fn` that gives an `Exit` waits in line, and `?` hands a failure and an interruption on:
+
+```pion
+async fn serve_one(jobs : Queue[Int], slots : Semaphore, done : Array[Int]) -> Exit[Unit] {
+  let job = jobs.take_k().await?
+  slots.with_permit_k(async fn() -> Exit[Unit] {
+    sleep_k(job).await?
+    done.push(job)
+    Exit::Succeeded(())
+  }).await
+}
+```
+
+A callback is still given by hand where that reads better: `rt.fork(fn(k) { serve_one(jobs, slots, done, k) })`.
+
 ## Threads
 
 A `Runtime` and everything on it (tasks, scopes, queues, deferreds) belong to the OS thread that runs it. Runtimes on different threads are independent: the running-task stack behind `runtime()` is a `#thread_local let` (needs `pionc` from `AFK-surf/pion` `a20749c6` or later), so concurrent runtimes share no mutable state, and in a multi-threaded program running a task never freezes it (or its runtime). `thread_smoke/` runs 8 runtimes on 8 threads at once.
