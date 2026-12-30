@@ -404,6 +404,8 @@ PACKAGE_META = {
              ["stun", "ice", "webrtc", "nat", "turn", "fingerprint", "穿透"]),
     "svg": ("markup-docs", "SVG path parsing, transforms, exact geometry, DOM, shape-to-path and SVGO-style optimizer",
             ["svg", "path", "bezier", "transform", "vector", "optimize", "矢量图"]),
+    "cpio": ("compression-archive", "Streaming POSIX ODC writer and bounded ODC, newc, and crc archive reader",
+             ["cpio", "archive", "odc", "newc", "crc", "streaming", "归档"]),
     "tar": ("compression-archive", "USTAR/PAX/GNU tar streaming reader/writer with sparse files and path-traversal guards",
             ["tar", "archive", "ustar", "pax", "gnu", "sparse", "归档"]),
     "template": ("markup-docs", "Jinja2/MiniJinja-compatible template engine with inheritance, macros and auto-escaping",
