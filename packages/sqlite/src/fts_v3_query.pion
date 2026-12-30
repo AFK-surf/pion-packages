@@ -61,17 +61,23 @@ fn fts_v3_memory_stream(pending : FtsV3Pending, key : Bytes, prefix : Bool)
     if lo == posts.length() { Ok(None) } else { Ok(Some((posts[lo].doc_id, posts[lo].positions))) }
   })
 }
-fn fts_v3_disk_stream(cursor : FtsV3SegmentCursor) -> FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]] {
+fn fts_v3_disk_stream(cursor : FtsV3SegmentCursor, tombstones : Option[Map[Int64, Bool]])
+-> FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]] {
   FtsV3QueryStream::new(fn(target) {
-    guard fts_v3_read_result(cursor.posting.seek_ge(target), errors=cursor.errors)? is Some(doc) else { return Ok(None) }
-    Ok(Some((doc.doc_id, doc.positions)))
+    let mut at = target
+    while fts_v3_read_result(cursor.posting.seek_ge(at), errors=cursor.errors)? is Some(doc) {
+      if !(tombstones is Some(ids) && ids.contains(doc.doc_id)) { return Ok(Some((doc.doc_id, doc.positions))) }
+      if doc.doc_id == fts_v3_max_id { break }
+      at = doc.doc_id + 1L
+    }
+    Ok(None)
   })
 }
 fn fts_v3_prefix_streams(
   tables : FtsV3Tables, id : Int64, key : Bytes, on_leaf : (UInt) -> Unit,
-  streams : Array[FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]]],
+  streams : Array[FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]]], tombstones : Option[Map[Int64, Bool]],
 ) -> Result[Unit, SqliteError] {
-  let dir = tables.read_dir(id)?
+  let dir = tables.read_dir_prefix(id, key)?
   let fetch = fn(pg : UInt) {
     on_leaf(pg)
     tables.get_block(sqlite_ext::FtsV3DataKey::SegmentLeaf(id, pg.to_int64()))
@@ -85,7 +91,7 @@ fn fts_v3_prefix_streams(
   }
   let scan = sqlite_ext::fts_v3_scan_prefix(dir, read, key, fn(pg, entry) {
     match tables.open_segment_posting(id, pg, entry, fetch) {
-      Ok(cursor) => { streams.push(fts_v3_disk_stream(cursor)); Ok(true) }
+      Ok(cursor) => { streams.push(fts_v3_disk_stream(cursor, tombstones)); Ok(true) }
       Err(error) => { errors.push(error); Err(sqlite_sql::SqlError::Runtime(error.message)) }
     }
   })
@@ -107,7 +113,7 @@ fn fts_v3_merge_doc(streams : Array[FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]
   if parts.length() == 1 { return Ok(Some((min_id, parts[0]))) }
   let merged : Array[sqlite_ext::FtsV3Pos] = []
   let points : Array[sqlite_ext::FtsV3Pos] = []
-  for part in parts { for pos in part { points.push(pos) } }
+  for part in parts { points.extend(part) }
   slices::sort_unstable_by(points, fts_v3_cmp_pos)
   for i, pos in points {
     if i == 0 || fts_v3_cmp_pos(points[i - 1], pos) != 0 { merged.push(pos) }
@@ -116,7 +122,7 @@ fn fts_v3_merge_doc(streams : Array[FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]
 }
 fn fts_v3_open_term(
   tables : FtsV3Tables, manifest : Array[FtsV3SegmentMeta], pending : Option[FtsV3Pending], key : Bytes,
-  prefix : Bool, on_leaf : (UInt) -> Unit,
+  prefix : Bool, on_leaf : (UInt) -> Unit, deleted : Map[Int64, Map[Int64, Bool]],
 ) -> Result[FtsV3TermCursor, SqliteError] {
   if key.length() == 0 { return Err(sqlite_error(SQLITE_MISMATCH, "empty FTS v3 term")) }
   if key.length() > sqlite_ext::fts_v3_max_term_bytes {
@@ -125,9 +131,19 @@ fn fts_v3_open_term(
   let streams : Array[FtsV3QueryStream[Array[sqlite_ext::FtsV3Pos]]] = []
   if pending is Some(p) { streams.push(fts_v3_memory_stream(p, key, prefix)) }
   for segment in manifest {
-    if prefix { fts_v3_prefix_streams(tables, segment.seg_id, key, on_leaf, streams)? }
+    let tombstones = if segment.tombstone_count == 0L { None } else {
+      match deleted.get(segment.seg_id) {
+        Some(ids) => Some(ids)
+        None => {
+          let ids = tables.load_tombstones(segment)?
+          deleted[segment.seg_id] = ids
+          Some(ids)
+        }
+      }
+    }
+    if prefix { fts_v3_prefix_streams(tables, segment.seg_id, key, on_leaf, streams, tombstones)? }
     else if tables.open_segment_cursor(segment.seg_id, key, on_leaf=on_leaf)? is Some(cursor) {
-      streams.push(fts_v3_disk_stream(cursor))
+      streams.push(fts_v3_disk_stream(cursor, tombstones))
     }
   }
   Ok({ stream: FtsV3QueryStream::new(fn(target) { fts_v3_merge_doc(streams, target) }) })
@@ -138,7 +154,9 @@ fn fts_v3_open_term(
 fn fts_v3_term_snapshot(
   tables : FtsV3Tables, pending : Option[FtsV3Pending], key : Bytes, prefix : Bool, on_leaf : (UInt) -> Unit,
 ) -> Result[FtsV3TermCursor, SqliteError] {
-  tables.db.savepoint("pion_fts5_v3_query", fn(_) { fts_v3_open_term(tables, tables.manifest()?, pending, key, prefix, on_leaf) })
+  tables.db.savepoint("pion_fts5_v3_query", fn(_) {
+    fts_v3_open_term(tables, tables.manifest()?, pending, key, prefix, on_leaf, Map::new())
+  })
 }
 fn FtsV3Tables::open_term(self : FtsV3Tables, key : Bytes, on_leaf~ : (UInt) -> Unit = fn(_) { () })
 -> Result[FtsV3TermCursor, SqliteError] { fts_v3_term_snapshot(self, None, key, false, on_leaf) }
@@ -224,9 +242,10 @@ fn fts_v3_open_phrase(
   if query.tokens.length() > 0 {
     tables.db.savepoint("pion_fts5_v3_query", fn(_) {
       let manifest = tables.manifest()?
+      let deleted = Map::new()
       for token in query.tokens {
         if token.optional_trailing_u { continue }
-        let term = fts_v3_open_term(tables, manifest, pending, token.key.to_bytes(), token.prefix, on_leaf)?
+        let term = fts_v3_open_term(tables, manifest, pending, token.key.to_bytes(), token.prefix, on_leaf, deleted)?
         streams.push(term.stream)
         offsets.push(token.rel_pos)
       }
@@ -236,16 +255,16 @@ fn fts_v3_open_phrase(
   Ok({ span: query.span, stream: FtsV3QueryStream::new(fn(target) { fts_v3_find_phrase(streams, offsets, filter, target) }) })
 }
 fn FtsV3Tables::open_phrase(
-  self : FtsV3Tables, tokenizer : sqlite_ext::CjkU61, text : String, prefix~ : Bool = false,
+  self : FtsV3Tables, text : String, prefix~ : Bool = false,
   col_filter~ : Option[Int] = None, on_leaf~ : (UInt) -> Unit = fn(_) { () },
 ) -> Result[FtsV3PhraseCursor, SqliteError] {
-  fts_v3_open_phrase(self, None, tokenizer.tokenize_query(text, prefix), col_filter, on_leaf)
+  fts_v3_open_phrase(self, None, self.tokenizer()?.tokenize_query(text, prefix), col_filter, on_leaf)
 }
 fn FtsV3Writer::open_phrase(
-  self : FtsV3Writer, tokenizer : sqlite_ext::CjkU61, text : String, prefix~ : Bool = false,
+  self : FtsV3Writer, text : String, prefix~ : Bool = false,
   col_filter~ : Option[Int] = None, on_leaf~ : (UInt) -> Unit = fn(_) { () },
 ) -> Result[FtsV3PhraseCursor, SqliteError] {
-  let query = tokenizer.tokenize_query(text, prefix)
+  let query = self.tokenizer.tokenize_query(text, prefix)
   let pending = if query.tokens.length() == 0 { None } else { Some(self.pending) }
   fts_v3_open_phrase(self.tables, pending, query, col_filter, on_leaf)
 }
