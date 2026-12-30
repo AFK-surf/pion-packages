@@ -38,6 +38,13 @@ fn lock_rank(level : LockLevel) -> Int {
   }
 }
 
+// Only readers that actually wait behind a WAL commit get a turn. They do
+// not hold a main-file lock and a writer never waits for them under the mutex.
+struct WalReadTurn {
+  readers : Map[Int64, Bool]
+  mut until_us : Int64
+}
+
 struct InodeLock {
   mut n_open : Int
   writable_wal_paths : Map[String, Int]
@@ -46,6 +53,7 @@ struct InodeLock {
   mut pending_owner : Int64
   mut exclusive_owner : Int64
   mut wal_commit_owner : Int64
+  mut wal_read_turn : Option[WalReadTurn]
   mut os_level : Int
   mut os_has_pending : Bool
   mut os_has_reserved : Bool
@@ -100,7 +108,7 @@ struct InodeLock {
 
 fn InodeLock::new() -> InodeLock {
   InodeLock::{
-    n_open: 0, writable_wal_paths: Map::new(), n_shared: 0, reserved_owner: 0L, pending_owner: 0L, exclusive_owner: 0L, wal_commit_owner: 0L,
+    n_open: 0, writable_wal_paths: Map::new(), n_shared: 0, reserved_owner: 0L, pending_owner: 0L, exclusive_owner: 0L, wal_commit_owner: 0L, wal_read_turn: None,
     os_level: 0, os_has_pending: false, os_has_reserved: false, os_shared_mode: 0,
     os_lock_fd: None, process_lock_fd: None, process_generation: 0L, process_wal_path: None, has_wal_aliases: false, process_version: None, process_wal_salt: None, process_main_header: None,
     backfill: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
@@ -245,13 +253,16 @@ pub fn FileStorage::write_back[T](self : FileStorage, checkpoint : () -> T) -> T
   result
 }
 
-fn safe_close_main_fd(world : World, key : String, wal_path : String, file : fs::File, writable : Bool, decrement_open : Bool) -> Result[Unit, ioerr::IoError] {
+fn safe_close_main_fd(world : World, key : String, wal_path : String, file : fs::File, writable : Bool, closing_id : Int64 = 0L) -> Result[Unit, ioerr::IoError] {
   let mut close_result : Result[Unit, ioerr::IoError] = Ok(())
   LOCK_REGISTRY.with_lock(fn(reg) {
     match reg.inodes.get(key) {
       Some(inode) => {
-        if decrement_open && inode.n_open > 0 { inode.n_open = inode.n_open - 1 }
-        if decrement_open && writable {
+        if closing_id != 0L {
+          inode.forget_wal_reader(closing_id)
+          if inode.n_open > 0 { inode.n_open = inode.n_open - 1 }
+        }
+        if closing_id != 0L && writable {
           match inode.writable_wal_paths.get(wal_path) {
             Some(n) if n > 1 => inode.writable_wal_paths.set(wal_path, n - 1)
             Some(_) => { let _ = inode.writable_wal_paths.remove(wal_path) }
@@ -543,6 +554,7 @@ pub struct FileStorage {
   unix_excl : Bool
   mut main_lock_level : LockLevel
   mut main_view_level : Int // 0 = unlocked, 1 = shared, 2 = exclusive
+  mut blocked_by_wal_commit : Bool
   mut writing_back : Bool // inside write_back
   // Header copies belong to the current main-file view. WAL header reuse also
   // requires the WAL guard to exclude C writers through -shm.
@@ -616,7 +628,7 @@ fn open_pooled_main_file(world : World, path : String, writable : Bool, create :
             return Ok((canonical, ReadFile::{ file, size: fmeta.size, dev: fmeta.dev, ino: fmeta.ino }))
           }
           _ => {
-            let _ = safe_close_main_fd(world, key, "", file, writable, false)
+            let _ = safe_close_main_fd(world, key, "", file, writable)
           }
         }
       }
@@ -628,7 +640,7 @@ fn open_pooled_main_file(world : World, path : String, writable : Bool, create :
   let canonical = match file_io(fs::canonicalize(world, path)) {
     Ok(canonical) => canonical
     Err(error) => {
-      let _ = safe_close_main_fd(world, inode_key_for_readfile(main, path), "", main.file, writable, false)
+      let _ = safe_close_main_fd(world, inode_key_for_readfile(main, path), "", main.file, writable)
       return Err(error)
     }
   }
@@ -707,6 +719,10 @@ pub fn FileStorage::refresh_wal_fd(self : FileStorage) -> Result[Unit, StorageEr
 pub fn FileStorage::lock_level(self : FileStorage) -> LockLevel { self.main_lock_level }
 
 pub fn FileStorage::try_reserve(self : FileStorage) -> Result[Bool, StorageError] {
+  self.try_reserve_with_clock(fn() { clock_monotonic_us() })
+}
+
+fn FileStorage::try_reserve_with_clock(self : FileStorage, now_us : () -> Int64) -> Result[Bool, StorageError] {
   if !self.writable { return Err(Io("SQLite file was opened read-only")) }
   if self.has_reservation { return Ok(true) }
   let mut result : Result[Bool, StorageError] = Ok(false)
@@ -718,6 +734,14 @@ pub fn FileStorage::try_reserve(self : FileStorage) -> Result[Bool, StorageError
     (inode.pending_owner != 0L && inode.pending_owner != id) {
       result = Ok(false)
       return
+    }
+    // Yield before RESERVED, so the caller can drop its view before using
+    // the existing busy budget. Never park a writer holding PENDING.
+    // The commit owner can still reserve under EXCLUSIVE. The handoff
+    // starts only when it unlocks or downgrades the main view.
+    if inode.wal_commit_owner == 0L && inode.wal_read_turn is Some(turn) {
+      if now_us() < turn.until_us { return }
+      inode.wal_read_turn = None
     }
     match os_acquire_reserved(self.world, self.main.file, inode) {
       Ok(true) => {
@@ -1317,15 +1341,35 @@ pub fn FileStorage::has_active_wal_commit(self : FileStorage) -> Bool {
   active
 }
 
+fn InodeLock::finish_wal_commit(self : InodeLock, id : Int64) -> Unit {
+  if self.wal_commit_owner != id { return }
+  self.wal_commit_owner = 0L
+  if self.wal_read_turn is Some(turn) {
+    // Allow two 10 ms busy backoff steps for the reader to wake and run.
+    // Expire the turn even if a caller abandons its attempt without closing.
+    turn.until_us = clock_monotonic_us() + 20000L
+  }
+}
+
+fn InodeLock::forget_wal_reader(self : InodeLock, id : Int64) -> Unit {
+  if self.wal_read_turn is Some(turn) {
+    let _ = turn.readers.remove(id)
+    if turn.readers.is_empty() { self.wal_read_turn = None }
+  }
+}
+
 pub fn FileStorage::try_lock_main(self : FileStorage, exclusive : Bool) -> Result[Bool, StorageError] {
+  self.blocked_by_wal_commit = false
   if !exclusive {
     if self.main_view_level >= 1 { return Ok(true) }
     let mut result : Result[Bool, StorageError] = Ok(false)
     LOCK_REGISTRY.with_lock(fn(reg) {
       let inode = get_or_create_inode(reg, self.inode_key)
       let id = self.handle_id
+      inode.forget_wal_reader(id)
       if (inode.pending_owner != 0L && inode.pending_owner != id) ||
       (inode.exclusive_owner != 0L && inode.exclusive_owner != id) {
+        self.blocked_by_wal_commit = inode.wal_commit_owner != 0L
         result = Ok(false)
         return
       }
@@ -1429,7 +1473,7 @@ pub fn FileStorage::unlock_main(self : FileStorage) -> Result[Unit, StorageError
     let id = self.handle_id
     self.main_view_level = 0
     if inode.exclusive_owner == id { inode.exclusive_owner = 0L }
-    if inode.wal_commit_owner == id { inode.wal_commit_owner = 0L }
+    inode.finish_wal_commit(id)
     if inode.pending_owner == id { inode.pending_owner = 0L }
     let next_level = if self.has_reservation { LockReserved } else { LockNone }
     if !(self.main_lock_level is LockNone) && next_level is LockNone {
@@ -1455,7 +1499,7 @@ pub fn FileStorage::downgrade_main_to_shared(self : FileStorage) -> Result[Unit,
     let id = self.handle_id
     self.main_view_level = 1
     if inode.exclusive_owner == id { inode.exclusive_owner = 0L }
-    if inode.wal_commit_owner == id { inode.wal_commit_owner = 0L }
+    inode.finish_wal_commit(id)
     if inode.pending_owner == id { inode.pending_owner = 0L }
     let next_level = if self.has_reservation { LockReserved } else { LockShared }
     self.main_lock_level = next_level
@@ -1480,6 +1524,23 @@ pub fn FileStorage::downgrade_main_to_shared(self : FileStorage) -> Result[Unit,
 }
 
 pub fn FileStorage::wait_for_lock(self : FileStorage, delay_ms : Int) -> Unit {
+  // A failed nonblocking probe alone must never impede a later writer.
+  if self.blocked_by_wal_commit && delay_ms > 0 {
+    self.blocked_by_wal_commit = false
+    LOCK_REGISTRY.with_lock(fn(reg) {
+      if reg.inodes.get(self.inode_key) is Some(inode) && inode.wal_commit_owner != 0L {
+        let turn = match inode.wal_read_turn {
+          Some(turn) => turn
+          None => {
+            let created = WalReadTurn::{ readers: Map::new(), until_us: 0L }
+            inode.wal_read_turn = Some(created)
+            created
+          }
+        }
+        turn.readers.set(self.handle_id, true)
+      }
+    })
+  }
   sleep_ms(self.world, delay_ms)
 }
 
@@ -1962,7 +2023,7 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
       }
       Err(error) => {
         if !ioerr::is_not_found(error) {
-          let _ = safe_close_main_fd(world, key, wal_path, main.file, writable, false)
+          let _ = safe_close_main_fd(world, key, wal_path, main.file, writable)
           return Err(Io(error.to_string()))
         }
         None
@@ -1994,14 +2055,14 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
   })
   if mode_conflict {
     if wal is Some(wf) { let _ = fs::close(world, wf.file) }
-    let _ = safe_close_main_fd(world, key, wal_path, main.file, writable, false)
+    let _ = safe_close_main_fd(world, key, wal_path, main.file, writable)
     return Err(Io("cannot mix pion_wal_shm and exclusive WAL modes on the same database in one process"))
   }
   Ok(FileStorage::{
     world, io_counter: IoCounter::new(), main, main_path: path, inode_key: key, handle_id, wal, wal_path,
     shm_path: path + "-shm", wal_writer: None, wal_fd_verified: false, wal_dir_pending: false, wal_claimed: false,
     journal_path: path + "-journal", writable, shared, unix_excl,
-    main_lock_level: LockNone, main_view_level: 0, writing_back: false, main_prefix: None, wal_header: None, has_reservation: false,
+    main_lock_level: LockNone, main_view_level: 0, blocked_by_wal_commit: false, writing_back: false, main_prefix: None, wal_header: None, has_reservation: false,
     wal_reader_locked: false, wal_exclusive_locked: false, wal_ckpt_locked: false, wal_shm_acquired: false,
     closed: false, journal_writer: None, journal_dir_pending: false, journal_size: 0L,
   })
@@ -2145,7 +2206,7 @@ pub fn FileStorage::close(self : FileStorage) -> Result[Unit, StorageError] {
   // RESERVED never outlives EXCLUSIVE: a failed commit may leave its journal hot.
   let res_unlock = self.release_reservation()
   let main_unlock = self.unlock_main()
-  let main = safe_close_main_fd(self.world, self.inode_key, self.wal_path, self.main.file, self.writable, true)
+  let main = safe_close_main_fd(self.world, self.inode_key, self.wal_path, self.main.file, self.writable, closing_id=self.handle_id)
   let wal = match self.wal {
     Some(file) => fs::close(self.world, file.file)
     None => Ok(())
