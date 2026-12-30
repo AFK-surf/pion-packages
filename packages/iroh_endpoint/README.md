@@ -1,15 +1,10 @@
 # `iroh_endpoint` — Sans-IO iroh-style P2P endpoint
 
-A pure Pion, I/O-free peer-to-peer endpoint in the shape of [iroh](https://github.com/n0-computer/iroh)'s
-`Endpoint` and magicsock: an Ed25519 endpoint id, QUIC connections authenticated in both
-directions by RFC 7250 raw public keys (iroh 1.x) or self-signed Ed25519 certificates, one UDP socket shared by QUIC, Disco and STUN, any number
-of relays, multipath QUIC (iroh 1.x) that keeps relay, direct UDP and custom transport paths in one
-connection with NAT traversal and QUIC address discovery inside it, Disco hole punching and QUIC
-connection migration with peers without multipath, NAT rebinding and network-change recovery,
-address discovery glue (mDNS, a Mainline DHT announcement, port mapping) and a source-routed circuit
-mesh router. No `World`, no
-sockets, no clocks: the caller moves datagrams and passes a monotonic microsecond clock. Native and
-Wasm32 give byte-identical results.
+A pure Pion, Sans-IO peer-to-peer endpoint modeled on [iroh](https://github.com/n0-computer/iroh).
+It supports mutual authentication by raw public keys or self-signed certificates, relay and UDP
+with Disco and STUN, multipath QUIC with custom transports, NAT traversal, rebinding and network
+changes, mDNS and DHT discovery, port mapping, and a source-routed circuit mesh router. The caller
+moves datagrams and passes a monotonic microsecond clock. Native and Wasm32 give identical results.
 
 Built on the in-repo `quic` (connections and the accepting `QuicEndpoint`), `tls13` (X25519MLKEM768
 first, X25519 as fallback; Ed25519 certificates and client identities), `crypto_accel` (Ed25519,
@@ -365,6 +360,9 @@ and [recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2c
   address discovery endpoint (QAD here runs between the two peers), and custom transports with
   iroh peers (only between endpoints of this package).
 - Disco only, no Tailscale peer relays (Geneve) or path MTU probing.
-- The relay connection itself (HTTP upgrade, WebSocket, `RelayClient`) is the host's: the endpoint
-  consumes `iroh_relay::ClientEvent`s and asks for sends.
+- The host runs relay connections and supplies `iroh_relay::ClientEvent`s. With
+  `IrohEndpoint::new_with_relay_allowlist`, use the same normalized URLs for configuration and
+  discovery, and check `ep.relay_allowed(url)` before dialing, probing, or resending a cached Initial.
+  The endpoint matches URLs exactly, omits a denied home relay from `addr()`, and keeps UDP and
+  custom transports available even with an empty list. `IrohEndpoint::new` permits all relay URLs.
 - STUN is a client for reflexive addresses; the endpoint answers no STUN requests.
