@@ -1,0 +1,425 @@
+import "slices"
+import "sqlite_ext"
+import "sqlite_sql"
+import "sqlite_storage"
+
+let fts_v3_module : String = "pion_fts5_v3"
+let fts_v3_using : String = " USING pion_fts5_v3("
+
+fn fts_v3_owns_shadow(def : sqlite_sql::SchemaObject, name : String) -> Bool {
+  def.sql is Some(ddl) && ddl.contains(fts_v3_using) &&
+  slices::any(["_data", "_idx", "_docsize", "_config"], fn(suffix) { sqlite_sql::ascii_eq_ignore_case(def.name + suffix, name) })
+}
+
+struct FtsV3SqlTable {
+  columns : Array[(String, Bool)]
+  writer : FtsV3Writer
+}
+
+fn fts_v3_sql_error(message : String = "unsupported FTS v3 SQL") -> SqliteError { sqlite_error(SQLITE_ERROR, message) }
+
+fn fts_v3_sql_options(args : Array[String]) -> Result[Option[String], SqliteError] {
+  if !slices::any(args, fn(arg) { sqlite_sql::ascii_contains_ignore_case(arg, "cjk_u61") }) { return Ok(None) }
+  let opts : Map[String, String] = Map::new()
+  let mut cjk : Option[String] = None
+  let mut invalid = false
+  for arg in args {
+    let t = sql_result(sqlite_sql::tokenize(arg))?
+    if !slices::any(t, fn(tok) { tok.kind is TokEq }) { continue }
+    guard t.length() == 4 && t[0].kind is TokIdent(key) && t[1].kind is TokEq else { invalid = true; continue }
+    let value = match t[2].kind {
+      TokIdent(text) | TokQuotedIdent(text) | TokString(text) => text,
+      TokInt(n) => n.to_string(),
+      _ => arg,
+    }
+    let key = sqlite_sql::ascii_lower_string(key)
+    if key == "tokenize" && sql_result(sqlite_sql::tokenize(value))?[0].kind is TokIdent(name) &&
+    sqlite_sql::ascii_eq_ignore_case(name, "cjk_u61") { cjk = Some(value) }
+    if opts.get(key) is Some(_) { invalid = true }
+    opts[key] = value
+  }
+  guard cjk is Some(spec) else { return Ok(None) }
+  if invalid { return Err(fts_v3_sql_error("invalid or duplicate FTS v3 option")) }
+  let tokenizer = sql_result(sqlite_ext::CjkU61::parse(spec))?
+  if !(opts.get("content") is Some("") && opts.get("contentless_delete") is Some("1")) {
+    return Err(fts_v3_sql_error("cjk_u61 requires content='' and contentless_delete=1"))
+  }
+  Ok(if opts.length() == 3 { Some("cjk_u61 remove_diacritics " + tokenizer.remove_diacritics.to_string()) } else { None })
+}
+
+fn fts_v3_rowid(name : String) -> Bool {
+  let key = sqlite_sql::ascii_lower_string(name)
+  key == "rowid" || key == "_rowid_" || key == "oid"
+}
+
+fn fts_v3_sql_columns(name : String, args : Array[String]) -> Result[Array[(String, Bool)], SqliteError] {
+  let columns : Array[(String, Bool)] = []
+  for arg in args {
+    let t = sql_result(sqlite_sql::tokenize(arg))?
+    if t.length() >= 2 && t[1].kind is TokEq { continue }
+    let col = match t[0].kind {
+      TokIdent(col) | TokQuotedIdent(col) => col,
+      _ => return Err(fts_v3_sql_error("invalid FTS v3 column")),
+    }
+    let key = sqlite_sql::ascii_lower_string(col)
+    let skip = t.length() == 3 && t[1].kind is TokIdent(flag) && sqlite_sql::ascii_eq_ignore_case(flag, "unindexed")
+    if (!skip && t.length() != 2) || key == "" || key == "rank" || fts_v3_rowid(key) || sqlite_sql::ascii_eq_ignore_case(name, col) {
+      return Err(fts_v3_sql_error("invalid FTS v3 column: " + col))
+    }
+    if slices::any(columns, fn(entry) { entry.0 == key }) { return Err(fts_v3_sql_error("duplicate FTS v3 column: " + col)) }
+    columns.push((key, skip))
+  }
+  if columns.length() == 0 { return Err(fts_v3_sql_error("FTS v3 requires at least one column")) }
+  Ok(columns)
+}
+
+fn Db::fts_v3_reload(self : Db) -> Result[Unit, SqliteError] {
+  if !self.catalog.has_fts_v3 && !self.catalog.in_transaction() {
+    self.fts_v3 = None
+    return Ok(())
+  }
+  if self.fts_v3 is None && self.catalog.has_fts_v3 {
+    self.fts_v3 = Some(FtsV3SqlState::{ tables: Map::new(), definitions: [], marks: Map::new(), check: None })
+  }
+  guard self.fts_v3 is Some(state) else { return Ok(()) }
+  let disk = self.catalog.disk_virtual_tables
+  if physical_equal(state.definitions, disk) { return Ok(()) }
+  let next : Map[String, FtsV3SqlTable] = Map::new()
+  for obj in disk {
+    guard obj.sql is Some(sql) && sql.contains(fts_v3_using) &&
+    sql_result(sqlite_sql::parse_stmt(sql))? is CreateVirtualTable(_, _, module, args, _) && module == fts_v3_module else { continue }
+    let key = sqlite_sql::ascii_lower_string(obj.name)
+    if state.tables.get(key) is Some(table) && table.writer.tables.base == obj.name { next[key] = table; continue }
+    let columns = fts_v3_sql_columns(obj.name, args)?
+    let writer = FtsV3Writer::new(FtsV3Tables::open(self, obj.name)?)?
+    next[key] = FtsV3SqlTable::{ columns, writer }
+  }
+  state.definitions = disk
+  state.tables = next
+  Ok(())
+}
+
+fn Db::fts_v3_find(self : Db, name : String) -> Option[FtsV3SqlTable] {
+  guard self.fts_v3 is Some(state) else { return None }
+  let (schema, bare) = split_qualified_name(name)
+  if schema == 1 || (schema == 0 && self.catalog.is_temp_table_or_view_name(bare)) { None }
+  else { state.tables.get(sqlite_sql::ascii_lower_string(bare)) }
+}
+
+fn Db::fts_v3_select_table(self : Db, from : Option[sqlite_sql::TableRef]) -> Option[FtsV3SqlTable] {
+  guard from is Some(RefTable(schema, name, _, _)) else { return None }
+  if schema is None { self.fts_v3_find(name) }
+  else if schema is Some(ns) && sqlite_sql::ascii_eq_ignore_case(ns, "main") { self.fts_v3_find(main_name_prefix + name) }
+  else { None }
+}
+
+fn Db::fts_v3_ddl(self : Db, name : String, args : Array[String], spec : Option[String]) -> Result[Unit, SqliteError] {
+  if self.is_readonly() { return Err(readonly_error()) }
+  let (ns, bare) = split_qualified_name(name)
+  if ns == 1 || has_reserved_sqlite_name(bare) { return Err(fts_v3_sql_error("invalid FTS v3 table name")) }
+  let cat = self.catalog
+  self.savepoint("pion_fts5_v3_schema", fn(_) {
+    if spec is Some(tokenizer) {
+      let columns = fts_v3_sql_columns(bare, args)?
+      let canon = slices::map(columns, fn(col) { quote_identifier(col.0) + (if col.1 { " UNINDEXED" } else { "" }) })
+      let sql = "CREATE VIRTUAL TABLE " + quote_identifier(bare) + fts_v3_using +
+      canon.join(",") + ",tokenize='" + tokenizer + "')"
+      FtsV3Tables::create(self, bare, tokenizer=tokenizer)?
+      let _ = sql_result(cat.add_virtual_schema_row(bare, sql))?
+      if self.fts_v3 is Some(state) { state.tables.remove(sqlite_sql::ascii_lower_string(bare)) }
+      cat.fts_v3_schema_changed(Some({ obj_type: "table", name: bare, tbl_name: bare, rootpage: 0L, sql: Some(sql) }), bare)
+    } else {
+      guard self.fts_v3_find(name) is Some(table) else { return Err(fts_v3_sql_error()) }
+      table.writer.tables.drop()?
+      let txn = sql_result(cat.ensure_txn())?
+      let rows = sql_result(storage_result(sqlite_storage::load_schema(txn.view())))?
+      guard slices::find(rows, fn(row) {
+        row.rootpage == 0U && row.kind is Table && sqlite_sql::ascii_eq_ignore_case(load_text(row.name), bare)
+      }) is Some(entry) else { return Err(fts_v3_table_error("missing virtual schema row")) }
+      sql_result(storage_result(txn.delete_row(1U, entry.rowid)))?
+      cat.fts_v3_schema_changed(None, bare)
+    }
+    Ok(())
+  })
+}
+
+fn fts_v3_value(db : Db, e : sqlite_sql::Expr, args : sqlite_sql::QueryParams) -> Result[sqlite_sql::Value, SqliteError] {
+  sql_result(sqlite_sql::eval_expr_ctx(db.catalog, e, [], sqlite_sql::EvalRow::empty(), None, args, sqlite_sql::EvalCtx::empty()))
+}
+
+fn FtsV3SqlTable::column(self : FtsV3SqlTable, name : String) -> Result[Int, SqliteError] {
+  if slices::position(self.columns, fn(col) { sqlite_sql::ascii_eq_ignore_case(col.0, name) }) is Some(i) { Ok(i) }
+  else { Err(fts_v3_sql_error("unknown FTS v3 column: " + name)) }
+}
+
+fn FtsV3SqlTable::next_id(self : FtsV3SqlTable) -> Result[Int64, SqliteError] {
+  let writer = self.writer
+  let persisted = sql_result(writer.tables.db.catalog.next_rowid(writer.tables.base + "_docsize"))?
+  let mut id = slices::fold(writer.pending.docs, if persisted > 0L { persisted } else { 1L }, fn(next, doc) {
+    if doc.0 >= next && doc.0 < fts_v3_max_id { doc.0 + 1L } else { next }
+  })
+  while slices::any(writer.pending.docs, fn(doc) { doc.0 == id }) || writer.tables.get_docsize(id)? is Some(_) {
+    id = if id == fts_v3_max_id { 1L } else { id + 1L }
+  }
+  Ok(id)
+}
+
+fn FtsV3SqlTable::insert(
+  self : FtsV3SqlTable, ins : sqlite_sql::InsertStmt, args : sqlite_sql::QueryParams,
+) -> Result[(Int64, Int64), SqliteError] {
+  guard ins.source is Values(values) && ins.with_clause is None && ins.or_action is None &&
+  ins.on_conflict.length() == 0 && ins.returning.length() == 0 else { return Err(fts_v3_sql_error()) }
+  let writer = self.writer
+  let db = writer.tables.db
+  let cols : Array[Int] = []
+  if ins.columns is Some(names) {
+    for name in names { cols.push(if fts_v3_rowid(name) { -1 } else { self.column(name)? }) }
+  } else { for i in 0..<self.columns.length() { cols.push(i) } }
+  let mut last = 0L
+  for row in values {
+    if row.length() != cols.length() { return Err(fts_v3_sql_error("wrong FTS v3 value count")) }
+    let texts = Array::make(self.columns.length(), "")
+    let mut rowid : Option[Int64] = None
+    for i, col in cols {
+      let value = fts_v3_value(db, row[i], args)?
+      if col < 0 {
+        if value is Integer(id) { rowid = Some(id) }
+        else if !(value is Null) { return Err(sqlite_error(SQLITE_MISMATCH, "invalid FTS v3 rowid")) }
+      } else if !self.columns[col].1 && !(value is Null) { texts[col] = sqlite_sql::value_to_text(value) }
+    }
+    last = if rowid is Some(id) { id } else { self.next_id()? }
+    writer.add_document(last, texts)?
+  }
+  Ok((values.length().to_int64(), last))
+}
+
+fn fts_v3_delete_ids(db : Db, del : sqlite_sql::DeleteStmt, args : sqlite_sql::QueryParams) -> Result[Array[Int64], SqliteError] {
+  if del.with_clause is Some(_) || del.order_by.length() > 0 || del.limit is Some(_) ||
+  del.returning.length() > 0 { return Err(fts_v3_sql_error()) }
+  let ids = match del.where_clause {
+    Some(Binary(Eq, Column(None, name), id)) if fts_v3_rowid(name) => [id]
+    Some(InList(Column(None, name), ids, false)) if fts_v3_rowid(name) => ids
+    _ => return Err(fts_v3_sql_error())
+  }
+  let rowids : Array[Int64] = []
+  for expr in ids { if fts_v3_value(db, expr, args)? is Integer(id) { rowids.push(id) } }
+  Ok(rowids)
+}
+
+fn fts_v3_match_bare(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 26 || c >= 128
+}
+
+fn fts_v3_match_atoms(text : String) -> Result[Array[(String, Bool)], SqliteError] {
+  let atoms : Array[(String, Bool)] = []
+  let mut pos = 0
+  let mut after_and = false
+  while pos < text.length() {
+    let c = text.code_unit_at(pos)
+    if c == 32 || (c >= 9 && c <= 13) { pos = pos + 1; continue }
+    let atom = if c == 34 {
+      let phrase = StringBuilder::new()
+      while true {
+        pos = pos + 1
+        guard pos < text.length() else { return Err(fts_v3_sql_error("unterminated MATCH phrase")) }
+        let byte = text.code_unit_at(pos)
+        if byte == 34 {
+          pos = pos + 1
+          if pos == text.length() || text.code_unit_at(pos) != 34 { break }
+        }
+        phrase.write_byte(byte.to_byte())
+      }
+      phrase.to_string()
+    } else {
+      guard fts_v3_match_bare(c) else { return Err(fts_v3_sql_error()) }
+      let start = pos
+      while pos < text.length() && fts_v3_match_bare(text.code_unit_at(pos)) { pos = pos + 1 }
+      let word = text.slice(start, pos)
+      if word == "AND" {
+        if atoms.length() == 0 || after_and { return Err(fts_v3_sql_error()) }
+        after_and = true
+        continue
+      }
+      if word == "OR" || word == "NOT" || word == "NEAR" { return Err(fts_v3_sql_error()) }
+      word
+    }
+    let prefix = pos < text.length() && text.code_unit_at(pos) == 42
+    if prefix { pos = pos + 1 }
+    atoms.push((atom, prefix))
+    after_and = false
+  }
+  if after_and { return Err(fts_v3_sql_error()) }
+  Ok(atoms)
+}
+
+fn FtsV3SqlTable::search(
+  self : FtsV3SqlTable, sel : sqlite_sql::SelectStmt, args : sqlite_sql::QueryParams, check : () -> Result[Unit, SqliteError],
+) -> Result[sqlite_sql::ExecResult, SqliteError] {
+  guard sel.columns.length() == 1 && sel.columns[0] is Expr(Column(None, name), alias, _) && fts_v3_rowid(name) &&
+  sel.with_clause is None && !sel.distinct && sel.group_by.length() == 0 && sel.having is None &&
+  sel.windows.length() == 0 && sel.compound_terms.length() == 0 else { return Err(fts_v3_sql_error()) }
+  let rowid_order = fn(order : sqlite_sql::OrderByItem) { order.expr is Column(None, col) && fts_v3_rowid(col) && !order.desc }
+  if !slices::all(sel.order_by, rowid_order) { return Err(fts_v3_sql_error()) }
+  let writer = self.writer
+  let db = writer.tables.db
+  guard sel.where_clause is Some(clause) else { return Err(fts_v3_sql_error()) }
+  let (pred, lower) = if clause is Binary(And, a, b) {
+    if a is Match(_, _, _) { (a, Some(b)) } else { (b, Some(a)) }
+  } else { (clause, None) }
+  guard pred is Match(Column(None, source), rhs, false) else { return Err(fts_v3_sql_error()) }
+  let filter = if sqlite_sql::ascii_eq_ignore_case(source, writer.tables.base) { None } else { Some(self.column(source)?) }
+  let rows : Array[Array[sqlite_sql::Value]] = []
+  let result = sqlite_sql::ExecResult::{ columns: [if alias is Some(label) { label } else { name }],
+    rows, changes: db.catalog.changed, last_insert_rowid: db.catalog.last_rowid }
+  let value = fts_v3_value(db, rhs, args)?
+  if value is Null || value is Blob(_) { return Err(fts_v3_sql_error("invalid MATCH value")) }
+  let atoms = fts_v3_match_atoms(sqlite_sql::value_to_text(value))?
+  let mut start = fts_v3_min_id
+  if lower is Some(expr) {
+    guard expr is Binary(op, Column(None, col), value) && fts_v3_rowid(col) && (op is Gt || op is Ge) &&
+    fts_v3_value(db, value, args)? is Integer(n) else { return Err(fts_v3_sql_error()) }
+    if op is Gt && n == fts_v3_max_id { return Ok(result) }
+    start = if op is Gt { n + 1L } else { n }
+  }
+  let limit = fts_v3_bound(db, sel.limit, args, -1L)?
+  let mut offset = fts_v3_bound(db, sel.offset, args, 0L)?
+  if limit == 0L || atoms.length() == 0 { return Ok(result) }
+  let phrases : Array[FtsV3PhraseCursor] = []
+  let deleted = Map::new()
+  for atom in atoms { phrases.push(writer.open_phrase(atom.0, prefix=atom.1, col_filter=filter, deleted=deleted)?) }
+  let cursor = FtsV3AndCursor::new(phrases)
+  let mut doc = cursor.seek_ge(start)?
+  while doc is Some(hit) {
+    check()?
+    if offset > 0L { offset = offset - 1L }
+    else {
+      rows.push([sqlite_sql::Value::Integer(hit.doc_id)])
+      if rows.length().to_int64() == limit { break }
+    }
+    doc = cursor.next()?
+  }
+  Ok(result)
+}
+
+fn fts_v3_bound(db : Db, expr : Option[sqlite_sql::Expr], args : sqlite_sql::QueryParams, default : Int64)
+-> Result[Int64, SqliteError] {
+  guard expr is Some(value) else { return Ok(default) }
+  guard fts_v3_value(db, value, args)? is Integer(n) else { return Err(sqlite_error(SQLITE_MISMATCH, "invalid FTS v3 limit")) }
+  Ok(n)
+}
+
+fn Db::fts_v3_transaction(self : Db, stmt : sqlite_sql::Stmt, ok : Bool) -> Result[Unit, SqliteError] {
+  guard self.fts_v3 is Some(state) else { return Ok(()) }
+  let cat = self.catalog
+  if !cat.in_transaction() {
+    for key in state.tables.keys() { state.tables[key].writer.clear() }
+    state.marks.clear()
+    if !cat.has_fts_v3 { self.fts_v3 = None }
+    return Ok(())
+  }
+  if !ok { return Ok(()) }
+  if stmt is Savepoint(name) {
+    let pending = slices::map(state.tables.keys(), fn(key) {
+      let table = state.tables[key]
+      (key, table, table.writer.mark())
+    })
+    state.marks[sql_result(cat.find_savepoint(Named(name)))?] = pending
+  } else if stmt is RollbackTx(Some(name)) {
+    let at = sql_result(cat.find_savepoint(Named(name)))?
+    state.tables = Map::new()
+    for saved in state.marks.get(at).unwrap_or([]) {
+      saved.1.writer.rollback_to(saved.2)
+      state.tables[saved.0] = saved.1
+    }
+  }
+  for at in state.marks.keys() { if at >= cat.savepoints.length() { state.marks.remove(at) } }
+  Ok(())
+}
+
+fn StorageCatalog::fts_v3_preserve_counts[T](self : StorageCatalog, action : () -> Result[T, SqliteError]) -> Result[T, SqliteError] {
+  let (changed, total, rowid) = (self.changed, self.changed_total, self.last_rowid)
+  let result = action()
+  self.changed = changed
+  self.changed_total = total
+  self.last_rowid = rowid
+  result
+}
+
+fn Db::fts_v3_execute(
+  self : Db, stmt : sqlite_sql::Stmt, args : sqlite_sql::QueryParams,
+  counter : Option[StepCounter], progress : Option[() -> Bool],
+) -> Result[Option[sqlite_sql::ExecResult], SqliteError] {
+  let cat = self.catalog
+  cat.fts_v3_preserve_counts(fn() { self.fts_v3_reload() })?
+  if self.fts_v3 is Some(state) && cat.deferred_fk == 0L &&
+  (stmt is CommitTx || (stmt is Release(name) && cat.would_release_end_tx(name) is Ok(true))) {
+    cat.fts_v3_preserve_counts(fn() -> Result[Unit, SqliteError] {
+      for key in state.tables.keys() { state.tables[key].writer.flush()? }
+      Ok(())
+    })?
+  }
+  if stmt is CreateVirtualTable(name, if_not_exists, module, args, _) && sqlite_sql::ascii_eq_ignore_case(module, "fts5") &&
+  fts_v3_sql_options(args)? is Some(spec) {
+    if !if_not_exists || !self.conditional_schema_noop(stmt, name, "table", true)? {
+      cat.fts_v3_preserve_counts(fn() { self.fts_v3_ddl(name, args, Some(spec)) })?
+    }
+  } else if stmt is DropTable(name, _) && self.fts_v3_find(name) is Some(_) {
+    cat.fts_v3_preserve_counts(fn() { self.fts_v3_ddl(name, [], None) })?
+    if !cat.has_fts_v3 && !cat.in_transaction() { self.fts_v3 = None }
+  } else if stmt is Select(sel) && self.fts_v3 is Some(state) && self.fts_v3_select_table(sel.from) is Some(table) {
+    let hook = vm_step_hook(counter, self.progress_n_ops, progress)
+    let check = fn() {
+      let active = state.check
+      state.check = None
+      cat.fts_v3_internal = false
+      let result = if hook is Some(step) { sql_result(step()) } else { Ok(()) }
+      cat.fts_v3_internal = true
+      state.check = active
+      result
+    }
+    let previous = state.check
+    state.check = Some(check)
+    let result = table.search(sel, args, check)
+    state.check = previous
+    return Ok(Some(result?))
+  } else {
+    let target = match stmt {
+      Insert(ins) => ins.table_name,
+      Delete(del) => del.table_name,
+      Update(upd) => upd.table_name,
+      _ => return Ok(None),
+    }
+    guard self.fts_v3_find(target) is Some(table) else { return Ok(None) }
+    if self.is_readonly() { return Err(readonly_error()) }
+    if stmt is Update(_) { return Err(fts_v3_sql_error("cannot UPDATE a contentless_delete=1 fts5 table")) }
+    let writer = table.writer
+    let autocommit = !cat.in_transaction()
+    let ids = if stmt is Delete(del) { fts_v3_delete_ids(self, del, args)? } else { [] }
+    // A single append in an existing transaction restores its own watermarks on failure.
+    let copy_pending = if stmt is Insert(ins) { autocommit || !(ins.source is Values(rows) && rows.length() == 1) }
+    else { slices::any(writer.pending.docs, fn(doc) { slices::any(ids, fn(id) { id == doc.0 }) }) }
+    let mark = if copy_pending { Some(writer.mark()) } else { None }
+    let change = cat.fts_v3_preserve_counts(fn() {
+      self.savepoint("pion_fts5_v3_change", fn(_) {
+        let _ = sql_result(cat.ensure_txn())?
+        if stmt is Insert(ins) {
+          let (count, id) = table.insert(ins, args)?
+          if autocommit { writer.flush()? }
+          return Ok((count, Some(id)))
+        }
+        let mut count = 0L
+        for id in ids { if writer.delete_doc(id)? { count = count + 1L } }
+        Ok((count, None))
+      })
+    })
+    if change is Err(error) {
+      if mark is Some(pending) { writer.rollback_to(pending) }
+      return Err(error)
+    }
+    let (count, id) = change?
+    cat.changed = count
+    cat.changed_total = cat.changed_total + count
+    if id is Some(rowid) { cat.last_rowid = rowid }
+  }
+  Ok(Some(sqlite_sql::ExecResult::empty(cat.changed, cat.last_rowid)))
+}
