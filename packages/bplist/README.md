@@ -15,8 +15,10 @@ strict bounded decoder for Apple's Binary Property List (`bplist00`) format.
   any `objectRefSize` in `1..=8` (not restricted to power-of-two widths), while
   rejecting `0` or `> 8`.
 - **Canonical & deduplicating encoder**: Deduplicates scalar values by default,
-  selects minimal integer/offset/reference widths, and supports optional
-  canonical lexicographical dictionary key sorting (`EncodeOptions::canonical()`).
+  selects minimal 1/2/4/8-byte integer, offset, and reference widths (using
+  CoreFoundation-compatible `< 256` / `< 65536` `objectRefSize` thresholds), and
+  supports optional canonical lexicographical dictionary key sorting
+  (`EncodeOptions::canonical()`).
 - **Hardened DoS limits (`Limits`)**:
   - `max_input_bytes`: 16 MiB default
   - Exact overflow-free offset table check (`offsetTableOffset + numObjects * offsetIntSize == fileSize - 32`)
