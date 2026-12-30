@@ -54,6 +54,13 @@ def main():
                 payload, data=archive, cwd=src,
             )
             print(f"GNU {fmt} -> Pion (1-byte payload, 7-byte metadata) PASS")
+        (src / "link").symlink_to("note.txt")
+        link_archive = run(
+            [args.cpio, "-o", "-H", "crc", "--quiet", "--reproducible"],
+            data=b"link\n", cwd=src,
+        )
+        verify([pion, "read-bytewise"], b"note.txt", data=link_archive, cwd=src)
+        print("GNU crc symlink -> Pion (zero checksum, target bytes) PASS")
         archive = run([pion, "write", str(len(binary))], data=binary, cwd=src)
         dest = Path(tmp) / "output"
         dest.mkdir()

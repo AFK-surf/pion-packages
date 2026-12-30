@@ -12,8 +12,10 @@ of each header identify its format. The callback receives an `EntryStart`
 with a byte pathname, numeric mode, file type (the mode's type bits), and
 `Int64` filesize, followed by any `Data` events and a confirming `EntryEnd`.
 Consume data synchronously or copy it before reusing the input buffer.
-For crc, the low 32 bits of the unsigned payload byte sum must match the
-header before the reader emits `EntryEnd`. Data delivered before that event
+For regular files in crc archives, the low 32 bits of the unsigned payload
+byte sum must match the header before the reader emits `EntryEnd`. GNU cpio
+writes a zero check field for non-regular records such as symbolic links,
+whose payloads are still emitted as bytes. Data delivered before `EntryEnd`
 is provisional.
 
 `trailer_reached()` becomes true once the reader has consumed the exact
