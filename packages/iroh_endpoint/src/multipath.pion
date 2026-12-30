@@ -101,6 +101,7 @@ fn IrohEndpoint::mp_network_change(self : IrohEndpoint, c : Conn) -> Unit {
   if c.client is None {
     return
   }
+  c.retiring_paths = true
   let waiting = c.want_paths
   c.want_paths = []
   for p in e.paths() {
@@ -142,17 +143,21 @@ fn IrohEndpoint::mp_name(self : IrohEndpoint, c : Conn, path : quic::PathAddr) -
 ///| After a batch of events, run full maintenance only when paths wait to open.
 fn IrohEndpoint::mp_after_events(self : IrohEndpoint, c : Conn) -> Unit {
   if c.want_paths.length() > 0 {
-    self.mp_maintain(c)
+    self.mp_maintain(c, probe=false)
     return
   }
   match self.engine(c) {
-    Some(e) => self.mp_report_primary(c, e)
+    Some(e) => {
+      if c.retiring_paths && !e.is_closed() { self.mp_close_old(c, e, false) }
+      if c.backup_pending { self.refresh_backup_timing(c, e) }
+      self.mp_flush_paths(c, e)
+    }
     None => ()
   }
 }
 
 ///| Open wanted paths, select path statuses and report a change of the data path.
-fn IrohEndpoint::mp_maintain(self : IrohEndpoint, c : Conn) -> Unit {
+fn IrohEndpoint::mp_maintain(self : IrohEndpoint, c : Conn, probe : Bool = true) -> Unit {
   if !c.multipath || !self.conns.contains(c.handle) {
     return
   }
@@ -178,7 +183,7 @@ fn IrohEndpoint::mp_maintain(self : IrohEndpoint, c : Conn) -> Unit {
         continue
       }
       match e.open_path_us(w, quic::PathStatus::Backup, self.now) {
-        Ok(_) => ()
+        Ok(_) => c.mp_poll_needed = true
         // No connection IDs for the next path yet, or all path IDs in use: retry later.
         Err(quic::QuicClientError::WouldBlock) | Err(quic::QuicClientError::StreamLimit) => still.push(w)
         Err(_) => ()
@@ -186,9 +191,13 @@ fn IrohEndpoint::mp_maintain(self : IrohEndpoint, c : Conn) -> Unit {
     }
     c.want_paths = still
   }
-  self.mp_select(c, e)
-  let evs = e.poll_us(self.now)
-  self.conn_events_inner(c, evs)
+  self.mp_select(c, e, probe=probe)
+  self.mp_flush_paths(c, e)
+}
+
+///| Send path work queued after QUIC's receive flush, or leave it for the batch's final poll.
+fn IrohEndpoint::mp_flush_paths(self : IrohEndpoint, c : Conn, e : quic::QuicConnection) -> Unit {
+  if !self.ingesting && c.mp_poll_needed && !e.is_closed() { self.poll_conn(c) }
   self.mp_report_primary(c, e)
 }
 
@@ -219,31 +228,48 @@ fn IrohEndpoint::mp_better(self : IrohEndpoint, c : Conn, p : quic::PathInfo, b 
   p.smoothed_rtt_us < b.smoothed_rtt_us
 }
 
-///| Closes the direct paths from before the last network change, so that what was on its way there is sent again at once,
-///| by both sides, not only after `path_idle_timeout_ms` of silence. A validated one goes once another validated path,
-///| which `mp_select` has just made available, can carry the data: a new direct one, a custom transport or the relay. One
-///| never validated goes once a new direct path is validated (the peer may have validated it and send there); while UDP
-///| is dead it stays until its own silence ends it: closed at every change, the paths a peer never saw would use up the
-///| path IDs, and no direct path could open any more.
-fn IrohEndpoint::mp_close_old(self : IrohEndpoint, c : Conn, e : quic::QuicConnection) -> Unit {
+///| A validated old path retires once an allowed replacement has measured its own RTT.
+///| An unvalidated old path waits for a validated direct replacement or its own timeout,
+///| so repeatedly changing networks cannot exhaust path IDs on silent probes.
+fn IrohEndpoint::mp_close_old(self : IrohEndpoint, c : Conn, e : quic::QuicConnection, probe : Bool) -> Unit {
   let paths = e.paths()
+  let mut old_validated = false
+  let mut old = false
   let mut moved = false
   let mut direct = false
   for p in paths {
-    if p.validated && !self.mp_is_old(c, p.addr) {
-      moved = true
-      if path_is_udp(p.addr) { direct = true }
+    if self.mp_is_old(c, p.addr) {
+      old = true
+      old_validated = old_validated || p.validated
+    } else if p.validated && !self.path_relay_disabled(p.addr) {
+      direct = direct || path_is_udp(p.addr)
+      if e.path_stats(p.id) is Some(stats) && stats.active && stats.same_path_rtt_us is Some(_) { moved = true }
+    }
+  }
+  c.retiring_paths = false
+  if !old { return }
+  // Probe at selection time. The ACK path only checks retirement, so it cannot requeue its own PING.
+  if probe && old_validated && !moved {
+    for p in paths {
+      if p.validated && !self.mp_is_old(c, p.addr) && !self.path_relay_disabled(p.addr) {
+        if e.queue_path_ping(p.id) is Ok(_) { c.mp_poll_needed = true }
+      }
     }
   }
   for p in paths {
-    if self.mp_is_old(c, p.addr) && (if p.validated { moved } else { direct }) { let _ = e.close_path(p.id, 0UL) }
+    if !self.mp_is_old(c, p.addr) { continue }
+    if (if p.validated { moved } else { direct }) && e.close_path(p.id, 0UL) is Ok(_) {
+      c.mp_poll_needed = true
+      continue
+    }
+    c.retiring_paths = true
   }
 }
 
 ///| Mark the best validated path available and every other path backup: the lowest-RTT direct
 ///| path, else a custom transport or the relay, whichever `custom_before_relay` puts first, else a direct path from
 ///| before the last network change. Then close what that change left behind.
-fn IrohEndpoint::mp_select(self : IrohEndpoint, c : Conn, e : quic::QuicConnection) -> Unit {
+fn IrohEndpoint::mp_select(self : IrohEndpoint, c : Conn, e : quic::QuicConnection, probe : Bool = true) -> Unit {
   let paths = e.paths()
   let mut best = -1
   for i, p in paths {
@@ -263,16 +289,17 @@ fn IrohEndpoint::mp_select(self : IrohEndpoint, c : Conn, e : quic::QuicConnecti
   }
   for i, p in paths {
     let want = if i == best { quic::PathStatus::Available } else { quic::PathStatus::Backup }
-    if !(p.local_status == want) {
-      let _ = e.set_path_status(p.id, want)
+    if p.local_status != want && e.set_path_status(p.id, want) is Ok(_) {
+      c.mp_poll_needed = true
     }
   }
   // Keep the last path ID until an allowed replacement validates. The
   // endpoint suppresses its packets as soon as the relay is disabled.
   for p in paths {
-    if self.path_relay_disabled(p.addr) { let _ = e.close_path(p.id, 0UL) }
+    if self.path_relay_disabled(p.addr) && e.close_path(p.id, 0UL) is Ok(_) { c.mp_poll_needed = true }
   }
-  self.mp_close_old(c, e)
+  if c.retiring_paths { self.mp_close_old(c, e, probe) }
+  self.refresh_backup_timing(c, e)
 }
 
 fn IrohEndpoint::mp_report_primary(self : IrohEndpoint, c : Conn, e : quic::QuicConnection) -> Unit {
@@ -516,7 +543,7 @@ fn IrohEndpoint::qnt_run(self : IrohEndpoint) -> Unit {
         if p.qnt_stage < 5 { p.qnt_stage = p.qnt_stage + 1 }
         p.qnt_new_candidate = false
         if p.qnt_all_direct { p.qnt_client = 0UL }
-        self.conn_events_inner(c, e.poll_us(self.now))
+        self.poll_conn(c)
       }
       Err(_) => {
         p.qnt_at = self.now + 500000L

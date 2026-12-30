@@ -259,6 +259,10 @@ struct Conn {
   mut want_paths : Array[quic::PathAddr]
   /// The path stream data went on last (multipath), for `ConnectionPath` events.
   mut primary : Option[quic::PathAddr]
+  mut retiring_paths : Bool
+  mut mp_poll_needed : Bool
+  mut backup_pending : Bool
+  backup_timing : Map[UInt64, BackupPathTiming]
 }
 
 struct AddrEntry {
@@ -304,6 +308,9 @@ struct StunTx {
 ///| The endpoint.
 pub struct IrohEndpoint {
   priv config : EndpointConfig
+  priv mut backup_path_timing : Option[(Int64, Int64)]
+  priv mut server_backups_pending : Int
+  priv mut ingesting : Bool
   priv stats : Stats
   priv entropy : dyn quic::EntropySource
   priv server : quic::QuicEndpoint
@@ -452,6 +459,7 @@ fn IrohEndpoint::build(config : EndpointConfig, entropy : dyn quic::EntropySourc
     None => None
   }
   Ok(IrohEndpoint::{
+    backup_path_timing: None, server_backups_pending: 0, ingesting: false,
     config: EndpointConfig::{ ..config, relay_url: home_relay }, stats: Stats::new(), entropy: entropy, server: server, batch: quic::OutputBatch::new(), batch_busy: false, dispatching: false, queued: [], touched: [], cert: cert, x_secret: config.secret.x25519_secret(), out_items: [], out_head: 0,
     conns: Map::new(), server_handles: Map::new(), client_cids: Map::new(), last_rx_cid: 0UL, last_rx_conn: None, next_client: 0UL, peers: Map::new(), relay_allowlist: relay_allowlist, relays: relays, bound: [],
     stun_addrs: [], mapped: None, announced: [], generation: 1, unmoved: Map::new(), stun_inflight: [], next_stun_us: -1L, tokens: l.unknown_disco_per_second,
@@ -1587,7 +1595,7 @@ pub fn IrohEndpoint::connect(self : IrohEndpoint, now_us : Int64, addr : Endpoin
   let c = Conn::{
     handle: handle, client: Some(client), server: 0UL, expected: Some(addr.id.compact()), peer: None, alpn: alpn, connected: false, group: 0, identity: IdentityMode::X509SelfSigned, initial: initial,
     cids: [key], generation: handle, fail_reason: None, extra_cids: false, want_path: None, multipath: false, want_paths: [],
-    primary: None,
+    primary: None, retiring_paths: false, mp_poll_needed: false, backup_pending: false, backup_timing: Map::new(),
   }
   self.conns.set(handle, c)
   self.client_cids.set(key, handle)
@@ -1610,6 +1618,7 @@ fn IrohEndpoint::engine(self : IrohEndpoint, c : Conn) -> Option[quic::QuicConne
 fn IrohEndpoint::drop_conn(self : IrohEndpoint, c : Conn) -> Unit {
   self.last_rx_conn = None
   self.conns.remove(c.handle)
+  self.set_backup_pending(c, false)
   self.qnt_refresh_conn(c)
   for k in c.cids {
     if self.client_cids.get(k) == Some(c.handle) {
@@ -2117,7 +2126,7 @@ fn IrohEndpoint::accept(self : IrohEndpoint, h : UInt64) -> Unit {
   }
   let c = Conn::{
     handle: handle, client: None, server: h, expected: None, peer: None, alpn: "", connected: false, group: 0, identity: IdentityMode::X509SelfSigned, initial: path, cids: [],
-    generation: 0UL, fail_reason: None, extra_cids: true, want_path: None, multipath: false, want_paths: [], primary: None,
+    generation: 0UL, fail_reason: None, extra_cids: true, want_path: None, multipath: false, want_paths: [], primary: None, retiring_paths: false, mp_poll_needed: false, backup_pending: false, backup_timing: Map::new(),
   }
   self.conns.set(handle, c)
   self.server_handles.set(h, handle)
@@ -2211,6 +2220,7 @@ fn IrohEndpoint::handle_quic(self : IrohEndpoint, pkt : Bytes, path : quic::Path
       }
     }
   }
+  self.touch_server_backup(pkt)
   let evs = self.server.receive_us(pkt, self.accepted_path(pkt, path), code, self.now)
   self.endpoint_events(evs)
 }
@@ -2251,6 +2261,7 @@ fn IrohEndpoint::handle_quic_owned(self : IrohEndpoint, pkt : Bytes, path : quic
       }
     }
   }
+  self.touch_server_backup(pkt)
   let evs = self.server.receive_owned_us(pkt, self.accepted_path(pkt, path), code, self.now)
   self.endpoint_events(evs)
 }
@@ -2269,6 +2280,13 @@ pub fn IrohEndpoint::handle_udp_owned(self : IrohEndpoint, now_us : Int64, src :
 }
 
 fn IrohEndpoint::ingest_quic_owned(self : IrohEndpoint, pkt : Bytes, path : quic::PathAddr, ecn : Int) -> Unit {
+  let was_ingesting = self.ingesting
+  self.ingesting = true
+  self.ingest_quic_inner(pkt, path, ecn)
+  self.ingesting = was_ingesting
+}
+
+fn IrohEndpoint::ingest_quic_inner(self : IrohEndpoint, pkt : Bytes, path : quic::PathAddr, ecn : Int) -> Unit {
   self.stats.quic_rx = self.stats.quic_rx + 1L
   let code = quic::EcnCodepoint::from_bits(ecn)
   let at = quic_dcid_at(pkt)
@@ -2327,10 +2345,7 @@ fn IrohEndpoint::retry_relay_handshakes(self : IrohEndpoint, relay : Int, only :
     if path_transport(path) != 1 { continue }
     guard relay_remote_parts(path.remote) is Some((index, peer)) else { continue }
     if index != relay || (only is Some(id) && id != peer) || self.relay_disabled(peer, relay) || !engine.retry_handshake() { continue }
-    match c.client {
-      Some(cl) => self.poll_client(c, cl, self.now)
-      None => self.endpoint_events(self.server.poll_connection_us(c.server, self.now))
-    }
+    self.poll_conn(c)
   }
 }
 
@@ -2385,10 +2400,7 @@ pub fn IrohEndpoint::handle_relay(self : IrohEndpoint, now_us : Int64, relay_url
       }
       for c in answering {
         if !self.conns.contains(c.handle) { continue }
-        match c.client {
-          Some(cl) => self.poll_client(c, cl, now_us)
-          None => self.endpoint_events(self.server.poll_connection_us(c.server, now_us))
-        }
+        self.poll_conn(c)
       }
     }
     _ => ()
@@ -2452,7 +2464,10 @@ pub fn IrohEndpoint::flush(self : IrohEndpoint, now_us : Int64) -> Unit {
     match self.conns.get(h) {
       Some(c) => match c.client {
         Some(cl) => self.poll_client(c, cl, now_us)
-        None => ()
+        None => {
+          if c.backup_pending && self.engine(c) is Some(e) { self.refresh_backup_timing(c, e) }
+          c.mp_poll_needed = false
+        }
       }
       None => ()
     }
@@ -2484,7 +2499,7 @@ pub fn IrohEndpoint::handle_timeout(self : IrohEndpoint, now_us : Int64) -> Unit
             Some(t) => if t <= now_us { self.poll_client(c, cl, now_us) }
             None => ()
           }
-          None => ()
+          None => c.mp_poll_needed = false
         }
         // Timers above may have closed and released this connection.
         if c.want_path is Some(_) && self.conns.contains(h) {
@@ -2628,7 +2643,7 @@ fn IrohEndpoint::take_batch(self : IrohEndpoint) -> quic::OutputBatch {
 }
 
 fn check_batch_paths(c : Conn, batch : quic::OutputBatch) -> Bool {
-  batch.path_dirty || c.primary is None || c.want_paths.length() > 0
+  batch.path_dirty || c.primary is None || c.want_paths.length() > 0 || c.retiring_paths || c.backup_pending
 }
 
 fn IrohEndpoint::finish_client(self : IrohEndpoint, c : Conn, batch : quic::OutputBatch, nested : Bool) -> Unit {
@@ -2641,16 +2656,28 @@ fn IrohEndpoint::finish_client(self : IrohEndpoint, c : Conn, batch : quic::Outp
 
 fn IrohEndpoint::finish_server(self : IrohEndpoint, batch : quic::OutputBatch, nested : Bool) -> Unit {
   self.send_batch(batch)
-  if (batch.events.length() > 0 || (batch.path_dirty && batch.handle != 0UL)) && self.conns.get(batch.handle * 2UL) is Some(c) {
-    if c.multipath && check_batch_paths(c, batch) { self.touch(c) }
-    self.conn_events_inner(c, batch.events)
+  if batch.handle != 0UL && (batch.events.length() > 0 || batch.path_dirty || self.server_backups_pending > 0) &&
+  self.conns.get(batch.handle * 2UL) is Some(c) {
+    let touched = c.multipath && check_batch_paths(c, batch)
+    if touched { self.touch(c) }
+    if touched || batch.events.length() > 0 { self.conn_events_inner(c, batch.events) }
   }
   self.endpoint_events(batch.endpoint)
   batch.clear()
   self.batch_busy = nested
 }
 
+///| Poll through the owner of the connection IDs.
+fn IrohEndpoint::poll_conn(self : IrohEndpoint, c : Conn) -> Unit {
+  c.mp_poll_needed = false
+  match c.client {
+    Some(cl) => self.poll_client(c, cl, self.now)
+    None => self.endpoint_events(self.server.poll_connection_us(c.server, self.now))
+  }
+}
+
 fn IrohEndpoint::poll_client(self : IrohEndpoint, c : Conn, cl : quic::QuicClient, now_us : Int64) -> Unit {
+  c.mp_poll_needed = false
   let nested = self.batch_busy
   let batch = self.take_batch()
   cl.poll_into(now_us, batch)
