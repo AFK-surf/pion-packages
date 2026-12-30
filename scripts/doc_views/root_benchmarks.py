@@ -593,7 +593,7 @@ def render(root):
     ranges, retest = load_history(root)
     lines = [
         "按工作负载查找同机基准、比较条件和原始证据。各批次分别报告，"
-        "不同机器、工具链、输入和版本的数据不合算，也不据此推导版本间收益。",
+        "不同机器、工具链、输入和版本的数据不合算，也不据此推导版本间收益。"
         f"新结果写入各域的数据源。{source_link(21, 32, '采样与输出校验方法')}",
         "",
         "## 包级基准",
@@ -602,6 +602,7 @@ def render(root):
         f"- {mldsa65.summary(root)}[完整指标]({mldsa65.OUTPUTS[0]}) · [数据]({mldsa65.SOURCES[0]})",
         f"- {threep.summary(root)}[完整指标]({threep.OUTPUTS[0]}) · [数据]({threep.SOURCES[0]})",
         f"- {chisel.summary(root)}[完整指标]({chisel.OUTPUTS[0]}) · [数据]({chisel.SOURCES[0]})",
+        "- CPIO 流式读取与 GNU cpio 对照。[完整指标](packages/cpio/BENCHMARKS.md)",
         "- 邮件解析和协议路径的历史结果覆盖签验、MIME 树、握手、数据报和吞吐。"
         "各包页给出比较口径、历史数据和当前样本缺口。",
         "  " + " · ".join(f"[`{pkg}`]({REPORTS[pkg]})" for pkg in pkg_benchmarks.PACKAGES),
