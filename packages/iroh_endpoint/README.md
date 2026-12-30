@@ -135,8 +135,8 @@ example 600000 for long-lived connections). With a peer that negotiates multipat
 - The dialing side opens paths next to the one it dialed on: to every direct address it knows,
   to the peer's relay and to its custom transport addresses, and runs NAT traversal rounds
   (REACH_OUT with our candidates and probes of the addresses the peer advertised) when the
-  connection starts, when the peer advertises an address, when our candidates change and every
-  `holepunch_interval_ms` (5000) while no direct path works. The accepting side advertises its
+  peer first has candidates or gains a new candidate, then backs off after
+  `holepunch_interval_ms` (5000) until all of the peer's connections are direct. The accepting side advertises its
   candidates (bound, STUN, port-mapped and QUIC-observed addresses) with ADD_ADDRESS.
 - Both sides mark the best validated path available — the lowest-RTT direct path, else a custom
   transport, else the relay (`custom_before_relay: false` swaps the last two) — and the others
