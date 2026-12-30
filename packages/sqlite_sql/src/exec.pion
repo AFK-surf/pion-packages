@@ -2813,6 +2813,7 @@ fn execute_select_core_full[C : ReadCatalog](
   let covering_expressions : Array[Option[CoveringExpressions]] = [None]
   let index_residual = [resolved_where]
   let mut probe_projection : Option[JoinProbeProjection] = None
+  let lims = (offset_n, eff_offset_n, skip_offset, limit_opt, early_stop_limit)
   let (source, where_already_applied) =
   if resolved_where is Some(predicate) && is_false_literal(predicate) {
     if stmt.from is Some(tref) && table_ref_has_indexed_by(tref) {
@@ -2860,6 +2861,12 @@ fn execute_select_core_full[C : ReadCatalog](
           if tref is RefJoin(_, _, _, _) {
             probe_projection = Some(join_probe_projection(catalog, stmt, tref, schema_cols, proj_exprs, aliases, resolved_where, resolved_group_by, resolved_having, core=Some(setup.core), residual=index_residual))
           }
+          let hp = select_eval_hint_predicates(stmt.where_clause, setup.resolved_where_base, resolved_where)
+          let bbox = [None]
+          if from_plan is Some(fp) && probe_projection is Some(pp) && tref is RefJoin(_, _, _, _) &&
+          try_unique_stream(
+            catalog, stmt, setup, tref, resolved_where, hp, fp, pp, index_residual, lims, params, ctx, visited_views, bbox,
+          )? is Some(res) { return Ok(res) }
           eval_from_ctx(
             catalog,
             tref,
@@ -2870,7 +2877,7 @@ fn execute_select_core_full[C : ReadCatalog](
             visited_views,
             proj_map=proj_map,
             alias_counts=fp_alias_counts,
-            hint_predicates=select_eval_hint_predicates(stmt.where_clause, setup.resolved_where_base, resolved_where),
+            hint_predicates=hp,
             driver_coverage=driver_coverage,
             probe_projection=probe_projection,
             from_plan=from_plan,
@@ -2887,6 +2894,7 @@ fn execute_select_core_full[C : ReadCatalog](
             expression_covering=if !is_agg && !has_window && tref is RefTable(_, _, _, _) { Some((stmt, covering_expressions)) } else { None },
             aggregate_covering_select=if is_agg && !has_window { Some(stmt) } else { None },
             distinct_ordered=distinct_ordered,
+            tvf_batch=bbox[0],
           )?
         }
       }
@@ -2910,36 +2918,23 @@ fn execute_select_core_full[C : ReadCatalog](
     let bound_proj_exprs = select_bound_proj(setup.core, false, proj_exprs, source.cols, source.rows.length())
     let has_row_subs = source.row_subtypes.length() > 0
     let fast_col = !has_row_subs && covering_expressions[0] is None
-    let final_rows : Array[Array[Value]] = []; let final_subs : Array[Array[Int]] = []; let mut passed = 0
+    let final_rows : Array[Array[Value]] = []; let final_subs : Array[Array[Int]] = []; let passed = [0]
     let lctx_opt = match filter_opt { Some((f, _)) if f.needs_row_ctx() => Some(EvalCtx::{ ..ctx, join_key_rows: None }); _ => None }
     let lrctx_opt = if has_row_subs { Some(EvalCtx::{ ..base_ctx, row_subtypes: [] }) } else { None }
     for ri in 0..<source.rows.length() {
       let r = source.rows[ri]
       let rsub = if ri < source.row_subtypes.length() { source.row_subtypes[ri] } else { [] }
       if filter_opt is Some((filter, jk)) {
-        if early_stop_limit is Some(cap) && passed.to_int64() >= cap { break }
+        if early_stop_limit is Some(cap) && passed[0].to_int64() >= cap { break }
         tick_vm_step(ctx.ext)?
         let row_ctx = match lctx_opt {
           Some(l) => { l.row_subtypes = rsub; l.join_key_rows = match jk { Some(k) => k.row(ri); None => None }; l }; None => ctx
         }
         if !filter.test(catalog, r, params, row_ctx)? { continue }
       }
-      if passed < offset_n { passed = passed + 1; continue }
-      if passed < eff_offset_n { if skip_offset is Some(box) && box[0] > 0 { box[0] = box[0] - 1 }; passed = passed + 1; continue }
-      if limit_opt is Some(lim) && final_rows.length() >= lim { break }
-      passed = passed + 1
-      let rctx = match lrctx_opt { Some(lrctx) => { lrctx.row_subtypes = rsub; lrctx }; None => base_ctx }
-      let out_row : Array[Value] = Array::with_capacity(bound_proj_exprs.length())
-      let out_sub : Array[Int] = Array::with_capacity(bound_proj_exprs.length())
-      for pe in bound_proj_exprs {
-        if fast_col && pe is BoundColumn(cidx) {
-          tick_vm_step(ctx.ext)?
-          if cidx < 0 || cidx >= r.values.length() { return Err(Bind("no row available for column")) }
-          out_row.push(match rctx.deferred_rows { Some(st) if st.tables.length() > 0 => deferred_get_value(rctx.deferred_rows, source.cols, r, cidx)?; _ => r.values[cidx] })
-          out_sub.push(0)
-        } else { let (pv, psub) = eval_expr_sub(catalog, pe, source.cols, r, None, params, rctx)?; out_row.push(pv); out_sub.push(psub) }
-      }
-      final_rows.push(out_row); final_subs.push(out_sub)
+      if !emit_stream_row(
+        catalog, bound_proj_exprs, source.cols, r, rsub, params, base_ctx, lrctx_opt, fast_col, lims, passed, final_rows, final_subs,
+      )? { break }
     }
     return Ok((QueryResult::{ columns: out_names, rows: final_rows }, out_meta, final_subs))
   }
@@ -3907,6 +3902,7 @@ fn eval_from_ctx[C : ReadCatalog](
   single_table_select : Bool = false,
   bound_where : Option[Expr] = None,
   distinct_ordered : Array[Bool] = [false],
+  tvf_batch : Option[TvfBatch] = None,
 ) -> Result[(BoundSource, Bool), SqlError] {
   match tref {
     RefTable(schema_opt, table_name, alias_opt, hint) => {
@@ -4362,116 +4358,11 @@ fn eval_from_ctx[C : ReadCatalog](
       }
     }
     RefTableValued(fn_name, arg_exprs, alias_opt) => {
-      let output = tvf_output_scope(ctx.ext, fn_name, alias_opt, arg_exprs.length())?
-      let left = OuterMeta::{ cols: [], rowid_flags: [] }
-      if tvf_arguments_reference_output(catalog, arg_exprs, left, output, ctx) {
-        return Ok((BoundSource::{ cols: output.cols, table_rowid_flags: output.rowid_flags, rows: [], row_subtypes: [] }, false))
+      let tb = match tvf_batch {
+        Some(b) if physical_equal(b.tref, tref) => b
+        _ => read_tvf_batch(catalog, tref, fn_name, arg_exprs, alias_opt, where_clause, params, ctx)?
       }
-      let eval_args : Array[(Value, Int)] = []
-      for ae in arg_exprs {
-        eval_args.push(eval_expr_sub(catalog, ae, [], EvalRow::empty(), None, params, ctx.with_row_subtypes([]))?)
-      }
-      let alias = match alias_opt { Some(a) => a; None => fn_name }
-      if pragma_table_function_columns(fn_name) is Some(_) && where_clause is Some(w) {
-        let max_args = pragma_tvf_max_args(fn_name)
-        let schema_only = pragma_tvf_is_schema_only(fn_name)
-        if max_args >= 1 {
-          let conjuncts : Array[Expr] = []
-          collect_and_conjuncts(w, conjuncts)
-          let mut where_arg : Option[(Value, Int)] = None
-          let mut where_schema : Option[(Value, Int)] = None
-          for conj in conjuncts {
-            if conj is Binary(Eq, lhs, rhs) {
-              let (col_opt, val_expr) = match (lhs, rhs) {
-                (Column(q, cn), ve) if (q is None || ascii_eq_ignore_case(q.unwrap_or(""), alias)) => (Some(cn), ve)
-                (ve, Column(q, cn)) if (q is None || ascii_eq_ignore_case(q.unwrap_or(""), alias)) => (Some(cn), ve)
-                _ => (None, rhs)
-              }
-              if col_opt is Some(cn) && !expr_refs_current_table(val_expr, output.cols) {
-                if !schema_only && ascii_eq_ignore_case(cn, "arg") && where_arg is None {
-                  where_arg = Some(eval_expr_sub(catalog, val_expr, [], EvalRow::empty(), None, params, ctx.with_row_subtypes([]))?)
-                } else if (schema_only || max_args >= 2) && ascii_eq_ignore_case(cn, "schema") && where_schema is None {
-                  where_schema = Some(eval_expr_sub(catalog, val_expr, [], EvalRow::empty(), None, params, ctx.with_row_subtypes([]))?)
-                }
-              }
-            }
-          }
-          if eval_args.length() == 0 {
-            if schema_only {
-              if where_schema is Some(sv) { eval_args.push(sv) }
-            } else if where_arg is Some(av) {
-              eval_args.push(av)
-              if where_schema is Some(sv) { eval_args.push(sv) }
-            } else if where_schema is Some(sv) {
-              eval_args.push((Null, 0))
-              eval_args.push(sv)
-            }
-          } else if eval_args.length() == 1 && max_args >= 2 && where_schema is Some(sv) {
-            eval_args.push(sv)
-          }
-        }
-      }
-      let (col_names, typed_rows) = table_function_rows(catalog, ctx.ext, fn_name, eval_args)?
-      let cols : Array[BoundCol] = []
-      let mut hidden_rid_idx = -1
-      let mut explicit_rid_idx = -1
-      let mut rci = 0
-      while rci < col_names.length() {
-        if ascii_eq_ignore_case(col_names[rci], "__rowid__") {
-          hidden_rid_idx = rci
-        } else {
-          if ascii_eq_ignore_case(col_names[rci], "rowid") {
-            explicit_rid_idx = rci
-          }
-          let (col_name, hidden) = if col_names[rci] == "__hidden__arg" { ("arg", true) }
-          else if col_names[rci] == "__hidden__schema" { ("schema", true) }
-          else { (col_names[rci], false) }
-          cols.push(BoundCol::{
-            table_alias: alias,
-            col_name,
-            affinity: AffNone,
-            collation: sqlite_verify_core::Collation::Binary,
-            hidden_unqualified: false,
-            hidden_star: hidden,
-            het_compound_scalar: false,
-          })
-        }
-        rci = rci + 1
-      }
-      let eval_rows : Array[EvalRow] = []
-      let row_subs : Array[Array[Int]] = []
-      let mut rid = 0L
-      let mut ordered = order_by_satisfied_out is Some(_) && explicit_rid_idx < 0 &&
-      json_each_orders_rowid(fn_name, alias, order_by)
-      let mut previous_rid = 0L
-      for tr in typed_rows {
-        let vals : Array[Value] = []
-        let subs : Array[Int] = []
-        let mut eff_rid = rid
-        let mut ci = 0
-        while ci < tr.length() {
-          let pair = tr[ci]
-          if ci == hidden_rid_idx {
-            match pair.0 { Integer(iv) => eff_rid = iv; _ => () }
-          } else {
-            if ci == explicit_rid_idx {
-              match pair.0 { Integer(iv) => eff_rid = iv; _ => () }
-            }
-            vals.push(pair.0)
-            subs.push(pair.1)
-          }
-          ci = ci + 1
-        }
-        if ordered {
-          ordered = rid == 0L || eff_rid > previous_rid
-          previous_rid = eff_rid
-        }
-        eval_rows.push(EvalRow::{ values: vals, table_rowids: [(alias, true, Some(eff_rid))] })
-        row_subs.push(subs)
-        rid = rid + 1L
-      }
-      if ordered && order_by_satisfied_out is Some(box) { box[0] = true }
-      Ok((BoundSource::{ cols, table_rowid_flags: [(alias, true)], rows: eval_rows, row_subtypes: row_subs }, false))
+      Ok((expand_tvf_batch(tb, fn_name, order_by, order_by_satisfied_out), false))
     }
     RefSubquery(sub, alias_opt) => eval_from_subquery(catalog, tref, sub, alias_opt, where_clause, early_stop_limit, params, ctx, visited_views, from_plan)
     RefJoin(left_ref, join_type, right_ref, cond) => {
@@ -4574,6 +4465,7 @@ fn eval_from_ctx[C : ReadCatalog](
             probe_projection=probe_projection,
             from_plan=from_plan,
             driver_coverage=driver_coverage,
+            tvf_batch=tvf_batch,
           )?
         }
       }
