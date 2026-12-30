@@ -1,0 +1,178 @@
+import "iroh_relay"
+import "quic"
+
+///| Counters, status and RTT for one current connection path.
+pub struct ConnectionPathStats {
+  pub path_id : UInt64
+  pub kind : PathKind
+  pub validated : Bool
+  pub active : Bool
+  pub selected : Bool
+  pub local_status : quic::PathStatus
+  pub remote_status : quic::PathStatus
+  pub smoothed_rtt_us : Int64
+  pub same_path_rtt_us : Option[Int64]
+  pub same_path_rtt_gen : UInt64
+  pub ack_progress : Option[UInt64]
+  pub packets_sent : UInt64
+  pub packets_acked : UInt64
+  pub packets_lost : UInt64
+  pub packets_rx : UInt64
+  pub bytes_sent : Int64
+  pub bytes_received : Int64
+}
+
+///| Snapshot every path that QUIC has not abandoned.
+pub fn IrohEndpoint::connection_path_stats(self : IrohEndpoint, handle : UInt64) -> Result[Array[ConnectionPathStats], EndpointError] {
+  guard self.conn(handle) is Ok((c, e)) else { return Err(EndpointError::UnknownConnection) }
+  let out : Array[ConnectionPathStats] = []
+  for p in e.paths() {
+    if e.path_stats(p.id) is Some(stats) {
+      let addr = if p.addr.remote.length() == 0 { c.initial } else { p.addr }
+      out.push(ConnectionPathStats::{
+        path_id: p.id, kind: self.path_kind(addr), validated: p.validated, active: stats.active, selected: stats.selected,
+        local_status: p.local_status, remote_status: p.remote_status, smoothed_rtt_us: p.smoothed_rtt_us,
+        same_path_rtt_us: stats.same_path_rtt_us, same_path_rtt_gen: stats.same_path_rtt_gen, ack_progress: stats.ack_progress,
+        packets_sent: stats.packets_sent, packets_acked: stats.packets_acked, packets_lost: stats.packets_lost, packets_rx: stats.packets_rx,
+        bytes_sent: p.bytes_sent, bytes_received: p.bytes_received,
+      })
+    }
+  }
+  Ok(out)
+}
+
+///| Queue a PING on this usable path and poll the connection for sends.
+pub fn IrohEndpoint::ping_path(self : IrohEndpoint, now_us : Int64, handle : UInt64, path_id : UInt64) -> Result[Unit, EndpointError] {
+  guard self.conn(handle) is Ok((c, e)) else { return Err(EndpointError::UnknownConnection) }
+  if e.queue_path_ping(path_id) is Err(err) { return Err(quic_err(err)) }
+  self.now = now_us
+  self.poll_conn(c)
+  Ok(())
+}
+
+///| Abandon a QUIC path. QUIC refuses to close the last usable path.
+pub fn IrohEndpoint::close_path(self : IrohEndpoint, now_us : Int64, handle : UInt64, path_id : UInt64, error_code : UInt64) -> Result[Unit, EndpointError] {
+  guard self.conn(handle) is Ok((c, e)) else { return Err(EndpointError::UnknownConnection) }
+  if e.close_path(path_id, error_code) is Err(err) { return Err(quic_err(err)) }
+  self.now = now_us
+  c.backup_timing.remove(path_id)
+  self.mp_select(c, e)
+  self.qnt_refresh_conn(c)
+  self.touch(c)
+  self.poll_conn(c)
+  Ok(())
+}
+
+///| Whether this peer's learned relay URL is disabled.
+pub fn IrohEndpoint::is_peer_relay_disabled(self : IrohEndpoint, id : iroh_relay::EndpointId, url : String) -> Bool {
+  if self.peers.get(id_key(id)) is Some(p) {
+    for candidate in p.relay_candidates {
+      if self.relays[candidate.index] == url { return candidate.disabled }
+    }
+  }
+  false
+}
+
+enum BackupPathTiming {
+  Pending(UInt64)
+  Applied
+}
+
+///| Configure timers for validated backups after a fresh packet arrives on them.
+///| Zero disables that timer. A sole usable path keeps the default timers.
+pub fn IrohEndpoint::set_backup_path_timing(self : IrohEndpoint, keepalive_ms : Int64, idle_timeout_ms : Int64) -> Result[Unit, EndpointError] {
+  // QUIC's clock_us_max, rounded down to a whole millisecond.
+  let max_ms = 2305843009213693L
+  if keepalive_ms < 0L || keepalive_ms > max_ms || idle_timeout_ms < 0L || idle_timeout_ms > max_ms {
+    return Err(EndpointError::InvalidConfig("backup path timing"))
+  }
+  let keepalive = keepalive_ms * 1000L
+  let idle = idle_timeout_ms * 1000L
+  self.backup_path_timing = Some((keepalive, idle))
+  for h in self.conns.keys() {
+    if self.conns.get(h) is Some(c) && c.multipath && self.engine(c) is Some(e) {
+      self.refresh_backup_timing(c, e)
+      for id in c.backup_timing.keys() {
+        if c.backup_timing.get(id) is Some(BackupPathTiming::Applied) { let _ = e.set_path_timing_override(id, keepalive, idle) }
+      }
+    }
+  }
+  Ok(())
+}
+
+///| Restore the default QUIC path timers and discard pending overrides.
+pub fn IrohEndpoint::clear_backup_path_timing(self : IrohEndpoint) -> Unit {
+  self.backup_path_timing = None
+  for h in self.conns.keys() {
+    if self.conns.get(h) is Some(c) {
+      if self.engine(c) is Some(e) {
+        for id in c.backup_timing.keys() {
+          if c.backup_timing.get(id) is Some(BackupPathTiming::Applied) { let _ = e.clear_path_timing_override(id) }
+        }
+      }
+      c.backup_timing.clear()
+      self.set_backup_pending(c, false)
+    }
+  }
+}
+
+///| A synchronous server receive need not yield a connection event (e.g. a PING).
+fn IrohEndpoint::touch_server_backup(self : IrohEndpoint, pkt : Bytes) -> Unit {
+  if self.server_backups_pending > 0 && self.server.connection_of(pkt) is Some(h) && self.conns.get(h * 2UL) is Some(c) &&
+  c.backup_pending {
+    self.touch(c)
+  }
+}
+
+///| Avoid a second CID lookup when no accepted connection awaits backup traffic.
+fn IrohEndpoint::set_backup_pending(self : IrohEndpoint, c : Conn, pending : Bool) -> Unit {
+  if c.backup_pending == pending { return }
+  c.backup_pending = pending
+  if c.client is None { self.server_backups_pending += if pending { 1 } else { -1 } }
+}
+
+fn IrohEndpoint::refresh_backup_timing(self : IrohEndpoint, c : Conn, e : quic::QuicConnection) -> Unit {
+  guard self.backup_path_timing is Some((keepalive, idle)) else { return }
+  let paths = e.paths()
+  let mut usable = 0
+  for p in paths {
+    if !self.path_relay_disabled(p.addr) && e.path_stats(p.id) is Some(stats) && stats.active { usable += 1 }
+  }
+  for id in c.backup_timing.keys() {
+    let mut tracked = false
+    for p in paths {
+      if p.id != id { continue }
+      if p.local_status == quic::PathStatus::Available && c.backup_timing.get(id) is Some(BackupPathTiming::Applied) &&
+      e.queue_path_ping(id) is Ok(_) { c.mp_poll_needed = true }
+      tracked = usable >= 2 && p.local_status == quic::PathStatus::Backup &&
+      !self.path_relay_disabled(p.addr) && e.path_stats(id) is Some(stats) && stats.active
+    }
+    if !tracked {
+      let _ = e.clear_path_timing_override(id)
+      c.backup_timing.remove(id)
+    }
+  }
+  if usable < 2 {
+    self.set_backup_pending(c, false)
+    return
+  }
+  let mut pending = false
+  for p in paths {
+    if p.local_status != quic::PathStatus::Backup || self.path_relay_disabled(p.addr) { continue }
+    if e.path_stats(p.id) is Some(stats) && stats.active {
+      match c.backup_timing.get(p.id) {
+        None => {
+          c.backup_timing.set(p.id, BackupPathTiming::Pending(stats.packets_rx))
+          pending = true
+        }
+        Some(BackupPathTiming::Pending(rx)) => {
+          if stats.packets_rx > rx && e.set_path_timing_override(p.id, keepalive, idle) is Ok(_) {
+            c.backup_timing.set(p.id, BackupPathTiming::Applied)
+          } else { pending = true }
+        }
+        Some(BackupPathTiming::Applied) => ()
+      }
+    }
+  }
+  self.set_backup_pending(c, pending)
+}
