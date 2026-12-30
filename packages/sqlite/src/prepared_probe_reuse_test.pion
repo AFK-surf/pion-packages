@@ -1,0 +1,194 @@
+///| End-to-end tests on real `StorageCatalog` (`Db::open_in_memory()`, zero `import "fs"`)
+///| covering `PreparedTableAccess` probe reuse and `exists_from` fast path across Native & Wasm32.
+
+fn ppr_db_rows(db : Db, sql : String) -> Array[String] {
+  let stmt = must_db(db.prepare(sql))
+  let ncols = must_db(stmt.column_count())
+  let out : Array[String] = []
+  while must_db(stmt.step()) is Row {
+    let sb = StringBuilder::new()
+    for i in 0..<ncols {
+      if i > 0 { sb.write_string("|") }
+      match must_db(stmt.column_type(i)) {
+        Null => sb.write_string("NULL")
+        _ => sb.write_string(must_db(stmt.column_text(i)))
+      }
+    }
+    out.push(sb.to_string())
+  }
+  must_db(stmt.finalize())
+  out
+}
+
+test "ppr e2e: correlated 2-table EXISTS, WITHOUT ROWID PK MAX, covering DESC LIMIT, NULL/affinity/collation" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE outer_items (id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE, grp INT);
+    #|CREATE TABLE left_p (id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE, rid INT, active INT, note TEXT);
+    #|CREATE INDEX idx_left_p_k ON left_p(k);
+    #|CREATE TABLE right_o (id INTEGER PRIMARY KEY, rid INT, gid INT, ok INT);
+    #|CREATE INDEX idx_right_o_rid ON right_o(rid);
+    #|CREATE TABLE block_g (id INTEGER PRIMARY KEY, gid INT, blocked INT);
+    #|CREATE INDEX idx_block_g_gid ON block_g(gid, blocked);
+    #|CREATE TABLE wr_metrics (k TEXT NOT NULL, slot INT NOT NULL, score INT NOT NULL, label TEXT, PRIMARY KEY(k, slot)) WITHOUT ROWID;
+    #|CREATE TABLE cov_ord (id INTEGER PRIMARY KEY, grp INT, rank_v INT);
+    #|CREATE INDEX idx_cov_ord_gr ON cov_ord(grp, rank_v);
+    #|INSERT INTO outer_items VALUES
+    #|  (1, 'Alpha', 1), (2, 'beta', 1), (3, 'GAMMA', 2), (4, 'delta', 2), (5, NULL, 1);
+    #|INSERT INTO left_p VALUES
+    #|  (1, 'alpha', 101, 1, 'ok1'),
+    #|  (2, 'BETA', 201, 0, 'inactive'),
+    #|  (3, 'gamma', 301, 1, 'ok3'),
+    #|  (4, 'gamma', 302, 1, 'ok3b');
+    #|INSERT INTO right_o VALUES
+    #|  (1, 101, 1001, 1),
+    #|  (2, 201, 2001, 1),
+    #|  (3, 301, 3001, 1),
+    #|  (4, 302, 3002, 1);
+    #|INSERT INTO block_g VALUES (1, 3001, 1);
+    #|INSERT INTO wr_metrics VALUES
+    #|  ('Alpha', 1, 10, 'a1'), ('Alpha', 2, 25, 'a2'),
+    #|  ('beta', 1, 5, 'b1'),
+    #|  ('GAMMA', 1, 40, 'g1');
+    #|INSERT INTO cov_ord VALUES
+    #|  (1, 1, 10), (2, 1, 30), (3, 1, 20), (4, 1, 40), (5, 2, 99);
+  ))
+
+  // 1) Correlated 2-table EXISTS with nested NOT EXISTS + COLLATE NOCASE + NULL key (x.inv8 shape)
+  let q_exists = must_db(db.prepare(
+    "SELECT o.id FROM outer_items o WHERE EXISTS (" +
+    "SELECT 1 FROM left_p p JOIN right_o r ON r.rid = p.rid " +
+    "WHERE p.k = o.k AND p.active = 1 AND r.ok = 1 " +
+    "AND NOT EXISTS (SELECT 1 FROM block_g g WHERE g.gid = r.gid AND g.blocked = 1)" +
+    ") ORDER BY o.id",
+  ))
+  for _ in 0..<3 {
+    let out : Array[String] = []
+    while must_db(q_exists.step()) is Row { out.push(must_db(q_exists.column_text(0))) }
+    guard out == ["1", "3"] else { panic("exists mismatch: " + out.join(",")) }
+    must_db(q_exists.reset())
+  }
+  must_db(q_exists.finalize())
+
+  // 2) Correlated scalar MAX + WITHOUT ROWID PK join (all.rows025 shape)
+  let q_wr = must_db(db.prepare(
+    "SELECT o.id, (SELECT MAX(w.score) FROM wr_metrics w JOIN cov_ord c ON c.grp = o.grp WHERE w.k = o.k) " +
+    "FROM outer_items o ORDER BY o.id",
+  ))
+  for _ in 0..<3 {
+    let out : Array[String] = []
+    while must_db(q_wr.step()) is Row {
+      let id = must_db(q_wr.column_text(0))
+      let sc = match must_db(q_wr.column_type(1)) { Null => "NULL"; _ => must_db(q_wr.column_text(1)) }
+      out.push(id + "|" + sc)
+    }
+    guard out == ["1|25", "2|5", "3|40", "4|NULL", "5|NULL"] else { panic("wr mismatch: " + out.join(",")) }
+    must_db(q_wr.reset())
+  }
+  must_db(q_wr.finalize())
+
+  // 3) Single-table covering scan with ORDER BY ... DESC LIMIT ... OFFSET ... (reverse=true probe reuse)
+  let q_desc = must_db(db.prepare("SELECT rank_v FROM cov_ord WHERE grp = ?1 ORDER BY rank_v DESC LIMIT 2 OFFSET 1"))
+  for _ in 0..<4 {
+    must_db(q_desc.bind_int64(1, 1L))
+    let out : Array[String] = []
+    while must_db(q_desc.step()) is Row { out.push(must_db(q_desc.column_text(0))) }
+    guard out == ["30", "20"] else { panic("desc limit mismatch: " + out.join(",")) }
+    must_db(q_desc.reset())
+  }
+  must_db(q_desc.finalize())
+
+  // 4) Nested self-referencing correlated EXISTS (tests PersistentProbeState.cursor_busy + key_buf_busy)
+  let q_self = must_db(db.prepare(
+    "SELECT a.id FROM cov_ord a WHERE EXISTS (" +
+    "SELECT 1 FROM cov_ord b WHERE b.grp = a.grp AND b.rank_v > a.rank_v AND EXISTS (" +
+    "SELECT 1 FROM cov_ord c WHERE c.grp = b.grp AND c.rank_v > b.rank_v)) ORDER BY a.id",
+  ))
+  for _ in 0..<3 {
+    let out : Array[String] = []
+    while must_db(q_self.step()) is Row { out.push(must_db(q_self.column_text(0))) }
+    guard out == ["1", "3"] else { panic("self-reentry mismatch: " + out.join(",")) }
+    must_db(q_self.reset())
+  }
+  must_db(q_self.finalize())
+
+  // 5) TEMP table shadowing & DDL invalidation on live prepared statement
+  let q_shadow = must_db(db.prepare("SELECT rank_v FROM cov_ord WHERE grp = ?1 ORDER BY rank_v"))
+  must_db(q_shadow.bind_int64(1, 2L))
+  let s1 : Array[String] = []
+  while must_db(q_shadow.step()) is Row { s1.push(must_db(q_shadow.column_text(0))) }
+  guard s1 == ["99"] else { panic("pre-temp mismatch: " + s1.join(",")) }
+  must_db(q_shadow.reset())
+
+  must_db(db.exec_all("CREATE TEMP TABLE cov_ord(id INTEGER PRIMARY KEY, grp INT, rank_v INT); CREATE INDEX temp.idx_t_gr ON cov_ord(grp, rank_v); INSERT INTO temp.cov_ord VALUES (1, 2, 777);"))
+  must_db(q_shadow.bind_int64(1, 2L))
+  let s2 : Array[String] = []
+  while must_db(q_shadow.step()) is Row { s2.push(must_db(q_shadow.column_text(0))) }
+  guard s2 == ["777"] else { panic("temp shadow mismatch: " + s2.join(",")) }
+  must_db(q_shadow.reset())
+
+  must_db(db.exec_all("DROP TABLE temp.cov_ord;"))
+  must_db(q_shadow.bind_int64(1, 2L))
+  let s3 : Array[String] = []
+  while must_db(q_shadow.step()) is Row { s3.push(must_db(q_shadow.column_text(0))) }
+  guard s3 == ["99"] else { panic("post-drop-temp mismatch: " + s3.join(",")) }
+  must_db(q_shadow.finalize())
+
+  // 6) Progress handler interruption + clean recovery
+  let hits = [0]
+  db.set_progress_handler(1, Some(fn() {
+    hits[0] = hits[0] + 1
+    hits[0] >= 3
+  }))
+  let q_int = must_db(db.prepare("SELECT rank_v FROM cov_ord WHERE grp = ?1 ORDER BY rank_v"))
+  must_db(q_int.bind_int64(1, 1L))
+  let mut interrupted = false
+  for _ in 0..<20 {
+    match q_int.step() {
+      Ok(Row) => ()
+      Ok(Done) => break
+      Err(_) => { interrupted = true; break }
+    }
+  }
+  guard interrupted else { panic("expected progress handler interrupt") }
+  db.set_progress_handler(0, None)
+  let _ = q_int.reset()
+  must_db(q_int.bind_int64(1, 1L))
+  let rec : Array[String] = []
+  while must_db(q_int.step()) is Row { rec.push(must_db(q_int.column_text(0))) }
+  guard rec == ["10", "20", "30", "40"] else { panic("recovery mismatch: " + rec.join(",")) }
+  must_db(q_int.finalize())
+
+  // 7) Affinity boundary: integer stored vs text param
+  let aff_rows = ppr_db_rows(db, "SELECT rank_v FROM cov_ord WHERE grp = '1' AND rank_v = '20'")
+  guard aff_rows == ["20"] else { panic("affinity mismatch: " + aff_rows.join(",")) }
+  must_db(db.close())
+}
+
+test "ppr e2e: x.inv8 bound_residual=None ON direct probe, probe_ext_valid swap guard, and repeated prepare/drop" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE sync_outer (id INTEGER PRIMARY KEY, gid INTEGER, orig_b3 TEXT);
+    #|CREATE TABLE sync_cloud_pack (id INTEGER PRIMARY KEY, group_id INTEGER, orig_b3 TEXT, pack_b3 TEXT, pack_len INTEGER);
+    #|CREATE INDEX idx_scp_go ON sync_cloud_pack(group_id, orig_b3);
+    #|CREATE TABLE pack_ref (id INTEGER PRIMARY KEY, pack_b3 TEXT, pack_len INTEGER, ok INTEGER);
+    #|CREATE INDEX idx_pr_bp ON pack_ref(pack_b3, pack_len);
+    #|INSERT INTO sync_outer VALUES (1, 1, 'o1'), (2, 1, 'o2'), (3, 1, 'o3'), (4, 1, 'o4');
+    #|INSERT INTO sync_cloud_pack VALUES
+    #|  (1, 1, 'o1', 'p1', 100), (2, 1, 'o2', 'p2', 200), (3, 1, 'o3', 'p3', 300), (4, 1, 'o4', 'p4', 400);
+    #|INSERT INTO pack_ref VALUES (1, 'p2', 200, 1), (2, 'p4', 400, 1);
+  ))
+  let sql =
+  "SELECT o.id FROM sync_outer o WHERE EXISTS (" +
+  "SELECT 1 FROM sync_cloud_pack p JOIN pack_ref r ON r.pack_b3 = p.pack_b3 AND r.pack_len = p.pack_len " +
+  "WHERE p.group_id = o.gid AND p.orig_b3 = o.orig_b3 AND r.ok = 1) ORDER BY o.id"
+  // Repeated prepare/step/finalize loop (P1-1 cycle-free smoke on StorageCatalog)
+  for _ in 0..<100 {
+    let q = must_db(db.prepare(sql))
+    let out : Array[String] = []
+    while must_db(q.step()) is Row { out.push(must_db(q.column_text(0))) }
+    guard out == ["2", "4"] else { panic("inv8 e2e mismatch: " + out.join(",")) }
+    must_db(q.finalize())
+  }
+  must_db(db.close())
+}

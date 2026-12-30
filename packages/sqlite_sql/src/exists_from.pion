@@ -1,9 +1,25 @@
 ///| Prepared FROM-plan fast path for correlated multi-table `EXISTS` subqueries.
 
+enum PreloadedLeft { PreNone; PreMiss; PreHit(BoundSource, Bool) }
+
+struct ExistsCachedMeta {
+  plan_epoch : Int64; fp : PreparedFromPlan; ext_is_vtab : Option[(String) -> Bool]
+  ext_has_scalar : Option[(String, Int) -> Bool]; ext_scalar_det : Option[(String, Int) -> Bool]
+  ext_call_scalar : Option[(String, Array[(Value, Int)]) -> Option[Result[(Value, Int), SqlError]]]
+  ext_has_agg : Option[(String, Int) -> Bool]
+  step : PreparedJoinStep; hp : Option[Expr]; left_short : Bool
+}
+
 struct ExistsScratch {
-  mut busy : Bool
-  rb : Array[Option[Expr]]
-  keys : Array[Option[JoinFilterKeys]]
+  mut busy : Bool; rb : Array[Option[Expr]]; keys : Array[Option[JoinFilterKeys]]; mut meta : Option[ExistsCachedMeta]
+}
+
+fn exists_where_pure_const(rw : Option[Expr], cols : Array[BoundCol], ext : CatalogExtHooks) -> Bool {
+  guard rw is Some(w) else { return true }
+  let loc = fn(t : Option[String], n : String) -> Bool { resolve_column_index(cols, t, n) is Ok(Some(_)) }
+  let cs : Array[Expr] = []; collect_and_conjuncts(w, cs)
+  for c in cs { if !expr_refs_column(c, loc, None, local_bound_matches=true) && !predicate_is_pure_infallible(c, ext) { return false } }
+  true
 }
 
 fn build_post_where_filter(
@@ -41,6 +57,12 @@ fn outer_scopes_strict_match(fp : PreparedFromPlan, ctx : EvalCtx) -> Bool {
   true
 }
 
+fn exists_meta_matches(m : ExistsCachedMeta, cur_epoch : Int64, fp : PreparedFromPlan, ext : CatalogExtHooks) -> Bool {
+  m.plan_epoch == cur_epoch && physical_equal(m.fp, fp) && physical_equal(m.ext_is_vtab, ext.is_virtual_table) &&
+  physical_equal(m.ext_has_scalar, ext.has_scalar_ext) && physical_equal(m.ext_scalar_det, ext.scalar_ext_deterministic) &&
+  physical_equal(m.ext_call_scalar, ext.call_scalar_ext) && physical_equal(m.ext_has_agg, ext.has_aggregate_ext)
+}
+
 fn try_prepared_exists[C : ReadCatalog](
   cat : C,
   sub : SelectStmt,
@@ -64,41 +86,59 @@ fn try_prepared_exists[C : ReadCatalog](
   }
   if core.resolved_where is Some(p) && is_false_literal(p) { return Ok(None) }
   guard core.exists_body is Some(body) else { return Ok(None) }
-  if core.from_plan_state != 2 || core.from_plan_epoch != cat.plan_epoch() { return Ok(None) }
+  let cur_epoch = cat.plan_epoch()
+  if core.from_plan_state != 2 || core.from_plan_epoch != cur_epoch { return Ok(None) }
   guard core.from_plan is Some(fp) && !fp.has_order_by && !fp.needs_driver_coverage &&
   fp.join_steps.length() > 0 && fp.subquery_steps.length() == 0 else {
     return Ok(None)
   }
   guard body.from is Some(tr) && tr is RefJoin(_, _, _, cond) else { return Ok(None) }
-  guard leftmost_join_table(tr) is RefTable(db_opt, lname, _, _) &&
-  !table_ref_has_tvf(tr) && !table_ref_has_query(tr) && !ext_is_vtab(parent.ext, lname) &&
-  !(db_opt is None && find_cte_in_list(parent.ctes, lname) is Some(_)) else {
-    return Ok(None)
-  }
-  let on_expr = match cond { JoinOn(e) => Some(e); NoJoinCond | JoinUsing(_) => None }
-  let hp = select_eval_hint_predicates(body.where_clause, core.resolved_where, core.resolved_where)
-  guard find_prepared_join_step(fp, tr) is Some(step) &&
-  same_opt_expr(core.resolved_where, step.compiled_where) &&
-  same_opt_expr(hp, step.compiled_hint_predicates) &&
-  same_opt_expr(on_expr, step.orig_on) else {
-    return Ok(None)
-  }
   if parent.outer_scopes.length() + 1 != fp.compiled_outer_cols.length() { return Ok(None) }
   if core.exists_scratch is Some(sc) && sc.busy { return Ok(None) }
-  let child = parent.push_outer_for_core(cat, core, cols, row, group)
-  if !check_from_plan_valid(core, fp, core.resolved_where, child) || !outer_scopes_strict_match(fp, child) {
-    return Ok(None)
-  }
   let scratch = match core.exists_scratch {
     Some(sc) => sc
     None => {
-      let sc = ExistsScratch::{ busy: false, rb: [None], keys: [None] }
+      let sc = ExistsScratch::{ busy: false, rb: [None], keys: [None], meta: None }
       core.exists_scratch = Some(sc)
       sc
     }
   }
+  let meta = if scratch.meta is Some(m) && parent.ctes.length() == 0 && exists_meta_matches(m, cur_epoch, fp, parent.ext) {
+    m
+  } else {
+    guard leftmost_join_table(tr) is RefTable(db_opt, lname, _, _) &&
+    !table_ref_has_tvf(tr) && !table_ref_has_query(tr) && !ext_is_vtab(parent.ext, lname) &&
+    !(db_opt is None && find_cte_in_list(parent.ctes, lname) is Some(_)) else {
+      return Ok(None)
+    }
+    let on_expr = match cond { JoinOn(e) => Some(e); NoJoinCond | JoinUsing(_) => None }
+    let hp = select_eval_hint_predicates(body.where_clause, core.resolved_where, core.resolved_where)
+    guard find_prepared_join_step(fp, tr) is Some(step) &&
+    same_opt_expr(core.resolved_where, step.compiled_where) &&
+    same_opt_expr(hp, step.compiled_hint_predicates) &&
+    same_opt_expr(on_expr, step.orig_on) else {
+      return Ok(None)
+    }
+    let left_short = if tr is RefJoin(RefTable(_, _, _, _), kind, RefTable(rdb, rname, _, NoIndexHint), _) {
+      (kind is Left || (kind is Inner && step.probe is Some(_))) && step.static_predicates &&
+      !ext_is_vtab(parent.ext, rname) && !(rdb is None && find_cte_in_list(parent.ctes, rname) is Some(_)) &&
+      cat.get_table(rname) is Some(_) && exists_where_pure_const(core.resolved_where, core.schema_cols, parent.ext)
+    } else { false }
+    let built = ExistsCachedMeta::{
+      plan_epoch: cur_epoch, fp, ext_is_vtab: parent.ext.is_virtual_table,
+      ext_has_scalar: parent.ext.has_scalar_ext, ext_scalar_det: parent.ext.scalar_ext_deterministic,
+      ext_call_scalar: parent.ext.call_scalar_ext, ext_has_agg: parent.ext.has_aggregate_ext,
+      step, hp, left_short,
+    }
+    if parent.ctes.length() == 0 { scratch.meta = Some(built) }
+    built
+  }
+  let child = parent.push_outer_for_core(cat, core, cols, row, group)
+  if !check_from_plan_valid(core, fp, core.resolved_where, child) || !outer_scopes_strict_match(fp, child) {
+    return Ok(None)
+  }
   scratch.busy = true
-  let res = run_exists_from(cat, body, core, fp, tr, hp, ps, child, scratch)
+  let res = run_exists_from(cat, body, core, fp, tr, meta, ps, child, scratch)
   scratch.rb[0] = None
   scratch.keys[0] = None
   scratch.busy = false
@@ -114,12 +154,20 @@ fn run_exists_from[C : ReadCatalog](
   core : PreparedSelectCore,
   fp : PreparedFromPlan,
   tr : TableRef,
-  hp : Option[Expr],
+  meta : ExistsCachedMeta,
   ps : QueryParams,
   child : EvalCtx,
   scratch : ExistsScratch,
 ) -> Result[Bool, SqlError] {
   tick_vm_step(child.ext)?
+  let mut pre = PreloadedLeft::PreNone
+  if meta.left_short && meta.step.left_access is LeftBuilt(Some(_)) {
+    let lp = eval_prepared_left_access(cat, meta.step, fp.base_proj_map, Some(fp.alias_counts), ps, child, [])?
+    match lp {
+      Some((ls, la)) => { if ls.rows.length() == 0 { return Ok(false) }; pre = PreloadedLeft::PreHit(ls, la) }
+      None => pre = PreloadedLeft::PreMiss
+    }
+  }
   let rw = core.resolved_where
   scratch.rb[0] = rw
   scratch.keys[0] = None
@@ -131,12 +179,13 @@ fn run_exists_from[C : ReadCatalog](
     cat, tr, rw, Some(1L), ps, child, [],
     proj_map=fp.base_proj_map,
     alias_counts=Some(fp.alias_counts),
-    hint_predicates=hp,
+    hint_predicates=meta.hp,
     order_by_limit=Some(1L),
     order_by_has_limit=true,
     join_filter_keys_out=Some(scratch.keys),
     probe_projection=Some(pp),
     from_plan=Some(fp),
+    preloaded_left=pre,
   )?
   exists_first_match(cat, core, src, applied, pp, scratch.keys[0], ps, child)
 }
