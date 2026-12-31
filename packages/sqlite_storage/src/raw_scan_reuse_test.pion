@@ -815,7 +815,9 @@ fn put_leaf_cells(buf : Bytes, base : Int, cells : Array[(Int, Int)]) -> Unit {
   }
 }
 
-test "TableLookupCache clips the cached leaf range to interior separator bounds on a corrupt tree" {
+///| Page 2 is an interior root with one separator 10 over a left leaf [1, 2, 20(A)] whose last key wrongly exceeds the
+///| separator and a right leaf [20(B)]; a lookup of 20 from the root must reach B.
+fn corrupt_separator_pager() -> Pager {
   let empty = ImmBytes::new()
   let storage = MemoryStorage::new(empty, empty)
   let writer = must_write(WritePager::open(storage as dyn WritableStorage, 1024), "open 1024")
@@ -841,12 +843,18 @@ test "TableLookupCache clips the cached leaf range to interior separator bounds 
   put_leaf_cells(raw, 2048, [(1, 11), (2, 12), (20, 65)])
   put_leaf_cells(raw, 3072, [(20, 66)])
   let st = MemoryStorage::new(raw.take_imm(), empty)
-  let pager = parsed_pager(st, -2000L)
-  let lookup = fn(rec : RecordCursor, rowid : Int64) -> Int64 {
-    require_write(must_write(pager.seek_table_payload_raw(2U, rowid, [true], rec), "seek"), "hit " + rowid.to_string())
-    require_write(rec.next_serial() == 1, "col 0")
-    test_cursor_int(rec)
-  }
+  parsed_pager(st, -2000L)
+}
+
+fn corrupt_separator_lookup(pager : Pager, rec : RecordCursor, rowid : Int64) -> Int64 {
+  require_write(must_write(pager.seek_table_payload_raw(2U, rowid, [true], rec), "seek"), "hit " + rowid.to_string())
+  require_write(rec.next_serial() == 1, "col 0")
+  test_cursor_int(rec)
+}
+
+test "TableLookupCache clips the cached leaf range to interior separator bounds on a corrupt tree" {
+  let pager = corrupt_separator_pager()
+  let lookup = fn(rec : RecordCursor, rowid : Int64) -> Int64 { corrupt_separator_lookup(pager, rec, rowid) }
   let shared = RecordCursor::new()
   for rowid in [1L, 2L, 20L] {
     let fresh = lookup(RecordCursor::new(), rowid)
@@ -856,6 +864,82 @@ test "TableLookupCache clips the cached leaf range to interior separator bounds 
   require_write(lookup(shared, 20L) == 66L, "rowid 20 must come from the right leaf (B)")
   require_write(lookup(shared, 2L) == 12L && lookup(shared, 1L) == 11L, "left leaf still served after the miss")
   shared.clear()
+}
+
+test "throttled TableLookupCache misses never serve a row past an interior separator on a corrupt tree" {
+  let pager = corrupt_separator_pager()
+  let want = [11L, 12L, 66L]
+  let shared = RecordCursor::new()
+  require_write(corrupt_separator_lookup(pager, shared, 1L) == 11L, "warm-up lookup")
+  // The second lookup on a cursor sets up its cache.
+  require_write(corrupt_separator_lookup(pager, shared, 2L) == 12L, "cached warm-up lookup")
+  // Each streak puts the next miss on a refresh (3, 15, 31, ...) or on a throttled descent (4, 5, 16, ...).
+  for streak in [0, 1, 2, 3, 4, 5, 7, 8, 11, 12, 15, 16, 17, 31, 32, 33, 47, 1073741822, 1073741823] {
+    for i, rowid in [1L, 2L, 20L, 2L, 20L, 1L] {
+      guard shared.lookup_cache is Some(c) else { panic("lookup cache missing") }
+      c.miss_streak = streak
+      let got = corrupt_separator_lookup(pager, shared, rowid)
+      let fresh = corrupt_separator_lookup(pager, RecordCursor::new(), rowid)
+      let expect = if rowid == 1L { want[0] } else if rowid == 2L { want[1] } else { want[2] }
+      let what = "streak " + streak.to_string() + " lookup " + i.to_string() + " rowid " + rowid.to_string()
+      require_write(got == fresh && got == expect, what)
+    }
+  }
+  shared.clear()
+}
+
+test "TableLookupCache backs off leaf refreshes on scattered misses and recovers on the next local hit" {
+  let rows = 3000
+  let (storage, table, _) = raw_reuse_fixture(rows)
+  let pager = parsed_pager(storage, -2000L)
+  let rec = RecordCursor::new()
+  let needed = [true, false, false, false]
+  let seek = fn(id : Int) {
+    require_write(must_write(pager.seek_table_payload_raw(table, (id * 2).to_int64(), needed, rec), "seek"), "hit " + id.to_string())
+    require_write(rec.next_serial() == 1 && test_cursor_int(rec) == id.to_int64(), "value " + id.to_string())
+  }
+  // The first lookup on a cursor goes from the root; the cache starts with the second.
+  seek(rows)
+  // Rising ids 40 apart land on a new leaf every time (a leaf holds about 9 rows), so every lookup misses.
+  let mut prev_min = 0L
+  let mut prev_max = 0L
+  let mut refreshes = 0
+  let mut last_refresh = 0
+  for i in 0..<60 {
+    let id = 1 + i * 40
+    seek(id)
+    guard rec.lookup_cache is Some(c) else { panic("lookup cache missing") }
+    let s = i + 1
+    require_write(c.miss_streak == s, "miss streak " + c.miss_streak.to_string() + " after lookup " + s.to_string())
+    let rid = (id * 2).to_int64()
+    if s < 3 || (s < 16 && (s & 3) == 0) || (s & 15) == 0 {
+      require_write(c.leaf is Some(_) && c.leaf_min <= rid && rid <= c.leaf_max, "refresh at miss " + s.to_string())
+      refreshes = refreshes + 1
+      last_refresh = id
+    } else {
+      require_write(c.leaf_min == prev_min && c.leaf_max == prev_max, "throttled miss " + s.to_string() + " changed the cached leaf")
+    }
+    prev_min = c.leaf_min
+    prev_max = c.leaf_max
+  }
+  // Misses 1, 2, 4, 8, 12, 16, 32 and 48 refresh.
+  require_write(refreshes == 8, "refreshes " + refreshes.to_string())
+  // The leaf of the last refresh is still cached: a lookup in it hits and ends the streak.
+  seek(last_refresh)
+  guard rec.lookup_cache is Some(c) else { panic("lookup cache missing") }
+  require_write(c.miss_streak == 0, "local hit must reset the streak")
+  for id in 1..<(rows + 1) { seek(id) }
+  seek(rows)
+  guard rec.lookup_cache is Some(c2) else { panic("lookup cache missing") }
+  require_write(c2.miss_streak == 0, "sequential lookups end on a hit")
+  // A streak at its cap wraps to 16, which refreshes; the next miss is throttled.
+  c2.miss_streak = 1073741823
+  seek(1)
+  require_write(c2.miss_streak == 16 && c2.leaf_min <= 2L && 2L <= c2.leaf_max, "capped streak refreshes at 16")
+  seek(rows)
+  require_write(c2.miss_streak == 17 && c2.leaf_min <= 2L && 2L <= c2.leaf_max, "miss 17 keeps the cached leaf")
+  require_write(!must_write(pager.seek_table_payload_raw(table, 3L, needed, rec), "seek odd"), "odd rowid must miss")
+  rec.clear()
 }
 
 test "Pager::is_clean_view_open rejects dirty overlays and closed WAL leases" {
