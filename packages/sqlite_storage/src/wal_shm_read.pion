@@ -51,6 +51,14 @@ pub fn ShmReadSnapshot::release(self : ShmReadSnapshot) -> Result[Unit, StorageE
   self.conn.release_read_slot(self.read_slot)
 }
 
+// Retry backoff aligned with C SQLite walTryBeginRead (~10 s total over 100 retries).
+pub fn wal_read_retry_delay_ms(cnt : Int) -> Int {
+  if cnt <= 5 { return 0 }
+  if cnt < 10 { return 1 }
+  let d = ((cnt - 9) * (cnt - 9) * 39) / 1000
+  if d < 1 { 1 } else { d }
+}
+
 // Acquire a consistent shared WAL-index read snapshot following walIndexReadHdr
 // (wal.c:2748) and walTryBeginRead (wal.c:3112), with multi-snapshot dual refcounts.
 pub fn wal_try_begin_read(conn : ShmConn, expected_page_size : Int) -> Result[ShmBeginReadResult, StorageError] {
@@ -58,7 +66,8 @@ pub fn wal_try_begin_read(conn : ShmConn, expected_page_size : Int) -> Result[Sh
   let mut cnt = 0
   while true {
     if cnt > 100 { return Ok(ReadProtocolError) }
-    if cnt > 5 { sleep_ms(conn.world, if cnt - 5 > 10 { 10 } else { cnt - 5 }) }
+    let delay_ms = wal_read_retry_delay_ms(cnt)
+    if delay_ms > 0 { sleep_ms(conn.world, delay_ms) }
     let (hdr_res, raw_opt) = wal_index_try_hdr_raw(conn)?
     let mut usable : Option[(WalIndexHdr, Bytes)] = None
     if hdr_res is HdrOk(h) && raw_opt is Some(raw) {
@@ -78,9 +87,10 @@ pub fn wal_try_begin_read(conn : ShmConn, expected_page_size : Int) -> Result[Sh
       let _ = conn.shm_lock(SHM_RECOVER_LOCK, 1, false, false)?
       cnt = cnt + 1; continue
     }
-    guard conn.map_region(0, false)? is Some(seg0) else { cnt = cnt + 1; continue }
+    guard conn.map_region(0, false)? is Some(_) else { cnt = cnt + 1; continue }
+    let v0 = conn.views[0]
     let mx_frame = hdr.mx_frame
-    let n_backfill = fs::map_load_u32(conn.world, seg0, WALINDEX_NBACKFILL_OFF)
+    let n_backfill = v0.load_u32(WALINDEX_NBACKFILL_OFF)
     // Fast path: nBackfill == mxFrame -> try Read 0; if busy, fall straight to slow path (wal.c:3234-3265).
     if n_backfill == mx_frame {
       let mut have_read0 = false
@@ -92,7 +102,10 @@ pub fn wal_try_begin_read(conn : ShmConn, expected_page_size : Int) -> Result[Sh
         fs::memory_barrier()
         let same = match wal_index_read_hdr1(conn)? { Some(cur1) => shm_headers_equal(cur1, raw_hdr); None => false }
         if same {
-          return Ok(ReadReady(ShmReadSnapshot::{ conn, hdr, raw_hdr, min_frame: mx_frame.to_int64() + 1L, mx_frame: mx_frame.to_int64(), read_slot: 0, page_size: expected_page_size, released: false }))
+          return Ok(ReadReady(ShmReadSnapshot::{
+            conn, hdr, raw_hdr, min_frame: mx_frame.to_int64() + 1L, mx_frame: mx_frame.to_int64(),
+            read_slot: 0, page_size: expected_page_size, released: false,
+          }))
         }
         conn.release_read_slot(0)?
         cnt = cnt + 1; continue
@@ -103,13 +116,13 @@ pub fn wal_try_begin_read(conn : ShmConn, expected_page_size : Int) -> Result[Sh
       let mut mx_i = 0
       let mut mx_rm = 0U
       for i in 1..<5 {
-        let rm = fs::map_load_u32(conn.world, seg0, WALINDEX_READMARK_OFF + i * 4)
+        let rm = v0.load_u32(WALINDEX_READMARK_OFF + i * 4)
         if rm <= mx_frame && (mx_i == 0 || rm > mx_rm) { mx_i = i; mx_rm = rm }
       }
       if mx_i == 0 || mx_rm != mx_frame {
         for i in 1..<5 {
           if conn.shm_lock(SHM_READ_LOCK_0 + i, 1, true, true)? {
-            fs::map_store_u32(conn.world, seg0, WALINDEX_READMARK_OFF + i * 4, mx_frame)
+            v0.store_u32(WALINDEX_READMARK_OFF + i * 4, mx_frame)
             let _ = conn.shm_lock(SHM_READ_LOCK_0 + i, 1, true, false)?
             mx_i = i; mx_rm = mx_frame; break
           }
@@ -120,17 +133,20 @@ pub fn wal_try_begin_read(conn : ShmConn, expected_page_size : Int) -> Result[Sh
       if !conn.shm_lock(SHM_READ_LOCK_0 + mx_i, 1, false, true)? { cnt = cnt + 1; continue }
       conn.readk_slot = mx_i; conn.readk_refs = 1; (mx_i, mx_rm)
     }
-    let n_backfill2 = fs::map_load_u32(conn.world, seg0, WALINDEX_NBACKFILL_OFF)
+    let n_backfill2 = v0.load_u32(WALINDEX_NBACKFILL_OFF)
     conn.maybe_pause(SHM_PAUSE_BEFORE_RECHECK)
     // Barrier #4: pairs with checkpoint writing nBackfill, read-mark updates, and Barrier #1.
     fs::memory_barrier()
-    let rm_now = fs::map_load_u32(conn.world, seg0, WALINDEX_READMARK_OFF + slot * 4)
+    let rm_now = v0.load_u32(WALINDEX_READMARK_OFF + slot * 4)
     let same_hdr = match wal_index_read_hdr1(conn)? { Some(cur1) => shm_headers_equal(cur1, raw_hdr); None => false }
     let rm_mismatch = if conn.readk_refs == 1 { rm_now != chosen_rm } else { rm_now > mx_frame }
     if !same_hdr || rm_mismatch { conn.release_read_slot(slot)?; cnt = cnt + 1; continue }
     // Only after holding read lock AND passing header recheck is nBackfill > mxFrame corrupt.
     if n_backfill2 > mx_frame { conn.release_read_slot(slot)?; return Err(Corrupt) }
-    return Ok(ReadReady(ShmReadSnapshot::{ conn, hdr, raw_hdr, min_frame: n_backfill2.to_int64() + 1L, mx_frame: mx_frame.to_int64(), read_slot: slot, page_size: expected_page_size, released: false }))
+    return Ok(ReadReady(ShmReadSnapshot::{
+      conn, hdr, raw_hdr, min_frame: n_backfill2.to_int64() + 1L, mx_frame: mx_frame.to_int64(),
+      read_slot: slot, page_size: expected_page_size, released: false,
+    }))
   }
   Ok(ReadProtocolError)
 }
@@ -144,13 +160,36 @@ impl ShmFrameLookup for ShmReadSnapshot {
   fn page_size_bytes(self : ShmReadSnapshot) -> Int { self.page_size }
 }
 
-/// Open a read-only Pager backed by a shared WAL-index (-shm) snapshot without scanning -wal.
-pub fn Pager::open_shm_snapshot(storage : dyn Storage, snap : ShmReadSnapshot, reuse_cache : Option[Pager] = None, cache_size : Int64 = -2000L) -> Result[Pager, StorageError] {
+pub struct ShmMainHeader {
+  pub main_len : Int64
+  pub raw_prefix : Bytes
+  pub page_size : Int
+  header : sqlite_verify_core::DbHeader
+}
+
+pub fn read_shm_main_header(storage : dyn Storage) -> Result[ShmMainHeader, StorageError] {
   let main_len = storage.main_len()
   if main_len < 100L { return Err(Corrupt) }
-  let (main_header, base) = read_main_header(storage, None)?
-  let size = base.page_size
-  if !power_of_two(size.to_uint(), 512U, 65536U) { return Err(Corrupt) }
+  let (raw_prefix, header) = read_main_header(storage, None)?
+  let page_size = header.page_size
+  if !power_of_two(page_size.to_uint(), 512U, 65536U) { return Err(Corrupt) }
+  Ok(ShmMainHeader::{ main_len, raw_prefix, page_size, header })
+}
+
+/// Open a read-only Pager backed by a shared WAL-index (-shm) snapshot without scanning -wal.
+pub fn Pager::open_shm_snapshot(
+  storage : dyn Storage, snap : ShmReadSnapshot,
+  reuse_cache : Option[Pager] = None, cache_size : Int64 = -2000L,
+  cached_main : Option[ShmMainHeader] = None,
+) -> Result[Pager, StorageError] {
+  let m = match cached_main {
+    Some(cm) => cm
+    None => read_shm_main_header(storage)?
+  }
+  let main_len = m.main_len
+  let main_header = m.raw_prefix
+  let base = m.header
+  let size = m.page_size
   if snap.mx_frame > 0L && wal_index_decode_page_size(snap.hdr.sz_page) != size { return Err(Corrupt) }
   let clean_pages = match reuse_cache {
     Some(prev) => {

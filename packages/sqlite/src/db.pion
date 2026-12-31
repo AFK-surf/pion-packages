@@ -166,36 +166,80 @@ trait ShmSession {
   fn begin_read(self, reuse_cache : sqlite_storage::Pager, cache_size : Int64) -> Result[(sqlite_storage::Pager, Bool), SqliteError]
   fn release_snap(self) -> Result[Unit, SqliteError]
   fn detach_all(self) -> Result[Unit, SqliteError]
+  fn set_pause_hook(self, hook : Option[(Int) -> Unit]) -> Unit
 }
 
 struct NativeShmSession {
   native : sqlite_storage::FileStorage
   mut conn : Option[sqlite_storage::ShmConn]
   mut last_hdr : Option[Bytes]
+  mut last_min_frame : Int64
+  mut last_wal_salt : Option[(UInt, UInt)]
+  mut cached_main : Option[sqlite_storage::ShmMainHeader]
   mut snap : Option[sqlite_storage::ShmReadSnapshot]
+  mut pause_hook : Option[(Int) -> Unit]
 }
 
 impl ShmSession for NativeShmSession {
-  fn begin_read(self : NativeShmSession, reuse_cache : sqlite_storage::Pager, cache_size : Int64) -> Result[(sqlite_storage::Pager, Bool), SqliteError] {
+  fn begin_read(
+    self : NativeShmSession, reuse_cache : sqlite_storage::Pager, cache_size : Int64,
+  ) -> Result[(sqlite_storage::Pager, Bool), SqliteError] {
     let conn = match self.conn {
       Some(c) => c
       None => {
         let c = attach_shm_for_read(self.native)?
+        if self.pause_hook is Some(cb) { c.set_pause_hook(Some(cb)) }
         self.conn = Some(c)
         c
       }
     }
-    let snap = begin_shm_read_raw(self.native, conn)?
+    let expected_page_size = match self.cached_main {
+      Some(m) => m.page_size
+      None => sql_result(storage_result(sqlite_storage::read_main_page_size(self.native as dyn sqlite_storage::Storage)))?
+    }
+    let snap = begin_shm_read_raw(conn, expected_page_size)?
     let same_hdr = match self.last_hdr {
       Some(prev) => sqlite_storage::shm_headers_equal(prev, snap.raw_hdr)
       None => false
     }
-    let pager = match sql_result(storage_result(sqlite_storage::Pager::open_shm_snapshot(self.native as dyn sqlite_storage::Storage, snap, reuse_cache=Some(reuse_cache), cache_size=cache_size))) {
+    let same_min = same_hdr && snap.min_frame == self.last_min_frame
+    let main_hdr = if same_min && self.cached_main is Some(m) {
+      m
+    } else {
+      match sql_result(storage_result(sqlite_storage::read_shm_main_header(self.native as dyn sqlite_storage::Storage))) {
+        Ok(m) => m
+        Err(e) => { let _ = snap.release(); return Err(e) }
+      }
+    }
+    let need_wal_read = snap.mx_frame > 0L && snap.min_frame <= snap.mx_frame
+    let mut next_wal_salt = self.last_wal_salt
+    if need_wal_read {
+      let salt_changed = match self.last_wal_salt { Some(s) => s != snap.hdr.a_salt; None => true }
+      if !self.native.has_open_wal_fd() || salt_changed || !same_hdr {
+        if sql_result(storage_result(self.native.refresh_wal_fd())) is Err(e) {
+          let _ = snap.release()
+          return Err(e)
+        }
+        next_wal_salt = Some(snap.hdr.a_salt)
+      } else {
+        // Protocol contract: while an active -shm DMS/SHARED lock is held, compliant peers
+        // cannot unlink/recreate -wal without changing raw_hdr or a_salt.
+        self.native.trust_shm_wal_fd()
+      }
+    }
+    let open_res = sqlite_storage::Pager::open_shm_snapshot(
+      self.native as dyn sqlite_storage::Storage, snap,
+      reuse_cache=Some(reuse_cache), cache_size=cache_size, cached_main=Some(main_hdr),
+    )
+    let pager = match sql_result(storage_result(open_res)) {
       Ok(p) => p
       Err(e) => { let _ = snap.release(); return Err(e) }
     }
     if self.snap is Some(old) { let _ = old.release() }
     self.snap = Some(snap)
+    self.cached_main = Some(main_hdr)
+    self.last_wal_salt = next_wal_salt
+    self.last_min_frame = snap.min_frame
     if !same_hdr { self.last_hdr = Some(snap.raw_hdr) }
     Ok((pager, !same_hdr))
   }
@@ -213,6 +257,15 @@ impl ShmSession for NativeShmSession {
     let det = if self.conn is Some(c) { self.conn = None; sql_result(storage_result(c.detach())) } else { Ok(()) }
     match rel { Ok(_) => det; Err(e) => Err(e) }
   }
+
+  fn set_pause_hook(self : NativeShmSession, hook : Option[(Int) -> Unit]) -> Unit {
+    self.pause_hook = hook
+    if self.conn is Some(c) { c.set_pause_hook(hook) }
+  }
+}
+
+fn Db::set_shm_pause_hook_for_test(self : Db, hook : Option[(Int) -> Unit]) -> Unit {
+  if self.file is Some(f) && f.shm_session is Some(s) { s.set_pause_hook(hook) }
 }
 
 struct FileConnection {
@@ -482,12 +535,16 @@ fn lock_file_budget(storage : dyn ConnectionFile, kind : FileLock, timeout_ms : 
 // Like sqlite3BtreeBeginTrans: `attempt` waits for no lock. If one is refused,
 // give up all it took, wait, and start over, so that nobody holds one lock while
 // waiting for another. Returns what is left of the busy timeout.
-fn retry_locks(storage : dyn ConnectionFile, timeout_ms : Int, attempt : () -> Result[Unit, SqliteError], release : () -> Result[Unit, SqliteError]) -> Result[Int, SqliteError] {
+fn retry_locks(
+  storage : dyn ConnectionFile, timeout_ms : Int,
+  attempt : () -> Result[Unit, SqliteError], release : () -> Result[Unit, SqliteError],
+  no_retry_if : Option[() -> Bool] = None,
+) -> Result[Int, SqliteError] {
   let mut left_ms = timeout_ms
   let mut step_ms = 1
   while true {
     guard attempt() is Err(error) else { break }
-    if error.code != SQLITE_BUSY || left_ms <= 0 { return Err(error) }
+    if error.code != SQLITE_BUSY || left_ms <= 0 || (no_retry_if is Some(f) && f()) { return Err(error) }
     release()?
     // Short steps first, as sqliteDefaultBusyCallback: a live writer leaves only short gaps.
     let delay = if left_ms < step_ms { left_ms } else { step_ms }
@@ -504,9 +561,7 @@ fn readonly_rollback_error() -> SqliteError {
   SqliteError::{ code: SQLITE_READONLY, message: "attempt to write a readonly database", extended_code: SQLITE_READONLY_ROLLBACK }
 }
 
-fn begin_shm_read_raw(native : sqlite_storage::FileStorage, conn : sqlite_storage::ShmConn) -> Result[sqlite_storage::ShmReadSnapshot, SqliteError] {
-  sql_result(storage_result(native.refresh_wal_fd()))?
-  let page_size = sql_result(storage_result(sqlite_storage::read_main_page_size(native as dyn sqlite_storage::Storage)))?
+fn begin_shm_read_raw(conn : sqlite_storage::ShmConn, page_size : Int) -> Result[sqlite_storage::ShmReadSnapshot, SqliteError] {
   match sql_result(storage_result(sqlite_storage::wal_try_begin_read(conn, page_size)))? {
     ReadReady(snap) => Ok(snap)
     ReadBusy => Err(sqlite_error(SQLITE_BUSY, "database is locked"))
@@ -524,7 +579,10 @@ fn attach_shm_for_read(native : sqlite_storage::FileStorage) -> Result[sqlite_st
   }
 }
 
-fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, timeout_ms : Int, unix_excl : Bool, wal_shm : Bool = false) -> Result[Db, SqliteError] {
+fn open_file_connection(
+  file : sqlite_storage::FileStorage, readonly : Bool, timeout_ms : Int, unix_excl : Bool,
+  wal_shm : Bool = false, shm_pause_hook : Option[(Int) -> Unit] = None,
+) -> Result[Db, SqliteError] {
   let storage = file as dyn ConnectionFile
   let mut wal_locked = false
   let mut shm_conn : Option[sqlite_storage::ShmConn] = None
@@ -542,7 +600,12 @@ fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, tim
     if sql_result(storage_result(storage.is_wal_file()))? {
       if wal_shm {
         let conn = attach_shm_for_read(file)?
-        match begin_shm_read_raw(file, conn) {
+        if shm_pause_hook is Some(cb) { conn.set_pause_hook(Some(cb)) }
+        let page_size = match sql_result(storage_result(sqlite_storage::read_main_page_size(file as dyn sqlite_storage::Storage))) {
+          Ok(ps) => ps
+          Err(err) => { let _ = conn.detach(); return Err(err) }
+        }
+        match begin_shm_read_raw(conn, page_size) {
           Ok(snap) => { shm_conn = Some(conn); shm_snap = Some(snap) }
           Err(err) => { let _ = conn.detach(); return Err(err) }
         }
@@ -558,18 +621,37 @@ fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, tim
     sql_result(storage_result(storage.unlock_main()))
   })?
   let mut shm_hdr : Option[Bytes] = None
+  let mut shm_min_frame : Int64 = 0L
+  let mut shm_main : Option[sqlite_storage::ShmMainHeader] = None
+  let mut shm_salt : Option[(UInt, UInt)] = None
   let catalog_res = match shm_snap {
     Some(snap) => {
-      shm_hdr = Some(snap.raw_hdr)
-      let pager = match sql_result(storage_result(sqlite_storage::Pager::open_shm_snapshot(file as dyn sqlite_storage::Storage, snap))) {
-        Ok(p) => p
-        Err(e) => {
-          let _ = snap.release()
-          if shm_conn is Some(c) { let _ = c.detach() }
-          let _ = storage.unlock_main()
-          return Err(e)
-        }
+      let cleanup_shm = fn(e : SqliteError) -> Result[Db, SqliteError] {
+        let _ = snap.release()
+        if shm_conn is Some(c) { let _ = c.detach() }
+        let _ = storage.unlock_main()
+        Err(e)
       }
+      let main_hdr = match sql_result(storage_result(sqlite_storage::read_shm_main_header(file as dyn sqlite_storage::Storage))) {
+        Ok(m) => m
+        Err(e) => return cleanup_shm(e)
+      }
+      let mut refreshed_salt : Option[(UInt, UInt)] = None
+      if snap.mx_frame > 0L && snap.min_frame <= snap.mx_frame {
+        if sql_result(storage_result(file.refresh_wal_fd())) is Err(e) { return cleanup_shm(e) }
+        refreshed_salt = Some(snap.hdr.a_salt)
+      }
+      let open_res = sqlite_storage::Pager::open_shm_snapshot(
+        file as dyn sqlite_storage::Storage, snap, cached_main=Some(main_hdr),
+      )
+      let pager = match sql_result(storage_result(open_res)) {
+        Ok(p) => p
+        Err(e) => return cleanup_shm(e)
+      }
+      shm_hdr = Some(snap.raw_hdr)
+      shm_min_frame = snap.min_frame
+      shm_main = Some(main_hdr)
+      shm_salt = refreshed_salt
       let opened = sql_result(StorageCatalog::open(file as dyn sqlite_storage::WalStorage, None, false, read_view=true, cache_clean_pages=true, initial_pager=Some(pager)))
       let _ = snap.release()
       opened
@@ -605,7 +687,10 @@ fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, tim
   }
   let added_steps = [0L]
   let shm_session : Option[dyn ShmSession] = if wal_shm {
-    Some(NativeShmSession::{ native: file, conn: shm_conn, last_hdr: shm_hdr, snap: None } as dyn ShmSession)
+    Some(NativeShmSession::{
+      native: file, conn: shm_conn, last_hdr: shm_hdr, last_min_frame: shm_min_frame,
+      last_wal_salt: shm_salt, cached_main: shm_main, snap: None, pause_hook: None,
+    } as dyn ShmSession)
   } else { None }
   Ok(Db::{
     fts_v3: None,
@@ -1103,8 +1188,16 @@ fn Db::with_file_view[T](
   }
   let prev_budget = self.lock_budget_ms
   let execute = fn() -> Result[T, SqliteError] {
-    let mut left_ms = if fresh { retry_locks(storage, self.busy_timeout_ms, attempt, release_attempt)? }
-    else { attempt()?; self.busy_timeout_ms }
+    let mut left_ms = if fresh {
+      if file.wal_shm_mode && (reserve || exclusive || use_writer) {
+        retry_locks(
+          storage, self.busy_timeout_ms, attempt, release_attempt,
+          no_retry_if=Some(fn() { self.catalog.journal_mode == "wal" }),
+        )?
+      } else {
+        retry_locks(storage, self.busy_timeout_ms, attempt, release_attempt)?
+      }
+    } else { attempt()?; self.busy_timeout_ms }
     // Only this last step waits while it holds locks, as pager_wait_on_lock does:
     // RESERVED and PENDING keep new readers out until the present ones are done.
     if exclusive { left_ms = self.lock_file_view_budget(file, true, left_ms)? }
