@@ -11,15 +11,23 @@ fn w1b_oracle(world : World) -> String {
 fn w1b_c_peer_script() -> String {
   #|import os, sqlite3, subprocess, sys, time
   #|mode, root, cli, db = sys.argv[1:5]
-  #|if mode == "hold":
+  #|if mode == "hold" or mode == "hold-existing":
   #|    cmd = [cli, "-batch", "-bail", "-noheader", db]
   #|    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
-  #|    p.stdin.write("PRAGMA journal_mode=WAL;\nPRAGMA wal_autocheckpoint=0;\nCREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, v TEXT);\nINSERT OR REPLACE INTO t VALUES(1,'a'),(2,'b');\nSELECT 'INIT_OK', count(*) FROM t;\n")
-  #|    p.stdin.flush()
-  #|    while True:
-  #|        line = p.stdout.readline()
-  #|        if not line or line.strip() == "INIT_OK|2":
-  #|            break
+  #|    if mode == "hold":
+  #|        p.stdin.write("PRAGMA journal_mode=WAL;\nPRAGMA wal_autocheckpoint=0;\nCREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, v TEXT);\nINSERT OR REPLACE INTO t VALUES(1,'a'),(2,'b');\nSELECT 'INIT_OK', count(*) FROM t;\n")
+  #|        p.stdin.flush()
+  #|        while True:
+  #|            line = p.stdout.readline()
+  #|            if not line or line.strip() == "INIT_OK|2":
+  #|                break
+  #|    else:
+  #|        p.stdin.write("PRAGMA journal_mode=WAL;\nPRAGMA wal_autocheckpoint=0;\nSELECT 'INIT_OK';\n")
+  #|        p.stdin.flush()
+  #|        while True:
+  #|            line = p.stdout.readline()
+  #|            if not line or line.strip() == "INIT_OK":
+  #|                break
   #|    open(os.path.join(root, "ready"), "w").close()
   #|    t0 = time.time()
   #|    while time.time() - t0 < 120:
@@ -283,5 +291,229 @@ test "pion_wal_shm=1 reads live C SQLite WAL, respects checkpoints, rejects writ
   }
   guard dt < 1000L else { panic("261 must return immediately without 100 retries, took " + dt.to_string() + "ms") }
 
+  let _ = fs::remove_all(world, dir)
+}
+
+test "pion_wal_shm=1 writes fast-fail SQLITE_BUSY under busy_timeout=5000 and tracks C TRUNCATE/RESTART WAL rebuilds" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let db_path = dir + "/w2prep.db"
+  let cli = w1b_oracle(world)
+
+  let bg = "python3 -c \"$1\" hold \"$2\" \"$3\" \"$4\" > \"$2/c.log\" 2>&1 &"
+  guard proc_exec(world, ["sh", "-c", bg, "sh", w1b_c_peer_script(), dir, cli, db_path]) == 0 else { panic("spawn C") }
+  guard w1b_wait(world, fs::join(dir, "ready"), 1000) else { panic("C ready") }
+
+  let uri = "file:" + db_path + "?pion_wal_shm=1"
+  let p = must_db(Db::open_with_flags(world, uri, OPEN_URI | OPEN_READWRITE, busy_timeout_ms=5000))
+  guard query_int(p, "SELECT count(*) FROM t") == 2L else { panic("initial count == 2") }
+
+  // 1. All rejected write forms must fast-return SQLITE_BUSY in < 100 ms even with busy_timeout=5000.
+  let writes = [
+    "INSERT INTO t VALUES(99, 'no')",
+    "UPDATE t SET v = 'no' WHERE id = 1",
+    "DELETE FROM t WHERE id = 1",
+    "BEGIN IMMEDIATE",
+    "BEGIN EXCLUSIVE",
+  ]
+  for sql in writes {
+    let t0 = clock_now_ms(world)
+    let res = p.exec(sql)
+    let elapsed = clock_now_ms(world) - t0
+    guard res is Err(e) && e.code == SQLITE_BUSY && e.extended_code == SQLITE_BUSY && e.message == "database is locked" else {
+      panic("expected SQLITE_BUSY for: " + sql)
+    }
+    guard elapsed < 100L else { panic("rejected write stalled " + elapsed.to_string() + "ms for: " + sql) }
+  }
+
+  // 2. Repeated steady-state reads stay consistent, then C TRUNCATE + new frames + RESTART + new frames + PASSIVE checkpoint.
+  for _ in 0..<5 {
+    guard query_int(p, "SELECT count(*) FROM t") == 2L else { panic("steady read count == 2") }
+  }
+  let ckpt_t = w1b_send_c(world, dir, "PRAGMA wal_checkpoint(TRUNCATE);")
+  guard w1b_starts_with_char_pipe(ckpt_t, 48) else { panic("expected TRUNCATE busy=0") }
+  guard query_int(p, "SELECT count(*) FROM t") == 2L else { panic("post-TRUNCATE count == 2") }
+  let _ = w1b_send_c(world, dir, "INSERT INTO t VALUES(3, 'after-trunc'),(4, 'after-trunc-2');")
+  guard query_int(p, "SELECT count(*) FROM t") == 4L else { panic("post-TRUNCATE new frames count == 4") }
+  guard query_text(p, "SELECT v FROM t WHERE id=4") == "after-trunc-2" else { panic("post-TRUNCATE new frame text") }
+
+  let ckpt_r = w1b_send_c(world, dir, "PRAGMA wal_checkpoint(RESTART);")
+  guard w1b_starts_with_char_pipe(ckpt_r, 48) else { panic("expected RESTART busy=0") }
+  let _ = w1b_send_c(world, dir, "INSERT INTO t VALUES(5, 'after-restart'); UPDATE t SET v='upd1' WHERE id=1;")
+  guard query_int(p, "SELECT count(*) FROM t") == 5L else { panic("post-RESTART count == 5") }
+  guard query_text(p, "SELECT v FROM t WHERE id=1") == "upd1" else { panic("post-RESTART updated row") }
+  guard query_text(p, "SELECT v FROM t WHERE id=5") == "after-restart" else { panic("post-RESTART new row") }
+
+  // PASSIVE checkpoint advances nBackfill without changing raw_hdr: main header must refresh cleanly.
+  let ckpt_p = w1b_send_c(world, dir, "PRAGMA wal_checkpoint(PASSIVE);")
+  guard w1b_starts_with_char_pipe(ckpt_p, 48) else { panic("expected PASSIVE busy=0") }
+  guard query_int(p, "SELECT count(*) FROM t") == 5L else { panic("post-PASSIVE count == 5") }
+  guard query_text(p, "SELECT v FROM t WHERE id=5") == "after-restart" else { panic("post-PASSIVE row 5") }
+
+  // 3. -wal inode replacement across C restart after TRUNCATE: verify unlink + dev/ino change + cache_size=0 read.
+  let ckpt_t2 = w1b_send_c(world, dir, "PRAGMA wal_checkpoint(TRUNCATE);")
+  guard w1b_starts_with_char_pipe(ckpt_t2, 48) else { panic("expected TRUNCATE2 busy=0") }
+  guard fs::lstat(world, db_path + "-wal") is Ok(old_wal_meta) else { panic("old -wal lstat") }
+  guard fs::remove_file(world, db_path + "-wal") is Ok(_) else { panic("unlink old -wal must succeed") }
+  guard fs::write_file(world, fs::join(dir, "stop"), Bytes::new(0)) is Ok(_) else { panic("stop C1") }
+  guard w1b_wait(world, fs::join(dir, "done"), 1000) else { panic("C1 exit") }
+
+  let c2_dir = dir + "/c2"
+  let _ = fs::create_dir_all(world, c2_dir)
+  let bg2 = "python3 -c \"$1\" hold-existing \"$2\" \"$3\" \"$4\" > \"$2/c.log\" 2>&1 &"
+  guard proc_exec(world, ["sh", "-c", bg2, "sh", w1b_c_peer_script(), c2_dir, cli, db_path]) == 0 else {
+    panic("spawn C2")
+  }
+  guard w1b_wait(world, fs::join(c2_dir, "ready"), 1000) else { panic("C2 ready") }
+  let _ = w1b_send_c(
+    world, c2_dir,
+    "CREATE TABLE t_new_wal(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t_new_wal VALUES(6, 'new-wal-inode');",
+  )
+  guard fs::lstat(world, db_path + "-wal") is Ok(new_wal_meta) else { panic("new -wal lstat") }
+  guard new_wal_meta.size > 0L else { panic("new -wal must be non-empty") }
+  guard new_wal_meta.dev != old_wal_meta.dev || new_wal_meta.ino != old_wal_meta.ino else {
+    panic("recreated -wal must have a different (dev, ino)")
+  }
+  must_db(p.exec("PRAGMA cache_size = 0;"))
+  guard query_int(p, "SELECT count(*) FROM t_new_wal") == 1L else { panic("post-unlink new -wal table count == 1") }
+  guard query_text(p, "SELECT v FROM t_new_wal WHERE id=6") == "new-wal-inode" else {
+    panic("post-unlink new -wal inode row 6")
+  }
+
+  must_db(p.close())
+  guard fs::write_file(world, fs::join(c2_dir, "stop"), Bytes::new(0)) is Ok(_) else { panic("stop C2") }
+  guard w1b_wait(world, fs::join(c2_dir, "done"), 1000) else { panic("C2 exit") }
+  let _ = fs::remove_all(world, dir)
+}
+
+fn w1b_assert_ckpt_full(b : Bytes, ckpt_mode : String) -> Unit {
+  let mut lo = 0
+  let mut hi = b.length()
+  while lo < hi && b[lo].to_int() <= 32 { lo = lo + 1 }
+  while hi > lo && b[hi - 1].to_int() <= 32 { hi = hi - 1 }
+  let parts = [0, 0, 0]
+  let mut idx = 0
+  let mut has_digit = false
+  for i in lo..<hi {
+    let c = b[i].to_int()
+    if c == 124 {
+      guard has_digit && idx < 2 else { panic("malformed checkpoint reply") }
+      idx = idx + 1
+      has_digit = false
+    } else if c >= 48 && c <= 57 {
+      parts[idx] = parts[idx] * 10 + (c - 48)
+      has_digit = true
+    } else {
+      panic("unexpected byte in checkpoint reply")
+    }
+  }
+  guard idx == 2 && has_digit else { panic("checkpoint reply missing 3 fields") }
+  if ckpt_mode == "TRUNCATE" {
+    guard parts[0] == 0 && parts[1] == 0 && parts[2] == 0 else {
+      panic("expected TRUNCATE 0|0|0, got " + parts[0].to_string() + "|" + parts[1].to_string() + "|" + parts[2].to_string())
+    }
+  } else {
+    guard parts[0] == 0 && parts[1] > 0 && parts[1] == parts[2] else {
+      panic("expected PASSIVE busy=0 log==ckpt>0, got " + parts[0].to_string() + "|" + parts[1].to_string() + "|" + parts[2].to_string())
+    }
+  }
+}
+
+test "pion_wal_shm=1 samples main header under SHM_READ_LOCK on cold open and lazy attach" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let cli = w1b_oracle(world)
+  let bg = "python3 -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" > \"$3/c.log\" 2>&1 &"
+
+  // Case A: Cold open (open_file_connection) — C expands DB + bumps user_version + PASSIVE & TRUNCATE checkpoints
+  // strictly between pre-lock read_main_page_size and acquiring SHM_READ_LOCK.
+  for ckpt_mode in ["PASSIVE", "TRUNCATE"] {
+    let sub = dir + "/cold_" + ckpt_mode
+    let _ = fs::create_dir_all(world, sub)
+    let db_path = sub + "/a.db"
+    guard proc_exec(world, ["sh", "-c", bg, "sh", w1b_c_peer_script(), "hold", sub, cli, db_path]) == 0 else {
+      panic("spawn C cold " + ckpt_mode)
+    }
+    guard w1b_wait(world, fs::join(sub, "ready"), 1000) else { panic("C cold ready") }
+    let base_schema = w1b_send_c(world, sub, "PRAGMA schema_version;")
+    let base_pages = w1b_send_c(world, sub, "PRAGMA page_count;")
+    guard base_schema.length() > 0 && base_pages.length() > 0 else { panic("baseline pragmas") }
+
+    let storage = match sqlite_storage::FileStorage::open_shared(world, db_path, true, false, unix_excl=false, wal_shm=true) {
+      Ok(s) => s
+      Err(_) => panic("open FileStorage cold")
+    }
+    let mut fired = false
+    let db = must_db(open_file_connection(
+      storage, false, 5000, false, wal_shm=true,
+      shm_pause_hook=Some(fn(pt) {
+        if !fired && pt == sqlite_storage::SHM_PAUSE_BETWEEN_HDRS {
+          fired = true
+          let sql = "CREATE TABLE t_cold(id INTEGER PRIMARY KEY, payload TEXT);" +
+          " INSERT INTO t_cold VALUES(1, 'cold-" + ckpt_mode + "');" +
+          " PRAGMA user_version = 42;" +
+          " PRAGMA wal_checkpoint(" + ckpt_mode + ");"
+          let ckpt_resp = w1b_send_c(world, sub, sql)
+          w1b_assert_ckpt_full(ckpt_resp, ckpt_mode)
+        }
+      }),
+    ))
+    guard fired else { panic("cold pause hook must fire") }
+    for _ in 0..<2 {
+      guard query_int(db, "PRAGMA user_version") == 42L else { panic("cold user_version == 42") }
+      guard query_int(db, "PRAGMA schema_version") >= 2L else { panic("cold schema_version >= 2") }
+      guard query_int(db, "PRAGMA page_count") >= 3L else { panic("cold page_count >= 3") }
+      guard query_text(db, "SELECT payload FROM t_cold WHERE id=1") == "cold-" + ckpt_mode else {
+        panic("cold new root page read")
+      }
+    }
+    must_db(db.close())
+    guard fs::write_file(world, fs::join(sub, "stop"), Bytes::new(0)) is Ok(_) else { panic("stop C cold") }
+    guard w1b_wait(world, fs::join(sub, "done"), 1000) else { panic("C cold exit") }
+  }
+
+  // Case B: Lazy attach (DELETE -> WAL, first NativeShmSession::begin_read) — PASSIVE & TRUNCATE checkpoints.
+  for ckpt_mode in ["PASSIVE", "TRUNCATE"] {
+    let lazy_dir = dir + "/lazy_" + ckpt_mode
+    let _ = fs::create_dir_all(world, lazy_dir)
+    let lazy_db = lazy_dir + "/b.db"
+    guard proc_exec(
+      world, [cli, "-batch", lazy_db, "PRAGMA journal_mode=DELETE; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'init');"],
+    ) == 0 else { panic("init DELETE db") }
+    let p = must_db(Db::open_with_flags(world, "file:" + lazy_db + "?pion_wal_shm=1", OPEN_URI | OPEN_READWRITE, busy_timeout_ms=5000))
+    guard query_int(p, "SELECT count(*) FROM t") == 1L else { panic("lazy initial DELETE read") }
+
+    guard proc_exec(world, ["sh", "-c", bg, "sh", w1b_c_peer_script(), "hold-existing", lazy_dir, cli, lazy_db]) == 0 else {
+      panic("spawn C lazy " + ckpt_mode)
+    }
+    guard w1b_wait(world, fs::join(lazy_dir, "ready"), 1000) else { panic("C lazy ready") }
+    let _ = w1b_send_c(world, lazy_dir, "INSERT INTO t VALUES(2, 'in-wal');")
+
+    let mut lazy_fired = false
+    p.set_shm_pause_hook_for_test(Some(fn(pt) {
+      if !lazy_fired && pt == sqlite_storage::SHM_PAUSE_BETWEEN_HDRS {
+        lazy_fired = true
+        let sql = "CREATE TABLE t_lazy(id INTEGER PRIMARY KEY, payload TEXT);" +
+        " INSERT INTO t_lazy VALUES(1, 'lazy-" + ckpt_mode + "');" +
+        " PRAGMA user_version = 77;" +
+        " PRAGMA wal_checkpoint(" + ckpt_mode + ");"
+        let ckpt_resp = w1b_send_c(world, lazy_dir, sql)
+        w1b_assert_ckpt_full(ckpt_resp, ckpt_mode)
+      }
+    }))
+    for _ in 0..<2 {
+      guard query_int(p, "PRAGMA user_version") == 77L else { panic("lazy user_version == 77") }
+      guard query_int(p, "PRAGMA schema_version") >= 2L else { panic("lazy schema_version >= 2") }
+      guard query_int(p, "PRAGMA page_count") >= 3L else { panic("lazy page_count >= 3") }
+      guard query_text(p, "SELECT payload FROM t_lazy WHERE id=1") == "lazy-" + ckpt_mode else {
+        panic("lazy new root page read")
+      }
+    }
+    guard lazy_fired else { panic("lazy pause hook must fire") }
+
+    must_db(p.close())
+    guard fs::write_file(world, fs::join(lazy_dir, "stop"), Bytes::new(0)) is Ok(_) else { panic("stop C lazy") }
+    guard w1b_wait(world, fs::join(lazy_dir, "done"), 1000) else { panic("C lazy exit") }
+  }
   let _ = fs::remove_all(world, dir)
 }
