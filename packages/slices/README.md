@@ -18,16 +18,20 @@ pionc add slices --registry https://github.com/AFK-surf/pion-packages.git
   of `[]` is `None` (Go panics). `binary_search` returns `Ok(index)` or
   `Err(insertion point)` (Rust); Go's `(pos, found)` is the same index.
 - **Only reordering functions mutate.** `sort`, `sort_by`, `sort_by_key`,
-  `dedup`, `dedup_by` work in place, like the built-in `sort` / `reverse`, Rust's
-  `sort*` / `dedup*` and Go's `Sort*` / `Compact*`. Every other function returns a
-  new array and leaves its arguments alone; pieces returned by `slice`,
-  `chunks`, `windows`, `group_by` are copies.
+  `sort_unstable`, `sort_unstable_by`, `dedup`, and `dedup_by` work in place,
+  like the built-in `sort` / `reverse`, Rust's `sort*` / `dedup*` and Go's
+  `Sort*` / `Compact*`. Other functions leave their arguments alone. The pieces
+  returned by `slice`, `chunks`, `windows` and `group_by` are copies.
 - **Ties pick the first element**: `min*`, `max*`, `find`, `position` and
   `binary_search` (leftmost match) return the earliest candidate, as Go does.
   Rust's `max_by` / `max_by_key` return the last; Rust's `binary_search` may
   return any match.
-- **Comparators** return a negative number, 0 or a positive number. Sorting is
-  stable (merge sort with an insertion-sort base, O(n log n), O(n) scratch).
+- **Comparators** return a negative number, 0 or a positive number.
+  `sort`, `sort_by`, and `sort_by_key` preserve the order of ties and take
+  O(n log n) comparisons and O(n) scratch in the worst case. `sort` partitions
+  into a single reusable buffer and falls back to merge sort at its depth
+  limit. For already sorted and strictly descending inputs, `sort` needs
+  no scratch.
 - **Sizes that could overflow `Int`** are checked: `sum(Array[Int])` returns
   `Int64` and cannot overflow; `sum_int64` wraps (Go); `repeat` panics with a
   message when the result would exceed 2^31 - 1 elements (Go panics too), and
@@ -64,7 +68,8 @@ It is implemented for `Int`, `Int64`, `UInt`, `UInt64` (unsigned), `Byte`,
 | `fold(a, init, f)` | Rust `fold` |
 | `any(a, p)`, `all(a, p)`, `count_by(a, p)` | Rust `any` / `all` / `filter().count()` |
 | `find(a, p)`, `position(a, p)`, `rposition(a, p)`, `contains_by(a, p)` | Rust `find` / `position` / `rposition`; Go `IndexFunc` / `ContainsFunc` |
-| `sort(a)`, `sort_by(a, cmp)`, `sort_by_key(a, key)` | Go `Sort` / `SortStableFunc`; Rust `sort` / `sort_by` / `sort_by_key` (all stable) |
+| `sort(a)`, `sort_by(a, cmp)`, `sort_by_key(a, key)` | Go `SortStableFunc`; Rust `sort` / `sort_by` / `sort_by_key` |
+| `sort_unstable(a)`, `sort_unstable_by(a, cmp)` | Go `Sort` / `SortFunc`; Rust `sort_unstable` / `sort_unstable_by` |
 | `is_sorted(a)`, `is_sorted_by(a, cmp)` | Go `IsSorted` / `IsSortedFunc`; Rust `is_sorted` / `is_sorted_by` |
 | `binary_search(a, x)`, `binary_search_by(a, f)` | Rust `binary_search` / `binary_search_by`; Go `BinarySearch` / `BinarySearchFunc` |
 | `dedup(a)`, `dedup_by(a, same)` | Rust `dedup` / `dedup_by`; Go `Compact` / `CompactFunc` |
@@ -96,12 +101,13 @@ for a CLI rewritten with `strs`, `slices` and `maps`.
 
 ## Tests
 
-`pionc test packages/slices`: 28 tests, all passing on Native and on Wasm32.
+Run `pionc test packages/slices` and `pionc test --target wasm32 packages/slices`.
 
 | File | Source | What |
 | --- | --- | --- |
 | `src/go_slices_test.pion` | Go 1.27.3 `src/slices/slices_test.go` (`equalIntTests`, `TestEqualFunc`, `equalFloatTests`, `indexTests` via `IndexFunc`, `TestContainsFunc`, `compactTests`, `TestConcat`, `TestRepeat`), `sort_test.go` (`ints` / `float64s` / `strs`, `TestSortLarge_Random`, `TestStability` with n = 100,000, `TestMinMax`, `TestMinMaxNaNs`, `TestMinMaxPanics`, `TestBinarySearch`, `TestBinarySearchInts`) and `iter_test.go` (`TestChunk`, `TestChunkPanics`) | Go's panics become `None` / `[]`; NaN `Min`/`Max` follow the total order (noted in the test) |
 | `src/rust_doc_test.pion` | Rust standard library documentation for `chunks`, `windows`, `dedup`, `dedup_by`, `partition`, `chunk_by`, `binary_search`, `binary_search_by`, `sort_by_key`, `sort_by`, `sort`, `is_sorted`, `map`, `filter`, `filter_map`, `flat_map`, `fold`, `any`, `all`, `position`, `rposition`, `find`, `zip`, `unzip`, `concat`, `sum`, `repeat`, `take`, `skip`, `first`, `last`, `get`, `max_by_key`, `min_by_key`, `max_by`, `min_by` | |
+| `src/sort_stable_test.pion` | Local | Key-only records, object identity, exhaustive small inputs and forced fallback on subranges |
 | `src/edge_test.pion` | — | `Int` minimum/maximum for every range and size argument, `sum` across the `Int` limit, `sum_int64` wrap-around, total order including both NaN signs and `-0.0`, unsigned `cmp`, inputs left unchanged, stability of `sort_by_key`, an exhaustive `binary_search` check of all 120 sorted arrays of length 0–7 over three values against a linear lower bound, and every `Int` parameter fed `Int` minimum, maximum and -1 |
 
 Red → Green: the tests were committed first against stub bodies, where all 26
