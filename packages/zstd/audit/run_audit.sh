@@ -124,8 +124,8 @@ static() {
   echo "  module-level let mut: $n"; [ "$n" = 0 ] || fail "module-level let mut"
   m=$(grep -hE '^(pub )?let [a-zA-Z_0-9]+ *(: *[A-Za-z]|=)' "$PKG_DIR"/src/*.pion)
   nm=$(printf '%s\n' "$m" | grep -c .)
-  # Only integer constants, the eleven immutable codec tables, and the `#thread_local` xxHash64
-  # prime pair (`xxh_loop_primes`, read-only constants) are allowed. The spawn probe below also
+  # Only integer constants, the eleven immutable codec tables, and the read-only xxHash64
+  # prime pair (`xxh_loop_primes`) are allowed. The spawn probe below also
   # checks transitive access to these tables.
   ns=$(printf '%s\n' "$m" | grep -cvE ': (Int|UInt|UInt64|Int64) = -?(0x)?[0-9A-Fa-f]+(U|UL|L)?$|^let (ll|ml)_(base|bits) : ImmArray\[Int\] = \[$|^let predef_(ll|of|ml)_entries : ImmArray\[Int64\] = predef_seq_entries\($|^let (ll|ml)_symbols : ImmArray\[Int64\] = seq_symbols\(|^let of_symbols : ImmArray\[Int64\] = offset_symbols\(\)$|^let log2_mant : ImmArray\[Int\] = build_log2_mant\(\)$|^let xxh_loop_primes : FixedArray\[UInt64\] = \[xxh_prime1, xxh_prime2\]$')
   echo "  module-level lets: $nm ($ns unexpected)"; [ "$ns" = 0 ] || fail "unexpected module-level binding"
