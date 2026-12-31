@@ -41,12 +41,64 @@ struct StreamCursorState {
   mut cur_rowid : Int64
   mut parsed_count : Int
   mut full_loaded : Bool
+  mut ubuf : Option[sqlite_storage::UnboxedProbeBuf]
+}
+
+struct SortedStreamState {
+  mut vals : Array[sqlite_sql::Value]
+  mut order : Array[Int]
+  proj_slots : Array[Int]
+  stride : Int
+  mut pos : Int
+  end : Int
+  mut cur_base : Int
+  write_epoch : Int64
+}
+
+enum OpenStreamResult {
+  Cursor(StreamCursorState)
+  Sorted(SortedStreamState)
+}
+
+struct CachedStreamPlan {
+  key : PlanKey
+  table : sqlite_sql::TableSchema
+  table_root : UInt
+  index : sqlite_sql::IndexMeta
+  idx_root : UInt
+  enc : sqlite_verify_core::TextEnc
+  ralias : Int
+  reverse : Bool
+  needs_sort : Bool
+  preds : Array[StreamPred]
+  proj_cols : Array[Int]
+  col_names : Array[String]
+  filter_max_col : Int
+  proj_max_col : Int
+  phys_filter : Array[Bool]
+  phys_all : Array[Bool]
+  has_proj_beyond_filter : Bool
+  limit : Int64
+  offset : Int64
+  empty : Bool
+  prefix_vals : Array[sqlite_sql::Value]
+  lower : Option[(sqlite_sql::Value, Bool)]
+  upper : Option[(sqlite_sql::Value, Bool)]
+  order_specs : Array[StreamOrderSpec]
 }
 
 fn StreamCursorState::close(self : StreamCursorState) -> Unit {
   self.idx_cursor.park()
   self.table_rec.clear()
+  if self.ubuf is Some(u) { u.clear_refs(); self.ubuf = None }
   self.positioned = false
+}
+
+fn SortedStreamState::close(self : SortedStreamState) -> Unit {
+  self.vals = []
+  self.order = []
+  self.pos = self.end
+  self.cur_base = -1
 }
 
 fn Stmt::register_streaming(self : Stmt) -> Unit {
@@ -81,14 +133,26 @@ fn Db::drain_streaming_stmts(self : Db) -> Result[Unit, SqliteError] {
   Ok(())
 }
 
+fn stream_where_syntax_ok(expr : sqlite_sql::Expr) -> Bool {
+  match expr {
+    Binary(And, l, r) => stream_where_syntax_ok(l) && stream_where_syntax_ok(r)
+    Match(_, _, _) | MatchRowids(_, _, _) | Glob(_, _, _) => false
+    _ => true
+  }
+}
+
 fn is_stream_syntax_ok(stmt : sqlite_sql::Stmt) -> Bool {
   guard stmt is Select(sel) else { return false }
   if sel.with_clause is Some(_) || sel.distinct || sel.values_rows is Some(_) ||
   sel.group_by.length() > 0 || sel.having is Some(_) || sel.windows.length() > 0 ||
   sel.compound_terms.length() > 0 || sel.order_by.length() == 0 { return false }
   guard sel.from is Some(RefTable(_, _, _, NoIndexHint)) else { return false }
+  if sel.where_clause is Some(w) && !stream_where_syntax_ok(w) { return false }
   for ob in sel.order_by {
-    if ob.nulls is Some(_) || !(ob.expr is Column(_, _)) { return false }
+    match ob.expr {
+      Column(_, _) | Collate(Column(_, _), _) => ()
+      _ => return false
+    }
   }
   for item in sel.columns {
     match item {
@@ -234,74 +298,361 @@ fn stream_index_partial_ok(
   Some(eliminated)
 }
 
-fn stream_index_first_col(idx : sqlite_sql::IndexMeta, table : sqlite_sql::TableSchema) -> Int {
-  if idx.columns.length() == 0 { return -1 }
-  match idx.columns[0].expr {
-    Column(None, cname) => stream_find_col(table, cname)
+struct StreamOrderSpec {
+  col : Int
+  desc : Bool
+  nulls : Option[sqlite_sql::NullsOrder]
+  coll : sqlite_verify_core::Collation
+}
+
+struct StreamIndexPlan {
+  index : sqlite_sql::IndexMeta
+  idx_root : UInt
+  reverse : Bool
+  needs_sort : Bool
+  prefix_vals : Array[sqlite_sql::Value]
+  lower : Option[(sqlite_sql::Value, Bool)]
+  upper : Option[(sqlite_sql::Value, Bool)]
+  eliminated : Array[Bool]
+  empty : Bool
+  score : Int
+}
+
+fn stream_parse_builtin_collation(name : String) -> Option[sqlite_verify_core::Collation] {
+  if sqlite_sql::ascii_eq_ignore_case(name, "BINARY") { Some(sqlite_verify_core::Collation::Binary) }
+  else if sqlite_sql::ascii_eq_ignore_case(name, "NOCASE") { Some(sqlite_verify_core::Collation::NoCase) }
+  else if sqlite_sql::ascii_eq_ignore_case(name, "RTRIM") { Some(sqlite_verify_core::Collation::RTrim) }
+  else { None }
+}
+
+fn stream_col_coll_eq(a : sqlite_verify_core::Collation, b : sqlite_verify_core::Collation) -> Bool {
+  match (a, b) {
+    (Binary, Binary) | (NoCase, NoCase) | (RTrim, RTrim) => true
+    _ => false
+  }
+}
+
+fn stream_index_col_idx(ic : sqlite_sql::IndexColumn, table : sqlite_sql::TableSchema) -> Int {
+  match ic.expr {
+    Column(None, name) => stream_find_col(table, name)
     _ => -1
   }
 }
 
-fn stream_match_index(
-  catalog : StorageCatalog, table : sqlite_sql::TableSchema, tbl_name : String, alias : Option[String],
-  order_cols : Array[(Int, Bool)], conjuncts : Array[sqlite_sql::Expr], binds : Array[sqlite_sql::Value],
-) -> Option[(sqlite_sql::IndexMeta, UInt, Bool, Array[Bool])] {
-  let indexes = catalog.objects.table_indexes(sqlite_sql::ascii_lower_string(table.name))
-  for idx in indexes {
-    if idx.columns.length() < order_cols.length() { continue }
-    let mut rev : Option[Bool] = None
-    let mut ok = true
-    for i, ob_item in order_cols {
-      let (want_col, want_desc) = ob_item
-      let ic = idx.columns[i]
-      guard ic.expr is Column(None, cname) && sqlite_sql::ascii_eq_ignore_case(cname, table.columns[want_col].name) else {
-        ok = false; break
-      }
-      let idx_coll = match ic.collation { Some(c) => c; None => table.columns[want_col].collation }
-      if !(idx_coll is Binary) || !(table.columns[want_col].collation is Binary) { ok = false; break }
-      let need_rev = ic.desc != want_desc
-      match rev {
-        None => rev = Some(need_rev)
-        Some(r) => if r != need_rev { ok = false; break }
-      }
-    }
-    if !ok { continue }
-    guard stream_index_partial_ok(idx, tbl_name, alias, conjuncts, binds) is Some(eliminated) else { continue }
-    let (_, bare_idx) = split_qualified_name(idx.name)
-    if catalog.find_index_root(bare_idx) is Some((_, root)) {
-      return Some((idx, root, match rev { Some(r) => r; None => false }, eliminated))
-    }
+fn stream_index_col_coll(ic : sqlite_sql::IndexColumn, table : sqlite_sql::TableSchema, ci : Int) -> sqlite_verify_core::Collation {
+  match ic.collation {
+    Some(c) => c
+    None => table.columns[ci].collation
   }
-  None
 }
 
-fn stream_has_better_eq_index(
-  catalog : StorageCatalog, table : sqlite_sql::TableSchema, tbl_name : String, alias : Option[String],
-  chosen_idx : sqlite_sql::IndexMeta, conjuncts : Array[sqlite_sql::Expr], binds : Array[sqlite_sql::Value],
-) -> Bool {
-  let eq_cols = Array::make(table.columns.length(), false)
-  let mut any_eq = false
-  for c in conjuncts {
-    if c is Binary(Eq, l, r) {
-      let col_opt = match (stream_col_ref(l, tbl_name, alias, table), stream_eval_const(r, binds)) {
-        (Some((ci, _)), Some(_)) => Some(ci)
-        _ => match (stream_col_ref(r, tbl_name, alias, table), stream_eval_const(l, binds)) {
-          (Some((ci, _)), Some(_)) => Some(ci)
-          _ => None
+fn stream_eval_index_plan(
+  catalog : StorageCatalog,
+  idx : sqlite_sql::IndexMeta,
+  table : sqlite_sql::TableSchema,
+  ralias : Int,
+  tbl_name : String,
+  alias : Option[String],
+  conjuncts : Array[sqlite_sql::Expr],
+  order_specs : Array[StreamOrderSpec],
+  binds : Array[sqlite_sql::Value],
+  enc : sqlite_verify_core::TextEnc,
+  has_eq_or_range : Bool,
+  has_limit : Bool,
+) -> Option[StreamIndexPlan] {
+  let icols = idx.columns
+  if icols.length() == 0 { return None }
+  let order_bonus = if has_limit { 160 } else { 60 }
+  if !has_eq_or_range {
+    let mut order_matches = true
+    let mut dir_set = false
+    let mut reverse = false
+    let mut idx_pos = 0
+    for ob in order_specs {
+      let nulls_ok = match ob.nulls { None => true; Some(First) => !ob.desc; Some(Last) => ob.desc }
+      if !nulls_ok { order_matches = false; break }
+      if idx_pos == icols.length() {
+        if ob.col == -1 || (ralias >= 0 && ob.col == ralias) {
+          let need_rev = ob.desc
+          if !dir_set { reverse = need_rev; dir_set = true }
+          else if need_rev != reverse { order_matches = false; break }
+          idx_pos = icols.length() + 1; break
+        }
+        order_matches = false; break
+      }
+      if idx_pos > icols.length() { order_matches = false; break }
+      let ic = icols[idx_pos]
+      let ci = stream_index_col_idx(ic, table)
+      if ci < 0 || ci != ob.col || !stream_col_coll_eq(ob.coll, stream_index_col_coll(ic, table, ci)) {
+        order_matches = false; break
+      }
+      let need_rev = ob.desc != ic.desc
+      if !dir_set { reverse = need_rev; dir_set = true }
+      else if need_rev != reverse { order_matches = false; break }
+      idx_pos = idx_pos + 1
+    }
+    if (!order_matches || order_specs.length() == 0) && idx.where_clause is None { return None }
+    guard stream_index_partial_ok(idx, tbl_name, alias, conjuncts, binds) is Some(eliminated) else { return None }
+    let (_, bare_idx) = split_qualified_name(idx.name)
+    guard catalog.find_index_root(bare_idx) is Some((_, idx_root)) else { return None }
+    let score = (if idx.where_clause is Some(_) { 50 } else { 0 }) + (if order_matches { order_bonus } else { 0 })
+    return Some(StreamIndexPlan::{
+      index: idx, idx_root, reverse, needs_sort: !order_matches,
+      prefix_vals: [], lower: None, upper: None, eliminated, empty: false, score,
+    })
+  }
+  guard stream_index_partial_ok(idx, tbl_name, alias, conjuncts, binds) is Some(eliminated) else { return None }
+  let prefix_vals : Array[sqlite_sql::Value] = []
+  let mut eq_col_map : Option[Array[Bool]] = None
+  let mut empty = false
+  let mut k = 0
+  while k < icols.length() {
+    let ic = icols[k]
+    let ci = stream_index_col_idx(ic, table)
+    if ci < 0 { break }
+    let idx_coll = stream_index_col_coll(ic, table, ci)
+    if !stream_col_coll_eq(table.columns[ci].collation, idx_coll) { break }
+    let mut found = -1
+    let mut found_val = sqlite_sql::Value::Null
+    for j, c in conjuncts {
+      if eliminated[j] { continue }
+      if c is Binary(Eq, l, r) {
+        let col_ok = fn(ec : Option[sqlite_verify_core::Collation]) {
+          stream_col_coll_eq(match ec { Some(x) => x; None => table.columns[ci].collation }, idx_coll)
+        }
+        let v_opt = match (stream_col_ref(l, tbl_name, alias, table), stream_eval_const(r, binds)) {
+          (Some((c2, ec)), Some(v)) if c2 == ci && col_ok(ec) => Some(v)
+          _ => match (stream_col_ref(r, tbl_name, alias, table), stream_eval_const(l, binds)) {
+            (Some((c2, ec)), Some(v)) if c2 == ci && col_ok(ec) => Some(v)
+            _ => None
+          }
+        }
+        if v_opt is Some(v) { found = j; found_val = v; break }
+      }
+    }
+    if found < 0 { break }
+    eliminated[found] = true
+    if found_val is Null { empty = true }
+    else { prefix_vals.push(normalize_range_val(table.columns[ci].affinity, found_val)) }
+    let em = match eq_col_map {
+      Some(m) => m
+      None => { let m = Array::make(table.columns.length(), false); eq_col_map = Some(m); m }
+    }
+    em[ci] = true
+    k = k + 1
+  }
+  let mut lower : Option[(sqlite_sql::Value, Bool)] = None
+  let mut upper : Option[(sqlite_sql::Value, Bool)] = None
+  let mut has_range_shape = false
+  if !empty && k < icols.length() {
+    let ic = icols[k]
+    let ci = stream_index_col_idx(ic, table)
+    if ci >= 0 {
+      let idx_coll = stream_index_col_coll(ic, table, ci)
+      if stream_col_coll_eq(table.columns[ci].collation, idx_coll) {
+        let col_aff = table.columns[ci].affinity
+        let add_lo = fn(v : sqlite_sql::Value, incl : Bool) {
+          if v is Null { empty = true; return }
+          let nv = normalize_range_val(col_aff, v)
+          match lower {
+            None => lower = Some((nv, incl))
+            Some((cur, cur_i)) => {
+              let cmp = sqlite_sql::compare_values(nv, cur, idx_coll, enc)
+              if cmp > 0 || (cmp == 0 && !incl && cur_i) { lower = Some((nv, incl)) }
+            }
+          }
+        }
+        let add_hi = fn(v : sqlite_sql::Value, incl : Bool) {
+          if v is Null { empty = true; return }
+          let nv = normalize_range_val(col_aff, v)
+          match upper {
+            None => upper = Some((nv, incl))
+            Some((cur, cur_i)) => {
+              let cmp = sqlite_sql::compare_values(nv, cur, idx_coll, enc)
+              if cmp < 0 || (cmp == 0 && !incl && cur_i) { upper = Some((nv, incl)) }
+            }
+          }
+        }
+        let col_ok = fn(ec : Option[sqlite_verify_core::Collation]) {
+          stream_col_coll_eq(match ec { Some(x) => x; None => table.columns[ci].collation }, idx_coll)
+        }
+        for j, c in conjuncts {
+          if eliminated[j] { continue }
+          match c {
+            Binary(op, l, r) if op is Lt || op is Le || op is Gt || op is Ge => {
+              let mut matched = false
+              match (stream_col_ref(l, tbl_name, alias, table), stream_eval_const(r, binds)) {
+                (Some((c2, ec)), Some(v)) if c2 == ci && col_ok(ec) => {
+                  matched = true
+                  match op {
+                    Gt => add_lo(v, false); Ge => add_lo(v, true)
+                    Lt => add_hi(v, false); Le => add_hi(v, true); _ => ()
+                  }
+                }
+                _ => match (stream_col_ref(r, tbl_name, alias, table), stream_eval_const(l, binds)) {
+                  (Some((c2, ec)), Some(v)) if c2 == ci && col_ok(ec) => {
+                    matched = true
+                    match op {
+                      Gt => add_hi(v, false); Ge => add_hi(v, true)
+                      Lt => add_lo(v, false); Le => add_lo(v, true); _ => ()
+                    }
+                  }
+                  _ => ()
+                }
+              }
+              if matched { eliminated[j] = true; has_range_shape = true }
+            }
+            Between(lhs, lo_e, hi_e, false) =>
+            match (stream_col_ref(lhs, tbl_name, alias, table), stream_eval_const(lo_e, binds), stream_eval_const(hi_e, binds)) {
+              (Some((c2, ec)), Some(lv), Some(hv)) if c2 == ci && col_ok(ec) => {
+                eliminated[j] = true; has_range_shape = true; add_lo(lv, true); add_hi(hv, true)
+              }
+              _ => ()
+            }
+            _ => ()
+          }
+        }
+        if !empty {
+          if lower is Some((lv, li)) && upper is Some((uv, ui)) {
+            let cmp = sqlite_sql::compare_values(lv, uv, idx_coll, enc)
+            if cmp > 0 || (cmp == 0 && !(li && ui)) { empty = true }
+          }
+          if lower is None && upper is Some(_) { lower = Some((sqlite_sql::Value::Null, false)) }
         }
       }
-      if col_opt is Some(ci) { eq_cols[ci] = true; any_eq = true }
     }
   }
-  if !any_eq { return false }
-  let indexes = catalog.objects.table_indexes(sqlite_sql::ascii_lower_string(table.name))
-  for other in indexes {
-    let c0 = stream_index_first_col(other, table)
-    if c0 >= 0 && eq_cols[c0] && stream_index_partial_ok(other, tbl_name, alias, conjuncts, binds) is Some(_) {
-      return true
+  let has_range = has_range_shape || lower is Some(_) || upper is Some(_)
+  let mut order_matches = true
+  let mut dir_set = false
+  let mut reverse = false
+  let mut idx_pos = k
+  for ob in order_specs {
+    if ob.col >= 0 && eq_col_map is Some(em) && em[ob.col] &&
+    stream_col_coll_eq(ob.coll, table.columns[ob.col].collation) {
+      continue
+    }
+    let nulls_ok = match ob.nulls { None => true; Some(First) => !ob.desc; Some(Last) => ob.desc }
+    if !nulls_ok { order_matches = false; break }
+    if idx_pos == icols.length() {
+      if ob.col == -1 || (ralias >= 0 && ob.col == ralias) {
+        let need_rev = ob.desc
+        if !dir_set { reverse = need_rev; dir_set = true }
+        else if need_rev != reverse { order_matches = false; break }
+        idx_pos = icols.length() + 1; break
+      }
+      order_matches = false; break
+    }
+    if idx_pos > icols.length() { order_matches = false; break }
+    let ic = icols[idx_pos]
+    let ci = stream_index_col_idx(ic, table)
+    if ci < 0 || ci != ob.col || !stream_col_coll_eq(ob.coll, stream_index_col_coll(ic, table, ci)) {
+      order_matches = false; break
+    }
+    let need_rev = ob.desc != ic.desc
+    if !dir_set { reverse = need_rev; dir_set = true }
+    else if need_rev != reverse { order_matches = false; break }
+    idx_pos = idx_pos + 1
+  }
+  let selectivity = k * 200 + (if has_range { 100 } else { 0 }) +
+  (if idx.where_clause is Some(_) { 50 } else { 0 })
+  if (!order_matches || order_specs.length() == 0) && selectivity == 0 { return None }
+  let (_, bare_idx) = split_qualified_name(idx.name)
+  guard catalog.find_index_root(bare_idx) is Some((_, idx_root)) else { return None }
+  let unique_bonus = if idx.unique && k == icols.length() { 20 } else { 0 }
+  let score = selectivity + unique_bonus + (if order_matches { order_bonus } else { 0 })
+  Some(StreamIndexPlan::{
+    index: idx, idx_root, reverse, needs_sort: !order_matches,
+    prefix_vals, lower, upper, eliminated, empty, score,
+  })
+}
+
+fn stream_build_probe_ubuf(cp : CachedStreamPlan) -> (sqlite_storage::UnboxedProbeBuf, Bool) {
+  let ubuf = sqlite_storage::UnboxedProbeBuf::new()
+  let icols = cp.index.columns
+  let plen = cp.prefix_vals.length()
+  let has_range = cp.lower is Some(_) || cp.upper is Some(_)
+  let mut has_start = false
+  let mut start_v = sqlite_sql::Value::Null
+  let mut seek_strict = false
+  if has_range {
+    let ic = icols[plen]
+    if (if cp.reverse { ic.desc } else { !ic.desc }) {
+      if cp.lower is Some((lv, li)) {
+        has_start = true; start_v = lv; if cp.reverse { seek_strict = !li }
+      }
+    } else if cp.upper is Some((uv, ui)) {
+      has_start = true; start_v = uv; if cp.reverse { seek_strict = !ui }
     }
   }
-  false
+  let slen = plen + (if has_start { 1 } else { 0 })
+  let terms : Array[sqlite_storage::IndexTerm] = []
+  for i in 0..<slen {
+    let ic = icols[i]
+    let ci = stream_index_col_idx(ic, cp.table)
+    terms.push(sqlite_storage::IndexTerm::{
+      collation: stream_index_col_coll(ic, cp.table, ci), descending: ic.desc,
+    })
+  }
+  ubuf.bind_terms_n(terms, slen)
+  ubuf.reset_bound(plen, slen)
+  for i in 0..<plen { set_unboxed_val(ubuf, i, cp.prefix_vals[i], cp.enc) }
+  if has_start { set_unboxed_val(ubuf, plen, start_v, cp.enc) }
+  if has_range {
+    let ic = icols[plen]
+    let ci = stream_index_col_idx(ic, cp.table)
+    ubuf.has_range = true
+    ubuf.rterm = sqlite_storage::IndexTerm::{
+      collation: stream_index_col_coll(ic, cp.table, ci),
+      descending: if cp.reverse { !ic.desc } else { ic.desc },
+    }
+    if cp.lower is Some((lv, li)) { set_unboxed_bound(ubuf, false, lv, cp.enc, li) }
+    if cp.upper is Some((uv, ui)) { set_unboxed_bound(ubuf, true, uv, cp.enc, ui) }
+  }
+  ubuf.min_rec_cols = icols.length() + 1
+  (ubuf, seek_strict)
+}
+
+fn stream_decode_col_val(
+  db : Db,
+  table : sqlite_sql::TableSchema,
+  rec : sqlite_storage::RecordCursor,
+  parsed_count : Int,
+  col : Int,
+  ralias : Int,
+  rowid : Int64,
+  enc : sqlite_verify_core::TextEnc,
+) -> Result[sqlite_sql::Value, SqliteError] {
+  if col == -1 || col == ralias { return Ok(sqlite_sql::Value::Integer(rowid)) }
+  if col >= parsed_count { return sql_result(db.catalog.decode_column(table.columns[col], [], 0)) }
+  let p = rec.payload(); let fields = rec.header_fields()
+  let entry = fields[col]; let s = entry & 0x1FFFFFFFFUL
+  let body = (entry >> 33).to_int(); let w = (fields[col + 1] >> 33).to_int() - body
+  if w > 0 && w > p.len() - body { return Err(sqlite_error(SQLITE_CORRUPT, "database disk image is malformed")) }
+  Ok(raw_decode_value(p, body, w, s, enc, table.columns[col].affinity is AffReal))
+}
+
+fn stream_compare_sort_row(
+  vals : Array[sqlite_sql::Value],
+  stride : Int,
+  a : Int,
+  b : Int,
+  sort_slots : Array[(Int, Bool, Option[sqlite_sql::NullsOrder], sqlite_verify_core::Collation)],
+  enc : sqlite_verify_core::TextEnc,
+) -> Int {
+  let ba = a * stride; let bb = b * stride
+  for spec in sort_slots {
+    let (slot, desc, nulls, coll) = spec
+    let va = vals[ba + slot]; let vb = vals[bb + slot]
+    let cmp = match (va, vb) {
+      (Null, Null) => 0
+      (Null, _) => match nulls { Some(First) => -1; Some(Last) => 1; None => if desc { 1 } else { -1 } }
+      (_, Null) => match nulls { Some(First) => 1; Some(Last) => -1; None => if desc { -1 } else { 1 } }
+      _ => { let c = sqlite_sql::compare_values(va, vb, coll, enc); if desc { -c } else { c } }
+    }
+    if cmp != 0 { return cmp }
+  }
+  if a < b { -1 } else if a > b { 1 } else { 0 }
 }
 
 fn stream_is_covered_by_index(
@@ -553,7 +904,7 @@ fn stream_compile_pred(
 
 fn Stmt::try_start_streaming(self : Stmt, sel : sqlite_sql::SelectStmt) -> Result[Option[StepResult], SqliteError] {
   let db = self.db
-  if db.progress_handler is Some(_) || db.catalog.txn is Some(_) || db.catalog.in_commit_hook { return Ok(None) }
+  if db.catalog.txn is Some(_) || db.catalog.in_commit_hook { return Ok(None) }
   guard sel.from is Some(RefTable(schema_opt, tbl_name, alias_opt, NoIndexHint)) else { return Ok(None) }
   if schema_opt is Some(sc) && !sqlite_sql::ascii_eq_ignore_case(sc, "main") { return Ok(None) }
   if self.stream_reject_key is Some(rk) && rk.same(db.catalog.schema_key()) { return Ok(None) }
@@ -567,9 +918,16 @@ fn Stmt::try_start_streaming(self : Stmt, sel : sqlite_sql::SelectStmt) -> Resul
     guard stream_eval_const(oe, self.binds) is Some(Integer(n)) else { return Ok(None) }
     offset = if n < 0L { 0L } else { n }
   }
-  let open_fn = fn() -> Result[Option[StreamCursorState], SqliteError] {
+  let open_fn = fn() -> Result[Option[OpenStreamResult], SqliteError] {
     sql_result(db.catalog.check_schema_ready())?
     let skey = db.catalog.schema_key()
+    let full_key = PlanKey::{
+      objects: skey.objects, temp: skey.temp, registry: skey.registry,
+      stat: db.catalog.stat_version, settings: skey.settings,
+    }
+    if self.stream_plan is Some(cp) && cp.key.same(full_key) {
+      return self.open_cached_stream_plan(cp)
+    }
     if self.stream_reject_key is Some(rk) && rk.same(skey) { return Ok(None) }
     if db.catalog.temp_db.get_table(tbl_name) is Some(_) || db.catalog.temp_db.get_view(tbl_name) is Some(_) {
       self.stream_reject_key = Some(skey); return Ok(None)
@@ -581,18 +939,31 @@ fn Stmt::try_start_streaming(self : Stmt, sel : sqlite_sql::SelectStmt) -> Resul
     let ralias = match table.rowid_alias_col { Some(s) => s; None => -1 }
     let aliases : Array[String] = []
     for item in sel.columns { if item is Expr(_, Some(a), _) { aliases.push(a) } }
-    let order_cols : Array[(Int, Bool)] = []
+    let order_specs : Array[StreamOrderSpec] = []
     for ob in sel.order_by {
-      guard ob.expr is Column(q, cname) else { self.stream_reject_key = Some(skey); return Ok(None) }
+      let (q, cname, explicit_coll) = match ob.expr {
+        Column(q, cname) => (q, cname, None)
+        Collate(Column(q, cname), cn) => match stream_parse_builtin_collation(cn) {
+          Some(c) => (q, cname, Some(c))
+          None => { self.stream_reject_key = Some(skey); return Ok(None) }
+        }
+        _ => { self.stream_reject_key = Some(skey); return Ok(None) }
+      }
       if !stream_qual_matches(q, tbl_name, alias_opt) { self.stream_reject_key = Some(skey); return Ok(None) }
       if q is None {
         for a in aliases {
           if sqlite_sql::ascii_eq_ignore_case(a, cname) { self.stream_reject_key = Some(skey); return Ok(None) }
         }
       }
-      let ci = stream_find_col(table, cname)
-      if ci < 0 { self.stream_reject_key = Some(skey); return Ok(None) }
-      order_cols.push((ci, ob.desc))
+      let mut ci = stream_find_col(table, cname)
+      if ci < 0 {
+        if stream_is_rowid_name(cname) { ci = -1 } else { self.stream_reject_key = Some(skey); return Ok(None) }
+      }
+      let coll = match explicit_coll {
+        Some(c) => c
+        None => if ci >= 0 { table.columns[ci].collation } else { sqlite_verify_core::Collation::Binary }
+      }
+      order_specs.push(StreamOrderSpec::{ col: ci, desc: ob.desc, nulls: ob.nulls, coll })
     }
     let conjuncts : Array[sqlite_sql::Expr] = []
     if sel.where_clause is Some(w) { stream_split_and(w, conjuncts) }
@@ -611,21 +982,43 @@ fn Stmt::try_start_streaming(self : Stmt, sel : sqlite_sql::SelectStmt) -> Resul
         _ => ()
       }
     }
+    let mut has_eq_or_range = false
+    for c in conjuncts {
+      match c {
+        Binary(op, _, _) if op is Eq || op is Lt || op is Le || op is Gt || op is Ge => {
+          has_eq_or_range = true; break
+        }
+        Between(_, _, _, false) => { has_eq_or_range = true; break }
+        _ => ()
+      }
+    }
+    let has_limit = limit >= 0L
+    let enc = db.catalog.text_encoding()
+    let indexes = db.catalog.objects.table_indexes(sqlite_sql::ascii_lower_string(table.name))
     let mut has_partial_idx = false
-    for idx in db.catalog.objects.table_indexes(sqlite_sql::ascii_lower_string(table.name)) {
-      if idx.where_clause is Some(_) { has_partial_idx = true; break }
-    }
+    for idx in indexes { if idx.where_clause is Some(_) { has_partial_idx = true; break } }
     let can_cache_idx = self.binds.length() == 0 || !has_partial_idx
-    guard stream_match_index(db.catalog, table, tbl_name, alias_opt, order_cols, conjuncts, self.binds)
-    is Some((chosen_idx, idx_root, reverse, eliminated)) else {
+    let mut best_plan : Option[StreamIndexPlan] = None
+    for idx in indexes {
+      if stream_eval_index_plan(
+        db.catalog, idx, table, ralias, tbl_name, alias_opt, conjuncts, order_specs,
+        self.binds, enc, has_eq_or_range, has_limit,
+      ) is Some(cand) {
+        let take = match best_plan { None => true; Some(cur) => cand.score > cur.score }
+        if take { best_plan = Some(cand) }
+      }
+    }
+    guard best_plan is Some(plan) else {
       if can_cache_idx { self.stream_reject_key = Some(skey) }
       return Ok(None)
     }
-    // P1-1b: never preempt a better equality-prefix index
-    if stream_has_better_eq_index(db.catalog, table, tbl_name, alias_opt, chosen_idx, conjuncts, self.binds) {
-      if can_cache_idx { self.stream_reject_key = Some(skey) }
+    if plan.needs_sort && has_limit && db.catalog.get_table("sqlite_stat1") is Some(_) {
       return Ok(None)
     }
+    let chosen_idx = plan.index
+    let idx_root = plan.idx_root
+    let reverse = plan.reverse
+    let eliminated = plan.eliminated
     let proj_cols : Array[Int] = []
     let col_names : Array[String] = []
     for item in sel.columns {
@@ -661,16 +1054,25 @@ fn Stmt::try_start_streaming(self : Stmt, sel : sqlite_sql::SelectStmt) -> Resul
       }
       guard stream_compile_pred(db, c, tbl_name, alias_opt, table, ralias, self.binds, empty_flag) is Some(p) else {
         let shape_ok = stream_as_isnull(c) is Some(_) || c is Binary(Eq, _, _) || c is InList(_, _, false)
-        if !shape_ok || self.binds.length() == 0 { self.stream_reject_key = Some(skey) }
+        if !plan.empty && (!shape_ok || self.binds.length() == 0) { self.stream_reject_key = Some(skey) }
         return Ok(None)
       }
       preds.push(p)
     }
     // P1-1c & P2-1: check covering index before executing subqueries
-    if stream_is_covered_by_index(chosen_idx, table, ralias, proj_cols, preds, sub_cols) {
+    let cov_cols = if plan.needs_sort {
+      let cc : Array[Int] = []
+      for c in proj_cols { cc.push(c) }
+      for ob in order_specs { cc.push(ob.col) }
+      cc
+    } else {
+      proj_cols
+    }
+    if stream_is_covered_by_index(chosen_idx, table, ralias, cov_cols, preds, sub_cols) {
       if can_cache_idx { self.stream_reject_key = Some(skey) }
       return Ok(None)
     }
+    if plan.empty { empty_flag[0] = true }
     if (limit == 0L || empty_flag[0]) && sub_preds.length() > 0 { return Ok(None) }
     for sc in sub_preds {
       guard stream_compile_pred(db, sc, tbl_name, alias_opt, table, ralias, self.binds, empty_flag) is Some(p) else {
@@ -697,27 +1099,167 @@ fn Stmt::try_start_streaming(self : Stmt, sel : sqlite_sql::SelectStmt) -> Resul
         if !phys_filter[c] { has_proj_beyond = true }
       }
     }
-    let pager = db.catalog.pager()
-    let idx_cursor = sql_result(storage_result(sqlite_storage::IndexCursor::open(pager, idx_root)))?
-    let positioned = if limit == 0L { false } else { sql_result(storage_result(idx_cursor.open_stream(reverse)))? }
-    if db.file is Some(file) { db.pin_read(file)? }
-    if db.catalog.in_transaction() && !db.catalog.in_commit_hook { db.read_tx = true }
-    self.activity.kind = ReadingCursor; db.active_readers = db.active_readers + 1; db.mark_stmt_active(self.activity)
-    self.names = col_names
-    Ok(Some(StreamCursorState::{
-      pager, idx_cursor, table_rec: sqlite_storage::RecordCursor::new(), table_root, table,
-      enc: db.catalog.text_encoding(), ralias, reverse, preds, proj_cols,
-      filter_max_col, proj_max_col, phys_filter, phys_all, has_proj_beyond_filter: has_proj_beyond,
-      limit, offset, write_epoch: db.catalog.changed_total,
-      positioned, need_advance: false, skipped: 0L, emitted: 0L, cur_rowid: 0L,
-      parsed_count: -1, full_loaded: false,
-    }))
+    if plan.needs_sort {
+      for ob in order_specs {
+        let c = ob.col
+        if c >= 0 && c != ralias {
+          phys_all[c] = true
+          if c > proj_max_col { proj_max_col = c }
+          if !phys_filter[c] { has_proj_beyond = true }
+        }
+      }
+    }
+    let cp = CachedStreamPlan::{
+      key: full_key, table, table_root, index: chosen_idx, idx_root, enc, ralias, reverse,
+      needs_sort: plan.needs_sort, preds, proj_cols, col_names,
+      filter_max_col, proj_max_col, phys_filter, phys_all,
+      has_proj_beyond_filter: preds.length() > 0 && has_proj_beyond,
+      limit, offset, empty: empty_flag[0],
+      prefix_vals: plan.prefix_vals, lower: plan.lower, upper: plan.upper, order_specs,
+    }
+    if self.binds.length() == 0 && sub_preds.length() == 0 { self.stream_plan = Some(cp) }
+    self.open_cached_stream_plan(cp)
   }
   let opened = match db.file { Some(file) => db.with_file_view(file, false, false, false, open_fn)?; None => open_fn()? }
-  guard opened is Some(st) else { return Ok(None) }
-  self.state = Streaming(st)
-  self.register_streaming()
-  Ok(Some(self.step_streaming(st)?))
+  match opened {
+    Some(Cursor(st)) => {
+      self.state = Streaming(st)
+      self.register_streaming()
+      self.step_counter.steps = self.step_counter.steps + 1L
+      Ok(Some(self.step_streaming(st)?))
+    }
+    Some(Sorted(st)) => {
+      self.state = SortedStreaming(st)
+      self.register_streaming()
+      self.step_counter.steps = self.step_counter.steps + 1L
+      Ok(Some(self.step_sorted_streaming(st)?))
+    }
+    None => Ok(None)
+  }
+}
+
+fn Stmt::open_cached_stream_plan(self : Stmt, cp : CachedStreamPlan) -> Result[Option[OpenStreamResult], SqliteError] {
+  let db = self.db
+  let pager = db.catalog.pager()
+  let idx_cursor = sql_result(storage_result(sqlite_storage::IndexCursor::open(pager, cp.idx_root)))?
+  let use_range = cp.prefix_vals.length() > 0 || cp.lower is Some(_) || cp.upper is Some(_)
+  let mut ubuf_opt : Option[sqlite_storage::UnboxedProbeBuf] = None
+  let mut seek_strict = false
+  if !cp.empty && use_range && cp.limit != 0L {
+    let (u, ss) = stream_build_probe_ubuf(cp)
+    ubuf_opt = Some(u); seek_strict = ss
+  }
+  let positioned = if cp.empty || cp.limit == 0L { false } else {
+    match ubuf_opt {
+      Some(u) => sql_result(storage_result(idx_cursor.open_stream_range_unboxed(u, cp.reverse, seek_strict)))?
+      None => sql_result(storage_result(idx_cursor.open_stream(cp.reverse)))?
+    }
+  }
+  let st = StreamCursorState::{
+    pager, idx_cursor, table_rec: sqlite_storage::RecordCursor::new(),
+    table_root: cp.table_root, table: cp.table, enc: cp.enc, ralias: cp.ralias,
+    reverse: cp.reverse, preds: cp.preds, proj_cols: cp.proj_cols,
+    filter_max_col: cp.filter_max_col, proj_max_col: cp.proj_max_col,
+    phys_filter: cp.phys_filter, phys_all: cp.phys_all,
+    has_proj_beyond_filter: cp.has_proj_beyond_filter,
+    limit: cp.limit, offset: cp.offset, write_epoch: db.catalog.changed_total,
+    positioned, need_advance: false, skipped: 0L, emitted: 0L, cur_rowid: 0L,
+    parsed_count: -1, full_loaded: false, ubuf: ubuf_opt,
+  }
+  let result = if cp.needs_sort {
+    let need_cols : Array[Int] = []
+    let add_need = fn(c : Int) -> Int {
+      for i, x in need_cols { if x == c { return i } }
+      let slot = need_cols.length(); need_cols.push(c); slot
+    }
+    let proj_slots : Array[Int] = []
+    for c in cp.proj_cols { proj_slots.push(add_need(c)) }
+    let sort_slots : Array[(Int, Bool, Option[sqlite_sql::NullsOrder], sqlite_verify_core::Collation)] = []
+    for ob in cp.order_specs { sort_slots.push((add_need(ob.col), ob.desc, ob.nulls, ob.coll)) }
+    let stride = need_cols.length()
+    let sorted_vals : Array[sqlite_sql::Value] = []
+    let sorted_order : Array[Int] = []
+    let mut row_idx = 0
+    while st.positioned {
+      if st.need_advance {
+        let more = match st.ubuf {
+          Some(u) => sql_result(storage_result(st.idx_cursor.next_stream_range_unboxed(u, st.reverse)))
+          None => sql_result(storage_result(st.idx_cursor.next_stream(st.reverse)))
+        }
+        match more {
+          Ok(true) => ()
+          Ok(false) => { st.positioned = false; break }
+          Err(e) => { st.close(); return Err(e) }
+        }
+      }
+      self.step_counter.steps = self.step_counter.steps + 1L
+      if db.progress_handler is Some(_) && db.progress_interrupted(self.step_counter.steps) {
+        st.close()
+        return Err(sqlite_error(SQLITE_INTERRUPT, "interrupted"))
+      }
+      let rowid = if st.ubuf is Some(_) {
+        st.idx_cursor.last_rowid()
+      } else {
+        match sql_result(storage_result(st.idx_cursor.current_rowid_fast())) {
+          Ok(Some(id)) => id
+          Ok(None) => { st.close(); return Err(sqlite_error(SQLITE_CORRUPT, "database disk image is malformed")) }
+          Err(e) => { st.close(); return Err(e) }
+        }
+      }
+      st.need_advance = true
+      let init_needed = if st.has_proj_beyond_filter { st.phys_filter } else { st.phys_all }
+      match sql_result(storage_result(pager.seek_table_payload_raw(cp.table_root, rowid, init_needed, st.table_rec))) {
+        Ok(true) => ()
+        Ok(false) => { st.close(); return Err(sqlite_error(SQLITE_CORRUPT, "database disk image is malformed")) }
+        Err(e) => { st.close(); return Err(e) }
+      }
+      st.full_loaded = !st.has_proj_beyond_filter; st.parsed_count = -1
+      if st.preds.length() > 0 {
+        if cp.filter_max_col >= 0 {
+          if st.parse_to(cp.filter_max_col) is Err(e) { st.close(); return Err(e) }
+        }
+        let mut keep = true
+        for pred in st.preds {
+          match st.eval_pred(pred, rowid) {
+            Ok(true) => ()
+            Ok(false) => { keep = false; break }
+            Err(e) => { st.close(); return Err(e) }
+          }
+        }
+        if !keep { continue }
+      }
+      let parse_res = if !st.full_loaded && st.table_rec.payload().len() < st.table_rec.payload().record_len() {
+        st.ensure_full_payload(rowid, cp.proj_max_col)
+      } else { st.parse_to(cp.proj_max_col) }
+      if parse_res is Err(e) { st.close(); return Err(e) }
+      for c in need_cols {
+        match stream_decode_col_val(db, cp.table, st.table_rec, st.parsed_count, c, cp.ralias, rowid, cp.enc) {
+          Ok(v) => sorted_vals.push(v)
+          Err(e) => { st.close(); return Err(e) }
+        }
+      }
+      sorted_order.push(row_idx); row_idx = row_idx + 1
+    }
+    st.close()
+    slices::sort_by(sorted_order, fn(a, b) { stream_compare_sort_row(sorted_vals, stride, a, b, sort_slots, cp.enc) })
+    let total = sorted_order.length()
+    let start = if cp.offset <= 0L { 0 } else if cp.offset >= total.to_int64() { total } else { cp.offset.to_int() }
+    let end = if cp.limit < 0L { total } else {
+      let rem = total - start
+      if cp.limit >= rem.to_int64() { total } else { start + cp.limit.to_int() }
+    }
+    OpenStreamResult::Sorted(SortedStreamState::{
+      vals: sorted_vals, order: sorted_order, proj_slots, stride,
+      pos: start, end, cur_base: -1, write_epoch: db.catalog.changed_total,
+    })
+  } else {
+    OpenStreamResult::Cursor(st)
+  }
+  if db.file is Some(file) { db.pin_read(file)? }
+  if db.catalog.in_transaction() && !db.catalog.in_commit_hook { db.read_tx = true }
+  self.activity.kind = ReadingCursor; db.active_readers = db.active_readers + 1; db.mark_stmt_active(self.activity)
+  self.names = cp.col_names
+  Ok(Some(result))
 }
 
 fn StreamCursorState::parse_to(self : StreamCursorState, target : Int) -> Result[Int, SqliteError] {
@@ -818,16 +1360,31 @@ fn StreamCursorState::eval_pred(self : StreamCursorState, pred : StreamPred, row
   }
 }
 
-fn StreamCursorState::pull_next(self : StreamCursorState) -> Result[Bool, SqliteError] {
+fn StreamCursorState::pull_next(self : StreamCursorState, stmt : Stmt) -> Result[Bool, SqliteError] {
   if self.limit >= 0L && self.emitted >= self.limit { return Ok(false) }
+  let mut loop_iter = 0
   while self.positioned {
     if self.need_advance {
-      let more = sql_result(storage_result(self.idx_cursor.next_stream(self.reverse)))?
+      let more = match self.ubuf {
+        Some(u) => sql_result(storage_result(self.idx_cursor.next_stream_range_unboxed(u, self.reverse)))?
+        None => sql_result(storage_result(self.idx_cursor.next_stream(self.reverse)))?
+      }
       self.positioned = more; self.need_advance = false
       if !more { break }
     }
-    let rowid = match sql_result(storage_result(self.idx_cursor.current_rowid_fast()))? {
-      Some(id) => id; None => { self.positioned = false; break }
+    if loop_iter > 0 {
+      stmt.step_counter.steps = stmt.step_counter.steps + 1L
+      if stmt.db.progress_handler is Some(_) && stmt.db.progress_interrupted(stmt.step_counter.steps) {
+        return Err(sqlite_error(SQLITE_INTERRUPT, "interrupted"))
+      }
+    }
+    loop_iter = loop_iter + 1
+    let rowid = if self.ubuf is Some(_) {
+      self.idx_cursor.last_rowid()
+    } else {
+      match sql_result(storage_result(self.idx_cursor.current_rowid_fast()))? {
+        Some(id) => id; None => { self.positioned = false; break }
+      }
     }
     self.need_advance = true
     self.full_loaded = !self.has_proj_beyond_filter || self.preds.length() == 0
@@ -856,6 +1413,10 @@ fn Stmt::fail_streaming(self : Stmt, st : StreamCursorState, err : SqliteError) 
   st.close(); self.unregister_streaming(); self.state = Failed(err); let _ = self.db.finish_cursor(self.activity); Err(err)
 }
 
+fn Stmt::fail_sorted_streaming(self : Stmt, st : SortedStreamState, err : SqliteError) -> Result[StepResult, SqliteError] {
+  st.close(); self.unregister_streaming(); self.state = Failed(err); let _ = self.db.finish_cursor(self.activity); Err(err)
+}
+
 fn Stmt::step_streaming(self : Stmt, st : StreamCursorState) -> Result[StepResult, SqliteError] {
   let db = self.db
   if db.progress_handler is Some(_) && db.progress_interrupted(self.step_counter.steps) {
@@ -864,11 +1425,25 @@ fn Stmt::step_streaming(self : Stmt, st : StreamCursorState) -> Result[StepResul
   if db.catalog.changed_total != st.write_epoch || db.catalog.txn is Some(_) {
     return self.fail_streaming(st, sqlite_error(SQLITE_ABORT, "database modified during active query"))
   }
-  match st.pull_next() {
+  match st.pull_next(self) {
     Ok(true) => Ok(Row)
     Ok(false) => { st.close(); self.complete_step() }
     Err(err) => self.fail_streaming(st, err)
   }
+}
+
+fn Stmt::step_sorted_streaming(self : Stmt, st : SortedStreamState) -> Result[StepResult, SqliteError] {
+  let db = self.db
+  if db.progress_handler is Some(_) && db.progress_interrupted(self.step_counter.steps) {
+    return self.fail_sorted_streaming(st, sqlite_error(SQLITE_INTERRUPT, "interrupted"))
+  }
+  if db.catalog.changed_total != st.write_epoch || db.catalog.txn is Some(_) {
+    return self.fail_sorted_streaming(st, sqlite_error(SQLITE_ABORT, "database modified during active query"))
+  }
+  if st.pos >= st.end { st.close(); return self.complete_step() }
+  st.cur_base = st.order[st.pos] * st.stride
+  st.pos = st.pos + 1
+  Ok(Row)
 }
 
 fn StreamCursorState::materialize_row(self : StreamCursorState, stmt : Stmt) -> Result[Array[sqlite_sql::Value], SqliteError] {
@@ -878,31 +1453,57 @@ fn StreamCursorState::materialize_row(self : StreamCursorState, stmt : Stmt) -> 
 }
 
 fn Stmt::drain_streaming(self : Stmt) -> Result[Unit, SqliteError] {
-  guard self.state is Streaming(st) else { return Ok(()) }
-  let rows : Array[Array[sqlite_sql::Value]] = []
-  if st.emitted > 0L {
-    match st.materialize_row(self) {
-      Ok(r) => rows.push(r)
-      Err(err) => { let _ = self.fail_streaming(st, err); return Err(err) }
-    }
-  }
-  while true {
-    match st.pull_next() {
-      Ok(true) => match st.materialize_row(self) {
-        Ok(r) => rows.push(r)
-        Err(err) => { let _ = self.fail_streaming(st, err); return Err(err) }
+  match self.state {
+    Streaming(st) => {
+      let rows : Array[Array[sqlite_sql::Value]] = []
+      if st.emitted > 0L {
+        match st.materialize_row(self) {
+          Ok(r) => rows.push(r)
+          Err(err) => { let _ = self.fail_streaming(st, err); return Err(err) }
+        }
       }
-      Ok(false) => break
-      Err(err) => { let _ = self.fail_streaming(st, err); return Err(err) }
+      while true {
+        match st.pull_next(self) {
+          Ok(true) => match st.materialize_row(self) {
+            Ok(r) => rows.push(r)
+            Err(err) => { let _ = self.fail_streaming(st, err); return Err(err) }
+          }
+          Ok(false) => break
+          Err(err) => { let _ = self.fail_streaming(st, err); return Err(err) }
+        }
+      }
+      st.close()
+      self.unregister_streaming()
+      let res = sqlite_sql::ExecResult::{
+        columns: self.names, rows, changes: self.db.catalog.changed, last_insert_rowid: self.db.catalog.last_rowid,
+      }
+      self.state = Running(res, 0)
+      Ok(())
     }
+    SortedStreaming(st) => {
+      let rows : Array[Array[sqlite_sql::Value]] = []
+      if st.cur_base >= 0 {
+        let row : Array[sqlite_sql::Value] = []
+        for s in st.proj_slots { row.push(st.vals[st.cur_base + s]) }
+        rows.push(row)
+      }
+      while st.pos < st.end {
+        let base = st.order[st.pos] * st.stride
+        st.pos = st.pos + 1
+        let row : Array[sqlite_sql::Value] = []
+        for s in st.proj_slots { row.push(st.vals[base + s]) }
+        rows.push(row)
+      }
+      st.close()
+      self.unregister_streaming()
+      let res = sqlite_sql::ExecResult::{
+        columns: self.names, rows, changes: self.db.catalog.changed, last_insert_rowid: self.db.catalog.last_rowid,
+      }
+      self.state = Running(res, 0)
+      Ok(())
+    }
+    _ => Ok(())
   }
-  st.close()
-  self.unregister_streaming()
-  let res = sqlite_sql::ExecResult::{
-    columns: self.names, rows, changes: self.db.catalog.changed, last_insert_rowid: self.db.catalog.last_rowid,
-  }
-  self.state = Running(res, 0)
-  Ok(())
 }
 
 fn StreamCursorState::column_value(self : StreamCursorState, stmt : Stmt, index : Int) -> Result[sqlite_sql::Value, SqliteError] {
@@ -993,12 +1594,38 @@ fn StreamCursorState::column_text(self : StreamCursorState, stmt : Stmt, index :
   guard index >= 0 && index < self.proj_cols.length() else { return Err(stmt.column_err(index)) }
   let col = self.proj_cols[index]
   if col >= 0 && col != self.ralias && col < self.parsed_count && self.enc is Utf8 {
-    let fields = self.table_rec.header_fields(); let entry = fields[col]; let s = entry & 0x1FFFFFFFFUL
+    let fields = self.table_rec.header_fields()
+    let entry = fields[col]
+    let s = entry & 0x1FFFFFFFFUL
     if s >= 13UL && (s & 1UL) == 1UL {
-      let body = (entry >> 33).to_int(); let w = (fields[col + 1] >> 33).to_int() - body
+      let body = (entry >> 33).to_int()
+      let w = (fields[col + 1] >> 33).to_int() - body
       if w <= self.table_rec.payload().len() - body {
         let txt = self.table_rec.payload().slice_utf8_string(body, w)
         return Ok(if is_valid_utf8_string(txt) { txt } else { utf16::decode_utf8_lossy(txt.to_bytes()) })
+      }
+    }
+  }
+  self.column_text_scalar(stmt, index, col)
+}
+
+fn StreamCursorState::column_text_scalar(
+  self : StreamCursorState, stmt : Stmt, index : Int, col : Int,
+) -> Result[String, SqliteError] {
+  if col == -1 || col == self.ralias { return Ok(self.cur_rowid.to_string()) }
+  if col >= 0 && col < self.parsed_count {
+    let fields = self.table_rec.header_fields(); let entry = fields[col]; let s = entry & 0x1FFFFFFFFUL
+    if s == 0UL { return Ok("") }
+    if s == 8UL { return Ok(if self.table.columns[col].affinity is AffReal { "0.0" } else { "0" }) }
+    if s == 9UL { return Ok(if self.table.columns[col].affinity is AffReal { "1.0" } else { "1" }) }
+    if s >= 1UL && s <= 6UL {
+      let body = (entry >> 33).to_int(); let w = (fields[col + 1] >> 33).to_int() - body
+      if w <= self.table_rec.payload().len() - body {
+        let n = self.table_rec.payload().read_int(body, w)
+        if self.table.columns[col].affinity is AffReal {
+          return Ok(sqlite_sql::value_to_text(sqlite_sql::Value::Real(n.to_double())))
+        }
+        return Ok(n.to_string())
       }
     }
   }
@@ -1013,13 +1640,96 @@ fn StreamCursorState::column_text_bytes(self : StreamCursorState, stmt : Stmt, i
   guard index >= 0 && index < self.proj_cols.length() else { return Err(stmt.column_err(index)) }
   let col = self.proj_cols[index]
   if col >= 0 && col != self.ralias && col < self.parsed_count && self.enc is Utf8 {
-    let fields = self.table_rec.header_fields(); let entry = fields[col]; let s = entry & 0x1FFFFFFFFUL
+    let fields = self.table_rec.header_fields()
+    let entry = fields[col]
+    let s = entry & 0x1FFFFFFFFUL
     if s >= 12UL {
-      let body = (entry >> 33).to_int(); let w = (fields[col + 1] >> 33).to_int() - body
+      let body = (entry >> 33).to_int()
+      let w = (fields[col + 1] >> 33).to_int() - body
       if w <= self.table_rec.payload().len() - body { return Ok(self.table_rec.payload().slice_imm(body, w).to_bytes()) }
     }
   }
+  self.column_text_bytes_scalar(stmt, index, col)
+}
+
+fn StreamCursorState::column_text_bytes_scalar(
+  self : StreamCursorState, stmt : Stmt, index : Int, col : Int,
+) -> Result[Bytes, SqliteError] {
+  if col == -1 || col == self.ralias { return Ok(self.cur_rowid.to_string().to_bytes()) }
+  if col >= 0 && col < self.parsed_count {
+    let fields = self.table_rec.header_fields(); let entry = fields[col]; let s = entry & 0x1FFFFFFFFUL
+    if s == 0UL { return Ok(Bytes::new()) }
+    if s == 8UL {
+      return Ok((if self.table.columns[col].affinity is AffReal { "0.0" } else { "0" }).to_bytes())
+    }
+    if s == 9UL {
+      return Ok((if self.table.columns[col].affinity is AffReal { "1.0" } else { "1" }).to_bytes())
+    }
+    if s >= 1UL && s <= 6UL {
+      let body = (entry >> 33).to_int(); let w = (fields[col + 1] >> 33).to_int() - body
+      if w <= self.table_rec.payload().len() - body {
+        let n = self.table_rec.payload().read_int(body, w)
+        if self.table.columns[col].affinity is AffReal {
+          return Ok(sqlite_sql::value_to_text(sqlite_sql::Value::Real(n.to_double())).to_bytes())
+        }
+        return Ok(n.to_string().to_bytes())
+      }
+    }
+  }
   match self.column_value(stmt, index)? {
+    Blob(bytes) => Ok(bytes.to_bytes()); Text(s) => Ok(s.to_bytes()); value => Ok(as_text(value).to_bytes())
+  }
+}
+
+fn SortedStreamState::column_value(self : SortedStreamState, stmt : Stmt, index : Int) -> Result[sqlite_sql::Value, SqliteError] {
+  guard index >= 0 && index < self.proj_slots.length() && self.cur_base >= 0 else {
+    return Err(stmt.column_err(index))
+  }
+  Ok(self.vals[self.cur_base + self.proj_slots[index]])
+}
+
+fn SortedStreamState::column_type(self : SortedStreamState, stmt : Stmt, index : Int) -> Result[ColumnType, SqliteError] {
+  guard index >= 0 && index < self.proj_slots.length() && self.cur_base >= 0 else {
+    return Err(stmt.column_err(index))
+  }
+  Ok(match self.vals[self.cur_base + self.proj_slots[index]] {
+    Null => ColumnType::Null; Integer(_) => ColumnType::Integer; Real(_) => ColumnType::Float
+    Text(_) => ColumnType::Text; Blob(_) => ColumnType::Blob
+  })
+}
+
+fn SortedStreamState::column_int64(self : SortedStreamState, stmt : Stmt, index : Int) -> Result[Int64, SqliteError] {
+  guard index >= 0 && index < self.proj_slots.length() && self.cur_base >= 0 else {
+    return Err(stmt.column_err(index))
+  }
+  Ok(as_integer(self.vals[self.cur_base + self.proj_slots[index]]))
+}
+
+fn SortedStreamState::column_double(self : SortedStreamState, stmt : Stmt, index : Int) -> Result[Double, SqliteError] {
+  guard index >= 0 && index < self.proj_slots.length() && self.cur_base >= 0 else {
+    return Err(stmt.column_err(index))
+  }
+  Ok(match self.vals[self.cur_base + self.proj_slots[index]] {
+    Integer(n) => n.to_double(); Real(n) => n; value => sqlite_sql::parse_prefix_real(as_text(value))
+  })
+}
+
+fn SortedStreamState::column_text(self : SortedStreamState, stmt : Stmt, index : Int) -> Result[String, SqliteError] {
+  guard index >= 0 && index < self.proj_slots.length() && self.cur_base >= 0 else {
+    return Err(stmt.column_err(index))
+  }
+  match self.vals[self.cur_base + self.proj_slots[index]] {
+    Text(s) => Ok(if is_valid_utf8_string(s) { s } else { utf16::decode_utf8_lossy(s.to_bytes()) })
+    Blob(bytes) => Ok(utf16::decode_utf8_lossy(bytes.to_bytes()))
+    value => Ok(as_text(value))
+  }
+}
+
+fn SortedStreamState::column_text_bytes(self : SortedStreamState, stmt : Stmt, index : Int) -> Result[Bytes, SqliteError] {
+  guard index >= 0 && index < self.proj_slots.length() && self.cur_base >= 0 else {
+    return Err(stmt.column_err(index))
+  }
+  match self.vals[self.cur_base + self.proj_slots[index]] {
     Blob(bytes) => Ok(bytes.to_bytes()); Text(s) => Ok(s.to_bytes()); value => Ok(as_text(value).to_bytes())
   }
 }
