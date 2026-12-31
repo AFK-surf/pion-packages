@@ -289,3 +289,119 @@ pub fn Pager::open_shm_snapshot(
     wal_commit_end: None, dirty: None, clean_pages, wal_scan: None, lease: Some(snap.open_mark), codec: None,
   })
 }
+
+// Begin WAL-SHM write tx (wal.c:3688-3775): lock SHM_WRITE_LOCK and re-verify hdr1.
+pub fn wal_begin_write_transaction(conn : ShmConn, snap : ShmReadSnapshot) -> Result[Bool, StorageError] {
+  if conn.readonly { return Err(Io("attempt to write a readonly database")) }
+  if !(conn.shm_lock(SHM_WRITE_LOCK, 1, true, true)?) { return Ok(false) }
+  match wal_index_read_hdr1(conn) {
+    Ok(Some(h1)) if shm_headers_equal(h1, snap.raw_hdr) => Ok(true)
+    Ok(_) => { let _ = unlock_wl(conn); Err(Io("SQLite busy snapshot")) }
+    Err(e) => { let _ = unlock_wl(conn); Err(e) }
+  }
+}
+
+pub fn wal_end_write_transaction(conn : ShmConn) -> Result[Unit, StorageError] { let _ = unlock_wl(conn)?; Ok(()) }
+
+pub struct ShmWalWriter {
+  conn : ShmConn
+  storage : FileStorage
+  pub mut snap : ShmReadSnapshot
+  page_size : Int
+  codec : Option[dyn PageCodec]
+  pub mut default_encoding : sqlite_verify_core::TextEnc
+  mut active : Bool
+  mut frame_scratch : Bytes
+  pub mut last_committed : Option[(WalIndexHdr, Bytes)]
+  pub mut fail_sync_for_test : Bool
+}
+
+pub fn ShmWalWriter::open(
+  conn : ShmConn, storage : FileStorage, snap : ShmReadSnapshot, page_size : Int,
+  codec : Option[dyn PageCodec], encoding : sqlite_verify_core::TextEnc = sqlite_verify_core::TextEnc::Utf8,
+) -> Result[ShmWalWriter, StorageError] {
+  (storage as dyn WalStorage).wal_claim()?
+  Ok(ShmWalWriter::{
+    conn, storage, snap, page_size, codec, default_encoding: encoding, active: false,
+    frame_scratch: Bytes::new(0), last_committed: None, fail_sync_for_test: false,
+  })
+}
+
+pub fn ShmWalWriter::close(self : ShmWalWriter) -> Unit { self.active = false; (self.storage as dyn WalStorage).wal_release() }
+
+pub fn ShmWalWriter::begin(self : ShmWalWriter, base : Pager) -> Result[WriteTxn, StorageError] {
+  if self.active { return Err(Io("SQLite storage is busy")) }
+  let tx = new_wal_txn(ShmWalOwner(self as dyn ShmWalOwnerHandle), base, self.default_encoding)?
+  self.active = true; Ok(tx)
+}
+
+fn wal_shm_commit_frames(
+  writer : ShmWalWriter, tx : WriteTxn, pages : Array[UInt], sync_mode : WalSyncMode,
+) -> Result[Int, StorageError] {
+  let (ws, start, size, hdr) = (writer.storage as dyn WalStorage, writer.snap.mx_frame, writer.page_size, writer.snap.hdr)
+  if pages.length().to_int64() > READMARK_NOT_USED.to_int64() - 1L - start { return Err(Io("SQLite WAL frame limit reached")) }
+  let (stamp, init_rolling, be_ck) = if start == 0L {
+    let s1 = if hdr.a_salt.0 == 0U && hdr.a_salt.1 == 0U { ws.wal_random_word()? } else { hdr.a_salt.0 + 1U }
+    let st = WalHeader::{ little: true, checkpoint_seq: 0U, salt1: s1, salt2: ws.wal_random_word()? }
+    let wh = encode_wal_header(st, size)
+    ws.wal_write(0L, wh)?
+    if !(sync_mode is Off) { ws.wal_sync()? }
+    (st, (be32(wh, 24), be32(wh, 28)), 0.to_byte())
+  } else {
+    (WalHeader::{ little: hdr.big_end_cksum.to_int() == 0, checkpoint_seq: 0U, salt1: hdr.a_salt.0, salt2: hdr.a_salt.1 },
+      hdr.a_frame_cksum, hdr.big_end_cksum)
+  }
+  if writer.codec is None && writer.frame_scratch.length() != wal_frame_header_size + size {
+    writer.frame_scratch = Bytes::new(wal_frame_header_size + size)
+  }
+  let flen = (wal_frame_header_size + size).to_int64()
+  let mut rolling = init_rolling; let mut appended = 0L
+  let undo = fn(e : StorageError) -> Result[Int, StorageError] { let _ = wal_index_undo(writer.conn, start, start + appended); Err(e) }
+  for i, page in pages {
+    guard tx.dirty.get(page) is Some(payload) else { return undo(Corrupt) }
+    if !valid_page_number(size, page) || payload.length() != size { return undo(Corrupt) }
+    let db_size = if i == pages.length() - 1 { tx.page_count } else { 0U }
+    let (encoded, next) = match writer.codec {
+      None => (writer.frame_scratch, encode_wal_frame_into(writer.frame_scratch, stamp, page, db_size, payload, rolling))
+      Some(_) => {
+        let frame = wal_frame_header(stamp, page, db_size, size)
+        match encode_page(writer.codec, WalPage(frame.slice(0, wal_frame_header_size)), payload) {
+          Ok(sealed) => finish_wal_frame(stamp, frame, sealed, rolling)
+          Err(e) => return undo(e)
+        }
+      }
+    }
+    if ws.wal_write(wal_header_size.to_int64() + (start + i.to_int64()) * flen, encoded) is Err(e) { return undo(e) }
+    if wal_index_append_slot(writer.conn, start + i.to_int64() + 1L, page) is Err(e) { return undo(e) }
+    appended = appended + 1L; rolling = next
+  }
+  if writer.fail_sync_for_test { return undo(Io("injected wal_sync failure")) }
+  if (sync_mode is Full || sync_mode is Extra) && ws.wal_sync() is Err(e) { return undo(e) }
+  let new_mx = (start + appended).to_int().to_uint()
+  let new_hdr = WalIndexHdr::{
+    i_version: WALINDEX_MAX_VERSION, unused: 0U, i_change: if hdr.i_change + 1U == 0U { 1U } else { hdr.i_change + 1U },
+    is_init: 1.to_byte(), big_end_cksum: be_ck, sz_page: wal_index_encode_page_size(size), mx_frame: new_mx,
+    n_page: tx.page_count, a_frame_cksum: rolling, a_salt: (stamp.salt1, stamp.salt2), a_cksum: (0U, 0U),
+  }
+  if wal_index_write_hdr(writer.conn, new_hdr) is Err(e) { return undo(e) }
+  let new_raw = encode_wal_index_hdr(new_hdr)
+  if writer.codec is None && tx.base.clean_pages.capacity() > 0 {
+    let same = match tx.base.clean_pages.hdr_tag { Some(t) => shm_headers_equal(t, writer.snap.raw_hdr); None => false }
+    if same && tx.page_count >= tx.base.page_count {
+      for page in pages { if tx.dirty.get(page) is Some(payload) { tx.base.clean_pages.put(page, payload) } }
+      tx.base.clean_pages.retag(new_raw)
+    } else { tx.base.clean_pages.clear_and_tag(new_raw) }
+  }
+  writer.last_committed = Some((new_hdr, new_raw))
+  Ok(new_mx.to_int())
+}
+
+impl ShmWalOwnerHandle for ShmWalWriter {
+  fn is_empty_wal(self : ShmWalWriter) -> Bool { self.snap.mx_frame == 0L }
+  fn clear_active(self : ShmWalWriter) -> Unit { self.active = false }
+  fn commit_shm_frames(
+    self : ShmWalWriter, tx : WriteTxn, pages : Array[UInt], sync_mode : WalSyncMode,
+  ) -> Result[Int, StorageError] {
+    wal_shm_commit_frames(self, tx, pages, sync_mode)
+  }
+}
