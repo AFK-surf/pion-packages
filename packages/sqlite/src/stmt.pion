@@ -14,6 +14,7 @@ struct PreparedSyntax {
   cache_key : String
   ///| The last plan built for this text read only ordinary tables of the main database, and may be kept.
   mut ordinary_plan : Bool
+  stream_syntax_ok : Bool
 }
 
 struct SqlParseCache {
@@ -43,6 +44,7 @@ fn SqlParseCache::make_room(self : SqlParseCache) -> Unit {
 enum StepState {
   Ready
   Running(sqlite_sql::ExecResult, Int)
+  Streaming(StreamCursorState)
   IncrVacuum(Int64, Int64)
   Exhausted
   Failed(SqliteError)
@@ -70,6 +72,9 @@ pub struct Stmt {
   priv mut state : StepState
   priv activity : StatementActivity
   priv step_counter : StepCounter
+  priv stream_eligible : Bool
+  priv mut stream_reject_key : Option[PlanKey]
+  priv mut stream_id : Int64
 }
 
 fn max_bind(a : Int, b : Int) -> Int { if a > b { a } else { b } }
@@ -298,7 +303,10 @@ fn parse_prepared_syntax(sql : String, cache_key : String) -> Result[PreparedSyn
   if !sql_may_have_params(rewritten) {
     let ast = sql_result(sqlite_sql::parse_stmt(rewritten))?
     check_create_temp_index(ast)?
-    return Ok(PreparedSyntax::{ ast, original: ast, tail_sql, count: 0, cache_key, ordinary_plan: false })
+    return Ok(PreparedSyntax::{
+      ast, original: ast, tail_sql, count: 0, cache_key, ordinary_plan: false,
+      stream_syntax_ok: is_stream_syntax_ok(ast),
+    })
   }
   match number_parameters(rewritten) {
     Err(range_err) => {
@@ -314,7 +322,10 @@ fn parse_prepared_syntax(sql : String, cache_key : String) -> Result[PreparedSyn
       } else {
         ast
       }
-      Ok(PreparedSyntax::{ ast, original, tail_sql, count, cache_key, ordinary_plan: false })
+      Ok(PreparedSyntax::{
+        ast, original, tail_sql, count, cache_key, ordinary_plan: false,
+        stream_syntax_ok: is_stream_syntax_ok(ast),
+      })
     }
   }
 }
@@ -441,7 +452,10 @@ fn Db::prepare_statement(self : Db, syntax : PreparedSyntax) -> Result[Stmt, Sql
   let bindings : Array[sqlite_sql::Value] = []
   for _ in 0..<syntax.count { bindings.push(sqlite_sql::Value::Null) }
   self.open_stmts = self.open_stmts + 1
-  Ok(Stmt::{ db: self, ast, original: syntax.original, tail_sql: syntax.tail_sql, binds: bindings, names, names_key, select_cache, dml_cache, state: Ready, activity: StatementActivity::{ kind: IdleCursor, active_stmt: false }, step_counter: StepCounter::{ steps: 0L } })
+  Ok(Stmt::{ db: self, ast, original: syntax.original, tail_sql: syntax.tail_sql, binds: bindings, names, names_key,
+    select_cache, dml_cache, state: Ready, activity: StatementActivity::{ kind: IdleCursor, active_stmt: false },
+    step_counter: StepCounter::{ steps: 0L }, stream_eligible: syntax.stream_syntax_ok, stream_reject_key: None,
+    stream_id: 0L })
 }
 
 fn Stmt::available(self : Stmt) -> Result[Unit, SqliteError] {
@@ -496,6 +510,7 @@ pub fn Stmt::clear_bindings(self : Stmt) -> Result[Unit, SqliteError] {
 pub fn Stmt::reset(self : Stmt) -> Result[Unit, SqliteError] {
   self.available()?
   let previous = self.state
+  if previous is Streaming(st) { st.close(); self.unregister_streaming() }
   self.state = Ready
   self.db.finish_cursor(self.activity)?
   if previous is Failed(error) { Err(error) } else { Ok(()) }
@@ -505,6 +520,7 @@ pub fn Stmt::finalize(self : Stmt) -> Result[Unit, SqliteError] {
   if self.state is Finalized { return Ok(()) }
   if self.db.closed { return Err(sqlite_error(SQLITE_MISUSE, "database connection is closed")) }
   let previous = self.state
+  if previous is Streaming(st) { st.close(); self.unregister_streaming() }
   self.state = Finalized
   if !self.db.closing && self.db.open_stmts > 0 {
     self.db.open_stmts = self.db.open_stmts - 1
@@ -514,6 +530,7 @@ pub fn Stmt::finalize(self : Stmt) -> Result[Unit, SqliteError] {
 }
 
 fn Stmt::complete_step(self : Stmt) -> Result[StepResult, SqliteError] {
+  if self.stream_id != 0L { self.unregister_streaming() }
   self.state = Exhausted
   self.db.finish_cursor(self.activity)?
   if self.db.deliver_wal_hook() is Err(error) {
@@ -536,6 +553,7 @@ fn Stmt::advance(self : Stmt, result : sqlite_sql::ExecResult, index : Int) -> R
 
 fn Stmt::step_incremental_vacuum(self : Stmt, done : Int64, max_pages : Int64) -> Result[StepResult, SqliteError] {
   self.step_counter.steps = self.step_counter.steps + 1L
+  if self.db.streaming_stmts.length() > 0 { self.db.drain_streaming_stmts()? }
   if max_pages > 0L && done >= max_pages {
     return self.complete_step()
   }
@@ -563,6 +581,13 @@ pub fn Stmt::step(self : Stmt) -> Result[StepResult, SqliteError] {
     Ready | Exhausted | Failed(_) => {
       if self.ast is Pragma(name, arg) && sqlite_sql::ascii_eq_ignore_case(name, "incremental_vacuum") {
         return self.step_incremental_vacuum(0L, incremental_vacuum_limit(arg))
+      }
+      if self.stream_eligible && self.ast is Select(sel) {
+        match self.try_start_streaming(sel) {
+          Ok(Some(res)) => return Ok(res)
+          Err(err) => { self.state = Failed(err); let _ = self.db.finish_cursor(self.activity); return Err(err) }
+          Ok(None) => ()
+        }
       }
       let params = sqlite_sql::QueryParams::from_positional(self.binds)
       match self.db.run(self.ast, params, activity=Some(self.activity), step_counter=Some(self.step_counter), select_cache=self.select_cache, dml_cache=self.dml_cache) {
@@ -594,6 +619,10 @@ pub fn Stmt::step(self : Stmt) -> Result[StepResult, SqliteError] {
       self.step_counter.steps = self.step_counter.steps + 1L
       self.advance(result, pos + 1)
     }
+    Streaming(st) => {
+      self.step_counter.steps = self.step_counter.steps + 1L
+      self.step_streaming(st)
+    }
     IncrVacuum(done, max_pages) => self.step_incremental_vacuum(done, max_pages)
     Finalized => Err(sqlite_error(SQLITE_MISUSE, "statement is finalized"))
   }
@@ -615,12 +644,16 @@ fn Stmt::column_err(self : Stmt, index : Int) -> SqliteError {
   if self.state is Running(result, pos) && (index < 0 || index >= result.rows[pos].length()) {
     return sqlite_error(SQLITE_RANGE, "column index out of range")
   }
+  if self.state is Streaming(st) && (index < 0 || index >= st.proj_cols.length()) {
+    return sqlite_error(SQLITE_RANGE, "column index out of range")
+  }
   sqlite_error(SQLITE_MISUSE, "statement has no active row")
 }
 
 pub fn Stmt::column_type(self : Stmt, index : Int) -> Result[ColumnType, SqliteError] {
-  guard !self.db.closed && !self.db.closing && !self.db.catalog.failed && self.state is Running(result, pos) else {
-    return Err(self.column_err(index))
+  guard !self.db.closed && !self.db.closing && !self.db.catalog.failed &&
+  self.state is Running(result, pos) else {
+    return self.column_type_slow(index)
   }
   let row = result.rows[pos]
   guard index >= 0 && index < row.length() else { return Err(self.column_err(index)) }
@@ -631,6 +664,14 @@ pub fn Stmt::column_type(self : Stmt, index : Int) -> Result[ColumnType, SqliteE
     Text(_) => ColumnType::Text
     Blob(_) => ColumnType::Blob
   })
+}
+
+fn Stmt::column_type_slow(self : Stmt, index : Int) -> Result[ColumnType, SqliteError] {
+  if !self.db.closed && !self.db.closing && !self.db.catalog.failed &&
+  self.state is Streaming(st) {
+    return st.column_type(self, index)
+  }
+  Err(self.column_err(index))
 }
 
 fn as_text(value : sqlite_sql::Value) -> String {
@@ -646,17 +687,27 @@ fn as_integer(value : sqlite_sql::Value) -> Int64 {
 }
 
 pub fn Stmt::column_int64(self : Stmt, index : Int) -> Result[Int64, SqliteError] {
-  guard !self.db.closed && !self.db.closing && !self.db.catalog.failed && self.state is Running(result, pos) else {
-    return Err(self.column_err(index))
+  guard !self.db.closed && !self.db.closing && !self.db.catalog.failed &&
+  self.state is Running(result, pos) else {
+    return self.column_int64_slow(index)
   }
   let row = result.rows[pos]
   guard index >= 0 && index < row.length() else { return Err(self.column_err(index)) }
   Ok(as_integer(row[index]))
 }
 
+fn Stmt::column_int64_slow(self : Stmt, index : Int) -> Result[Int64, SqliteError] {
+  if !self.db.closed && !self.db.closing && !self.db.catalog.failed &&
+  self.state is Streaming(st) {
+    return st.column_int64(self, index)
+  }
+  Err(self.column_err(index))
+}
+
 pub fn Stmt::column_double(self : Stmt, index : Int) -> Result[Double, SqliteError] {
-  guard !self.db.closed && !self.db.closing && !self.db.catalog.failed && self.state is Running(result, pos) else {
-    return Err(self.column_err(index))
+  guard !self.db.closed && !self.db.closing && !self.db.catalog.failed &&
+  self.state is Running(result, pos) else {
+    return self.column_double_slow(index)
   }
   let row = result.rows[pos]
   guard index >= 0 && index < row.length() else { return Err(self.column_err(index)) }
@@ -667,9 +718,18 @@ pub fn Stmt::column_double(self : Stmt, index : Int) -> Result[Double, SqliteErr
   })
 }
 
+fn Stmt::column_double_slow(self : Stmt, index : Int) -> Result[Double, SqliteError] {
+  if !self.db.closed && !self.db.closing && !self.db.catalog.failed &&
+  self.state is Streaming(st) {
+    return st.column_double(self, index)
+  }
+  Err(self.column_err(index))
+}
+
 pub fn Stmt::column_text_bytes(self : Stmt, index : Int) -> Result[Bytes, SqliteError] {
-  guard !self.db.closed && !self.db.closing && !self.db.catalog.failed && self.state is Running(result, pos) else {
-    return Err(self.column_err(index))
+  guard !self.db.closed && !self.db.closing && !self.db.catalog.failed &&
+  self.state is Running(result, pos) else {
+    return self.column_text_bytes_slow(index)
   }
   let row = result.rows[pos]
   guard index >= 0 && index < row.length() else { return Err(self.column_err(index)) }
@@ -678,6 +738,14 @@ pub fn Stmt::column_text_bytes(self : Stmt, index : Int) -> Result[Bytes, Sqlite
     Text(s) => Ok(s.to_bytes())
     value => Ok(as_text(value).to_bytes())
   }
+}
+
+fn Stmt::column_text_bytes_slow(self : Stmt, index : Int) -> Result[Bytes, SqliteError] {
+  if !self.db.closed && !self.db.closing && !self.db.catalog.failed &&
+  self.state is Streaming(st) {
+    return st.column_text_bytes(self, index)
+  }
+  Err(self.column_err(index))
 }
 
 fn is_valid_utf8_string(s : String) -> Bool {
@@ -712,8 +780,9 @@ fn is_valid_utf8_string(s : String) -> Bool {
 }
 
 pub fn Stmt::column_text(self : Stmt, index : Int) -> Result[String, SqliteError] {
-  guard !self.db.closed && !self.db.closing && !self.db.catalog.failed && self.state is Running(result, pos) else {
-    return Err(self.column_err(index))
+  guard !self.db.closed && !self.db.closing && !self.db.catalog.failed &&
+  self.state is Running(result, pos) else {
+    return self.column_text_slow(index)
   }
   let row = result.rows[pos]
   guard index >= 0 && index < row.length() else { return Err(self.column_err(index)) }
@@ -722,6 +791,14 @@ pub fn Stmt::column_text(self : Stmt, index : Int) -> Result[String, SqliteError
     Blob(bytes) => Ok(utf16::decode_utf8_lossy(bytes.to_bytes()))
     value => Ok(as_text(value))
   }
+}
+
+fn Stmt::column_text_slow(self : Stmt, index : Int) -> Result[String, SqliteError] {
+  if !self.db.closed && !self.db.closing && !self.db.catalog.failed &&
+  self.state is Streaming(st) {
+    return st.column_text(self, index)
+  }
+  Err(self.column_err(index))
 }
 
 pub fn Stmt::column_blob(self : Stmt, index : Int) -> Result[Bytes, SqliteError] {

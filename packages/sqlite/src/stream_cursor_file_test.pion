@@ -1,0 +1,124 @@
+import "fs"
+
+fn scf_cleanup(world : World, dir : String) -> Unit {
+  let _ = fs::remove_all(world, dir)
+}
+
+test "stream_cursor file: rollback BEGIN read_tx, WAL snapshot+checkpoint, and pion_wal_shm=1" (world : World) {
+  let dir = io_test_dir(world)
+
+  // 1. Rollback-journal mode: BEGIN + streaming query to Done keeps read_tx snapshot until COMMIT
+  let rb_path = dir + "/rb.db"
+  let ra = must_db(Db::open(world, rb_path, busy_timeout_ms=0))
+  must_db(ra.exec("CREATE TABLE f(id INTEGER PRIMARY KEY, body TEXT, ts INT)"))
+  must_db(ra.exec("CREATE INDEX idx_f_ts ON f(ts)"))
+  for i in 1..<7 {
+    must_db(ra.exec("INSERT INTO f VALUES(" + i.to_string() + ", 'b" + i.to_string() + "', " + (i * 10).to_string() + ")"))
+  }
+  let rb = must_db(Db::open(world, rb_path, busy_timeout_ms=0))
+  must_db(ra.exec("BEGIN"))
+  let rst = must_db(ra.prepare("SELECT id, body FROM f ORDER BY ts LIMIT 2"))
+  guard must_db(rst.step()) is Row && rst.state is Streaming(_) else { panic("rb streaming row 1") }
+  guard must_db(rst.column_int64(0)) == 1L else { panic("rb row 1 id") }
+  guard must_db(rst.step()) is Row && must_db(rst.column_int64(0)) == 2L else { panic("rb row 2 id") }
+  guard must_db(rst.step()) is Done else { panic("rb expected Done") }
+  guard ra.active_readers == 0 && ra.read_tx else { panic("rb BEGIN must retain read_tx after Done") }
+  must_db(rst.finalize())
+  // Another connection write must be blocked while ra holds BEGIN read snapshot
+  guard rb.exec("INSERT INTO f VALUES(99, 'blocked', 990)") is Err(be) && be.code == SQLITE_BUSY else {
+    panic("expected SQLITE_BUSY while BEGIN read_tx is held")
+  }
+  must_db(ra.exec("COMMIT"))
+  guard !ra.read_tx else { panic("COMMIT must clear read_tx") }
+  must_db(rb.exec("INSERT INTO f VALUES(99, 'ok', 990)"))
+  must_db(ra.close())
+  must_db(rb.close())
+
+  // 2. WAL mode: snapshot isolation while streaming + wal_checkpoint(TRUNCATE) after release
+  let wal_path = dir + "/wal.db"
+  let wa = must_db(Db::open(world, wal_path, busy_timeout_ms=0))
+  must_db(wa.exec("PRAGMA journal_mode=WAL"))
+  must_db(wa.exec("PRAGMA wal_autocheckpoint=0"))
+  must_db(wa.exec("CREATE TABLE w(id INTEGER PRIMARY KEY, body TEXT, ts INT)"))
+  must_db(wa.exec("CREATE INDEX idx_w_ts ON w(ts)"))
+  let pad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" +
+  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  must_db(wa.exec("BEGIN"))
+  for i in 1..<121 {
+    let sql = "INSERT INTO w VALUES(" + i.to_string() + ", 'w" + i.to_string() + "-" + pad + "', " +
+    (i * 10).to_string() + ")"
+    must_db(wa.exec(sql))
+  }
+  must_db(wa.exec("COMMIT"))
+  let wb = must_db(Db::open(world, wal_path, busy_timeout_ms=0))
+  let wst = must_db(wa.prepare("SELECT id, body FROM w ORDER BY ts LIMIT 150"))
+  let wal_got : Array[Int64] = []
+  for _ in 0..<10 {
+    guard must_db(wst.step()) is Row && wst.state is Streaming(_) else { panic("wal streaming first 10") }
+    wal_got.push(must_db(wst.column_int64(0)))
+  }
+  // Writer commits multi-page inserts + update while wa holds streaming snapshot
+  must_db(wb.exec("BEGIN"))
+  must_db(wb.exec("UPDATE w SET body = 'updated' WHERE id = 100"))
+  for i in 121..<131 {
+    let sql = "INSERT INTO w VALUES(" + i.to_string() + ", 'w" + i.to_string() + "-" + pad + "', " +
+    (i * 10).to_string() + ")"
+    must_db(wb.exec(sql))
+  }
+  must_db(wb.exec("COMMIT"))
+  for id in sc_step_all_i64(wst, 0) { wal_got.push(id) }
+  guard wal_got.length() == 120 && wal_got[0] == 1L && wal_got[119] == 120L else {
+    panic("WAL multi-page streaming snapshot saw uncommitted/newer rows")
+  }
+  guard wa.active_readers == 0 else { panic("WAL active_readers leaked on Done") }
+  must_db(wst.finalize())
+  // Mid-stream reset + finalize also releases WAL reader mark
+  let wst2 = must_db(wa.prepare("SELECT id, body FROM w ORDER BY ts LIMIT 150"))
+  guard must_db(wst2.step()) is Row && wst2.state is Streaming(_) else { panic("wal2 streaming") }
+  must_db(wst2.reset())
+  must_db(wst2.finalize())
+  guard wa.active_readers == 0 else { panic("WAL active_readers leaked on reset/finalize") }
+  let ck = must_db(wb.prepare("PRAGMA wal_checkpoint(TRUNCATE)"))
+  guard must_db(ck.step()) is Row && must_db(ck.column_int64(0)) == 0L else { panic("wal_checkpoint must not be busy") }
+  must_db(ck.finalize())
+  must_db(wa.close())
+  must_db(wb.close())
+
+  // 3. ?pion_wal_shm=1 mode (POSIX only): multi-page streaming + reset + Done cleanup
+  if !fs::is_windows() {
+    let shm_path = dir + "/shm.db"
+    let init_db = must_db(Db::open(world, shm_path, busy_timeout_ms=0))
+    must_db(init_db.exec("CREATE TABLE s(id INTEGER PRIMARY KEY, body TEXT, ts INT)"))
+    must_db(init_db.exec("CREATE INDEX idx_s_ts ON s(ts)"))
+    must_db(init_db.exec("BEGIN"))
+    for i in 1..<121 {
+      let sql = "INSERT INTO s VALUES(" + i.to_string() + ", 's" + i.to_string() + "-" + pad + "', " +
+      (i * 10).to_string() + ")"
+      must_db(init_db.exec(sql))
+    }
+    must_db(init_db.exec("COMMIT"))
+    must_db(init_db.close())
+    let uri = "file:" + shm_path + "?pion_wal_shm=1"
+    let shm_db = must_db(Db::open_with_flags(world, uri, OPEN_URI | OPEN_READWRITE))
+    let sst = must_db(shm_db.prepare("SELECT id, body FROM s ORDER BY ts LIMIT 150"))
+    let shm_got : Array[Int64] = []
+    for _ in 0..<10 {
+      guard must_db(sst.step()) is Row && sst.state is Streaming(_) else { panic("shm streaming first 10") }
+      shm_got.push(must_db(sst.column_int64(0)))
+    }
+    for id in sc_step_all_i64(sst, 0) { shm_got.push(id) }
+    guard shm_got.length() == 120 && shm_got[0] == 1L && shm_got[119] == 120L else {
+      panic("shm multi-page rows mismatch")
+    }
+    guard shm_db.active_readers == 0 && shm_db.streaming_stmts.length() == 0 else { panic("shm Done leaked") }
+    // Mid-stream reset cleanup
+    must_db(sst.reset())
+    guard must_db(sst.step()) is Row && sst.state is Streaming(_) else { panic("shm re-step streaming") }
+    must_db(sst.reset())
+    guard shm_db.active_readers == 0 && shm_db.streaming_stmts.length() == 0 else { panic("shm reset leaked") }
+    must_db(sst.finalize())
+    must_db(shm_db.close())
+  }
+
+  scf_cleanup(world, dir)
+}
