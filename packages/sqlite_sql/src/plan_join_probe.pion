@@ -73,7 +73,11 @@ fn distinct_key_tuples(tuples : Array[Array[Value]], colls : Array[sqlite_verify
 enum CompiledProbeGuard { GuardDriverExpr(Expr, Expr, Option[ProbeExprProgram]); GuardIn(Array[Expr], Affinity, sqlite_verify_core::Collation) }
 enum CompiledDriverSrc { DriverCol(JoinKey); DriverExpr(Expr, Expr, Option[ProbeExprProgram]) }
 struct CompiledProbeLink { target_key : JoinKey; source : CompiledDriverSrc; source_aff : Affinity; target_aff : Affinity; coll : sqlite_verify_core::Collation; null_matches : Bool; conj_idx : Int }
-enum CompiledProbeCol { CProbeDriver(CompiledDriverSrc, Affinity, Affinity, sqlite_verify_core::Collation, Bool); CProbeConst(Expr, Affinity, sqlite_verify_core::Collation, Bool); CProbeIn(Array[Expr], Affinity, sqlite_verify_core::Collation) }
+enum CompiledProbeCol {
+  CProbeDriver(CompiledDriverSrc, Affinity, Affinity, sqlite_verify_core::Collation, Bool)
+  CProbeConst(Expr, Affinity, sqlite_verify_core::Collation, Bool, Option[Value])
+  CProbeIn(Array[Expr], Affinity, sqlite_verify_core::Collation)
+}
 enum ProbeExecResult { ProbeFallback; ProbeSkip; ProbeHit(BoundSource, Bool); ProbeJoined(BoundSource) }
 
 enum PreparedRightProbe {
@@ -118,6 +122,21 @@ enum PreparedLeftAccess {
   LeftBuilt(Option[PreparedTableAccess])
 }
 
+struct EarlyStopCache {
+  plan_epoch : Int64
+  ix_name : String
+  right_schema : TableSchema
+  right_where_raw : Option[Expr]
+  right_where_unique : Option[Bool]
+  where_raw : Option[Expr]
+  on_raw : Option[Expr]
+  combined_cols : Array[BoundCol]
+  bound_on : Option[Expr]
+  on_prog : ProgSlot
+  bound_where : Option[Expr]
+  where_prog : ProgSlot
+}
+
 struct PreparedJoinStep {
   join_ref : TableRef; compiled_where : Option[Expr]; compiled_hint_predicates : Option[Expr]; orig_on : Option[Expr]
   expected_left_cols : Array[BoundCol]; right_cols : Array[BoundCol]; right_flags : Array[(String, Bool)]
@@ -126,6 +145,7 @@ struct PreparedJoinStep {
   static_predicates : Bool; left_where : Option[Expr]; right_where : Option[Expr]; left_hints : Option[Expr]; right_hints : Option[Expr]
   left_order_by_matches : Bool; mut left_access : PreparedLeftAccess; bound_cross_prefilter : Option[(Expr, Bool)]
   probe : Option[PreparedRightProbe]; bound_on : Option[Expr]; on_prog : ProgSlot
+  mut early_stop_cache : Option[EarlyStopCache]
 }
 
 struct PreparedFromPlan {
@@ -155,7 +175,7 @@ fn PreparedFromPlan::clone_fresh_runtime(self : PreparedFromPlan) -> PreparedFro
       LeftUnchecked | LeftSeenOnce => LeftUnchecked
     }
     let probe = match s.probe { Some(p) => Some(p.clone_fresh_runtime()); None => None }
-    join_steps.push(PreparedJoinStep::{ ..s, left_access, probe, on_prog: ProgSlot::new() })
+    join_steps.push(PreparedJoinStep::{ ..s, left_access, probe, on_prog: ProgSlot::new(), early_stop_cache: None })
   }
   PreparedFromPlan::{ ..self, join_steps, right_strips: [] }
 }
@@ -193,7 +213,17 @@ fn pick_best_probe_index[C : ReadCatalog](
           if slot >= 0 && slot < cols.length() && expr_matches_index_col(Column(Some(alias), cols[slot].col_name), ic.expr, alias) &&
           sqlite_verify_core::index_usable(affinity_to_verify_index_aff(cols[slot].affinity), ix_coll, qcoll, sqlite_verify_core::IndexPredicate::IndexEq, affinity_to_verify_index_aff(expr_affinity_ctx(catalog, rhs_e, cols, ctx)), is_partial, true) {
             let nm = null_matches && table_slot_can_be_null(schema, slot)
-            found_col = Some(CProbeConst(rhs_e, cols[slot].affinity, qcoll, nm))
+            let col_aff = cols[slot].affinity
+            let folded : Option[Value] = if !expr_contains_param_or_column(rhs_e) &&
+            expr_facts(rhs_e, Some(ctx.ext), fn(_) { ColRead::Rejected }).allows(
+              Infallible, shape_json | shape_cast | shape_char | shape_residual_only,
+            ) {
+              match eval_index_probe(catalog, rhs_e, QueryParams::empty(), ctx) {
+                Ok(v) => if v.is_null() { Some(Null) } else { safe_index_seek_value(v, col_aff) }
+                Err(_) => None
+              }
+            } else { None }
+            found_col = Some(CProbeConst(rhs_e, col_aff, qcoll, nm, folded))
             found_conj = if nm || ceq_i >= const_eq_idxs.length() { -1 } else { const_eq_idxs[ceq_i] }
             break
           }
@@ -240,7 +270,8 @@ fn materialize_probe_cols[C : ReadCatalog](
         let sk = match src { DriverCol(k) => k; DriverExpr(oe, be, prog) => match join_driver_values_bound(catalog, oe, be, driver, params, ctx, left_keys, prog)? { Some(v) => JoinValues(v); None => return Ok(None) } }
         out.push(ProbeDriver(sk, saff, taff, coll, nm))
       }
-      CProbeConst(rhs_e, col_aff, qcoll, nm) => match eval_expr_ctx(catalog, rhs_e, [], EvalRow::empty(), None, params, ctx) {
+      CProbeConst(_, _, qcoll, nm, Some(sv)) => out.push(ProbeConst(sv, qcoll, if sv.is_null() { nm } else { false }))
+      CProbeConst(rhs_e, col_aff, qcoll, nm, None) => match eval_expr_ctx(catalog, rhs_e, [], EvalRow::empty(), None, params, ctx) {
         Ok(v) => if v.is_null() { out.push(ProbeConst(Null, qcoll, nm)) } else if safe_index_seek_value(v, col_aff) is Some(sv) { out.push(ProbeConst(sv, qcoll, false)) } else { return Ok(None) }
         Err(_) => return Ok(None)
       }
@@ -554,7 +585,7 @@ fn collect_prepared_from_steps[C : ReadCatalog](
         expected_left_cols: left_cols, right_cols, right_flags, combined_cols, combined_flags,
         right_nulls: Array::make(right_cols.length(), Value::Null), right_zero_subs: Array::make(right_cols.length(), 0), right_null_rids,
         static_predicates, left_where, right_where, left_hints, right_hints, left_order_by_matches: left_ob_matches,
-        left_access, bound_cross_prefilter, probe, bound_on, on_prog: ProgSlot::new(),
+        left_access, bound_cross_prefilter, probe, bound_on, on_prog: ProgSlot::new(), early_stop_cache: None,
       })
     }
     _ => ()

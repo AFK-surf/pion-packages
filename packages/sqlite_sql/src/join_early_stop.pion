@@ -41,11 +41,48 @@ fn try_early_stop_join_probe[C : ReadCatalog](
   if jstep_matched is Some(s) && s.probe is Some(planned) {
     let probe = planned.for_driver(catalog, s, driver.rows.length(), probe_projection, ctx, visited_views, has_early_stop=true)
     guard probe is RightDriverIndex(tname, ralias, ix, stat1_rows, is_forced, needed, compiled_needs_sort, _, guards, ccols, _, _, _, _) else { return Ok(None) }
-    if (!is_forced && compiled_needs_sort) || (driver_rows > 0L && right_where_has_unique_lookup(catalog, right_ref, right_where, params, ctx)) { return Ok(None) }
+    if !is_forced && compiled_needs_sort { return Ok(None) }
+    let epoch = catalog.plan_epoch()
+    let sel_partial : Option[(String, IndexMeta)] = if ix.where_clause is Some(_) { Some((ralias, ix)) } else { None }
+    let on_raw : Option[Expr] = match partial_index_join_condition(
+      catalog, right_ref, cond, selected=sel_partial,
+    ) { JoinOn(e) => Some(e); _ => None }
+    let ec = match s.early_stop_cache {
+      Some(c) if c.plan_epoch == epoch && c.ix_name == ix.name && same_opt_expr(c.right_where_raw, right_where) &&
+      same_opt_expr(c.where_raw, where_raw) && same_opt_expr(c.on_raw, on_raw) &&
+      physical_equal(c.combined_cols, s.combined_cols) => c
+      _ => {
+        guard catalog.get_table(tname) is Some(schema) else { return Ok(None) }
+        let rw_uniq : Option[Bool] = match right_where {
+          None => Some(false)
+          Some(rw) => if !expr_contains_param_or_column(rw) {
+            Some(right_where_has_unique_lookup(catalog, right_ref, right_where, params, ctx))
+          } else { None }
+        }
+        let bound_on = match on_raw { Some(oe) => Some(prebind_expr_slots(oe, s.combined_cols)); None => None }
+        let bound_where = early_stop_strip_where(where_raw, join_type, counts, ralias, s.right_cols, ix, s.combined_cols)
+        let built = EarlyStopCache::{
+          plan_epoch: epoch, ix_name: ix.name, right_schema: schema, right_where_raw: right_where,
+          right_where_unique: rw_uniq, where_raw, on_raw, combined_cols: s.combined_cols,
+          bound_on, on_prog: ProgSlot::new(), bound_where, where_prog: ProgSlot::new(),
+        }
+        s.early_stop_cache = Some(built)
+        built
+      }
+    }
+    let rw_is_unique = match ec.right_where_unique {
+      Some(b) => b
+      None => right_where_has_unique_lookup(catalog, right_ref, right_where, params, ctx)
+    }
+    if driver_rows > 0L && rw_is_unique { return Ok(None) }
     if !is_forced && ((stat1_rows is Some(sc) && driver_rows >= sc) || (stat1_rows is None && driver_rows >= (if ix.unique || ccols.length() >= 2 { 100000L } else { 1000L }))) { return Ok(None) }
     if !eval_probe_guards(catalog, guards, driver, params, ctx, left_keys)? { return Ok(None) }
-    guard catalog.get_table(tname) is Some(schema) && materialize_probe_cols(catalog, ccols, driver, params, ctx, left_keys)? is Some(best_cols) else { return Ok(None) }
-    return stream_probe_join_early_stop(catalog, schema, ralias, s.right_cols, ix, best_cols, needed, join_type, cond, right_ref, driver, where_raw, cap, params, ctx, left_keys, counts, s.combined_cols, s.combined_flags, s.right_nulls, s.right_zero_subs, s.right_null_rids)
+    guard materialize_probe_cols(catalog, ccols, driver, params, ctx, left_keys)? is Some(best_cols) else { return Ok(None) }
+    return stream_probe_join_early_stop(
+      catalog, ec.right_schema, ralias, s.right_cols, ix, best_cols, needed, join_type, cond,
+      right_ref, driver, where_raw, cap, params, ctx, left_keys, counts, s.combined_cols,
+      s.combined_flags, s.right_nulls, s.right_zero_subs, s.right_null_rids, cached=Some(ec),
+    )
   }
   if driver_rows > 0L && right_where_has_unique_lookup(catalog, right_ref, right_where, params, ctx) { return Ok(None) }
   guard right_ref is RefTable(schema_name, name, alias_opt, hint) && !(hint is NotIndexed) &&
@@ -86,16 +123,28 @@ fn stream_probe_join_early_stop[C : ReadCatalog](
   early_stop_limit : Int64, params : QueryParams, ctx : EvalCtx, left_keys : Array[JoinKeyResult],
   alias_counts : Map[String, Int], combined_cols : Array[BoundCol], combined_flags : Array[(String, Bool)],
   right_nulls : Array[Value], right_zero_subs : Array[Int], right_null_rids : Array[(String, Bool, Option[Int64])],
+  cached : Option[EarlyStopCache] = None,
 ) -> Result[Option[BoundSource], SqlError] {
-  let sel_partial : Option[(String, IndexMeta)] = if ix.where_clause is Some(_) { Some((alias, ix)) } else { None }
-  let on_raw : Option[Expr] = match partial_index_join_condition(catalog, right_ref, cond, selected=sel_partial) { JoinOn(e) => Some(e); _ => None }
+  let on_raw : Option[Expr] = match cached {
+    Some(ec) => ec.on_raw
+    None => {
+      let sel_partial : Option[(String, IndexMeta)] = if ix.where_clause is Some(_) { Some((alias, ix)) } else { None }
+      match partial_index_join_condition(catalog, right_ref, cond, selected=sel_partial) { JoinOn(e) => Some(e); _ => None }
+    }
+  }
   if on_raw is Some(oe) && where_needs_match_prep(oe) { return Ok(None) }
   let empty_out = BoundSource::{ cols: combined_cols, table_rowid_flags: combined_flags, rows: [], row_subtypes: [] }
   if early_stop_limit <= 0L || driver.rows.length() == 0 { return Ok(Some(empty_out)) }
 
-  let on_filter = match on_raw { Some(oe) => Some(WhereFilter::new(prebind_expr_slots(oe, combined_cols), combined_cols)); None => None }
-  let where_filter = match early_stop_strip_where(where_raw, join_type, alias_counts, alias, right_cols, ix, combined_cols) {
-    Some(wb) => Some(WhereFilter::new(wb, combined_cols)); None => None
+  let on_filter = match cached {
+    Some(ec) => match ec.bound_on { Some(bo) => Some(WhereFilter::new(bo, combined_cols, slot=Some(ec.on_prog))); None => None }
+    None => match on_raw { Some(oe) => Some(WhereFilter::new(prebind_expr_slots(oe, combined_cols), combined_cols)); None => None }
+  }
+  let where_filter = match cached {
+    Some(ec) => match ec.bound_where { Some(bw) => Some(WhereFilter::new(bw, combined_cols, slot=Some(ec.where_prog))); None => None }
+    None => match early_stop_strip_where(where_raw, join_type, alias_counts, alias, right_cols, ix, combined_cols) {
+      Some(wb) => Some(WhereFilter::new(wb, combined_cols)); None => None
+    }
   }
   let key_colls : Array[sqlite_verify_core::Collation] = []
   for bc in best_cols {
