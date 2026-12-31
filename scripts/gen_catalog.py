@@ -512,6 +512,8 @@ PACKAGE_META = {
                   ["wireguard", "vpn", "replay", "cookie", "allowedips", "tunnel", "transport", "ml-kem", "post-quantum"]),
     "woff2": ("media-graphics", "WOFF 2.0 and WOFF 1.0 web font decoders to TrueType/OpenType SFNT",
               ["woff2", "woff", "font", "ttf", "otf", "sfnt", "字体"]),
+    "xlsx": ("markup-docs", "Read-only OOXML/ECMA-376 XLSX/XLSM parser: sheets, styles, dates, merges, freeze panes, CSV & ParseLimits",
+             ["xlsx", "xlsm", "excel", "spreadsheet", "ooxml", "ecma-376", "opc", "worksheet", "csv", "表格"]),
     "xml": ("data-formats", "XML 1.0 + Namespaces streaming pull parser, read-only DOM and strict writer (XXE-safe)",
             ["xml", "namespace", "dom", "sax", "pull-parser", "writer", "解析"]),
     "xpath": ("query-lang", "W3C XPath 1.0 query engine with all axes and core functions over xml documents",
