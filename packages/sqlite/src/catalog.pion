@@ -360,10 +360,17 @@ struct DiskVirtualTable {
   schema : sqlite_sql::SchemaObject
 }
 
+trait ShmWriterHandle {
+  fn set_default_encoding(self, enc : sqlite_verify_core::TextEnc) -> Unit
+  fn begin_txn(self, committed : sqlite_storage::Pager) -> Result[sqlite_storage::WriteTxn, sqlite_storage::StorageError]
+  fn close_handle(self) -> Unit
+}
+
 enum Writer {
   Reader
   Rollback(sqlite_storage::WritePager)
   Wal(sqlite_storage::WalWriter)
+  ShmWal(dyn ShmWriterHandle)
 }
 
 enum SavepointName {
@@ -514,6 +521,7 @@ pub struct StorageCatalog {
   priv mut error : Option[sqlite_sql::SqlError]
   priv mut failed : Bool
   priv mut wal_checkpoint_allowed : Bool
+  priv mut on_shm_commit : Option[(Bool) -> Result[Unit, sqlite_sql::SqlError]]
   priv mut pending_auto_vacuum : Option[Int64]
   priv mut suppress_commit_hook : Bool
   priv mut in_commit_hook : Bool
@@ -681,6 +689,7 @@ fn StorageCatalog::open(raw_storage : dyn sqlite_storage::WalStorage, codec : Op
     recursive_triggers: false, legacy_alter_table: false, last_rowid: 0L, changed: 0L, changed_total: 0L,
     has_fts_v3: false, fts_v3_internal: false,
     stmt_fk: 0L, deferred_fk: 0L, error: None, failed: false, wal_checkpoint_allowed: !read_view, pending_auto_vacuum: None, suppress_commit_hook: false, in_commit_hook: false, clear_pending_av_on_commit: false, extensions, cached_ext_hooks: None, vtab_registry_version: 0L, temp_schema_version: 0L, settings_version: 0L, stat_version: 0L, stats: None, stats_stale: true, plan_deps: None, virtual_tables: Map::new(), disk_virtual_tables: [], virtual_undo: [], drop_virtual_fault: 0, fts_aux_cache: None,
+    on_shm_commit: None,
     temp_db: sqlite_sql::MemoryCatalog::new(), builtin_json_each: true, scratch_rec: None, scratch_ubuf: None, deferred_seek_cache: None,
   }
   if schema_error is Some(_) {
@@ -711,6 +720,7 @@ fn StorageCatalog::refresh(self : StorageCatalog) -> Result[Unit, sqlite_sql::Sq
     Reader | Rollback(_) => {
       self.committed = storage_result(sqlite_storage::Pager::open_with_codec(self.storage.writable().reader(), self.codec))?
     }
+    ShmWal(_) => ()
     Wal(wal) => {
       let snap = storage_result(wal.snapshot())?
       self.snapshot = Some(snap)
@@ -828,6 +838,7 @@ fn StorageCatalog::refresh_file_view(self : StorageCatalog, force_reload_schema 
       }
     }
   }
+  if self.writer is ShmWal(sw) { sw.close_handle() }
   if !keep_wal { self.writer = Reader }
   self.refresh()?
   let wal = pager_is_wal(self.committed)?
@@ -862,6 +873,20 @@ fn StorageCatalog::refresh_shm_view(self : StorageCatalog, pager : sqlite_storag
   if !same_schema { return self.reload_catalog_objects() }
   self.schema_doubt = true
   self.refresh_virtual_table_data()
+}
+
+fn StorageCatalog::open_shm_writer(self : StorageCatalog, w : dyn ShmWriterHandle) -> Result[Unit, sqlite_sql::SqlError] {
+  if self.writer is Wal(wal) { storage_result(wal.close())? }
+  self.writer = ShmWal(w); Ok(())
+}
+
+fn StorageCatalog::refresh_shm_after_write(
+  self : StorageCatalog, p : sqlite_storage::Pager, ok : Bool,
+) -> Result[Unit, sqlite_sql::SqlError] {
+  self.committed = p
+  let cookie = pager_schema_cookie(p)?
+  if !(self.schema_current && (ok || !self.schema_doubt || self.schema_cookie == cookie)) { return self.reload_catalog_objects() }
+  self.schema_cookie = cookie; if ok { self.schema_doubt = false }; Ok(())
 }
 
 fn StorageCatalog::open_file_writer(self : StorageCatalog) -> Result[Unit, sqlite_sql::SqlError] {
@@ -967,6 +992,7 @@ fn StorageCatalog::set_default_encoding(self : StorageCatalog, enc : sqlite_veri
     match self.writer {
       Rollback(wp) => wp.set_default_encoding(enc)
       Wal(wal) => wal.set_default_encoding(enc)
+      ShmWal(sw) => sw.set_default_encoding(enc)
       Reader => ()
     }
   }
@@ -1030,6 +1056,10 @@ fn StorageCatalog::ensure_txn_internal(self : StorageCatalog, header_only : Bool
       writer.set_default_encoding(self.default_encoding)
       if header_only { writer.begin_header_only() } else { writer.begin() }
     }
+    ShmWal(writer) => {
+      writer.set_default_encoding(self.default_encoding)
+      writer.begin_txn(self.committed)
+    }
   })?
   txn.set_max_page_count(self.max_page_count)
   self.txn_header_only = header_only
@@ -1087,9 +1117,9 @@ fn StorageCatalog::end_storage_txn(self : StorageCatalog, commit : Bool) -> Resu
         "persist" => sqlite_storage::JournalMode::Persist
         _ => sqlite_storage::JournalMode::Delete
       }, sync_mode=self.wal_sync_mode())
-      Wal(_) => {
+      Wal(_) | ShmWal(_) => {
         self.close_snapshot()
-        match txn.commit_wal_frames(!self.wal_checkpoint_allowed, self.wal_sync_mode()) {
+        match txn.commit_wal_frames(!self.wal_checkpoint_allowed || self.writer is ShmWal(_), self.wal_sync_mode()) {
           Ok(frames) => { wal_frames = frames; Ok(()) }
           Err(error) => Err(error)
         }
@@ -1114,6 +1144,14 @@ fn StorageCatalog::end_storage_txn(self : StorageCatalog, commit : Bool) -> Resu
   }
   if do_commit {
     if clear_pending_av { self.pending_auto_vacuum = None }
+    if self.writer is ShmWal(_) {
+      if self.on_shm_commit is Some(cb) && cb(schema_checked) is Err(e) {
+        self.failed = true
+        return Err(e)
+      }
+      if wal_frames > 0 { self.wal_hook_frames = wal_frames }
+      return Ok(())
+    }
     if self.wal_checkpoint_allowed && self.writer is Wal(wal) && self.wal_autocheckpoint > 0 && wal.frame_count() >= self.wal_autocheckpoint {
       self.close_snapshot()
       if wal.checkpoint(sqlite_storage::CheckpointMode::CheckpointPassive, sync_mode=self.wal_sync_mode()) is Err(error) {

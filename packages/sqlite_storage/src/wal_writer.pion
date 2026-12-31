@@ -389,28 +389,30 @@ pub fn WalWriter::begin_header_only(self : WalWriter) -> Result[WriteTxn, Storag
   self.begin_internal(true)
 }
 
-fn WalWriter::begin_internal(self : WalWriter, allow_auto_vacuum : Bool) -> Result[WriteTxn, StorageError] {
-  require_wal_available(self)?
-  if self.active { return Err(Io("SQLite storage is busy")) }
-  let base = wal_pager(self, self.index.frames.length() != 0, None)?
+fn new_wal_txn(owner : TxOwner, base : Pager, enc : sqlite_verify_core::TextEnc) -> Result[WriteTxn, StorageError] {
   let page_one = base.read_btree_page(1U)?
-  let _ = allow_auto_vacuum
-  if page_one[18].to_int() != 2 || page_one[19].to_int() != 2 {
-    return Err(Io("SQLite WAL writes require WAL mode"))
-  }
-  if base.header.schema_format > 0 && base.header.schema_format < 4 {
-    return Err(Io("SQLite writes require schema format 4"))
-  }
+  if page_one[18].to_int() != 2 || page_one[19].to_int() != 2 { return Err(Io("SQLite WAL writes require WAL mode")) }
+  if base.header.schema_format > 0 && base.header.schema_format < 4 { return Err(Io("SQLite writes require schema format 4")) }
   let header = if base.header.encoding is None {
-    sqlite_verify_core::DbHeader::{ ..base.header, encoding: Some(self.default_encoding) }
+    sqlite_verify_core::DbHeader::{ ..base.header, encoding: Some(enc) }
   } else { base.header }
   let tx = WriteTxn::{
-    owner: WalOwner(self), base: Pager::{ ..base, header }, base_header: Bytes::new(0), page_count: base.page_count,
-    max_page_count: 4294967294L, dirty: Map::new(), write_nodes: FixedArray::make(128, None), undo_buf: Map::new(), undo: None, savepoints: [], savepoint_pool: [], state: Editing, cached_view: None,
+    owner, base: Pager::{ ..base, header }, base_header: Bytes::new(0), page_count: base.page_count,
+    max_page_count: 4294967294L, dirty: Map::new(), write_nodes: FixedArray::make(128, None), undo_buf: Map::new(),
+    undo: None, savepoints: [], savepoint_pool: [], state: Editing, cached_view: None,
     has_ptrmap: base.page_count > 0U && page_one.length() >= 56 && be32(page_one, 52) != 0U, single_record_edit: false,
     hint_r0: 0U, hint_l0: 0U, hint_r1: 0U, hint_l1: 0U, hint_ctrl: 0, hint_bounds: None, leaf_hints: None,
   }
   validate_freelist(tx)?
+  Ok(tx)
+}
+
+fn WalWriter::begin_internal(self : WalWriter, allow_auto_vacuum : Bool) -> Result[WriteTxn, StorageError] {
+  require_wal_available(self)?
+  if self.active { return Err(Io("SQLite storage is busy")) }
+  let base = wal_pager(self, self.index.frames.length() != 0, None)?
+  let _ = allow_auto_vacuum
+  let tx = new_wal_txn(WalOwner(self), base, self.default_encoding)?
   self.active = true
   Ok(tx)
 }
@@ -546,46 +548,54 @@ pub fn WriteTxn::commit_wal(self : WriteTxn, preserve_frames : Bool = false, syn
 
 /// Commit and report the total WAL frames, or zero if no pages were written.
 pub fn WriteTxn::commit_wal_frames(self : WriteTxn, preserve_frames : Bool, sync_mode : WalSyncMode) -> Result[Int, StorageError] {
-  guard self.owner is WalOwner(writer) else { return Err(Io("use commit for a rollback transaction")) }
-  require_wal_available(writer)?
   if !(self.state is Editing) { return Err(Io("SQLite storage is busy")) }
+  match self.owner {
+    RollbackWriter(_) => return Err(Io("use commit for a rollback transaction"))
+    WalOwner(w) => require_wal_available(w)?
+    ShmWalOwner(_) => ()
+  }
   if self.dirty.keys().length() == 0 {
     self.state = Done
-    writer.active = false
+    match self.owner { WalOwner(w) => w.active = false; ShmWalOwner(sw) => sw.clear_active(); _ => () }
     return Ok(0)
   }
-  if tx_auto_vacuum(self)? == 1 {
-    while incr_vacuum_step(self)? {}
+  if tx_auto_vacuum(self)? == 1 { while incr_vacuum_step(self)? {} }
+  let need_page1 = match self.owner {
+    ShmWalOwner(sw) =>
+    self.dirty.contains(1U) || self.page_count != self.base.page_count ||
+    self.base.header.schema_format == 0 || sw.is_empty_wal()
+    WalOwner(writer) => {
+      let will_recycle = !preserve_frames && writer.index.frames.length() != 0 &&
+      writer.index.backfilled == writer.index.frames.length() && !has_wal_readers(writer)
+      self.dirty.contains(1U) || self.page_count != self.base.page_count ||
+      self.base.header.schema_format == 0 || writer.index.frames.length() == 0 ||
+      will_recycle || !(wal_epoch_has_bumped_page1(writer, self)?)
+    }
+    _ => false
   }
-  // Only skip rewriting page 1 when the current active WAL epoch already
-  // carries a page 1 frame whose change_counter differs from the main DB
-  // file's page 1 (so an external C SQLite wal_checkpoint(TRUNCATE) is
-  // guaranteed to advance main page 1 change_counter for peer visibility).
-  let will_recycle = !preserve_frames &&
-  writer.index.frames.length() != 0 &&
-  writer.index.backfilled == writer.index.frames.length() &&
-  !has_wal_readers(writer)
-  let need_page1 = self.dirty.contains(1U) ||
-  self.page_count != self.base.page_count ||
-  self.base.header.schema_format == 0 ||
-  writer.index.frames.length() == 0 ||
-  will_recycle ||
-  !(wal_epoch_has_bumped_page1(writer, self)?)
-  if need_page1 {
-    stage_commit_header(self, true)?
-  }
+  if need_page1 { stage_commit_header(self, true)? }
   let pages = self.dirty.keys()
   self.state = Done
-  writer.active = false
-  writer.changing = true
-  let result = append_wal(writer, self, pages, preserve_frames, sync_mode)
-  self.release_buffers()
-  writer.changing = false
-  if result is Err(_) { writer.failed = true }
-  result?
-  Ok(writer.frame_count())
+  match self.owner {
+    ShmWalOwner(sw) => {
+      sw.clear_active()
+      let res = sw.commit_shm_frames(self, pages, sync_mode)
+      self.release_buffers()
+      res
+    }
+    WalOwner(writer) => {
+      writer.active = false
+      writer.changing = true
+      let result = append_wal(writer, self, pages, preserve_frames, sync_mode)
+      self.release_buffers()
+      writer.changing = false
+      if result is Err(_) { writer.failed = true }
+      result?
+      Ok(writer.frame_count())
+    }
+    _ => Err(Io("use commit for a rollback transaction"))
+  }
 }
-
 fn append_wal(writer : WalWriter, tx : WriteTxn, pages : Array[UInt], preserve_frames : Bool, sync_mode : WalSyncMode) -> Result[Unit, StorageError] {
   let index = writer.index
   let did_reset = !preserve_frames && index.frames.length() != 0 && index.backfilled == index.frames.length() && !has_wal_readers(writer)
