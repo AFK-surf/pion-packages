@@ -323,6 +323,7 @@ pub struct ShmWalWriter {
   pub mut default_encoding : sqlite_verify_core::TextEnc
   mut active : Bool
   mut frame_scratch : Bytes
+  mut batch_scratch : Bytes
   pub mut last_committed : Option[(WalIndexHdr, Bytes)]
   pub mut fail_sync_for_test : Bool
 }
@@ -332,9 +333,10 @@ pub fn ShmWalWriter::open(
   codec : Option[dyn PageCodec], encoding : sqlite_verify_core::TextEnc = sqlite_verify_core::TextEnc::Utf8,
 ) -> Result[ShmWalWriter, StorageError] {
   (storage as dyn WalStorage).wal_claim()?
+  storage.io_counter.note_wal_page_size(page_size)
   Ok(ShmWalWriter::{
     conn, storage, snap, page_size, codec, default_encoding: encoding, active: false,
-    frame_scratch: Bytes::new(0), last_committed: None, fail_sync_for_test: false,
+    frame_scratch: Bytes::new(0), batch_scratch: Bytes::new(0), last_committed: None, fail_sync_for_test: false,
   })
 }
 
@@ -362,29 +364,55 @@ fn wal_shm_commit_frames(
     (WalHeader::{ little: hdr.big_end_cksum.to_int() == 0, checkpoint_seq: 0U, salt1: hdr.a_salt.0, salt2: hdr.a_salt.1 },
       hdr.a_frame_cksum, hdr.big_end_cksum)
   }
-  if writer.codec is None && writer.frame_scratch.length() != wal_frame_header_size + size {
-    writer.frame_scratch = Bytes::new(wal_frame_header_size + size)
+  let frame_len = wal_frame_header_size + size
+  let max_batch = wal_write_batch_frames(frame_len)
+  let buf = if pages.length() <= 1 {
+    if pages.length() == 1 && writer.frame_scratch.length() != frame_len {
+      writer.frame_scratch = Bytes::new(frame_len)
+    }
+    writer.frame_scratch
+  } else {
+    writer.batch_scratch = ensure_wal_write_scratch(writer.batch_scratch, pages.length(), frame_len)
+    writer.batch_scratch
   }
-  let flen = (wal_frame_header_size + size).to_int64()
+  let flen = frame_len.to_int64()
   let mut rolling = init_rolling; let mut appended = 0L
   let undo = fn(e : StorageError) -> Result[Int, StorageError] { let _ = wal_index_undo(writer.conn, start, start + appended); Err(e) }
+  let mut batch_start = 0
+  let mut batch_count = 0
   for i, page in pages {
     guard tx.dirty.get(page) is Some(payload) else { return undo(Corrupt) }
     if !valid_page_number(size, page) || payload.length() != size { return undo(Corrupt) }
     let db_size = if i == pages.length() - 1 { tx.page_count } else { 0U }
-    let (encoded, next) = match writer.codec {
-      None => (writer.frame_scratch, encode_wal_frame_into(writer.frame_scratch, stamp, page, db_size, payload, rolling))
+    let off = batch_count * frame_len
+    let next = match writer.codec {
+      None => encode_wal_frame_at(buf, off, stamp, page, db_size, payload, rolling)
       Some(_) => {
-        let frame = wal_frame_header(stamp, page, db_size, size)
-        match encode_page(writer.codec, WalPage(frame.slice(0, wal_frame_header_size)), payload) {
-          Ok(sealed) => finish_wal_frame(stamp, frame, sealed, rolling)
+        put_wal_frame_header_at(buf, off, stamp, page, db_size)
+        put32(buf, off + 16, 0U)
+        put32(buf, off + 20, 0U)
+        let hdr_view = buf.slice(off, off + wal_frame_header_size)
+        match encode_page(writer.codec, WalPage(hdr_view), payload) {
+          Ok(sealed) => finish_wal_frame_at(buf, off, stamp, sealed, rolling)
           Err(e) => return undo(e)
         }
       }
     }
-    if ws.wal_write(wal_header_size.to_int64() + (start + i.to_int64()) * flen, encoded) is Err(e) { return undo(e) }
-    if wal_index_append_slot(writer.conn, start + i.to_int64() + 1L, page) is Err(e) { return undo(e) }
-    appended = appended + 1L; rolling = next
+    rolling = next
+    batch_count = batch_count + 1
+    if batch_count == max_batch || i == pages.length() - 1 {
+      let nbytes = batch_count * frame_len
+      let chunk = if nbytes == buf.length() { buf } else { buf.slice(0, nbytes) }
+      let wal_off = wal_header_size.to_int64() + (start + batch_start.to_int64()) * flen
+      if ws.wal_write(wal_off, chunk) is Err(e) { return undo(e) }
+      for j in 0..<batch_count {
+        let idx = batch_start + j
+        if wal_index_append_slot(writer.conn, start + idx.to_int64() + 1L, pages[idx]) is Err(e) { return undo(e) }
+        appended = appended + 1L
+      }
+      batch_start = i + 1
+      batch_count = 0
+    }
   }
   if writer.fail_sync_for_test { return undo(Io("injected wal_sync failure")) }
   if (sync_mode is Full || sync_mode is Extra) && ws.wal_sync() is Err(e) { return undo(e) }
