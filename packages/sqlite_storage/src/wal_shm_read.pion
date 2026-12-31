@@ -416,3 +416,175 @@ impl ShmWalOwnerHandle for ShmWalWriter {
     wal_shm_commit_frames(self, tx, pages, sync_mode)
   }
 }
+
+// Backfill frames in (n_backfill, mx_safe] from -wal into main DB and advance nBackfill
+// (walCheckpoint, wal.c:2180-2380).
+fn wal_shm_backfill(
+  conn : ShmConn, storage : FileStorage, v0 : fs::MapView, n_backfill : Int64,
+  mx_safe : Int64, mx_frame : Int64, mx_page : UInt, sz_page : Int,
+  codec : Option[dyn PageCodec], sync_mode : WalSyncMode,
+) -> Result[Unit, StorageError] {
+  if !(sync_mode is Off) {
+    let had_claim = storage.wal_claimed
+    if !had_claim { (storage as dyn WalStorage).wal_claim()? }
+    let sr = (storage as dyn WalStorage).wal_sync()
+    if !had_claim { (storage as dyn WalStorage).wal_release() }
+    sr?
+  }
+  storage.refresh_wal_fd()?
+  let latest : Map[UInt, Int64] = Map::new()
+  let page_cap = if mx_safe == mx_frame { mx_page } else { 0xffffffffU }
+  let mut f = n_backfill + 1L
+  while f <= mx_safe {
+    let reg = wal_frame_region(f)
+    let r = reg.to_int()
+    guard conn.map_region(r, false)? is Some(_) else { return Err(Io("shm map")) }
+    let si = (f - wal_region_first_frame(reg)).to_int()
+    let pg = conn.views[r].load_u32(wal_region_pgno_offset(reg, si))
+    if pg > 0U && pg <= page_cap { latest.set(pg, f) }
+    f = f + 1L
+  }
+  let pages : Array[Int64] = []
+  for pg in latest.keys() { pages.push(pg.to_int64()) }
+  pages.sort()
+  fs::memory_barrier()
+  v0.store_u32(WALINDEX_NBACKFILL_ATTEMPTED_OFF, mx_safe.to_int().to_uint())
+  fs::memory_barrier()
+  let flen = (wal_frame_header_size + sz_page).to_int64()
+  let (rs, ws) = (storage as dyn Storage, storage as dyn WritableStorage)
+  let had_wl = storage.shm_write_locked
+  storage.set_shm_write_locked(true, reset_verified=false)
+  let write_pages = fn() -> Result[Unit, StorageError] {
+    for pg64 in pages {
+      let pg = pg64.to_uint64().to_uint()
+      guard latest.get(pg) is Some(frame) else { continue }
+      let foff = wal_header_size.to_int64() + (frame - 1L) * flen
+      let out = match codec {
+        None => rs.read_wal(foff + wal_frame_header_size.to_int64(), sz_page)?
+        Some(_) => {
+          let raw = rs.read_wal(foff, wal_frame_header_size + sz_page)?
+          let plain = decode_page(codec, WalPage(raw.slice(0, wal_frame_header_size)), raw.slice(wal_frame_header_size, raw.length()))?
+          encode_page(codec, MainPage(pg), plain)?
+        }
+      }
+      ws.write_at((pg64 - 1L) * sz_page.to_int64(), out)?
+    }
+    Ok(())
+  }
+  let wr = write_pages()
+  storage.set_shm_write_locked(had_wl, reset_verified=false)
+  wr?
+  if mx_safe == mx_frame {
+    let target_len = mx_page.to_int64() * sz_page.to_int64()
+    if rs.main_len() > target_len { ws.truncate(target_len)? }
+  }
+  if !(sync_mode is Off) { ws.sync()? }
+  fs::memory_barrier()
+  v0.store_u32(WALINDEX_NBACKFILL_OFF, mx_safe.to_int().to_uint())
+  fs::memory_barrier()
+  Ok(())
+}
+
+// Multi-mode WAL -shm checkpoint (PASSIVE|FULL|RESTART|TRUNCATE), aligned with C SQLite 3.55.0
+// walCheckpoint / sqlite3WalCheckpoint (wal.c:2180-2450, 4140-4270).
+pub fn wal_shm_checkpoint(
+  conn : ShmConn, storage : FileStorage, mode : CheckpointMode, sync_mode : WalSyncMode,
+  page_size : Int, codec : Option[dyn PageCodec], wait_excl : (Int, Int) -> Result[Bool, StorageError],
+) -> Result[(Bool, Int, Int), StorageError] {
+  if conn.readonly { return Err(Io("SQLite file was opened read-only")) }
+  let passive = mode is CheckpointPassive
+  let lock_excl = fn(off : Int, n : Int) -> Result[Bool, StorageError] {
+    if passive { conn.shm_lock(off, n, true, true) } else { wait_excl(off, n) }
+  }
+  if !lock_excl(SHM_CKPT_LOCK, 1)? { return Ok((true, -1, -1)) }
+  let mut hold_write = false
+  let mut hold_read0 = false
+  let mut hold_read14 = false
+  let run = fn() -> Result[(Bool, Int, Int), StorageError] {
+    if !passive {
+      if !wait_excl(SHM_WRITE_LOCK, 1)? { return Ok((true, -1, -1)) }
+      hold_write = true
+    }
+    let mut hdr_opt = match try_usable_hdr(conn, page_size)? { (_, Some((h, _))) => Some(h); _ => None }
+    if hdr_opt is None {
+      if !hold_write {
+        if !lock_excl(SHM_WRITE_LOCK, 1)? { return Ok((true, -1, -1)) }
+        hold_write = true
+      }
+      hdr_opt = match try_usable_hdr(conn, page_size)? { (_, Some((h, _))) => Some(h); _ => None }
+      if hdr_opt is None {
+        if !lock_excl(SHM_RECOVER_LOCK, 6)? { return Ok((true, -1, -1)) }
+        let rec = wal_index_recover(conn, storage, page_size)
+        let _ = conn.shm_lock(SHM_RECOVER_LOCK, 6, true, false)
+        rec?
+        hdr_opt = match try_usable_hdr(conn, page_size)? { (_, Some((h, _))) => Some(h); _ => None }
+      }
+    }
+    guard hdr_opt is Some(hdr) else { return Err(Corrupt) }
+    guard conn.map_region(0, true)? is Some(_) else { return Err(Io("shm map")) }
+    let v0 = conn.views[0]
+    let mx_frame = hdr.mx_frame.to_int64()
+    let sz_page = wal_index_decode_page_size(hdr.sz_page)
+    let mut n_backfill = v0.load_u32(WALINDEX_NBACKFILL_OFF).to_int64()
+    let mut mx_safe = mx_frame
+    if n_backfill < mx_frame {
+      if !lock_excl(SHM_READ_LOCK_0, 1)? {
+        return Ok((!passive, mx_frame.to_int(), n_backfill.to_int()))
+      }
+      hold_read0 = true
+      for i in 1..<5 {
+        let rm = v0.load_u32(WALINDEX_READMARK_OFF + i * 4)
+        if rm != READMARK_NOT_USED && rm.to_int64() < mx_safe {
+          if lock_excl(SHM_READ_LOCK_0 + i, 1)? {
+            let next_rm = if i == 1 { mx_safe.to_int().to_uint() } else { READMARK_NOT_USED }
+            v0.store_u32(WALINDEX_READMARK_OFF + i * 4, next_rm)
+            let _ = conn.shm_lock(SHM_READ_LOCK_0 + i, 1, true, false)?
+          } else if rm.to_int64() < mx_safe {
+            mx_safe = rm.to_int64()
+          }
+        }
+      }
+      if mx_safe > n_backfill {
+        wal_shm_backfill(conn, storage, v0, n_backfill, mx_safe, mx_frame, hdr.n_page, sz_page, codec, sync_mode)?
+        n_backfill = mx_safe
+      }
+      let _ = conn.shm_lock(SHM_READ_LOCK_0, 1, true, false)?
+      hold_read0 = false
+    }
+    if passive { return Ok((false, mx_frame.to_int(), n_backfill.to_int())) }
+    if n_backfill < mx_frame { return Ok((true, mx_frame.to_int(), n_backfill.to_int())) }
+    if mode is CheckpointFull { return Ok((false, mx_frame.to_int(), n_backfill.to_int())) }
+    if mx_frame == 0L && (mode is CheckpointRestart || (storage as dyn Storage).wal_len() <= 0L) {
+      return Ok((false, 0, 0))
+    }
+    if !wait_excl(SHM_READ_LOCK_0 + 1, 4)? { return Ok((true, mx_frame.to_int(), n_backfill.to_int())) }
+    hold_read14 = true
+    if mode is CheckpointTruncate && (mx_frame > 0L || (storage as dyn Storage).wal_len() > 0L) {
+      let had_claim = storage.wal_claimed
+      if !had_claim { (storage as dyn WalStorage).wal_claim()? }
+      storage.set_shm_write_locked(true, reset_verified=true)
+      let tr = (storage as dyn WalStorage).wal_truncate(0L)
+      storage.set_shm_write_locked(false, reset_verified=true)
+      if !had_claim { (storage as dyn WalStorage).wal_release() }
+      tr?
+    }
+    v0.store_u32(WALINDEX_READMARK_OFF + 4, 0U)
+    for i in 2..<5 { v0.store_u32(WALINDEX_READMARK_OFF + i * 4, READMARK_NOT_USED) }
+    v0.store_u32(WALINDEX_NBACKFILL_OFF, 0U)
+    v0.store_u32(WALINDEX_NBACKFILL_ATTEMPTED_OFF, 0U)
+    let next_chg = if hdr.i_change + 1U == 0U { 1U } else { hdr.i_change + 1U }
+    let next_salt2 = (storage as dyn WalStorage).wal_random_word()?
+    let reset_hdr = WalIndexHdr::{
+      ..hdr, i_change: next_chg, mx_frame: 0U, a_frame_cksum: (0U, 0U),
+      a_salt: (hdr.a_salt.0 + 1U, next_salt2), a_cksum: (0U, 0U),
+    }
+    wal_index_write_hdr(conn, reset_hdr)?
+    if mode is CheckpointTruncate { Ok((false, 0, 0)) } else { Ok((false, mx_frame.to_int(), n_backfill.to_int())) }
+  }
+  let res = run()
+  if hold_read14 { let _ = conn.shm_lock(SHM_READ_LOCK_0 + 1, 4, true, false) }
+  if hold_read0 { let _ = conn.shm_lock(SHM_READ_LOCK_0, 1, true, false) }
+  if hold_write { let _ = conn.shm_lock(SHM_WRITE_LOCK, 1, true, false) }
+  let _ = conn.shm_lock(SHM_CKPT_LOCK, 1, true, false)
+  res
+}
