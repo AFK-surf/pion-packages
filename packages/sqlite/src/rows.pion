@@ -2382,6 +2382,19 @@ pub fn StorageCatalog::seek_index_range_reverse(
   self.seek_rows_range_reverse_impl(index, root, key, lower, upper, covering_needed, visit)
 }
 
+fn table_has_real_affinity(table : sqlite_sql::TableSchema) -> Bool {
+  for col in table.columns { if col.affinity is AffReal { return true } }
+  false
+}
+
+fn mask_active_cols(mask : Array[Bool]) -> Array[Int] {
+  let out : Array[Int] = []
+  for ci, b in mask { if b { out.push(ci) } }
+  out
+}
+
+/// Two-stage deferred seek. `on_where` receives `values` as a read-only borrow valid only during the call: after a
+/// rejected row the same buffer is reused for later rows, and kept rows are handed to `on_keep` as a fresh copy.
 pub fn StorageCatalog::seek_index_deferred_staged(
   self : StorageCatalog, index_name : String, key : Array[sqlite_sql::Value],
   lower_tuple : Option[(Array[sqlite_sql::Value], Bool)], upper_tuple : Option[(Array[sqlite_sql::Value], Bool)],
@@ -2420,43 +2433,97 @@ pub fn StorageCatalog::seek_index_deferred_staged(
   let r_term = if reverse { sqlite_storage::IndexTerm::{ collation: base_term.collation, descending: !range_desc } } else { base_term }
   let start_b = if !has_range { None } else if reverse { if range_desc { s_lo } else { s_hi } } else { if range_desc { s_hi } else { s_lo } }; let mut seek_strict = false
   let (s_seek, s_terms) = match start_b { Some((sv, incl)) => { if reverse { seek_strict = !incl }; let sk = Array::with_capacity(plen + 1); let st = Array::with_capacity(plen + 1); for v in keys { sk.push(v) }; for t in prefix { st.push(t) }; sk.push(sv); st.push(base_term); (sk, st) }; None => (keys, prefix) }
+  let table_has_real_aff = table_has_real_affinity(table)
+  let missing_cols : Array[Int] = []; for ci in 0..<ncols { if !covered[ci] { missing_cols.push(ci) } }
+  let where_active : Option[Array[Int]] = Some(where_cols); let post_active : Option[Array[Int]] = Some(mask_active_cols(post_mask))
+  let missing_active : Option[Array[Int]] = Some(missing_cols)
+  // Scan-local lookup cursors keep `TableLookupCache` warm across rows; never shared with `scratch_rec`, so nested
+  // correlated scans cannot clobber them. `table_rec` serves eager lookups and is cleared when the scan returns;
+  // `lazy_rec` serves deferred loaders that may run after the scan and lives as long as they do.
+  let table_rec = sqlite_storage::RecordCursor::new(); let lazy_rec = sqlite_storage::RecordCursor::new()
+  let table_rec_rowid : Array[Int64] = [0L]; let table_rec_valid : Array[Bool] = [false]
   let ic = storage_result(sqlite_storage::IndexCursor::open(pager, root))?
-  ic.scan_range_raw(s_seek, s_terms, keys, prefix, has_range, s_lo, s_hi, r_term, reverse, seek_strict, map_storage_err, fn(p) {
+  let res = ic.scan_range_raw(s_seek, s_terms, keys, prefix, has_range, s_lo, s_hi, r_term, reverse, seek_strict, map_storage_err, fn(p) {
     if !inited {
       inited = true
       if has_where {
         let wc = Array::make(ncols, true); for ci in where_cols { wc[ci] = false }; let pw = match phys_w { Some(x) => x; None => { let x = physical_needed_mask(table, [], where_mask); phys_w = Some(x); x } }
         on_init(covered, wc, Some(fn() {
           let buf = match where_scratch_box[0] { Some(b) => b; None => { let b = Array::make(ncols, sqlite_sql::Value::Null); where_scratch_box[0] = Some(b); b } }
-          if !where_loaded[0] { guard self.find_table_row_direct_into_scratch_phys(pager, table_root, cur_rowid[0], enc, table, where_mask, pw, buf)? else { return corrupt() }; where_loaded[0] = true }; Ok(buf)
+          if !where_loaded[0] {
+            let id = cur_rowid[0]; table_rec_valid[0] = false
+            guard self.find_table_row_direct_into_cursor_phys(
+              pager, table_root, id, enc, table, where_mask, pw, buf, table_rec, active_cols=where_active, has_real_aff=table_has_real_aff,
+            )? else { return corrupt() }
+            table_rec_rowid[0] = id; table_rec_valid[0] = true; where_loaded[0] = true
+          }
+          Ok(buf)
         }))
       } else { on_init(covered, covered, None) }
     }
     if !has_where {
-      let row = self.decode_covering_record_direct(p, enc, table, partial_plan)?
-      let v = on_where(row.rowid, row.values)?; if v < 0 { return Ok(false) } else if v == 0 { return Ok(true) }
-      guard row.rowid is Some(id) else { return corrupt() }
-      let pp = match phys_p { Some(x) => x; None => { let x = physical_needed_mask(table, [], post_mask); phys_p = Some(x); x } }; let vals = row.values
-      if eager_post { guard self.find_table_row_direct_into_scratch_phys(pager, table_root, id, enc, table, post_mask, pp, vals)? else { return corrupt() }; return on_keep(row.rowid, vals, None) }
-      return on_keep(row.rowid, vals, Some(fn() { guard self.find_table_row_direct_into_scratch_phys(pager, table_root, id, enc, table, post_mask, pp, vals)? else { return corrupt() }; Ok(vals) }))
+      let (rowid, rvals, is_reuse) = if reuse_scan {
+        let sv = match scan_vals { Some(s) => s; None => { let s = Array::make(ncols, sqlite_sql::Value::Null); scan_vals = Some(s); s } }
+        (self.decode_covering_record_into(p, enc, table, partial_plan, sv, clear=false)?, sv, true)
+      } else { let r = self.decode_covering_record_direct(p, enc, table, partial_plan)?; (r.rowid, r.values, false) }
+      let v = on_where(rowid, rvals)?; if v < 0 { return Ok(false) } else if v == 0 { reuse_scan = true; return Ok(true) }
+      guard rowid is Some(id) else { return corrupt() }
+      let pp = match phys_p { Some(x) => x; None => { let x = physical_needed_mask(table, [], post_mask); phys_p = Some(x); x } }
+      let vals = if is_reuse { rvals.copy() } else { rvals }
+      if eager_post {
+        guard self.find_table_row_direct_into_cursor_phys(
+          pager, table_root, id, enc, table, post_mask, pp, vals, table_rec, active_cols=post_active, has_real_aff=table_has_real_aff,
+        )? else { return corrupt() }
+        return on_keep(rowid, vals, None)
+      }
+      return on_keep(rowid, vals, Some(fn() {
+        guard self.find_table_row_direct_into_cursor_phys(
+          pager, table_root, id, enc, table, post_mask, pp, vals, lazy_rec, active_cols=post_active, has_real_aff=table_has_real_aff,
+        )? else { return corrupt() }
+        Ok(vals)
+      }))
     }
     let (rowid, wvals, is_reuse) = if reuse_scan {
       let sv = match scan_vals { Some(s) => s; None => { let s = Array::make(ncols, sqlite_sql::Value::Null); scan_vals = Some(s); s } }
       (self.decode_covering_record_into(p, enc, table, partial_plan, sv, clear=false)?, sv, true)
     } else { let r = self.decode_covering_record_direct(p, enc, table, partial_plan)?; (r.rowid, r.values, false) }
-    guard rowid is Some(id) else { return corrupt() }; cur_rowid[0] = id; where_loaded[0] = false
+    guard rowid is Some(id) else { return corrupt() }; cur_rowid[0] = id; where_loaded[0] = false; table_rec_valid[0] = false
     let v = on_where(rowid, wvals)?; if v < 0 { return Ok(false) } else if v == 0 { reuse_scan = true; return Ok(true) }
     let vals = if is_reuse { wvals.copy() } else { wvals }
-    let (mask, phys) = if where_loaded[0] {
+    let (mask, phys, act) = if where_loaded[0] {
       if where_scratch_box[0] is Some(buf) { for ci in where_cols { vals[ci] = buf[ci] } }
-      (post_mask, match phys_p { Some(x) => x; None => { let x = physical_needed_mask(table, [], post_mask); phys_p = Some(x); x } })
+      let pp = match phys_p { Some(x) => x; None => { let x = physical_needed_mask(table, [], post_mask); phys_p = Some(x); x } }
+      (post_mask, pp, post_active)
     } else {
       let mm = match missing_mask_opt { Some(x) => x; None => { let x = Array::make(ncols, false); for ci in 0..<ncols { x[ci] = !covered[ci] }; missing_mask_opt = Some(x); x } }
-      (mm, match phys_a { Some(x) => x; None => { let x = physical_needed_mask(table, [], mm); phys_a = Some(x); x } })
+      (mm, match phys_a { Some(x) => x; None => { let x = physical_needed_mask(table, [], mm); phys_a = Some(x); x } }, missing_active)
     }
-    if eager_post { guard self.find_table_row_direct_into_scratch_phys(pager, table_root, id, enc, table, mask, phys, vals)? else { return corrupt() }; return on_keep(rowid, vals, None) }
-    on_keep(rowid, vals, Some(fn() { guard self.find_table_row_direct_into_scratch_phys(pager, table_root, id, enc, table, mask, phys, vals)? else { return corrupt() }; Ok(vals) }))
-  })?; Ok(true)
+    if eager_post {
+      // Same rowid already sits in `table_rec` from the WHERE stage: decode `post_mask` from it without a second
+      // B-tree seek or header parse, but only when the whole record is loaded (a `phys_w` prefix may stop short)
+      // and the pager is still a clean open snapshot (`on_where` may write in a transaction or close the lease).
+      let tp = table_rec.payload()
+      if where_loaded[0] && table_rec_valid[0] && table_rec_rowid[0] == id && tp.len() >= tp.record_len() && pager.is_clean_view_open() {
+        self.decode_table_row_direct_into(
+          table_rec, enc, table, id, post_mask, vals, active_cols=post_active, has_real_aff=table_has_real_aff,
+        )?
+      } else {
+        table_rec_valid[0] = false
+        guard self.find_table_row_direct_into_cursor_phys(
+          pager, table_root, id, enc, table, mask, phys, vals, table_rec, active_cols=act, has_real_aff=table_has_real_aff,
+        )? else { return corrupt() }
+      }
+      return on_keep(rowid, vals, None)
+    }
+    on_keep(rowid, vals, Some(fn() {
+      guard self.find_table_row_direct_into_cursor_phys(
+        pager, table_root, id, enc, table, mask, phys, vals, lazy_rec, active_cols=act, has_real_aff=table_has_real_aff,
+      )? else { return corrupt() }
+      Ok(vals)
+    }))
+  })
+  table_rec.clear(); table_rec_valid[0] = false
+  res?; Ok(true)
 }
 
 struct DeferredSeekCache {
@@ -2681,6 +2748,8 @@ pub fn StorageCatalog::seek_index_deferred(
     }
   }
   let phys_missing = if has_missing && !table.without_rowid { physical_needed_mask(table, [], missing_mask) } else { [] }
+  let missing_active : Option[Array[Int]] = Some(mask_active_cols(missing_mask)); let table_has_real_aff = table_has_real_affinity(table)
+  let lazy_rec = sqlite_storage::RecordCursor::new()
   let emit_record = fn(record : Array[sqlite_storage::SqlValue]) -> Result[Bool, sqlite_sql::SqlError] {
     if is_primary_btree {
       let row = self.decode_row(table, None, record)?
@@ -2693,7 +2762,11 @@ pub fn StorageCatalog::seek_index_deferred(
     if !table.without_rowid {
       guard row.rowid is Some(id) else { return corrupt() }
       let load = fn() -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError] {
-        guard self.find_table_row_direct_scratch_phys(pager, table_root, id, enc, table, missing_mask, phys_missing)? is Some(values) else { return corrupt() }
+        let values = Array::make(table.columns.length(), sqlite_sql::Value::Null)
+        guard self.find_table_row_direct_into_cursor_phys(
+          pager, table_root, id, enc, table, missing_mask, phys_missing, values, lazy_rec,
+          active_cols=missing_active, has_real_aff=table_has_real_aff,
+        )? else { return corrupt() }
         Ok(values)
       }
       return visit(row, covered, load)
@@ -2748,7 +2821,11 @@ pub fn StorageCatalog::seek_index_deferred(
         if !has_missing { return visit(row, covered, fn() { Ok(row.values) }) }
         guard row.rowid is Some(id) else { return corrupt() }
         let load = fn() -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError] {
-          guard self.find_table_row_direct_scratch_phys(pager, table_root, id, enc, table, missing_mask, phys_missing)? is Some(values) else { return corrupt() }
+          let values = Array::make(table.columns.length(), sqlite_sql::Value::Null)
+          guard self.find_table_row_direct_into_cursor_phys(
+            pager, table_root, id, enc, table, missing_mask, phys_missing, values, lazy_rec,
+            active_cols=missing_active, has_real_aff=table_has_real_aff,
+          )? else { return corrupt() }
           Ok(values)
         }
         visit(row, covered, load)

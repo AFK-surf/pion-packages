@@ -298,3 +298,262 @@ test "stage-split: LIKE ESCAPE uncovered column included in WHERE mask with and 
   }
   must_db(db.close())
 }
+
+test "stage-split: WHERE->post reuse of the looked-up record never misreads a phys_w-truncated overflow prefix" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-ss-ovf") is Ok(dir) else { panic("tmp dir") }
+  let db_path = dir + "/ovf.db"
+  let big = make_stage_split_blob("big", 8)
+  let w = must_db(Db::open(world, db_path))
+  must_db(w.exec_all(
+    "CREATE TABLE wide(id INTEGER PRIMARY KEY, grp INT, w TEXT, big TEXT, p TEXT, amt REAL);" +
+    "CREATE INDEX idx_wide_grp ON wide(grp);" +
+    "INSERT INTO wide VALUES (1, 1, 'keep', '" + big + "', 'tail-1', 5);" +
+    "INSERT INTO wide VALUES (2, 1, 'drop', '" + big + "', 'tail-2', 6);" +
+    "INSERT INTO wide VALUES (3, 1, 'keep', 'small', 'tail-3', 7.5);" +
+    "INSERT INTO wide VALUES (4, 1, 'keep', '" + big + "', 'tail-4', 8);" +
+    "INSERT INTO wide VALUES (5, 2, 'keep', 'small', 'tail-5', 9);"
+  ))
+  must_db(w.close())
+  let r = must_db(Db::open(world, db_path))
+  // WHERE reads `w` (local prefix), post reads `p`/`amt` behind the overflowing `big`: overflow rows must reload,
+  // the inline row 3 may decode straight from the WHERE-stage record. REAL affinity must still apply to `amt`.
+  // Both post columns sit in ORDER BY so they are loaded eagerly inside the scan.
+  let rows = must_db(proj_query_rows(r, "SELECT id, p, amt FROM wide WHERE grp = 1 AND w = 'keep' ORDER BY p DESC, amt"))
+  guard rows.length() == 3 else { panic("ovf: expected 3 rows, got " + rows.length().to_string()) }
+  let want_ids = [4L, 3L, 1L]
+  let want_amt = [8.0, 7.5, 5.0]
+  for i, row in rows {
+    guard row[0] is Integer(id) && id == want_ids[i] else { panic("ovf: id mismatch at " + i.to_string()) }
+    guard row[1] is Text(p) && p == "tail-" + id.to_string() else { panic("ovf: post column mismatch at " + i.to_string()) }
+    guard row[2] is Real(a) && a == want_amt[i] else { panic("ovf: REAL affinity mismatch at " + i.to_string()) }
+  }
+  // Overflow column itself as post plus a WHERE column behind the overflow.
+  let rows2 = must_db(proj_query_rows(r, "SELECT id, length(big), w FROM wide WHERE grp = 1 AND p >= 'tail-2' ORDER BY w, id"))
+  guard rows2.length() == 3 else { panic("ovf2: expected 3 rows, got " + rows2.length().to_string()) }
+  guard rows2[0][0] is Integer(2L) && rows2[0][1] is Integer(n0) && n0 == big.length().to_int64() && rows2[0][2] is Text("drop") else { panic("ovf2 row 0") }
+  guard rows2[1][0] is Integer(3L) && rows2[1][1] is Integer(5L) && rows2[1][2] is Text("keep") else { panic("ovf2 row 1") }
+  guard rows2[2][0] is Integer(4L) && rows2[2][1] is Integer(n2) && n2 == big.length().to_int64() && rows2[2][2] is Text("keep") else { panic("ovf2 row 2") }
+  must_db(r.close())
+}
+
+test "stage-split: nested correlated scans on the same table keep the outer WHERE->post record intact" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, grp INT, tag TEXT, score INT, label TEXT);" +
+    "CREATE INDEX idx_items_grp ON items(grp);" +
+    "INSERT INTO items VALUES (1, 1, 'a', 10, 'L1');" +
+    "INSERT INTO items VALUES (2, 1, 'a', 20, 'L2');" +
+    "INSERT INTO items VALUES (3, 1, 'b', 30, 'L3');" +
+    "INSERT INTO items VALUES (4, 1, 'b', 15, 'L4');" +
+    "INSERT INTO items VALUES (5, 1, 'c', 50, 'L5');"
+  ))
+  let rows = must_db(proj_query_rows(
+    db,
+    "SELECT o.id, o.label, (SELECT i.label FROM items i WHERE i.grp = 1 AND i.tag = o.tag AND i.score < o.score ORDER BY i.label LIMIT 1) " +
+    "FROM items o WHERE o.grp = 1 AND o.score >= 15 " +
+    "AND EXISTS (SELECT 1 FROM items i WHERE i.grp = 1 AND i.tag = o.tag AND i.score < o.score) ORDER BY o.label",
+  ))
+  guard rows.length() == 2 else { panic("nested: expected 2 rows, got " + rows.length().to_string()) }
+  guard rows[0][0] is Integer(2L) && rows[0][1] is Text("L2") && rows[0][2] is Text("L1") else { panic("nested row 0 mismatch") }
+  guard rows[1][0] is Integer(3L) && rows[1][1] is Text("L3") && rows[1][2] is Text("L4") else { panic("nested row 1 mismatch") }
+  must_db(db.close())
+}
+
+test "stage-split: covered-only WHERE reuses scan buffer after rejections without aliasing kept rows" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE r(id INTEGER PRIMARY KEY, grp INT, cov INT, body TEXT);" +
+    "CREATE INDEX idx_r_gc ON r(grp, cov);"
+  ))
+  for i in 1..<9 { must_db(db.exec("INSERT INTO r VALUES (" + i.to_string() + ", 1, " + i.to_string() + ", 'b" + i.to_string() + "')")) }
+  // Eager post: every kept row must carry its own (id, cov, body) even though rejected rows reuse one buffer.
+  let eager = must_db(proj_query_rows(db, "SELECT id, cov, body FROM r WHERE grp = 1 AND cov % 2 = 0 ORDER BY body DESC"))
+  guard eager.length() == 4 else { panic("eager: expected 4 rows, got " + eager.length().to_string()) }
+  for i, row in eager {
+    let want = (8 - 2 * i).to_int64()
+    guard row[0] is Integer(id) && id == want && row[1] is Integer(c) && c == want && row[2] is Text(b) && b == "b" + want.to_string() else {
+      panic("eager row " + i.to_string() + " aliased or mismatched")
+    }
+  }
+  // Lazy post: loaders run after the scan and must fill each retained copy independently.
+  let lazy = must_db(proj_query_rows(db, "SELECT id, cov, CASE WHEN cov > 4 THEN body ELSE 'none' END FROM r WHERE grp = 1 AND cov % 2 = 0 ORDER BY id"))
+  guard lazy.length() == 4 else { panic("lazy: expected 4 rows, got " + lazy.length().to_string()) }
+  for i, row in lazy {
+    let want = (2 * i + 2).to_int64()
+    let want_body = if want > 4L { "b" + want.to_string() } else { "none" }
+    guard row[0] is Integer(id) && id == want && row[1] is Integer(c) && c == want && row[2] is Text(b) && b == want_body else {
+      panic("lazy row " + i.to_string() + " aliased or mismatched")
+    }
+  }
+  must_db(db.close())
+}
+
+fn staged_fixture() -> Db {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE r(id INTEGER PRIMARY KEY, grp INT, cov INT, w TEXT, body TEXT);" +
+    "CREATE INDEX idx_r_gc ON r(grp, cov);",
+  ))
+  for i in 1..<9 {
+    let tag = if i % 2 == 0 { "keep" } else { "drop" }
+    must_db(db.exec("INSERT INTO r VALUES (" + i.to_string() + ", 1, " + i.to_string() + ", '" + tag + "', 'b" + i.to_string() + "')"))
+  }
+  db
+}
+
+test "stage-split direct: covered-only WHERE with lazy post keeps per-row copies when loaders run in reverse" {
+  let db = staged_fixture()
+  let all = [true, true, true, true, true]
+  let where_loader_seen = [0]
+  let lazy_seen = [0]
+  let rejected = [0]
+  let kept : Array[(Int64, Array[sqlite_sql::Value], () -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError])] = []
+  let ran = match db.catalog.seek_index_deferred_staged(
+    "idx_r_gc", [sqlite_sql::Value::Integer(1L)], None, None, false, all, [], [],
+    fn(_cov, _wcov, wl) { if wl is Some(_) { where_loader_seen[0] = where_loader_seen[0] + 1 } },
+    fn(_rid, vals) {
+      guard vals[2] is Integer(c) else { return Err(sqlite_sql::SqlError::Runtime("cov not covered")) }
+      if c % 2L == 0L { Ok(1) } else { rejected[0] = rejected[0] + 1; Ok(0) }
+    },
+    fn(rid, vals, load) {
+      guard rid is Some(id) && load is Some(f) else { return Err(sqlite_sql::SqlError::Runtime("expected lazy loader")) }
+      lazy_seen[0] = lazy_seen[0] + 1; kept.push((id, vals, f)); Ok(true)
+    },
+  ) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  guard ran && where_loader_seen[0] == 0 && rejected[0] == 4 && lazy_seen[0] == 4 else {
+    panic("expected !has_where + lazy branch with 4 rejected / 4 kept rows")
+  }
+  for i in 0..<kept.length() {
+    let (_, vi, _) = kept[i]
+    for j in (i + 1)..<kept.length() { let (_, vj, _) = kept[j]; guard !physical_equal(vi, vj) else { panic("kept rows alias one buffer") } }
+  }
+  let mut k = kept.length() - 1
+  while k >= 0 {
+    let (id, _, f) = kept[k]
+    let row = match f() { Ok(v) => v; Err(e) => panic(e.to_string()) }
+    guard row[0] is Integer(a) && a == id && row[2] is Integer(c) && c == id && row[4] is Text(b) && b == "b" + id.to_string() else {
+      panic("lazy row " + id.to_string() + " aliased or mismatched")
+    }
+    k = k - 1
+  }
+  must_db(db.close())
+}
+
+test "stage-split direct: error returned after the WHERE loader ran leaves the next scan clean" {
+  let db = staged_fixture()
+  let all = [true, true, true, true, true]
+  let where_needed = [false, false, false, true, false]
+  let run = fn(fail_at : Int) -> Result[Array[String], sqlite_sql::SqlError] {
+    let loader : Array[Option[() -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError]]] = [None]
+    let seen = [0]
+    let bodies : Array[String] = []
+    let _ = db.catalog.seek_index_deferred_staged(
+      "idx_r_gc", [sqlite_sql::Value::Integer(1L)], None, None, false, all, where_needed, all,
+      fn(_cov, _wcov, wl) { loader[0] = wl },
+      fn(_rid, _vals) {
+        seen[0] = seen[0] + 1
+        guard loader[0] is Some(wl) else { return Err(sqlite_sql::SqlError::Runtime("missing where loader")) }
+        let w = wl()?
+        if seen[0] == fail_at { return Err(sqlite_sql::SqlError::Runtime("injected-after-load")) }
+        if w[3] is Text("keep") { Ok(1) } else { Ok(0) }
+      },
+      fn(_rid, vals, _load) { if vals[4] is Text(b) { bodies.push(b) }; Ok(true) },
+    )?
+    Ok(bodies)
+  }
+  guard run(4) is Err(sqlite_sql::SqlError::Runtime(m)) && m == "injected-after-load" else { panic("expected injected error") }
+  guard run(0) is Ok(bodies) && bodies == ["b2", "b4", "b6", "b8"] else { panic("rerun after injected error mismatch") }
+  must_db(db.close())
+}
+
+test "stage-split direct: write inside on_where after the WHERE load keeps the scan snapshot and commits" {
+  let db = staged_fixture()
+  let all = [true, true, true, true, true]
+  let where_needed = [false, false, false, true, false]
+  must_db(db.exec("BEGIN"))
+  let loader : Array[Option[() -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError]]] = [None]
+  let bodies : Array[String] = []
+  let ran = match db.catalog.seek_index_deferred_staged(
+    "idx_r_gc", [sqlite_sql::Value::Integer(1L)], None, None, false, all, where_needed, all,
+    fn(_cov, _wcov, wl) { loader[0] = wl },
+    fn(rid, _vals) {
+      guard loader[0] is Some(wl) && rid is Some(id) else { return Err(sqlite_sql::SqlError::Runtime("missing loader")) }
+      let w = wl()?
+      guard w[3] is Text("keep") else { return Ok(0) }
+      // Same-length rewrite of the eager post column `body` on the row whose record the WHERE stage just loaded.
+      if db.exec("UPDATE r SET body = 'n" + id.to_string() + "' WHERE id = " + id.to_string()) is Err(_) {
+        return Err(sqlite_sql::SqlError::Runtime("update failed"))
+      }
+      Ok(1)
+    },
+    fn(_rid, vals, _load) { if vals[4] is Text(b) { bodies.push(b) }; Ok(true) },
+  ) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  must_db(db.exec("COMMIT"))
+  // The eager post column reads through the scan's own pager exactly as a fresh per-row lookup does (the same
+  // answer as before WHERE->post record reuse existed); the writes land once committed.
+  guard ran && bodies == ["b2", "b4", "b6", "b8"] else {
+    let sb = StringBuilder::new(); for x in bodies { sb.write_string(x); sb.write_string(",") }
+    panic("eager post diverged from a per-row lookup: " + sb.to_string())
+  }
+  let after = must_db(proj_query_rows(db, "SELECT body FROM r WHERE w = 'keep' ORDER BY id"))
+  guard after.length() == 4 && after[0][0] is Text("n2") && after[3][0] is Text("n8") else { panic("committed writes missing") }
+  must_db(db.close())
+}
+
+test "stage-split: integer-serial record under REAL affinity still decodes as REAL on the deferred path" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-ss-real") is Ok(dir) else { panic("tmp dir") }
+  let int_path = dir + "/int.db"
+  let real_path = dir + "/real.db"
+  let rows = "INSERT INTO ri VALUES (1, 1, 'keep', 5); INSERT INTO ri VALUES (2, 1, 'keep', 8); INSERT INTO ri VALUES (3, 1, 'drop', 6);"
+  let a = must_db(Db::open(world, int_path))
+  must_db(a.exec_all("CREATE TABLE ri(id INTEGER PRIMARY KEY, grp INT, w TEXT, amt INT); CREATE INDEX ix_ri ON ri(grp);" + rows))
+  must_db(a.close())
+  let b = must_db(Db::open(world, real_path))
+  must_db(b.exec_all("CREATE TABLE ri(id INTEGER PRIMARY KEY, grp INT, w TEXT, amt REAL); CREATE INDEX ix_ri ON ri(grp);" + rows))
+  must_db(b.close())
+  // Same DDL order and page size: the table B-tree is page 2 in both files. Graft the INT-stored leaf into the REAL
+  // schema file so `amt` is physically an integer serial while the column has REAL affinity.
+  guard fs::read_file(world, int_path) is Ok(int_raw) && fs::read_file(world, real_path) is Ok(real_raw) else { panic("read dbs") }
+  let page = (int_raw[16].to_int() << 8) | int_raw[17].to_int()
+  guard page >= 512 && int_raw.length() >= 2 * page && real_raw.length() >= 2 * page else { panic("unexpected page layout") }
+  for i in 0..<page { real_raw[page + i] = int_raw[page + i] }
+  guard fs::write_file(world, real_path, real_raw) is Ok(_) else { panic("write grafted db") }
+  let r = must_db(Db::open(world, real_path))
+  let got = must_db(proj_query_rows(r, "SELECT id, amt FROM ri WHERE grp = 1 AND w = 'keep' ORDER BY amt"))
+  guard got.length() == 2 && got[0][0] is Integer(1L) && got[0][1] is Real(x0) && x0 == 5.0 && got[1][0] is Integer(2L) && got[1][1] is Real(x1) && x1 == 8.0 else {
+    panic("REAL affinity not applied to integer serial")
+  }
+  must_db(r.close())
+}
+
+test "stage-split direct: write inside on_where in an already-dirty transaction reaches the eager post column" {
+  let db = staged_fixture()
+  let all = [true, true, true, true, true]
+  let where_needed = [false, false, false, true, false]
+  must_db(db.exec("CREATE TABLE other(x)"))
+  must_db(db.exec("BEGIN"))
+  // Dirty the transaction before the scan starts so the scan's pager shares the live write overlay.
+  must_db(db.exec("INSERT INTO other VALUES (1)"))
+  let loader : Array[Option[() -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError]]] = [None]
+  let bodies : Array[String] = []
+  let ran = match db.catalog.seek_index_deferred_staged(
+    "idx_r_gc", [sqlite_sql::Value::Integer(1L)], None, None, false, all, where_needed, all,
+    fn(_cov, _wcov, wl) { loader[0] = wl },
+    fn(rid, _vals) {
+      guard loader[0] is Some(wl) && rid is Some(id) else { return Err(sqlite_sql::SqlError::Runtime("missing loader")) }
+      let w = wl()?
+      guard w[3] is Text("keep") else { return Ok(0) }
+      if db.exec("UPDATE r SET body = 'n' || id WHERE id = " + id.to_string()) is Err(_) {
+        return Err(sqlite_sql::SqlError::Runtime("update failed"))
+      }
+      Ok(1)
+    },
+    fn(_rid, vals, _load) { if vals[4] is Text(b) { bodies.push(b) }; Ok(true) },
+  ) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  must_db(db.exec("COMMIT"))
+  guard ran && bodies == ["n2", "n4", "n6", "n8"] else {
+    let sb = StringBuilder::new(); for x in bodies { sb.write_string(x); sb.write_string(",") }
+    panic("eager post missed the in-transaction write: " + sb.to_string())
+  }
+  must_db(db.close())
+}
