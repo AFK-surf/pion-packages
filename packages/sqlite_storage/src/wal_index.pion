@@ -67,6 +67,14 @@ pub fn wal_region_pgno_offset(region : Int64, slot_idx : Int) -> Int {
   if region == 0L { WALINDEX_PGSZ_FIRST_OFF + slot_idx * 4 } else { slot_idx * 4 }
 }
 
+pub fn wal_region_slot_bounds(region : Int64, eff_min : Int64, mx_frame : Int64) -> (Int, Int) {
+  let (cap, base) = (wal_region_capacity(region), wal_region_first_frame(region))
+  let (cap64, lo64, hi64) = (cap.to_int64(), if eff_min > base { eff_min - base + 1L } else { 1L }, mx_frame - base + 1L)
+  let lo = if lo64 > cap64 { cap + 1 } else { lo64.to_int() }
+  let hi = if hi64 < 0L { 0 } else if hi64 < cap64 { hi64.to_int() } else { cap }
+  (lo, hi)
+}
+
 pub fn encode_wal_index_hdr(hdr : WalIndexHdr) -> Bytes {
   let buf = Bytes::new(WALINDEX_HDR_SIZE)
   put_le32(buf, 0, hdr.i_version)
@@ -108,6 +116,7 @@ pub fn validate_wal_index_hdr(hdr : WalIndexHdr, expected_page_size : Int) -> Re
 
 fn wal_index_try_hdr_raw(conn : ShmConn) -> Result[(ShmReadHdrResult, Option[Bytes]), StorageError] {
   guard conn.map_region(0, false)? is Some(_) else { return Ok((HdrUninit, None)) }
+  conn.sync_ro(0, 136)?
   let v0 = conn.views[0]
   let h1 = Bytes::new(WALINDEX_HDR_SIZE)
   let h2 = Bytes::new(WALINDEX_HDR_SIZE)
@@ -133,6 +142,7 @@ pub fn wal_index_try_hdr(conn : ShmConn) -> Result[ShmReadHdrResult, StorageErro
 // Header read method #2: whole 48-byte copy-1 read after lock + barrier.
 pub fn wal_index_read_hdr1(conn : ShmConn) -> Result[Option[Bytes], StorageError] {
   guard conn.map_region(0, false)? is Some(_) else { return Ok(None) }
+  conn.sync_ro(0, 136)?
   let h1 = Bytes::new(WALINDEX_HDR_SIZE)
   conn.views[0].read(WALINDEX_HDR1_OFF, h1, 0, WALINDEX_HDR_SIZE)
   Ok(Some(h1))
@@ -172,9 +182,7 @@ pub fn wal_find_frame_raw(conn : ShmConn, pgno : UInt, min_frame : Int64, mx_fra
     let cap = if region == 0L { HASHTABLE_NPAGE_ONE } else { HASHTABLE_NPAGE }
     let base_frame = if region == 0L { 1L } else { region * 4096L - 33L }
     let pg_base = if region == 0L { WALINDEX_PGSZ_FIRST_OFF } else { 0 }
-    let min_slot = if eff_min > base_frame { (eff_min - base_frame).to_int() + 1 } else { 1 }
-    let max_slot_raw = (mx_frame - base_frame).to_int() + 1
-    let max_slot = if max_slot_raw < cap { max_slot_raw } else { cap }
+    let (min_slot, max_slot) = wal_region_slot_bounds(region, eff_min, mx_frame)
     let mut key = hash_start
     let mut probes = 0
     let mut best_slot = 0
@@ -213,4 +221,95 @@ pub fn wal_find_frame(conn : ShmConn, pgno : UInt, min_frame : Int64, mx_frame :
   }
   let res = wal_find_frame_raw(conn, pgno, min_frame, mx_frame)
   if res > 0L { Ok(Some(res)) } else if res == 0L { Ok(None) } else { Err(Corrupt) }
+}
+
+fn zero_region(v : fs::MapView, off : Int) -> Unit {
+  let n = SHM_REGION_SIZE - off
+  v.write(off, Bytes::new(n), 0, n)
+}
+
+fn wal_index_append_slot(conn : ShmConn, i_frame : Int64, pgno : UInt) -> Result[Unit, StorageError] {
+  if i_frame < 1L || i_frame >= READMARK_NOT_USED.to_int64() || pgno == 0U { return Err(Corrupt) }
+  let reg = wal_frame_region(i_frame)
+  if reg > 2147483647L { return Err(Corrupt) }
+  let (r, si) = (reg.to_int(), (i_frame - wal_region_first_frame(reg)).to_int())
+  if si < 0 || si >= wal_region_capacity(reg) { return Err(Corrupt) }
+  guard conn.map_region(r, true)? is Some(_) else { return Err(Io("shm map")) }
+  let view = conn.views[r]
+  if si == 0 { zero_region(view, if r == 0 { WALINDEX_PGSZ_FIRST_OFF } else { 0 }) }
+  let mut key = ((pgno * HASHTABLE_HASH_KEY) & 8191U).to_int()
+  for _ in 0..<HASHTABLE_NSLOT {
+    if view.load_u16(WALINDEX_HASH_OFF + (key << 1)) == 0 {
+      view.store_u32(wal_region_pgno_offset(reg, si), pgno)
+      view.store_u16(WALINDEX_HASH_OFF + (key << 1), si + 1)
+      return Ok(())
+    }
+    key = (key + 1) & 8191
+  }
+  Err(Corrupt)
+}
+
+pub fn wal_index_recover(conn : ShmConn, storage : FileStorage, page_size : Int) -> Result[Unit, StorageError] {
+  if conn.inode_key != storage.inode_key { return Err(Io("shm inode mismatch")) }
+  let prev = if conn.views.length() > 0 || conn.map_region(0, false)? is Some(_) {
+    conn.views[0].load_u32(WALINDEX_HDR1_OFF + 8)
+  } else { 0U }
+  let next_chg = if prev + 1U == 0U { 1U } else { prev + 1U }
+  guard conn.map_region(0, true)? is Some(_) else { return Err(Io("shm map")) }
+  let v0 = conn.views[0]
+  zero_region(v0, 0)
+  storage.wal_fd_verified = false
+  storage.refresh_wal_fd()?
+  let st = storage as dyn Storage
+  let wal_len = st.wal_len()
+  if wal_len < 0L { return Err(Io("wal stat")) }
+  let mut mx_frame = 0U; let mut n_page = 0U; let mut sz_page = 0; let mut be_ck = 0.to_byte()
+  let mut fck = (0U, 0U); let mut a_salt = (0U, 0U)
+  if wal_len > wal_header_size.to_int64() {
+    let hdr_buf = Bytes::new(wal_header_size)
+    st.read_wal_into(0L, hdr_buf, 0, wal_header_size)?
+    if decode_wal_header(hdr_buf, page_size)? is Some((stamp, sroll)) {
+      be_ck = if stamp.little { 0.to_byte() } else { 1.to_byte() }
+      a_salt = (stamp.salt1, stamp.salt2); fck = sroll
+      let flen = wal_frame_header_size + page_size
+      let fcnt = (wal_len - wal_header_size.to_int64()) / flen.to_int64()
+      if fcnt > 0L {
+        let bf = 1 + 65535 / flen
+        let nf = if fcnt < bf.to_int64() { fcnt.to_int() } else { bf }
+        let scratch = Bytes::new(nf * flen); let pend : Array[UInt] = []
+        let mut rolling = sroll; let mut rf = 0L; let mut cf = 0L; let mut stopped = false
+        while rf < fcnt && !stopped {
+          let rem = fcnt - rf
+          let count = if rem < nf.to_int64() { rem.to_int() } else { nf }
+          st.read_wal_into(wal_header_size.to_int64() + rf * flen.to_int64(), scratch, 0, count * flen)?
+          for i in 0..<count {
+            let off = i * flen
+            if !wal_frame_header_valid(scratch, off, stamp) { stopped = true; break }
+            guard verify_wal_frame(scratch, off, scratch, off + wal_frame_header_size, page_size, stamp, rolling, None)? is Some(f) else {
+              stopped = true; break
+            }
+            let cur = rf + i.to_int64() + 1L
+            if cur >= READMARK_NOT_USED.to_int64() || pend.length() >= max_bytes_length { return Err(Corrupt) }
+            pend.push(f.page); rolling = f.rolling
+            if f.db_size != 0U {
+              for j, pg in pend { wal_index_append_slot(conn, cf + 1L + j.to_int64(), pg)? }
+              cf = cur; pend.clear(); mx_frame = cur.to_int().to_uint()
+              n_page = f.db_size; sz_page = wal_index_encode_page_size(page_size); fck = rolling
+            }
+          }
+          rf = rf + count.to_int64()
+        }
+      }
+    }
+  }
+  v0.store_u32(WALINDEX_NBACKFILL_OFF, 0U)
+  let rm = WALINDEX_READMARK_OFF
+  v0.store_u32(rm, 0U)
+  v0.store_u32(rm + 4, if mx_frame > 0U { mx_frame } else { READMARK_NOT_USED })
+  for i in 2..<5 { v0.store_u32(rm + i * 4, READMARK_NOT_USED) }
+  v0.store_u32(WALINDEX_NBACKFILL_ATTEMPTED_OFF, mx_frame)
+  wal_index_write_hdr(conn, WalIndexHdr::{
+    i_version: WALINDEX_MAX_VERSION, unused: 0U, i_change: next_chg, is_init: 1.to_byte(),
+    big_end_cksum: be_ck, sz_page, mx_frame, n_page, a_frame_cksum: fck, a_salt, a_cksum: (0U, 0U),
+  })
 }
