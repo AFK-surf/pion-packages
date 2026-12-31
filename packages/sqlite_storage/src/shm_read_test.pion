@@ -31,6 +31,7 @@ test "wal_try_begin_read fast path Read 0 busy falls through to slow path withou
       require_write(snap.read_slot >= 1 && snap.read_slot <= 4, "fell through to slow path read slot 1..4")
       require_write(pauses == 1, "fast path Read 0 busy must NOT count as a retry")
       shm_test_ok(snap.release(), "release snap")
+
     }
     _ => panic("expected ReadReady via slow path")
   }
@@ -362,4 +363,488 @@ test "wal_read_retry_delay_ms aligns with C SQLite ~10s backoff schedule" {
     total = total + d
   }
   require_write(total >= 9500 && total <= 10500, "100-retry budget must be ~10s, got " + total.to_string())
+}
+
+test "wal_index_append_slot single-region, duplicate pgno, and multi-region 4062->4063 auto-map" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = write_fixture_dir(world)
+  let db = fs::join(dir, "append-slot.db")
+  let s = shm_test_ok(FileStorage::open_shared(world, db, true, true, wal_shm=true), "open s")
+  require_write(shm_test_ok(s.try_lock_main(false), "s main"), "s main")
+  guard shm_test_ok(ShmConn::attach(s, true), "attach") is Some(conn) else { panic("attach") }
+  // Pre-seed dirty hash slot in region 0 and region 1 to verify slot_idx==0 wipes hash table.
+  guard shm_test_ok(conn.map_region(0, true), "map 0") is Some(seg0) else { panic("map 0") }
+  guard shm_test_ok(conn.map_region(1, true), "map 1") is Some(seg1) else { panic("map 1") }
+  shm_insert_hash_entry(world, seg0, 0L, 1, 999U)
+  shm_insert_hash_entry(world, seg1, 1L, 1, 888U)
+
+  // Insert frames 1..4065 (duplicate page 7 at frames 1, 10, 4062, 4063, 4065).
+  for f in 1..<4066 {
+    let pg = if f == 1 || f == 10 || f == 4062 || f == 4063 || f == 4065 { 7U } else { (f + 1000).to_uint() }
+    shm_test_ok(wal_index_append_slot(conn, f.to_int64(), pg), "append slot")
+  }
+  require_write(shm_test_ok(wal_find_frame(conn, 999U, 1L, 4065L), "dirty 999 wiped") is None, "dirty reg0 wiped")
+  require_write(shm_test_ok(wal_find_frame(conn, 888U, 1L, 4065L), "dirty 888 wiped") is None, "dirty reg1 wiped")
+  let k888 = ((888U * HASHTABLE_HASH_KEY) & 8191U).to_int()
+  require_write(fs::map_load_u16(world, seg1, WALINDEX_HASH_OFF + k888 * 2) == 0, "dirty reg1 hash slot zeroed")
+  require_write(shm_test_ok(wal_find_frame(conn, 7U, 1L, 4065L), "latest pg 7") == Some(4065L), "latest pg 7 = 4065")
+  require_write(shm_test_ok(wal_find_frame(conn, 7U, 1L, 4063L), "pg 7 <= 4063") == Some(4063L), "pg 7 <= 4063")
+  require_write(shm_test_ok(wal_find_frame(conn, 7U, 1L, 4062L), "pg 7 <= 4062") == Some(4062L), "pg 7 <= 4062")
+  require_write(shm_test_ok(wal_find_frame(conn, 7U, 1L, 9L), "pg 7 <= 9") == Some(1L), "old slot preserved")
+  // Region 2 (frame 8159) requires extending -shm beyond initial 64 KiB (2 regions).
+  shm_test_ok(wal_index_append_slot(conn, 8159L, 42U), "append reg2 slot 0")
+  require_write(shm_test_ok(wal_find_frame(conn, 42U, 1L, 8159L), "find reg2 pg 42") == Some(8159L), "reg2 pg 42 found")
+  require_write(wal_index_append_slot(conn, 0L, 1U) is Err(Corrupt), "frame 0 rejected")
+  require_write(wal_index_append_slot(conn, 1L, 0U) is Err(Corrupt), "pgno 0 rejected")
+
+  shm_test_ok(conn.detach(), "detach")
+  shm_test_ok(s.close(), "close")
+  let _ = fs::remove_all(world, dir)
+}
+
+test "wal_try_begin_read self-recovery contention, unknown i_version, dirty hash wipe, and error lock release" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = write_fixture_dir(world)
+  let db = fs::join(dir, "recover-unit.db")
+  let shm = db + "-shm"
+  let wal = db + "-wal"
+  let mask_file = fs::join(dir, "mask.bin")
+  let s = shm_test_ok(FileStorage::open_shared(world, db, true, true, wal_shm=true), "open s")
+  require_write(shm_test_ok(s.try_lock_main(false), "s main"), "s main")
+  guard shm_test_ok(ShmConn::attach(s, true), "attach") is Some(c1) else { panic("attach") }
+  guard shm_test_ok(c1.map_region(0, true), "map 0") is Some(seg0) else { panic("map 0") }
+
+  // Helper: write a valid 1-frame WAL (page 2, db_size=2).
+  let hdr_w = WalHeader::{ little: true, checkpoint_seq: 0U, salt1: 0x11223344U, salt2: 0x55667788U }
+  let wh = encode_wal_header(hdr_w, 4096)
+  let r0 = (be32(wh, 24), be32(wh, 28))
+  let (f1, _) = encode_wal_frame(hdr_w, 2U, 2U, Bytes::new(4096), r0)
+  let wal_img = Bytes::new(wh.length() + f1.length())
+  wh.blit_to(wal_img, 0, 0, wh.length())
+  f1.blit_to(wal_img, 0, wh.length(), f1.length())
+  require_write(fs::write_file(world, wal, wal_img) is Ok(_), "write valid wal")
+
+  // 1. External peer holds READ_LOCK(1) (slot 4) while -shm is zeroed -> ReadBusy + WRITE_LOCK released!
+  let hold_py =
+  #|import fcntl, os, sys, time
+  #|fd = os.open(sys.argv[1], os.O_RDWR)
+  #|fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, 124, 0)
+  #|open(sys.argv[2], 'w').close()
+  #|t0 = time.time()
+  #|while not os.path.exists(sys.argv[3]) and time.time() - t0 < 60: time.sleep(0.01)
+  #|os.close(fd)
+  #|open(sys.argv[4], 'w').close()
+  let rdy = fs::join(dir, "rdy1")
+  let stp = fs::join(dir, "stp1")
+  let dn = fs::join(dir, "done1")
+  require_write(proc_exec(world, ["sh", "-c", "python3 -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" &", "sh", hold_py, shm, rdy, stp, dn]) == 0, "spawn peer")
+  let mut wait_i = 0
+  while fs::lstat(world, rdy) is Err(_) && wait_i < 500 { sleep_ms(world, 10); wait_i = wait_i + 1 }
+  require_write(fs::lstat(world, rdy) is Ok(_), "peer ready")
+  fs::map_write(world, seg0, 0, Bytes::new(136), 0, 136)
+  require_write(shm_test_ok(wal_try_begin_read(c1, 4096, recover_storage=Some(s)), "contended rec") is ReadBusy, "active reader must yield ReadBusy")
+  // Verify SHM_WRITE_LOCK (bit 0) was released!
+  require_write(proc_exec(world, ["python3", "-c", shm_dms_peer_script(), "probe-slot-excl", shm, "0", ""]) == 0, "WRITE_LOCK released on ReadBusy")
+  require_write(fs::write_file(world, stp, Bytes::new(0)) is Ok(_), "stop peer")
+  let mut wait_d = 0
+  while fs::lstat(world, dn) is Err(_) && wait_d < 500 { sleep_ms(world, 10); wait_d = wait_d + 1 }
+  require_write(fs::lstat(world, dn) is Ok(_), "peer exited deterministically")
+
+  // 2. Valid header with unknown i_version -> Err(Io), -shm NOT overwritten, WRITE_LOCK released!
+  let bad_ver = WalIndexHdr::{ ..shm_read_make_hdr(1U, 2U, 7U), i_version: 3007001U }
+  shm_test_ok(wal_index_write_hdr(c1, bad_ver), "write bad_ver")
+  require_write(wal_try_begin_read(c1, 4096, recover_storage=Some(s)) is Err(Io(_)), "unknown i_version errors")
+  require_write(fs::map_load_u32(world, seg0, 0) == 3007001U, "unknown i_version must NOT be overwritten")
+  require_write(proc_exec(world, ["python3", "-c", shm_dms_peer_script(), "slots-excl", shm, mask_file, ""]) == 0, "probe slots")
+  require_write(fixture_image(world, mask_file)[0].to_int() == 0, "0 SHM locks held after unknown i_version")
+
+  // 3. Recovery error mid-way (mismatched -wal page_size=1024 vs expected 4096) -> Err(Corrupt), ALL 8 locks released!
+  fs::map_write(world, seg0, 0, Bytes::new(136), 0, 136)
+  let bad_wh_raw = encode_wal_header(hdr_w, 1024)
+  let bad_wh = Bytes::new(48)
+  bad_wh_raw.blit_to(bad_wh, 0, 0, bad_wh_raw.length())
+  require_write(fs::write_file(world, wal, bad_wh) is Ok(_), "write bad_wh")
+  require_write(wal_try_begin_read(c1, 4096, recover_storage=Some(s)) is Err(Corrupt), "mismatched wal page_size errors")
+  require_write(proc_exec(world, ["python3", "-c", shm_dms_peer_script(), "slots-excl", shm, mask_file, ""]) == 0, "probe slots err")
+  require_write(fixture_image(world, mask_file)[0].to_int() == 0, "all 8 SHM locks released after recover error")
+  require_write(fs::map_load_u32(world, seg0, 12) == 0U, "is_init stays 0 after failed recovery")
+
+  // 4. Dirty hash table in region 0 + stale open wal fd + unlink/recreate -wal + i_change wraparound!
+  require_write(fs::write_file(world, wal, wal_img) is Ok(_), "restore valid wal")
+  shm_test_ok(s.refresh_wal_fd(), "pin old wal fd")
+  let _ = fs::remove_file(world, wal)
+  let (f1_new, _) = encode_wal_frame(hdr_w, 3U, 3U, Bytes::new(4096), r0)
+  let wal_img2 = Bytes::new(wh.length() + f1_new.length())
+  wh.blit_to(wal_img2, 0, 0, wh.length())
+  f1_new.blit_to(wal_img2, 0, wh.length(), f1_new.length())
+  require_write(fs::write_file(world, wal, wal_img2) is Ok(_), "recreate wal with pg 3")
+  fs::map_write(world, seg0, 0, Bytes::new(136), 0, 136)
+  fs::map_store_u32(world, seg0, WALINDEX_HDR1_OFF + 8, 0xffffffffU)
+  shm_insert_hash_entry(world, seg0, 0L, 1, 777U)
+  guard shm_test_ok(wal_try_begin_read(c1, 4096, recover_storage=Some(s)), "recover ok") is ReadReady(snap) else { panic("recover ok") }
+  require_write(snap.hdr.i_change == 1U, "i_change wrapped 0xffffffff -> 1")
+  require_write(snap.mx_frame == 1L && snap.hdr.n_page == 3U, "recovered mx_frame=1 n_page=3")
+  require_write(shm_test_ok(snap.find_frame(777U), "phantom 777") is None, "dirty hash slot 777 wiped")
+  require_write(shm_test_ok(snap.find_frame(3U), "recovered pg 3") == Some(1L), "recovered pg 3 from new wal inode")
+  shm_test_ok(snap.release(), "release snap")
+
+  // 5. Empty -wal recovery with dirty hash slot in region 0 must wipe 16384..32768 even when mx_frame == 0.
+  let _ = fs::remove_file(world, wal)
+  fs::map_write(world, seg0, 0, Bytes::new(136), 0, 136)
+  shm_insert_hash_entry(world, seg0, 0L, 1, 777U)
+  guard shm_test_ok(wal_try_begin_read(c1, 4096, recover_storage=Some(s)), "recover empty") is ReadReady(snap0) else { panic("recover empty") }
+  require_write(snap0.mx_frame == 0L, "empty wal mx_frame == 0")
+  let k777 = ((777U * HASHTABLE_HASH_KEY) & 8191U).to_int()
+  require_write(fs::map_load_u16(world, seg0, WALINDEX_HASH_OFF + k777 * 2) == 0, "empty wal recovery wiped reg0 hash")
+  shm_test_ok(snap0.release(), "release snap0")
+
+  shm_test_ok(c1.detach(), "detach")
+  shm_test_ok(s.close(), "close")
+  let _ = fs::remove_all(world, dir)
+}
+
+test "wal_region_slot_bounds handles mx_frame >= 0x80000000 without 32-bit overflow" {
+  let cases = [0x7fffffffL, 0x80000000L, 0xfffffffeL]
+  for mx in cases {
+    let last_reg = wal_frame_region(mx)
+    let mid_reg = wal_frame_region(0x40000000L)
+    let (r0_min, r0_max) = wal_region_slot_bounds(0L, 1L, mx)
+    require_write(r0_min == 1 && r0_max == HASHTABLE_NPAGE_ONE, "region 0 full range for large mx")
+    let (m_min, m_max) = wal_region_slot_bounds(mid_reg, 1L, mx)
+    require_write(m_min == 1 && m_max == HASHTABLE_NPAGE, "mid region full range for large mx")
+    let last_first = wal_region_first_frame(last_reg)
+    let expected_last_max = (mx - last_first + 1L).to_int()
+    let (l_min, l_max) = wal_region_slot_bounds(last_reg, 1L, mx)
+    require_write(l_min == 1 && l_max == expected_last_max, "last region exact max_slot")
+    let (r0_hi_min, _) = wal_region_slot_bounds(0L, 0x80000000L, mx)
+    require_write(r0_hi_min == HASHTABLE_NPAGE_ONE + 1, "region 0 eff_min=0x80000000 clamped to cap+1")
+    let (m_hi_min, _) = wal_region_slot_bounds(mid_reg, 0x80000000L, mx)
+    require_write(m_hi_min == HASHTABLE_NPAGE + 1, "mid region eff_min=0x80000000 clamped to cap+1")
+    if mx >= 0x80000000L {
+      let hi_reg = wal_frame_region(0x80000000L)
+      let hi_first = wal_region_first_frame(hi_reg)
+      let expected_hi_min = (0x80000000L - hi_first + 1L).to_int()
+      let (h_min, h_max) = wal_region_slot_bounds(hi_reg, 0x80000000L, mx)
+      require_write(h_min == expected_hi_min && h_min <= h_max, "hi_reg eff_min=0x80000000 exact")
+    }
+  }
+}
+
+test "acquire_shm_dms typed F_GETLK EX vs SH, pause-point races, and inode_key mismatch" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = write_fixture_dir(world)
+  let seed = Bytes::new(32768)
+  let hdr = encode_wal_index_hdr(WalIndexHdr::{
+    i_version: WALINDEX_MAX_VERSION, unused: 0U, i_change: 1U, is_init: 1.to_byte(),
+    big_end_cksum: 0.to_byte(), sz_page: 4096, mx_frame: 0U, n_page: 2U,
+    a_frame_cksum: (0U, 0U), a_salt: (0U, 0U), a_cksum: (0U, 0U),
+  })
+  hdr.blit_to(seed, 0, 0, 48)
+  hdr.blit_to(seed, 0, 48, 48)
+
+  // 1. Cross-process EX vs SH on DMS byte 128 (proves lock_owner_range_kind distinguishes lock type).
+  let db_ex = fs::join(dir, "dms-ex-vs-sh.db")
+  let shm_ex = db_ex + "-shm"
+  require_write(fs::write_file(world, shm_ex, seed) is Ok(_), "seed shm_ex")
+  let lock_dms_py =
+  #|import fcntl, os, sys, time
+  #|fd = os.open(sys.argv[1], os.O_RDWR)
+  #|mode = fcntl.LOCK_EX if sys.argv[2] == "EX" else fcntl.LOCK_SH
+  #|fcntl.lockf(fd, mode | fcntl.LOCK_NB, 1, 128, 0)
+  #|open(sys.argv[3], 'w').close()
+  #|t0 = time.time()
+  #|while not os.path.exists(sys.argv[4]) and time.time() - t0 < 60: time.sleep(0.005)
+  #|os.close(fd)
+  #|open(sys.argv[5], 'w').close()
+  let s_ex = shm_test_ok(FileStorage::open_shared(world, db_ex, true, true, wal_shm=true), "open s_ex")
+  require_write(shm_test_ok(s_ex.try_lock_main(false), "s_ex main"), "s_ex main")
+  // 1a. Peer holds EX on DMS byte 128 -> attach must return Ok(None) (BUSY) and NOT truncate -shm.
+  let (rdy_e, stp_e, dn_e) = (fs::join(dir, "rdy_e"), fs::join(dir, "stp_e"), fs::join(dir, "dn_e"))
+  require_write(proc_exec(world, ["sh", "-c", "python3 -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" &", "sh", lock_dms_py, shm_ex, "EX", rdy_e, stp_e, dn_e]) == 0, "spawn EX")
+  for _ in 0..<200 { if (fs::read_file(world, rdy_e) is Ok(_)) { break }; sleep_ms(world, 5) }
+  require_write((fs::read_file(world, rdy_e) is Ok(_)), "EX peer ready")
+  require_write(shm_test_ok(ShmConn::attach(s_ex, true, allow_empty_dms=true), "attach vs EX") is None, "EX on DMS must return BUSY")
+  require_write(shm_test_ok(file_io(fs::lstat(world, shm_ex)), "stat shm_ex").size == 32768L, "EX peer shm not truncated")
+  let _ = fs::write_file(world, stp_e, Bytes::new(0))
+  for _ in 0..<200 { if (fs::read_file(world, dn_e) is Ok(_)) { break }; sleep_ms(world, 5) }
+  require_write((fs::read_file(world, dn_e) is Ok(_)), "EX peer exited")
+  // 1b. Peer holds SH on DMS byte 128 -> attach must return Ok(Some(conn)) WITHOUT truncating -shm!
+  let (rdy_s, stp_s, dn_s) = (fs::join(dir, "rdy_s"), fs::join(dir, "stp_s"), fs::join(dir, "dn_s"))
+  require_write(proc_exec(world, ["sh", "-c", "python3 -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" &", "sh", lock_dms_py, shm_ex, "SH", rdy_s, stp_s, dn_s]) == 0, "spawn SH")
+  for _ in 0..<200 { if (fs::read_file(world, rdy_s) is Ok(_)) { break }; sleep_ms(world, 5) }
+  require_write((fs::read_file(world, rdy_s) is Ok(_)), "SH peer ready")
+  guard shm_test_ok(ShmConn::attach(s_ex, true, allow_empty_dms=false), "attach vs SH") is Some(c_sh) else {
+    panic("SH on DMS must allow shared attach")
+  }
+  require_write(shm_test_ok(file_io(fs::lstat(world, shm_ex)), "stat shm_sh").size == 32768L, "SH peer shm not truncated")
+  shm_test_ok(c_sh.detach(), "detach c_sh")
+  let _ = fs::write_file(world, stp_s, Bytes::new(0))
+  for _ in 0..<200 { if (fs::read_file(world, dn_s) is Ok(_)) { break }; sleep_ms(world, 5) }
+  require_write((fs::read_file(world, dn_s) is Ok(_)), "SH peer exited")
+  // 1c. Nobody holds DMS -> allow_empty_dms=false must return Ok(None) immediately.
+  require_write(shm_test_ok(ShmConn::attach(s_ex, true, allow_empty_dms=false), "attach empty") is None, "Unlocked with allow_empty_dms=false -> None")
+  shm_test_ok(s_ex.close(), "close s_ex")
+
+  // 2. Pause-point pt=2: peer holds SH on DMS, releases SH during pt=2 before our SH -> EX upgrade catches it!
+  let db_p2 = fs::join(dir, "dms-pt2.db")
+  let shm_p2 = db_p2 + "-shm"
+  require_write(fs::write_file(world, shm_p2, seed) is Ok(_), "seed shm_p2")
+  let s_p2 = shm_test_ok(FileStorage::open_shared(world, db_p2, true, true, wal_shm=true), "open s_p2")
+  require_write(shm_test_ok(s_p2.try_lock_main(false), "s_p2 main"), "s_p2 main")
+  let (rdy2, stp2, dn2) = (fs::join(dir, "rdy2"), fs::join(dir, "stp2"), fs::join(dir, "dn2"))
+  require_write(proc_exec(world, ["sh", "-c", "python3 -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" &", "sh", lock_dms_py, shm_p2, "SH", rdy2, stp2, dn2]) == 0, "spawn pt2")
+  for _ in 0..<200 { if (fs::read_file(world, rdy2) is Ok(_)) { break }; sleep_ms(world, 5) }
+  let hook2 = Some(fn(pt : Int) {
+    if pt == 2 {
+      let _ = fs::write_file(world, stp2, Bytes::new(0))
+      for _ in 0..<200 { if (fs::read_file(world, dn2) is Ok(_)) { break }; sleep_ms(world, 5) }
+    }
+  })
+  require_write(shm_test_ok(ShmConn::attach(s_p2, true, allow_empty_dms=false, dms_hook=hook2), "pt2 disallow") is None, "pt2 disallow -> None")
+  // Repeat with allow_empty_dms=true -> must truncate to 3B when sole holder.
+  let (rdy3, stp3, dn3) = (fs::join(dir, "rdy3"), fs::join(dir, "stp3"), fs::join(dir, "dn3"))
+  require_write(proc_exec(world, ["sh", "-c", "python3 -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" &", "sh", lock_dms_py, shm_p2, "SH", rdy3, stp3, dn3]) == 0, "spawn pt2b")
+  for _ in 0..<200 { if (fs::read_file(world, rdy3) is Ok(_)) { break }; sleep_ms(world, 5) }
+  let hook3 = Some(fn(pt : Int) {
+    if pt == 2 {
+      let _ = fs::write_file(world, stp3, Bytes::new(0))
+      for _ in 0..<200 { if (fs::read_file(world, dn3) is Ok(_)) { break }; sleep_ms(world, 5) }
+    }
+  })
+  guard shm_test_ok(ShmConn::attach(s_p2, true, allow_empty_dms=true, dms_hook=hook3), "pt2 allow") is Some(c3) else {
+    panic("pt2 allow expected attach")
+  }
+  require_write(shm_test_ok(file_io(fs::lstat(world, shm_p2)), "stat p2").size == 3L, "pt2 allow must truncate stale -shm to 3B")
+  shm_test_ok(c3.detach(), "detach c3")
+  shm_test_ok(s_p2.close(), "close s_p2")
+
+  // 3. wal_index_recover inode_key mismatch guard + full hash table leaves no dirty aPgno.
+  let db_a = fs::join(dir, "a.db")
+  let db_b = fs::join(dir, "b.db")
+  let sa = shm_test_ok(FileStorage::open_shared(world, db_a, true, true, wal_shm=true), "open sa")
+  let sb = shm_test_ok(FileStorage::open_shared(world, db_b, true, true, wal_shm=true), "open sb")
+  require_write(shm_test_ok(sa.try_lock_main(false), "sa main"), "sa main")
+  guard shm_test_ok(ShmConn::attach(sa, true), "attach sa") is Some(ca) else { panic("attach sa") }
+  require_write(wal_index_recover(ca, sb, 4096) is Err(Io(_)), "mismatched inode_key rejected")
+  guard shm_test_ok(ca.map_region(0, true), "map ca 0") is Some(seg0) else { panic("map ca 0") }
+  for k in 0..<HASHTABLE_NSLOT { fs::map_store_u16(world, seg0, WALINDEX_HASH_OFF + k * 2, 1) }
+  require_write(wal_index_append_slot(ca, 2L, 777U) is Err(Corrupt), "full hash table returns Corrupt")
+  require_write(fs::map_load_u32(world, seg0, WALINDEX_PGSZ_FIRST_OFF + 4) == 0U, "full hash table wrote no dirty aPgno")
+  shm_test_ok(ca.detach(), "detach ca")
+  shm_test_ok(sa.close(), "close sa")
+  shm_test_ok(sb.close(), "close sb")
+  let _ = fs::remove_all(world, dir)
+}
+
+test "downgrade_main_to_shared hard error rolls back OS exclusive lock without leak" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = write_fixture_dir(world)
+  let db = fs::join(dir, "downgrade-rollback.db")
+  let s = shm_test_ok(FileStorage::open_shared(world, db, true, true), "open s")
+  require_write(shm_test_ok(s.try_lock_main(true), "lock exclusive"), "lock exclusive")
+
+  let probe_py =
+  #|import fcntl, os, struct, sys
+  #|fd = os.open(sys.argv[1], os.O_RDONLY)
+  #|if sys.platform == "darwin":
+  #|  fl = struct.pack("qqihh", 1073741824, 512, 0, fcntl.F_WRLCK, os.SEEK_SET)
+  #|  res = fcntl.fcntl(fd, fcntl.F_GETLK, fl)
+  #|  l_type = struct.unpack("h", res[20:22])[0]
+  #|else:
+  #|  fl = struct.pack("hhqqI", fcntl.F_WRLCK, os.SEEK_SET, 1073741824, 512, 0)
+  #|  res = fcntl.fcntl(fd, fcntl.F_GETLK, fl)
+  #|  l_type = struct.unpack("h", res[:2])[0]
+  #|os.close(fd)
+  #|sys.exit(0 if l_type == fcntl.F_UNLCK else 10)
+  require_write(proc_exec(world, ["python3", "-c", probe_py, db]) == 10, "OS exclusive lock held before downgrade")
+
+  // Case A: single failure -> downgrade_main_to_shared rolls back OS lock immediately.
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(s.inode_key) is Some(inode) { inode.fail_os_down_left = 1 }
+  })
+  require_write(s.downgrade_main_to_shared() is Err(Io(_)), "single downgrade error")
+  require_write(proc_exec(world, ["python3", "-c", probe_py, db]) == 0, "single failure released OS lock")
+
+  // Case B: consecutive double failure (both downgrade and immediate rollback fail) -> close() must still release OS lock & not stash in idle_rw_fds.
+  require_write(shm_test_ok(s.try_lock_main(true), "relock exclusive"), "relock exclusive")
+  require_write(proc_exec(world, ["python3", "-c", probe_py, db]) == 10, "relocked OS exclusive held")
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(s.inode_key) is Some(inode) { inode.fail_os_down_left = 2 }
+  })
+  require_write(s.downgrade_main_to_shared() is Err(Io(_)), "double downgrade error")
+  shm_test_ok(s.close(), "close after double failure")
+  require_write(proc_exec(world, ["python3", "-c", probe_py, db]) == 0, "close() released leaked OS exclusive lock")
+  let mut idle_left = -1
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    match reg.inodes.get(s.inode_key) {
+      Some(inode) => idle_left = inode.idle_rw_fds.length()
+      None => idle_left = 0
+    }
+  })
+  require_write(idle_left == 0, "no leaked idle_rw_fds after double failure close")
+  let _ = fs::remove_all(world, dir)
+}
+
+test "RO dual-conn private anonymous buffers, lower read-mark clamp, and sync_ro error slot release" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = write_fixture_dir(world)
+  let db = fs::join(dir, "ro-iso.db")
+  let shm = db + "-shm"
+  let rw = shm_test_ok(FileStorage::open_shared(world, db, true, true, wal_shm=true), "open rw")
+  require_write(shm_test_ok(rw.try_lock_main(false), "rw main"), "rw main")
+  guard shm_test_ok(ShmConn::attach(rw, true), "attach rw") is Some(c_rw) else { panic("attach rw") }
+  guard shm_test_ok(c_rw.map_region(0, true), "map rw 0") is Some(seg0) else { panic("map rw 0") }
+  // Seed frame 1: pg 2 -> frame 1, aReadMark[1] = 1, mx_frame = 1.
+  shm_test_ok(wal_index_append_slot(c_rw, 1L, 2U), "append f1")
+  fs::map_store_u32(world, seg0, WALINDEX_NBACKFILL_OFF, 0U)
+  fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + 4, 1U)
+  fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + 8, READMARK_NOT_USED)
+  fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + 12, READMARK_NOT_USED)
+  fs::map_store_u32(world, seg0, WALINDEX_READMARK_OFF + 16, READMARK_NOT_USED)
+  let h1 = WalIndexHdr::{
+    i_version: WALINDEX_MAX_VERSION, unused: 0U, i_change: 1U, is_init: 1.to_byte(),
+    big_end_cksum: 0.to_byte(), sz_page: 4096, mx_frame: 1U, n_page: 2U,
+    a_frame_cksum: (1U, 2U), a_salt: (3U, 4U), a_cksum: (0U, 0U),
+  }
+  shm_test_ok(wal_index_write_hdr(c_rw, h1), "write h1")
+  shm_test_ok(c_rw.detach(), "detach rw")
+  shm_test_ok(rw.close(), "close rw")
+
+  // Chmod -shm to 0444; skip if running as root where O_RDWR still succeeds.
+  require_write(fs::set_permissions(world, shm, 0x124) is Ok(_), "chmod 0444 shm")
+  let rw_probe = fs::OpenOptions::{ ..fs::open_options(), read: true, write: true }
+  match fs::open(world, shm, rw_probe) {
+    Ok(f) => { let _ = fs::close(world, f); let _ = fs::remove_all(world, dir); return () }
+    Err(_) => ()
+  }
+
+  // Spawn peer holding DMS SH on byte 128 so RO attach succeeds.
+  let hold_py =
+  #|import fcntl, os, sys, time
+  #|fd = os.open(sys.argv[1], os.O_RDONLY)
+  #|fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, 128, 0)
+  #|open(sys.argv[2], 'w').close()
+  #|t0 = time.time()
+  #|while not os.path.exists(sys.argv[3]) and time.time() - t0 < 60: time.sleep(0.005)
+  #|os.close(fd)
+  #|open(sys.argv[4], 'w').close()
+  let (rdy, stp, dn) = (fs::join(dir, "rdy"), fs::join(dir, "stp"), fs::join(dir, "dn"))
+  require_write(proc_exec(world, ["sh", "-c", "python3 -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" &", "sh", hold_py, shm, rdy, stp, dn]) == 0, "spawn dms sh")
+  for _ in 0..<200 { if (fs::read_file(world, rdy) is Ok(_)) { break }; sleep_ms(world, 5) }
+  require_write((fs::read_file(world, rdy) is Ok(_)), "dms sh ready")
+
+  let s1 = shm_test_ok(FileStorage::open_shared(world, db, false, false, wal_shm=true), "open s1")
+  let s2 = shm_test_ok(FileStorage::open_shared(world, db, false, false, wal_shm=true), "open s2")
+  require_write(shm_test_ok(s1.try_lock_main(false), "s1 main"), "s1 main")
+  require_write(shm_test_ok(s2.try_lock_main(false), "s2 main"), "s2 main")
+  guard shm_test_ok(ShmConn::attach(s1, true), "attach ro1") is Some(ro1) else { panic("attach ro1") }
+  guard shm_test_ok(ShmConn::attach(s2, true), "attach ro2") is Some(ro2) else { panic("attach ro2") }
+  require_write(ro1.readonly && ro2.readonly, "both conns readonly")
+
+  // P0: ro1 begins read on frame 1 (pg 2 -> frame 1).
+  guard shm_test_ok(wal_try_begin_read(ro1, 4096), "ro1 read1") is ReadReady(snap1) else { panic("ro1 read1") }
+  require_write(shm_test_ok(wal_find_frame(ro1, 2U, 1L, 1L), "ro1 find f1") == Some(1L), "ro1 sees f1")
+
+  // Temporarily chmod 0644 to update -shm on disk to frame 2 (pg 2 -> frame 2, aReadMark[2]=2, mx=2), then back to 0444.
+  require_write(fs::set_permissions(world, shm, 0x1a4) is Ok(_), "chmod 0644 shm")
+  let upd_py =
+  #|import os, struct, sys
+  #|shm = sys.argv[1]
+  #|b = bytearray(open(shm, "rb").read())
+  #|# slot 2 -> pgno 2 at offset 136 + 4, hash slot
+  #|struct.pack_into("<I", b, 136 + 4, 2)
+  #|k = (2 * 383) & 8191
+  #|while struct.unpack_from("<H", b, 16384 + k * 2)[0] != 0: k = (k + 1) & 8191
+  #|struct.pack_into("<H", b, 16384 + k * 2, 2)
+  #|# aReadMark[2] = 2 (offset 108)
+  #|struct.pack_into("<I", b, 108, 2)
+  #|# update hdr mxFrame=2, iChange=2 and recompute native checksum
+  #|struct.pack_into("<I", b, 8, 2)
+  #|struct.pack_into("<I", b, 16, 2)
+  #|s0 = s1 = 0
+  #|for off in range(0, 40, 8):
+  #|  x0, x1 = struct.unpack_from("<II", b, off)
+  #|  s0 = (s0 + x0 + s1) & 0xffffffff
+  #|  s1 = (s1 + x1 + s0) & 0xffffffff
+  #|struct.pack_into("<II", b, 40, s0, s1)
+  #|b[48:96] = b[0:48]
+  #|fd = os.open(shm, os.O_RDWR)
+  #|os.pwrite(fd, bytes(b), 0)
+  #|os.close(fd)
+  require_write(proc_exec(world, ["python3", "-c", upd_py, shm]) == 0, "update shm to f2")
+  require_write(fs::set_permissions(world, shm, 0x124) is Ok(_), "chmod 0444 shm again")
+
+  // ro2 reads new frame 2; ro1 corrupting/overwriting its own private buffer MUST NOT affect ro2!
+  guard shm_test_ok(wal_try_begin_read(ro2, 4096), "ro2 read2") is ReadReady(snap2) else { panic("ro2 read2") }
+  require_write(snap2.mx_frame == 2L, "ro2 mx_frame == 2")
+  ro1.views[0].write(WALINDEX_HASH_OFF, Bytes::new(16384), 0, 16384)
+  require_write(shm_test_ok(wal_find_frame(ro2, 2U, 1L, 2L), "ro2 find f2 after ro1 wipe") == Some(2L), "ro2 isolated from ro1 buffer")
+
+  // P1-2: Inject fail_sync_ro on ro2 while snap2 is live (readk_refs == 1) -> must Err and preserve readk_refs == 1!
+  ro2.fail_sync_ro = true
+  require_write(wal_try_begin_read(ro2, 4096) is Err(Io(_)), "ro2 fail_sync_ro returned Err")
+  require_write(ro2.readk_refs == 1, "ro2 prior snap2 refcount preserved")
+  shm_test_ok(snap2.release(), "release snap2")
+  require_write(ro2.readk_refs == 0 && ro2.shared_mask == 0, "ro2 locks clean after release")
+
+  // P1-2 on fresh slot (readk_refs == 0): fail on sync_ro AFTER taking read lock -> slot must be released (not leaked to peer)!
+  let probe_rk_py =
+  #|import fcntl, os, struct, sys
+  #|fd = os.open(sys.argv[1], os.O_RDONLY)
+  #|off = int(sys.argv[2])
+  #|if sys.platform == "darwin":
+  #|  fl = struct.pack("qqihh", off, 1, 0, fcntl.F_WRLCK, os.SEEK_SET)
+  #|  res = fcntl.fcntl(fd, fcntl.F_GETLK, fl)
+  #|  lt = struct.unpack("h", res[20:22])[0]
+  #|else:
+  #|  fl = struct.pack("hhqqI", fcntl.F_WRLCK, os.SEEK_SET, off, 1, 0)
+  #|  res = fcntl.fcntl(fd, fcntl.F_GETLK, fl)
+  #|  lt = struct.unpack("h", res[:2])[0]
+  #|os.close(fd)
+  #|sys.exit(0 if lt == fcntl.F_UNLCK else 10)
+  ro2.set_pause_hook(Some(fn(pt : Int) { if pt == SHM_PAUSE_BEFORE_RECHECK { ro2.fail_sync_ro = true } }))
+  require_write(wal_try_begin_read(ro2, 4096) is Err(Io(_)), "ro2 post-lock sync_ro Err")
+  ro2.set_pause_hook(None)
+  require_write(ro2.readk_refs == 0 && ro2.shared_mask == 0, "ro2 released read slot on post-lock Err")
+  require_write(proc_exec(world, ["python3", "-c", probe_rk_py, shm, "125"]) == 0, "slot 2 OS lock not leaked")
+
+  // P1-1: RO lower read-mark clamp: mxFrame=3 on disk, only aReadMark[1]=1 and aReadMark[2]=2 exist -> ro2 clamps snap.mx_frame to 2!
+  require_write(fs::set_permissions(world, shm, 0x1a4) is Ok(_), "chmod 0644 shm for p1-1")
+  let upd3_py =
+  #|import os, struct, sys
+  #|shm = sys.argv[1]
+  #|b = bytearray(open(shm, "rb").read())
+  #|struct.pack_into("<I", b, 136 + 8, 9)
+  #|k = (9 * 383) & 8191
+  #|while struct.unpack_from("<H", b, 16384 + k * 2)[0] != 0: k = (k + 1) & 8191
+  #|struct.pack_into("<H", b, 16384 + k * 2, 3)
+  #|struct.pack_into("<I", b, 8, 3)
+  #|struct.pack_into("<I", b, 16, 3)
+  #|struct.pack_into("<I", b, 96, 2)
+  #|s0 = s1 = 0
+  #|for off in range(0, 40, 8):
+  #|  x0, x1 = struct.unpack_from("<II", b, off)
+  #|  s0 = (s0 + x0 + s1) & 0xffffffff
+  #|  s1 = (s1 + x1 + s0) & 0xffffffff
+  #|struct.pack_into("<II", b, 40, s0, s1)
+  #|b[48:96] = b[0:48]
+  #|fd = os.open(shm, os.O_RDWR)
+  #|os.pwrite(fd, bytes(b), 0)
+  #|os.close(fd)
+  require_write(proc_exec(world, ["python3", "-c", upd3_py, shm]) == 0, "update shm mx=3")
+  require_write(fs::set_permissions(world, shm, 0x124) is Ok(_), "chmod 0444 shm for p1-1")
+  guard shm_test_ok(wal_try_begin_read(ro2, 4096), "ro2 partial ckpt read") is ReadReady(snap3) else { panic("ro2 partial ckpt read") }
+  require_write(snap3.min_frame == 3L && snap3.mx_frame == 3L, "ro2 uses mx_frame=3 with min_frame=3 after partial ckpt")
+  require_write(shm_test_ok(wal_find_frame(ro2, 9U, snap3.min_frame, snap3.mx_frame), "pg 9 visible") is Some(3L), "pg 9 visible at frame 3")
+  shm_test_ok(snap3.release(), "release snap3")
+
+  shm_test_ok(snap1.release(), "release snap1")
+  shm_test_ok(ro1.detach(), "detach ro1")
+  shm_test_ok(ro2.detach(), "detach ro2")
+  shm_test_ok(s1.close(), "close s1")
+  shm_test_ok(s2.close(), "close s2")
+  let _ = fs::write_file(world, stp, Bytes::new(0))
+  for _ in 0..<200 { if (fs::read_file(world, dn) is Ok(_)) { break }; sleep_ms(world, 5) }
+  let _ = fs::set_permissions(world, shm, 0x1a4)
+  let _ = fs::remove_all(world, dir)
 }

@@ -164,16 +164,52 @@ test "pion_wal_shm URI switch rejections, same-process mode conflict, and invari
     panic("ordinary WAL connection must never enter shared WAL-index path")
   }
 
-  // 4. Without C holding DMS, pion_wal_shm=1 open on WAL DB returns SQLITE_BUSY (does not create -shm),
-  //    and clears inode mode on failure so exclusive open works right after!
+  // 4. Slice 2a: Without C holding DMS, pion_wal_shm=1 self-recovers -shm in both OPEN_READWRITE
+  //    and writable-dir OPEN_READONLY, and after close an ordinary exclusive open works immediately!
   let _ = fs::remove_file(world, db_path + "-shm")
-  guard Db::open_with_flags(world, "file:" + db_path + "?pion_wal_shm=1", OPEN_URI | OPEN_READWRITE, busy_timeout_ms=0) is Err(eb) && eb.code == SQLITE_BUSY else {
-    panic("W1b open without C holding DMS must return SQLITE_BUSY")
+  let srw = must_db(Db::open_with_flags(world, "file:" + db_path + "?pion_wal_shm=1", OPEN_URI | OPEN_READWRITE, busy_timeout_ms=0))
+  guard fs::lstat(world, db_path + "-shm") is Ok(_) else { panic("Slice 2a RW open must create -shm") }
+  guard query_int(srw, "SELECT count(*) FROM t") == 2L else { panic("Slice 2a RW standalone WAL count") }
+  must_db(srw.close())
+
+  let _ = fs::remove_file(world, db_path + "-shm")
+  let sro = must_db(Db::open_with_flags(world, "file:" + db_path + "?pion_wal_shm=1", OPEN_URI | OPEN_READONLY, busy_timeout_ms=0))
+  guard fs::lstat(world, db_path + "-shm") is Ok(_) else { panic("Slice 2a writable-dir RO open must create -shm") }
+  guard query_int(sro, "SELECT count(*) FROM t") == 2L else { panic("Slice 2a RO standalone WAL count") }
+  must_db(sro.close())
+
+  let after_rec = must_db(Db::open(world, db_path))
+  must_db(after_rec.exec("INSERT INTO t VALUES(3);"))
+  guard query_int(after_rec, "SELECT count(*) FROM t") == 3L else { panic("exclusive open after shared close") }
+  must_db(after_rec.close())
+
+  // 4b. Read-only directory (0555) without -shm returns SQLITE_CANTOPEN cleanly, leaves no -shm, and clears inode mode.
+  let ro_dir = dir + "/ro555"
+  let _ = fs::create_dir_all(world, ro_dir)
+  let ro_db = ro_dir + "/ro.db"
+  let ro_init = must_db(Db::open(world, ro_db))
+  must_db(ro_init.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(1);"))
+  must_db(ro_init.close())
+  let _ = fs::remove_file(world, ro_db + "-shm")
+  guard proc_exec(world, ["chmod", "555", ro_dir]) == 0 else { panic("chmod 555") }
+  let root_probe = ro_dir + "/.write_probe"
+  let is_root_writable = match fs::write_file(world, root_probe, Bytes::new(0)) {
+    Ok(_) => { let _ = fs::remove_file(world, root_probe); true }
+    Err(_) => false
   }
-  guard fs::lstat(world, db_path + "-shm") is Err(_) else { panic("W1b must not create -shm") }
-  let after_fail = must_db(Db::open(world, db_path))
-  guard query_int(after_fail, "SELECT count(*) FROM t") == 2L else { panic("exclusive open after failed shared open") }
-  must_db(after_fail.close())
+  let ro_res = if !is_root_writable {
+    Some(Db::open_with_flags(world, "file:" + ro_db + "?pion_wal_shm=1", OPEN_URI | OPEN_READONLY, busy_timeout_ms=0))
+  } else { None }
+  guard proc_exec(world, ["chmod", "755", ro_dir]) == 0 else { panic("chmod 755") }
+  if ro_res is Some(res) {
+    guard res is Err(ero_dir) && ero_dir.code == SQLITE_CANTOPEN else {
+      panic("0555 dir without -shm must return SQLITE_CANTOPEN")
+    }
+    guard fs::lstat(world, ro_db + "-shm") is Err(_) else { panic("0555 dir must not leave -shm") }
+  }
+  let ro_after = must_db(Db::open(world, ro_db))
+  guard query_int(ro_after, "SELECT count(*) FROM t") == 1L else { panic("exclusive open after 0555 failure") }
+  must_db(ro_after.close())
 
   io_test_cleanup(world, dir, db_path)
 }
@@ -516,4 +552,447 @@ test "pion_wal_shm=1 samples main header under SHM_READ_LOCK on cold open and la
     guard w1b_wait(world, fs::join(lazy_dir, "done"), 1000) else { panic("C lazy exit") }
   }
   let _ = fs::remove_all(world, dir)
+}
+
+fn w2a_wal_prep_script() -> String {
+  #|import os, struct, subprocess, sys
+  #|mode, cli, db = sys.argv[1:4]
+  #|def run_sql(sql):
+  #|    subprocess.run([cli, "-batch", "-bail", db], input=sql, text=True, check=True, stdout=subprocess.PIPE)
+  #|def wal_cksum(data, little, s0=0, s1=0):
+  #|    fmt = "<II" if little else ">II"
+  #|    for i in range(0, len(data), 8):
+  #|        x, y = struct.unpack_from(fmt, data, i)
+  #|        s0 = (s0 + x + s1) & 0xffffffff
+  #|        s1 = (s1 + y + s0) & 0xffffffff
+  #|    return s0, s1
+  #|def capture_wal_db(setup_sql, post_wal=None):
+  #|    p = subprocess.Popen([cli, "-batch", "-bail", "-noheader", db], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+  #|    p.stdin.write(setup_sql + "\nSELECT 'READY';\n")
+  #|    p.stdin.flush()
+  #|    while True:
+  #|        l = p.stdout.readline()
+  #|        if not l or l.strip() == "READY": break
+  #|    main_b = open(db, "rb").read()
+  #|    wal_b = open(db + "-wal", "rb").read() if os.path.exists(db + "-wal") else b""
+  #|    p.stdin.close()
+  #|    p.wait(timeout=15)
+  #|    open(db, "wb").write(main_b)
+  #|    if post_wal is not None:
+  #|        wal_b = post_wal(wal_b)
+  #|    if wal_b is None:
+  #|        if os.path.exists(db + "-wal"): os.remove(db + "-wal")
+  #|    else:
+  #|        open(db + "-wal", "wb").write(wal_b)
+  #|    if os.path.exists(db + "-shm"): os.remove(db + "-shm")
+  #|if mode == "empty-wal":
+  #|    run_sql("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'),(2,'b'); PRAGMA wal_checkpoint(TRUNCATE);")
+  #|    for ext in ("-shm", "-wal"):
+  #|        if os.path.exists(db + ext): os.remove(db + ext)
+  #|elif mode == "hdr32-zero":
+  #|    capture_wal_db("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'),(2,'b'); PRAGMA wal_checkpoint(RESTART);", lambda w: w[:32])
+  #|elif mode == "multi-tx-trailing":
+  #|    def add_tail(w):
+  #|        magic, fmt, psz, cseq, s1, s2, hc0, hc1 = struct.unpack(">IIIIIIII", w[:32])
+  #|        little = (magic == 0x377f0682)
+  #|        fsize = 24 + psz
+  #|        nf = (len(w) - 32) // fsize
+  #|        c0, c1 = struct.unpack_from(">II", w, 32 + (nf - 1) * fsize + 16)
+  #|        uh = struct.pack(">IIII", 2, 0, s1, s2)
+  #|        pay = b"\x00" * psz
+  #|        u0, u1 = wal_cksum(pay, little, *wal_cksum(uh[:8], little, c0, c1))
+  #|        uncomm = uh + struct.pack(">II", u0, u1) + pay
+  #|        bad = struct.pack(">IIIIII", 2, 5, s1, s2, u0 ^ 1, u1) + pay
+  #|        return w + uncomm + bad
+  #|    capture_wal_db("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'); INSERT INTO t VALUES(2,'b'); INSERT INTO t VALUES(3,'c');", add_tail)
+  #|elif mode == "big-endian":
+  #|    def to_be(w):
+  #|        _, fmt, psz, cseq, s1, s2, _, _ = struct.unpack(">IIIIIIII", w[:32])
+  #|        bh = struct.pack(">IIIIII", 0x377f0683, fmt, psz, cseq, s1, s2)
+  #|        r0, r1 = wal_cksum(bh, False, 0, 0)
+  #|        out = bytearray(bh + struct.pack(">II", r0, r1))
+  #|        fsize = 24 + psz
+  #|        nf = (len(w) - 32) // fsize
+  #|        for i in range(nf):
+  #|            off = 32 + i * fsize
+  #|            fp = w[off:off+16]
+  #|            pay = w[off+24:off+fsize]
+  #|            r0, r1 = wal_cksum(pay, False, *wal_cksum(fp[:8], False, r0, r1))
+  #|            out.extend(fp + struct.pack(">II", r0, r1) + pay)
+  #|        return bytes(out)
+  #|    capture_wal_db("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'be1'),(2,'be2');", to_be)
+  #|elif mode == "multi-region":
+  #|    sql = "PRAGMA page_size=1024; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB); WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<4200) INSERT INTO t SELECT x, zeroblob(800) FROM c;"
+  #|    capture_wal_db(sql)
+  #|elif mode == "zero-byte-wal":
+  #|    run_sql("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'),(2,'b'); PRAGMA wal_checkpoint(TRUNCATE);")
+  #|    if os.path.exists(db + "-shm"): os.remove(db + "-shm")
+  #|    open(db + "-wal", "wb").close()
+  #|elif mode == "half-frame-wal":
+  #|    capture_wal_db("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'),(2,'b'); PRAGMA wal_checkpoint(RESTART);", lambda w: w[:32] + b"\x00" * 16)
+  #|elif mode == "full-uncommitted-wal":
+  #|    def make_uncomm_only(w):
+  #|        magic, fmt, psz, cseq, s1, s2, hc0, hc1 = struct.unpack(">IIIIIIII", w[:32])
+  #|        little = (magic == 0x377f0682)
+  #|        uh = struct.pack(">IIII", 2, 0, s1, s2)
+  #|        pay = b"\x00" * psz
+  #|        u0, u1 = wal_cksum(pay, little, *wal_cksum(uh[:8], little, hc0, hc1))
+  #|        return w[:32] + uh + struct.pack(">II", u0, u1) + pay
+  #|    capture_wal_db("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'),(2,'b'); PRAGMA wal_checkpoint(RESTART);", make_uncomm_only)
+  #|elif mode == "hold-dms-sh":
+  #|    import fcntl, time
+  #|    rdy, stp, dn = sys.argv[4:7]
+  #|    fd = os.open(db + "-shm", os.O_RDWR)
+  #|    fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, 128, 0)
+  #|    open(rdy, "w").close()
+  #|    t0 = time.time()
+  #|    while not os.path.exists(stp) and time.time() - t0 < 60: time.sleep(0.01)
+  #|    os.close(fd)
+  #|    open(dn, "w").close()
+  #|elif mode == "verify-c-takeover":
+  #|    expected_cnt = int(sys.argv[4])
+  #|    new_id = int(sys.argv[5])
+  #|    p = subprocess.Popen([cli, "-batch", "-bail", "-noheader", db], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+  #|    p.stdin.write(f"SELECT count(*) FROM t;\nPRAGMA integrity_check;\nINSERT INTO t VALUES({new_id}, 'from-c');\nSELECT count(*) FROM t;\n")
+  #|    p.stdin.flush()
+  #|    p.stdin.close()
+  #|    out = [l.strip() for l in p.stdout.read().splitlines() if l.strip()]
+  #|    rc = p.wait(timeout=20)
+  #|    assert rc == 0, f"c rc={rc} out={out}"
+  #|    assert out == [str(expected_cnt), "ok", str(expected_cnt + 1)], f"unexpected C output: {out}"
+}
+
+fn w2a_verify_c_takeover_live(world : World, cli : String, db_path : String, pion_db : Db, expected_cnt : Int64, new_id : Int) -> Unit {
+  // C attaches to Pion-created live -shm, reads expected_cnt, verifies integrity_check == ok, inserts new_id.
+  guard proc_exec(
+    world, ["python3", "-c", w2a_wal_prep_script(), "verify-c-takeover", cli, db_path, expected_cnt.to_string(), new_id.to_string()],
+  ) == 0 else { panic("C takeover failed for " + db_path) }
+  // Pion immediately sees C new row on the live pion_wal_shm=1 connection!
+  guard query_int(pion_db, "SELECT count(*) FROM t") == expected_cnt + 1L else {
+    panic("Pion did not see C inserted row on " + db_path)
+  }
+}
+
+test "pion_wal_shm=1 recovers 5 abnormal -shm states and hands off cleanly to C SQLite" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let cli = w1b_oracle(world)
+
+  // States 1..4: missing, 3-byte truncated, all-zero 32KB, bad-checksum + dirty hash slots.
+  let states = ["missing", "trunc3", "zero32k", "dirtyhash"]
+  for st in states {
+    let db_path = dir + "/shm_" + st + ".db"
+    guard proc_exec(world, ["python3", "-c", w2a_wal_prep_script(), "multi-tx-trailing", cli, db_path]) == 0 else {
+      panic("prep " + st)
+    }
+    let shm_path = db_path + "-shm"
+    if st == "trunc3" {
+      guard fs::write_file(world, shm_path, Bytes::new(3)) is Ok(_) else { panic("write trunc3") }
+    } else if st == "zero32k" {
+      guard fs::write_file(world, shm_path, Bytes::new(32768)) is Ok(_) else { panic("write zero32k") }
+    } else if st == "dirtyhash" {
+      let bad = Bytes::new(32768)
+      // Corrupt header checksum + inject dirty hash entry at key for page 1 & 2.
+      bad[0] = 0x55.to_byte()
+      bad[12] = 1.to_byte()
+      for k in 0..<64 { bad[16384 + k * 2] = 1.to_byte() }
+      guard fs::write_file(world, shm_path, bad) is Ok(_) else { panic("write dirtyhash") }
+    }
+    let rdy = dir + "/dms_" + st + ".rdy"
+    let stp = dir + "/dms_" + st + ".stp"
+    let dn = dir + "/dms_" + st + ".dn"
+    if st == "dirtyhash" {
+      let bg = "python3 -c \"$1\" hold-dms-sh \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" &"
+      guard proc_exec(world, ["sh", "-c", bg, "sh", w2a_wal_prep_script(), cli, db_path, rdy, stp, dn]) == 0 else {
+        panic("spawn dms sh peer for dirtyhash")
+      }
+      guard w1b_wait(world, rdy, 500) else { panic("dirtyhash dms peer ready") }
+    }
+    let p = must_db(Db::open_with_flags(world, "file:" + db_path + "?pion_wal_shm=1", OPEN_URI | OPEN_READWRITE, busy_timeout_ms=500))
+    if st == "dirtyhash" {
+      guard fs::write_file(world, stp, Bytes::new(0)) is Ok(_) else { panic("stop dirtyhash peer") }
+      guard w1b_wait(world, dn, 500) else { panic("dirtyhash peer exit") }
+    }
+    guard query_int(p, "SELECT count(*) FROM t") == 3L else { panic("count == 3 for " + st) }
+    w2a_verify_c_takeover_live(world, cli, db_path, p, 3L, 100)
+    must_db(p.close())
+  }
+
+  // State 5: truncated -shm missing region 1 (only 32KB when >4062 frames need 64KB!).
+  let mr_db = dir + "/shm_trunc_reg1.db"
+  guard proc_exec(world, ["python3", "-c", w2a_wal_prep_script(), "multi-region", cli, mr_db]) == 0 else {
+    panic("prep multi-region trunc")
+  }
+  // Write a valid checksummed 32KB -shm with mx_frame=4200 (needs region 1, which is missing!).
+  let trunc_shm = Bytes::new(32768)
+  let fake_hdr = sqlite_storage::encode_wal_index_hdr(sqlite_storage::WalIndexHdr::{
+    i_version: sqlite_storage::WALINDEX_MAX_VERSION, unused: 0U, i_change: 5U, is_init: 1.to_byte(),
+    big_end_cksum: 0.to_byte(), sz_page: 1024, mx_frame: 4200U, n_page: 4200U,
+    a_frame_cksum: (1U, 2U), a_salt: (3U, 4U), a_cksum: (0U, 0U),
+  })
+  fake_hdr.blit_to(trunc_shm, 0, 0, 48)
+  fake_hdr.blit_to(trunc_shm, 0, 48, 48)
+  guard fs::write_file(world, mr_db + "-shm", trunc_shm) is Ok(_) else { panic("write trunc_reg1") }
+  let mr_rdy = dir + "/dms_mr.rdy"
+  let mr_stp = dir + "/dms_mr.stp"
+  let mr_dn = dir + "/dms_mr.dn"
+  let mr_bg = "python3 -c \"$1\" hold-dms-sh \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" &"
+  guard proc_exec(world, ["sh", "-c", mr_bg, "sh", w2a_wal_prep_script(), cli, mr_db, mr_rdy, mr_stp, mr_dn]) == 0 else {
+    panic("spawn dms sh peer for trunc_reg1")
+  }
+  guard w1b_wait(world, mr_rdy, 500) else { panic("trunc_reg1 dms peer ready") }
+  let p_mr = must_db(Db::open_with_flags(world, "file:" + mr_db + "?pion_wal_shm=1", OPEN_URI | OPEN_READWRITE, busy_timeout_ms=500))
+  guard fs::write_file(world, mr_stp, Bytes::new(0)) is Ok(_) else { panic("stop trunc_reg1 peer") }
+  guard w1b_wait(world, mr_dn, 500) else { panic("trunc_reg1 peer exit") }
+  guard query_int(p_mr, "SELECT count(*) FROM t") == 4200L else { panic("multi-region count == 4200") }
+  w2a_verify_c_takeover_live(world, cli, mr_db, p_mr, 4200L, 9001)
+  must_db(p_mr.close())
+
+  let _ = fs::remove_all(world, dir)
+}
+
+test "pion_wal_shm=1 recovers 5 -wal states with C SQLite bidirectional interop" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let cli = w1b_oracle(world)
+
+  let cases = [
+    ("empty-wal", 2L),
+    ("zero-byte-wal", 2L),
+    ("hdr32-zero", 2L),
+    ("half-frame-wal", 2L),
+    ("full-uncommitted-wal", 2L),
+    ("multi-tx-trailing", 3L),
+    ("big-endian", 2L),
+    ("multi-region", 4200L),
+  ]
+  for entry in cases {
+    let (mode, expected_cnt) = entry
+    let db_path = dir + "/wal_" + mode + ".db"
+    guard proc_exec(world, ["python3", "-c", w2a_wal_prep_script(), mode, cli, db_path]) == 0 else {
+      panic("prep wal " + mode)
+    }
+    let p = must_db(Db::open_with_flags(world, "file:" + db_path + "?pion_wal_shm=1", OPEN_URI | OPEN_READWRITE, busy_timeout_ms=500))
+    if mode == "zero-byte-wal" || mode == "hdr32-zero" || mode == "half-frame-wal" || mode == "full-uncommitted-wal" {
+      let expect_salt = if mode == "half-frame-wal" || mode == "full-uncommitted-wal" { "1" } else { "0" }
+      let chk_py =
+      #|import struct, sys
+      #|b = open(sys.argv[1], "rb").read(136)
+      #|assert len(b) == 136 and b[:48] == b[48:96], "hdr mismatch"
+      #|iv, un, ic, is_init, be, sz, mx, npg, fc0, fc1 = struct.unpack("<IIIBBHIIII", b[:32])
+      #|s0, s1 = struct.unpack(">II", b[32:40])
+      #|assert is_init == 1 and mx == 0 and sz == 0 and npg == 0, f"bad hdr {(is_init, mx, sz, npg)}"
+      #|if sys.argv[2] == "1": assert (s0 != 0 or s1 != 0), "expected salt"
+      #|else: assert (s0 == 0 and s1 == 0), "expected zero salt"
+      guard proc_exec(world, ["python3", "-c", chk_py, db_path + "-shm", expect_salt]) == 0 else {
+        panic("shm header check failed for " + mode)
+      }
+    }
+    guard query_int(p, "SELECT count(*) FROM t") == expected_cnt else { panic("count mismatch for " + mode) }
+    w2a_verify_c_takeover_live(world, cli, db_path, p, expected_cnt, 50000)
+    must_db(p.close())
+  }
+
+  let _ = fs::remove_all(world, dir)
+}
+
+test "pion_wal_shm=1 same-process multiple connections share single ShmNode" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let db_path = dir + "/shared_node.db"
+  let init = must_db(Db::open(world, db_path))
+  must_db(init.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'one'),(2,'two');"))
+  must_db(init.close())
+  let _ = fs::remove_file(world, db_path + "-shm")
+
+  let nodes_before = sqlite_storage::shm_nodes_created_count()
+  let uri = "file:" + db_path + "?pion_wal_shm=1"
+  let c1 = must_db(Db::open_with_flags(world, uri, OPEN_URI | OPEN_READWRITE, busy_timeout_ms=500))
+  let c2 = must_db(Db::open_with_flags(world, uri, OPEN_URI | OPEN_READONLY, busy_timeout_ms=500))
+  guard sqlite_storage::shm_nodes_created_count() == nodes_before + 1L else {
+    panic("two same-process pion_wal_shm=1 connections must share 1 ShmNode")
+  }
+  guard query_int(c1, "SELECT count(*) FROM t") == 2L else { panic("c1 count == 2") }
+  guard query_int(c2, "SELECT count(*) FROM t") == 2L else { panic("c2 count == 2") }
+  must_db(c1.close())
+  guard query_int(c2, "SELECT count(*) FROM t") == 2L else { panic("c2 count after c1 close") }
+  must_db(c2.close())
+
+  let excl = must_db(Db::open(world, db_path))
+  must_db(excl.exec("INSERT INTO t VALUES(3,'three');"))
+  guard query_int(excl, "SELECT count(*) FROM t") == 3L else { panic("excl count == 3") }
+  must_db(excl.close())
+  let _ = fs::remove_all(world, dir)
+}
+
+test "pion_wal_shm=1 0444 main DB in writable dir falls back to O_RDONLY -shm" (world : World) {
+  if fs::is_windows() { return () }
+  let dir = io_test_dir(world)
+  let cli = w1b_oracle(world)
+  let db_path = dir + "/ro0444.db"
+  let init = must_db(Db::open(world, db_path))
+  must_db(init.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'one'),(2,'two');"))
+  must_db(init.close())
+  let prep_py =
+  #|import os, subprocess, sys
+  #|cli, db = sys.argv[1], sys.argv[2]
+  #|p = subprocess.Popen([cli, db], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+  #|p.stdin.write("PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES(3,'three');\nSELECT count(*) FROM t;\n")
+  #|p.stdin.flush()
+  #|assert p.stdout.readline().strip() == "0" and p.stdout.readline().strip() == "3"
+  #|p.kill(); p.wait()
+  #|if os.path.exists(db + "-shm"): os.unlink(db + "-shm")
+  guard proc_exec(world, ["python3", "-c", prep_py, cli, db_path]) == 0 else { panic("prep 0444 wal") }
+
+  // Spawn live C SQLite 3.55.0 (w1b_oracle) holding DMS SH on -shm, then chmod db/-wal/-shm to 0444.
+  let (rdy, stp, dn) = (dir + "/c_rdy", dir + "/c_stp", dir + "/c_dn")
+  let hold_c_py =
+  #|import os, subprocess, sys, time
+  #|cli, db, rdy, stp, dn = sys.argv[1:6]
+  #|p = subprocess.Popen([cli, db], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+  #|p.stdin.write("BEGIN; SELECT count(*) FROM t;\n")
+  #|p.stdin.flush()
+  #|assert p.stdout.readline().strip() == "3"
+  #|for fn in (db, db + "-wal", db + "-shm"):
+  #|  if os.path.exists(fn): os.chmod(fn, 0o444)
+  #|open(rdy, "w").close()
+  #|t0 = time.time()
+  #|while not os.path.exists(stp) and time.time() - t0 < 60: time.sleep(0.01)
+  #|p.stdin.write("COMMIT;\n.quit\n")
+  #|p.stdin.flush()
+  #|p.wait()
+  #|open(dn, "w").close()
+  guard proc_exec(world, ["sh", "-c", "python3 -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" &", "sh", hold_c_py, cli, db_path, rdy, stp, dn]) == 0 else {
+    panic("spawn live C 0444 reader")
+  }
+  for _ in 0..<200 { if (fs::read_file(world, rdy) is Ok(_)) { break }; sleep_ms(world, 10) }
+  guard (fs::read_file(world, rdy) is Ok(_)) else { panic("C 0444 reader not ready") }
+  // Skip only if OS ignores 0444 (root / CAP_DAC_OVERRIDE).
+  let rw_probe = fs::OpenOptions::{ ..fs::open_options(), read: true, write: true }
+  match fs::open(world, db_path + "-shm", rw_probe) {
+    Ok(f) => {
+      let _ = fs::close(world, f)
+      let _ = fs::write_file(world, stp, Bytes::new(0))
+      for _ in 0..<200 { if (fs::read_file(world, dn) is Ok(_)) { break }; sleep_ms(world, 10) }
+      let _ = fs::remove_all(world, dir)
+      return ()
+    }
+    Err(_) => ()
+  }
+
+  let p = must_db(Db::open_with_flags(world, "file:" + db_path + "?pion_wal_shm=1", OPEN_URI | OPEN_READONLY, busy_timeout_ms=500))
+  guard query_int(p, "SELECT count(*) FROM t") == 3L else { panic("0444 O_RDONLY -shm read mismatch") }
+  guard p.exec_all("INSERT INTO t VALUES(99,'ro');") is Err(_) else { panic("write on readonly 0444 DB must fail") }
+  must_db(p.close())
+
+  // Release live C 3.55.0 reader (leaving 0444 -shm with nobody holding DMS) -> must return SQLITE_READONLY_CANTINIT.
+  let _ = fs::write_file(world, stp, Bytes::new(0))
+  for _ in 0..<200 { if (fs::read_file(world, dn) is Ok(_)) { break }; sleep_ms(world, 10) }
+  guard (fs::read_file(world, dn) is Ok(_)) else { panic("C 0444 reader did not exit") }
+  if !(fs::read_file(world, db_path + "-shm") is Ok(_)) {
+    let _ = fs::write_file(world, db_path + "-shm", Bytes::new(32768))
+    let _ = fs::set_permissions(world, db_path + "-shm", 0x124)
+  }
+  match Db::open_with_flags(world, "file:" + db_path + "?pion_wal_shm=1", OPEN_URI | OPEN_READONLY, busy_timeout_ms=50) {
+    Ok(d) => { let _ = d.close(); panic("stale 0444 -shm without live peer must return SQLITE_READONLY_CANTINIT") }
+    Err(err) => {
+      guard err.code == SQLITE_READONLY && err.extended_code == SQLITE_READONLY_CANTINIT else {
+        panic("expected SQLITE_READONLY_CANTINIT (1288), got code=" + err.code.to_string() + " ext=" + err.extended_code.to_string())
+      }
+    }
+  }
+  let _ = fs::set_permissions(world, db_path, 0x1a4)
+  let _ = fs::set_permissions(world, db_path + "-wal", 0x1a4)
+  let _ = fs::set_permissions(world, db_path + "-shm", 0x1a4)
+  let _ = fs::remove_all(world, dir)
+}
+
+test "pion_wal_shm=1 RO Db partial checkpoint, DDL visibility, and shrink with lower aReadMark (P0-1/P1-1/P1-2)" (world : World) {
+  if fs::is_windows() { return () }
+  let cli = w1b_oracle(world)
+  if cli == "" { return () }
+  let dir = io_test_dir(world)
+  let db_path = fs::join(dir, "r5.db")
+  let wal_path = db_path + "-wal"
+  let shm_path = db_path + "-shm"
+  let rdy = fs::join(dir, "rdy")
+  let stp = fs::join(dir, "stp")
+  let dn = fs::join(dir, "dn")
+  let setup_py =
+  #|import os, subprocess, sys, time
+  #|cli, db, rdy, stp, dn = sys.argv[1:6]
+  #|init_sql = (
+  #|  "PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; "
+  #|  "CREATE TABLE t1(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t1 VALUES(1, 'V0'); "
+  #|  "CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t2 VALUES(1, 'P0'); "
+  #|  "CREATE TABLE big(id INTEGER PRIMARY KEY, pad BLOB); "
+  #|  "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<40) "
+  #|  "INSERT INTO big SELECT x, zeroblob(1500) FROM c; "
+  #|  "PRAGMA wal_checkpoint(TRUNCATE);"
+  #|)
+  #|subprocess.run([cli, db, init_sql], check=True, stdout=subprocess.DEVNULL)
+  #|tx12_sql = (
+  #|  "PRAGMA wal_autocheckpoint=0; "
+  #|  "UPDATE t1 SET v='V1' WHERE id=1; "
+  #|  "UPDATE t2 SET v='P2' WHERE id=1;"
+  #|)
+  #|subprocess.run([cli, db, tx12_sql], check=True, stdout=subprocess.DEVNULL)
+  #|p = subprocess.Popen([cli, db], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+  #|p.stdin.write("BEGIN; SELECT v FROM t1 WHERE id=1;\n")
+  #|p.stdin.flush()
+  #|assert p.stdout.readline().strip() == "V1"
+  #|tx3_sql = (
+  #|  "PRAGMA wal_autocheckpoint=0; "
+  #|  "UPDATE t1 SET v='V3' WHERE id=1; "
+  #|  "CREATE TABLE t3(k INTEGER PRIMARY KEY, val TEXT); INSERT INTO t3 VALUES(7, 'ddl_ok'); "
+  #|  "DELETE FROM big WHERE id > 2; "
+  #|  "PRAGMA wal_checkpoint(PASSIVE);"
+  #|)
+  #|subprocess.run([cli, db, tx3_sql], check=True, stdout=subprocess.DEVNULL)
+  #|for f in (db, db + "-wal", db + "-shm"):
+  #|  os.chmod(f, 0o444)
+  #|open(rdy, "w").close()
+  #|t0 = time.time()
+  #|while not os.path.exists(stp) and time.time() - t0 < 60:
+  #|  time.sleep(0.01)
+  #|try:
+  #|  p.stdin.write("COMMIT; .quit\n")
+  #|  p.stdin.flush()
+  #|except Exception:
+  #|  pass
+  #|p.wait(timeout=5)
+  #|open(dn, "w").close()
+  guard proc_exec(world, ["sh", "-c", "python3 -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" &", "sh", setup_py, cli, db_path, rdy, stp, dn]) == 0 else {
+    panic("spawn setup_py")
+  }
+  for _ in 0..<500 { if (fs::read_file(world, rdy) is Ok(_)) { break }; sleep_ms(world, 10) }
+  guard (fs::read_file(world, rdy) is Ok(_)) else { panic("r5 setup_py not ready") }
+  let rw_probe = fs::OpenOptions::{ ..fs::open_options(), read: true, write: true }
+  match fs::open(world, shm_path, rw_probe) {
+    Ok(f) => {
+      let _ = fs::close(world, f)
+      let _ = fs::write_file(world, stp, Bytes::new(0))
+      for _ in 0..<200 { if (fs::read_file(world, dn) is Ok(_)) { break }; sleep_ms(world, 10) }
+      let _ = fs::remove_all(world, dir)
+      return ()
+    }
+    Err(_) => ()
+  }
+  let p = must_db(Db::open_with_flags(world, "file:" + db_path + "?pion_wal_shm=1", OPEN_URI | OPEN_READONLY, busy_timeout_ms=500))
+  let ok_v1 = query_int(p, "SELECT count(*) FROM t1 WHERE id = 1 AND v = 'V3'")
+  let ok_v2 = query_int(p, "SELECT count(*) FROM t2 WHERE id = 1 AND v = 'P2'")
+  let ok_v3 = query_int(p, "SELECT count(*) FROM t3 WHERE k = 7 AND val = 'ddl_ok'")
+  let big_cnt = query_int(p, "SELECT count(*) FROM big")
+  let pg_cnt = query_int(p, "PRAGMA page_count")
+  must_db(p.close())
+  let _ = fs::write_file(world, stp, Bytes::new(0))
+  for _ in 0..<300 { if (fs::read_file(world, dn) is Ok(_)) { break }; sleep_ms(world, 10) }
+  let _ = fs::set_permissions(world, db_path, 0x1a4)
+  let _ = fs::set_permissions(world, wal_path, 0x1a4)
+  let _ = fs::set_permissions(world, shm_path, 0x1a4)
+  let _ = fs::remove_all(world, dir)
+  guard ok_v1 == 1L else { panic("P0-1: expected t1=V3, not stale V0") }
+  guard ok_v2 == 1L else { panic("P0-1: expected t2=P2") }
+  guard ok_v3 == 1L else { panic("P1-1: expected new DDL table t3=ddl_ok") }
+  guard big_cnt == 2L && pg_cnt > 0L else { panic("P1-2: shrink query/page_count mismatch") }
 }
