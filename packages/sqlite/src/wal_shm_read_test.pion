@@ -1091,7 +1091,9 @@ test "pion_wal_shm=1 bidirectional writes, rollback, BUSY_SNAPSHOT, and >1050-fr
     must_db(p.exec("INSERT INTO bulk VALUES(" + i.to_string() + ", " + (i * 3).to_string() + ");"))
   }
   let ck = must_db(p.wal_checkpoint(CKPT_PASSIVE))
-  guard ck.busy == 1 && ck.log == -1 && ck.checkpointed == -1 else { panic("explicit wal_checkpoint must safely return busy=1 in Slice 2b-2") }
+  guard ck.busy == 0 && ck.log > 0 && ck.checkpointed == ck.log else {
+    panic("explicit PASSIVE wal_checkpoint must backfill all frames")
+  }
   guard query_int(p, "SELECT count(*) FROM bulk") == 1050L else { panic("Pion bulk count == 1050") }
   guard w1b_send_c(world, dir, "SELECT count(*) FROM bulk;").to_string().trim() == "1050" else { panic("C must see all 1050 bulk rows") }
   guard w1b_send_c(world, dir, "SELECT sum(v) FROM bulk;").to_string().trim() == "1655325" else { panic("C bulk sum mismatch") }
@@ -1100,5 +1102,243 @@ test "pion_wal_shm=1 bidirectional writes, rollback, BUSY_SNAPSHOT, and >1050-fr
   must_db(p.close())
   guard fs::write_file(world, fs::join(dir, "stop"), Bytes::new(0)) is Ok(_) else { panic("stop C") }
   guard w1b_wait(world, fs::join(dir, "done"), 1000) else { panic("C exit") }
+  let _ = fs::remove_all(world, dir)
+}
+
+test "pion_wal_shm=1 PASSIVE/FULL/RESTART/TRUNCATE checkpoint, concurrent C reader blocking, and auto-checkpoint" (world : World) {
+  if fs::is_windows() { return () }
+  let cli = w1b_oracle(world)
+  if cli == "" { return () }
+  let dir = io_test_dir(world)
+  let db_path = dir + "/s2b3b.db"
+  let wal_path = db_path + "-wal"
+  let seed_sql =
+  "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; " +
+  "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'seed');"
+  let seed = proc_exec(world, [cli, db_path, seed_sql])
+  guard seed == 0 else { panic("seed s2b3b") }
+
+  let uri = "file:" + db_path + "?pion_wal_shm=1"
+  let p = must_db(Db::open_with_flags(world, uri, OPEN_URI | OPEN_READWRITE, busy_timeout_ms=50))
+  must_db(p.exec("PRAGMA wal_autocheckpoint=0;"))
+
+  // 1. PASSIVE / FULL / RESTART / TRUNCATE on Pion-written WAL + C reads + continued writes
+  must_db(p.exec("INSERT INTO t VALUES(2,'p2');"))
+  must_db(p.exec("INSERT INTO t VALUES(3,'p3');"))
+  let ck_p = must_db(p.wal_checkpoint(CKPT_PASSIVE))
+  guard ck_p.busy == 0 && ck_p.log >= 2 && ck_p.checkpointed == ck_p.log else { panic("PASSIVE expected busy=0 and full backfill") }
+
+  must_db(p.exec("INSERT INTO t VALUES(4,'p4');"))
+  let ck_f = must_db(p.wal_checkpoint(CKPT_FULL))
+  guard ck_f.busy == 0 && ck_f.log >= 3 && ck_f.checkpointed == ck_f.log else { panic("FULL expected busy=0 and full backfill") }
+
+  must_db(p.exec("INSERT INTO t VALUES(5,'p5');"))
+  let ck_r = must_db(p.wal_checkpoint(CKPT_RESTART))
+  guard ck_r.busy == 0 && ck_r.log >= 4 && ck_r.checkpointed == ck_r.log else { panic("RESTART expected busy=0 and full backfill") }
+  // Bidirectional continuation after RESTART: C writes, Pion sees it and writes, integrity_check == ok
+  guard proc_exec(world, [cli, db_path, "INSERT INTO t VALUES(50,'c-after-restart');"]) == 0 else { panic("C write after RESTART") }
+  guard query_int(p, "SELECT count(*) FROM t WHERE id = 50;") == 1L else { panic("Pion must see C row after RESTART") }
+  must_db(p.exec("INSERT INTO t VALUES(6,'p6');"))
+  guard proc_exec(world, [cli, db_path, "PRAGMA integrity_check;"]) == 0 else { panic("C integrity after RESTART") }
+  let ck_t = must_db(p.wal_checkpoint(CKPT_TRUNCATE))
+  guard ck_t.busy == 0 && ck_t.log == 0 && ck_t.checkpointed == 0 else { panic("TRUNCATE expected (0,0,0)") }
+  guard fs::stat(world, wal_path) is Ok(wm) && wm.size == 0L else { panic("TRUNCATE must truncate -wal to 0 bytes") }
+  guard proc_exec(world, [cli, db_path, "SELECT count(*) FROM t; PRAGMA integrity_check;"]) == 0 else { panic("C verify after TRUNCATE") }
+
+  // 2. Concurrent C reader pinned at frame K blocks FULL/TRUNCATE (busy=1) and caps PASSIVE at K
+  let bg = "python3 -c \"$1\" hold-existing \"$2\" \"$3\" \"$4\" > \"$2/c.log\" 2>&1 &"
+  guard proc_exec(world, ["sh", "-c", bg, "sh", w1b_c_peer_script(), dir, cli, db_path]) == 0 else { panic("spawn C") }
+  guard w1b_wait(world, fs::join(dir, "ready"), 1000) else { panic("C ready") }
+  // 2a. [P0] C reader pinned on WAL_READ_LOCK(0) directly after TRUNCATE (7 rows in main DB)
+  guard w1b_send_c(world, dir, "BEGIN; SELECT count(*) FROM t;").to_string().trim() == "7" else { panic("C READ_LOCK(0) pin expected 7") }
+  must_db(p.exec("INSERT INTO t VALUES(70,'during-read0-pin');"))
+  let ck_r0_p = must_db(p.wal_checkpoint(CKPT_PASSIVE))
+  guard ck_r0_p.busy == 0 && ck_r0_p.log >= 1 && ck_r0_p.checkpointed == 0 else {
+    panic("PASSIVE must return checkpointed=0 while C holds WAL_READ_LOCK(0)")
+  }
+  let ck_r0_f = must_db(p.wal_checkpoint(CKPT_FULL))
+  guard ck_r0_f.busy == 1 && ck_r0_f.log >= 1 && ck_r0_f.checkpointed == 0 else {
+    panic("FULL must return busy=1, checkpointed=0 while C holds WAL_READ_LOCK(0)")
+  }
+  guard w1b_send_c(world, dir, "SELECT count(*) FROM t;").to_string().trim() == "7" else {
+    panic("C READ_LOCK(0) snapshot corrupted by checkpoint")
+  }
+  let _ = w1b_send_c(world, dir, "COMMIT;")
+  let ck_r0_ok = must_db(p.wal_checkpoint(CKPT_PASSIVE))
+  guard ck_r0_ok.busy == 0 && ck_r0_ok.checkpointed == ck_r0_ok.log && ck_r0_ok.checkpointed >= 1 else {
+    panic("PASSIVE after C READ_LOCK(0) release must backfill")
+  }
+
+  // 2b. Concurrent C reader pinned at frame K (8+1=9 rows) blocks FULL/TRUNCATE (busy=1) and caps PASSIVE at K
+  must_db(p.exec("INSERT INTO t VALUES(7,'before-snap');"))
+  let _ = w1b_send_c(world, dir, "BEGIN; SELECT count(*) FROM t;")
+  must_db(p.exec("INSERT INTO t VALUES(8,'after-snap-1');"))
+  must_db(p.exec("INSERT INTO t VALUES(9,'after-snap-2');"))
+  let ck_pb = must_db(p.wal_checkpoint(CKPT_PASSIVE))
+  guard ck_pb.busy == 0 && ck_pb.checkpointed < ck_pb.log else { panic("PASSIVE must cap checkpointed < log while C reader pinned") }
+  let ck_fb = must_db(p.wal_checkpoint(CKPT_FULL))
+  guard ck_fb.busy == 1 && ck_fb.checkpointed < ck_fb.log else { panic("FULL must return busy=1 while C reader pinned") }
+  let ck_tb = must_db(p.wal_checkpoint(CKPT_TRUNCATE))
+  guard ck_tb.busy == 1 else { panic("TRUNCATE must return busy=1 while C reader pinned") }
+  guard w1b_send_c(world, dir, "SELECT count(*) FROM t;").to_string().trim() == "9" else {
+    panic("C reader snapshot corrupted by checkpoint")
+  }
+  let _ = w1b_send_c(world, dir, "COMMIT;")
+  let ck_t2 = must_db(p.wal_checkpoint(CKPT_TRUNCATE))
+  guard ck_t2.busy == 0 && ck_t2.log == 0 && ck_t2.checkpointed == 0 else { panic("TRUNCATE after C release must return (0,0,0)") }
+  guard fs::stat(world, wal_path) is Ok(wm2) && wm2.size == 0L else { panic("-wal must be 0 bytes after TRUNCATE") }
+  guard w1b_send_c(world, dir, "SELECT count(*) FROM t;").to_string().trim() == "11" else { panic("C must see all 11 rows after TRUNCATE") }
+
+  // 3. Auto-checkpoint: PRAGMA wal_autocheckpoint = 5 triggers automatic PASSIVE backfill after >5 frames
+  must_db(p.exec("PRAGMA wal_autocheckpoint = 5;"))
+  for i in 10..=16 {
+    must_db(p.exec("INSERT INTO t VALUES(" + i.to_string() + ", 'auto');"))
+  }
+  // Directly read nBackfill (LE u32 at -shm offset 96..100) BEFORE any explicit wal_checkpoint call!
+  guard fs::read_file(world, db_path + "-shm") is Ok(shm_bytes) && shm_bytes.length() >= 100 else { panic("read -shm for nBackfill") }
+  let auto_nbf = shm_bytes[96].to_int() | (shm_bytes[97].to_int() << 8) | (shm_bytes[98].to_int() << 16) | (shm_bytes[99].to_int() << 24)
+  guard auto_nbf >= 5 else {
+    panic("auto-checkpoint must advance -shm nBackfill >= 5, got: " + auto_nbf.to_string())
+  }
+  guard w1b_send_c(world, dir, "SELECT count(*) FROM t;").to_string().trim() == "18" else { panic("C must see all 18 rows") }
+  guard w1b_send_c(world, dir, "PRAGMA integrity_check;").to_string().trim() == "ok" else {
+    panic("C integrity_check after auto-checkpoint")
+  }
+
+  must_db(p.close())
+  guard fs::write_file(world, fs::join(dir, "stop"), Bytes::new(0)) is Ok(_) else { panic("stop C") }
+  guard w1b_wait(world, fs::join(dir, "done"), 1000) else { panic("C exit") }
+  let _ = fs::remove_all(world, dir)
+}
+
+test "pion_wal_shm=1 checkpoint R3: zeroed shm recovery, 0444 RO + READ_LOCK(0) non-block, 8192 page_size & external WAL switch" (
+  world : World,
+) {
+  if fs::is_windows() { return () }
+  let cli = w1b_oracle(world)
+  if cli == "" { return () }
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-ckpt-r3-") is Ok(dir) else { panic("dir") }
+
+  // 1. [P0-1] Zeroed 64 KB -shm with live -wal frames: CKPT_TRUNCATE must recover and preserve rows
+  let db1 = fs::join(dir, "rec.db")
+  let seed1 =
+  "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; " +
+  "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'),(2,'b');"
+  guard proc_exec(world, [cli, db1, seed1]) == 0 else { panic("seed1") }
+  guard fs::write_file(world, db1 + "-shm", Bytes::new(65536)) is Ok(_) else { panic("zero shm") }
+  let p1 = must_db(Db::open_with_flags(world, "file:" + db1 + "?pion_wal_shm=1", OPEN_URI | OPEN_READWRITE))
+  let ck1 = must_db(p1.wal_checkpoint(CKPT_TRUNCATE))
+  guard ck1.busy == 0 && ck1.log == 0 && ck1.checkpointed == 0 else { panic("R3 P0-1 TRUNCATE failed") }
+  guard query_int(p1, "SELECT count(*) FROM t;") == 2L else { panic("R3 P0-1 lost committed rows") }
+  // [P2-1] In-place zero bytes 0..96 of already-attached -shm (same inode) to hit wal_shm_checkpoint recovery branch
+  must_db(p1.exec("INSERT INTO t VALUES(20,'inplace-rec');"))
+  let zero_hdr_py = "import sys; f=open(sys.argv[1],'r+b'); f.seek(0); f.write(bytes(96)); f.flush(); f.close()"
+  guard proc_exec(world, ["python3", "-c", zero_hdr_py, db1 + "-shm"]) == 0 else { panic("inplace zero shm") }
+  let ck1_ip = must_db(p1.wal_checkpoint(CKPT_TRUNCATE))
+  guard ck1_ip.busy == 0 && ck1_ip.log == 0 && ck1_ip.checkpointed == 0 else { panic("P2-1 inplace TRUNCATE") }
+  guard query_int(p1, "SELECT count(*) FROM t;") == 3L else { panic("P2-1 lost committed row") }
+  must_db(p1.exec("DELETE FROM t WHERE id = 20;"))
+  guard proc_exec(world, [cli, db1, "PRAGMA integrity_check;"]) == 0 else { panic("R3 P0-1 C check") }
+
+  // 2. [P1-1] After checkpoint + RW write, 0444 RO -shm reads succeed without CANTINIT;
+  //    and when nBackfill == mxFrame, C holding WAL_READ_LOCK(0) does NOT block RESTART/TRUNCATE
+  must_db(p1.exec("INSERT INTO t VALUES(3,'c');"))
+  let shm1 = db1 + "-shm"
+  guard proc_exec(world, ["chmod", "0444", shm1]) == 0 else { panic("chmod 0444 shm1") }
+  let ro1 = must_db(Db::open_with_flags(world, "file:" + db1 + "?pion_wal_shm=1", OPEN_URI | OPEN_READONLY))
+  guard query_int(ro1, "SELECT count(*) FROM t;") == 3L else { panic("R3 P1-1 RO 0444 read failed") }
+  must_db(ro1.close())
+  guard proc_exec(world, ["chmod", "0644", shm1]) == 0 else { panic("chmod 0644 shm1") }
+  let ck1_p = must_db(p1.wal_checkpoint(CKPT_PASSIVE))
+  guard ck1_p.busy == 0 && ck1_p.checkpointed == ck1_p.log else { panic("R3 P1-1 backfill") }
+  let bg = "python3 -c \"$1\" hold-existing \"$2\" \"$3\" \"$4\" > \"$2/c.log\" 2>&1 &"
+  guard proc_exec(world, ["sh", "-c", bg, "sh", w1b_c_peer_script(), dir, cli, db1]) == 0 else { panic("spawn C") }
+  guard w1b_wait(world, fs::join(dir, "ready"), 1000) else { panic("C ready") }
+  guard w1b_send_c(world, dir, "BEGIN; SELECT count(*) FROM t;").to_string().trim() == "3" else { panic("C read0") }
+  let ck1_r = must_db(p1.wal_checkpoint(CKPT_RESTART))
+  guard ck1_r.busy == 0 else { panic("R3 P1-1 RESTART must not be blocked by READ_LOCK(0) when nBackfill==mxFrame") }
+  let ck1_t = must_db(p1.wal_checkpoint(CKPT_TRUNCATE))
+  guard ck1_t.busy == 0 else { panic("R3 P1-1 TRUNCATE must not be blocked by READ_LOCK(0) when nBackfill==mxFrame") }
+  let _ = w1b_send_c(world, dir, "COMMIT;")
+  must_db(p1.close())
+  guard fs::write_file(world, fs::join(dir, "stop"), Bytes::new(0)) is Ok(_) else { panic("stop C") }
+  guard w1b_wait(world, fs::join(dir, "done"), 1000) else { panic("C exit") }
+
+  // 3. [P1-2] 8192-byte page_size DB + external DELETE->WAL switch first wal_checkpoint
+  let db8k = fs::join(dir, "p8k.db")
+  let seed8k =
+  "PRAGMA page_size=8192; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; " +
+  "CREATE TABLE t(x); INSERT INTO t VALUES(1),(2);"
+  guard proc_exec(world, [cli, db8k, seed8k]) == 0 else { panic("seed8k") }
+  let p8k = must_db(Db::open_with_flags(world, "file:" + db8k + "?pion_wal_shm=1", OPEN_URI | OPEN_READWRITE))
+  let ck8k = must_db(p8k.wal_checkpoint(CKPT_TRUNCATE))
+  guard ck8k.busy == 0 && ck8k.log == 0 && ck8k.checkpointed == 0 else { panic("R3 P1-2 8192 TRUNCATE failed") }
+  guard query_int(p8k, "SELECT count(*) FROM t;") == 2L else { panic("R3 P1-2 8192 count") }
+  must_db(p8k.close())
+
+  let dir_sw = fs::join(dir, "sw")
+  guard fs::create_dir(world, dir_sw) is Ok(_) else { panic("dir_sw") }
+  let db_sw = fs::join(dir_sw, "switch.db")
+  guard proc_exec(world, [cli, db_sw, "CREATE TABLE t(x); INSERT INTO t VALUES(1);"]) == 0 else { panic("seed switch") }
+  let p_sw = must_db(Db::open_with_flags(world, "file:" + db_sw + "?pion_wal_shm=1", OPEN_URI | OPEN_READWRITE))
+  guard proc_exec(world, ["sh", "-c", bg, "sh", w1b_c_peer_script(), dir_sw, cli, db_sw]) == 0 else { panic("spawn C sw") }
+  guard w1b_wait(world, fs::join(dir_sw, "ready"), 1000) else { panic("C sw ready") }
+  let _ = w1b_send_c(world, dir_sw, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES(2),(3);")
+  let ck_sw = must_db(p_sw.wal_checkpoint(CKPT_PASSIVE))
+  guard ck_sw.busy == 0 && ck_sw.log > 0 && ck_sw.checkpointed == ck_sw.log else {
+    panic("R3 P1-2 external WAL switch first wal_checkpoint failed")
+  }
+  must_db(p_sw.close())
+  guard fs::write_file(world, fs::join(dir_sw, "stop"), Bytes::new(0)) is Ok(_) else { panic("stop C sw") }
+  guard w1b_wait(world, fs::join(dir_sw, "done"), 1000) else { panic("C sw exit") }
+  let _ = fs::remove_all(world, dir)
+}
+
+test "pion_wal_shm=1 StreamCursor paused snapshot drains cleanly on wal_checkpoint and Db::close" (
+  world : World,
+) {
+  if fs::is_windows() { return () }
+  let cli = w1b_oracle(world)
+  if cli == "" { return () }
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-shm-sc-") is Ok(dir) else { panic("dir") }
+  let db = fs::join(dir, "sc.db")
+  let seed =
+  "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; " +
+  "CREATE TABLE sc(id INTEGER PRIMARY KEY, k INTEGER, v TEXT); CREATE INDEX idx_sc_k ON sc(k); " +
+  "INSERT INTO sc VALUES(1,10,'a'),(2,20,'b'),(3,30,'c'),(4,40,'d'),(5,50,'e');"
+  guard proc_exec(world, [cli, db, seed]) == 0 else { panic("seed sc") }
+
+  let p = must_db(Db::open_with_flags(world, "file:" + db + "?pion_wal_shm=1", OPEN_URI | OPEN_READWRITE))
+  must_db(p.exec("INSERT INTO sc VALUES(6,60,'f');"))
+  // 1. Open StreamCursor (ORDER BY indexed col LIMIT), step 1 row so it holds ShmReadSnapshot
+  let st1 = must_db(p.prepare("SELECT id, k, v FROM sc ORDER BY k LIMIT 4;"))
+  guard must_db(st1.step()) is Row else { panic("st1 row 1") }
+  guard must_db(st1.column_int64(0)) == 1L else { panic("st1 row 1 id") }
+  // 2. While st1 is paused (active reader), wal_checkpoint(TRUNCATE) drains st1 and fast-fails busy=1 (no deadlock/sleep);
+  //    once st1 finishes stepping (Done releases ShmReadSnapshot), wal_checkpoint(TRUNCATE) succeeds (0,0,0)!
+  let ck_busy = must_db(p.wal_checkpoint(CKPT_TRUNCATE))
+  guard ck_busy.busy == 1 else {
+    panic("wal_checkpoint(TRUNCATE) with active paused StreamCursor must return busy=1 (C SQLite parity)")
+  }
+  let mut more = 0
+  while must_db(st1.step()) is Row { more = more + 1 }
+  guard more == 3 else { panic("st1 drained rows count expected 3, got: " + more.to_string()) }
+  must_db(st1.finalize())
+  let ck_ok = must_db(p.wal_checkpoint(CKPT_TRUNCATE))
+  guard ck_ok.busy == 0 && ck_ok.log == 0 && ck_ok.checkpointed == 0 else {
+    panic("wal_checkpoint(TRUNCATE) after StreamCursor Done must return (0,0,0)")
+  }
+
+  // 3. Open another StreamCursor paused mid-scan, then Db::close() directly -> C TRUNCATE must see busy=0
+  must_db(p.exec("INSERT INTO sc VALUES(7,70,'g');"))
+  let st2 = must_db(p.prepare("SELECT id, k, v FROM sc ORDER BY k LIMIT 5;"))
+  guard must_db(st2.step()) is Row else { panic("st2 row 1") }
+  must_db(p.close())
+  let ck_out = fs::join(dir, "c_ck.txt")
+  let rc = proc_exec(world, [cli, "-cmd", ".output " + ck_out, db, "PRAGMA busy_timeout=0; PRAGMA wal_checkpoint(TRUNCATE);"])
+  guard fs::read_to_string(world, ck_out) is Ok(out) else { panic("read c_ck") }
+  guard rc == 0 && out.contains("0|0|0") else {
+    panic("C TRUNCATE after Db::close with paused StreamCursor expected 0|0|0, got: " + out)
+  }
   let _ = fs::remove_all(world, dir)
 }
