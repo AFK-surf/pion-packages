@@ -324,6 +324,8 @@ pub struct Db {
   priv mut active_returning_stmts : Int
   priv mut active_stmts : Int
   priv mut open_stmts : Int
+  priv streaming_stmts : Array[Stmt]
+  priv mut next_stream_id : Int64
   priv mut closing : Bool
   priv mut closed : Bool
 }
@@ -408,7 +410,7 @@ fn Db::from_storage(
         data_version: 1L, progress_n_ops: 0, progress_handler: None, added_steps, add_steps: Some(vm_step_adder(added_steps)),
         schema_used: true, busy_timeout_ms: normalize_timeout(busy_timeout_ms), lock_budget_ms: 0, temp_store: 0L,
         active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0,
-        open_stmts: 0, closing: false, closed: false,
+        open_stmts: 0, streaming_stmts: [], next_stream_id: 0L, closing: false, closed: false,
       })
     }
     Err(error) => {
@@ -755,7 +757,12 @@ fn open_file_connection(
     fts_v3: None,
     catalog, parse_cache: SqlParseCache::new(), physical_io: Some(fn(reset) { file.io_stats(reset=reset) }), close_file: Some(fn(_unlink_wal) { sql_result(storage_result(file.close())) }), codec: None,
     file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, exclusive_lock: false, wal_reader: false, pinned_wal_frame: 0, wal_shm: false, wal_shm_mode: wal_shm, shm_session, file_view_depth: 0, native_file: Some(file) }),
-    filename: file.filename(), readonly, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, added_steps, add_steps: Some(vm_step_adder(added_steps)), schema_used: false, busy_timeout_ms: normalize_timeout(timeout_ms), lock_budget_ms: 0, temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, open_stmts: 0, closing: false, closed: false,
+    filename: file.filename(), readonly, query_only: false, locking_mode: "normal", cache_size: -2000L,
+    journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, added_steps,
+    add_steps: Some(vm_step_adder(added_steps)), schema_used: false, busy_timeout_ms: normalize_timeout(timeout_ms),
+    lock_budget_ms: 0, temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false,
+    active_returning_stmts: 0, active_stmts: 0, open_stmts: 0, streaming_stmts: [], next_stream_id: 0L, closing: false,
+    closed: false,
   })
 }
 
@@ -805,6 +812,13 @@ pub fn Db::close(self : Db) -> Result[Unit, SqliteError] {
     return Err(sqlite_error(SQLITE_BUSY, "unable to close due to unfinalized statements or unfinished backups"))
   }
   self.closing = true
+  while self.streaming_stmts.length() > 0 {
+    if self.streaming_stmts.pop() is Some(s) {
+      if s.state is Streaming(st) { st.close() }
+      s.state = Exhausted
+      s.stream_id = 0L
+    }
+  }
   let catalog = self.catalog
   self.set_wal_hook(None)
   let rollback = catalog.finish_txn(false)
@@ -1973,6 +1987,12 @@ fn Db::run_statement(
   self.auto_vacuum_needs_header_write(arg)
   if self.is_readonly() && (writes || auto_vacuum_write) && !journal_mode { return Err(readonly_error()) }
   let commits = stmt is CommitTx || (stmt is Release(name) && self.catalog.would_release_end_tx(name) is Ok(true))
+  if self.streaming_stmts.length() > 0 && (
+    writes || writes_file(stmt) || auto_vacuum_write || journal_mode || starts_write || commits ||
+    stmt is BeginTx(_) || stmt is RollbackTx(_) || stmt is Savepoint(_) || stmt is Release(_)
+  ) {
+    self.drain_streaming_stmts()?
+  }
   let fts_v3 = if self.catalog.has_fts_v3 || self.fts_v3 is Some(_) { !self.catalog.fts_v3_internal }
   else { writes && stmt is CreateVirtualTable(_, _, _, _, _) }
   guard self.file is Some(file) else {
@@ -2401,7 +2421,10 @@ pub fn Db::wal_checkpoint(self : Db, mode : Int = CKPT_PASSIVE) -> Result[Checkp
     3 => sqlite_storage::CheckpointMode::CheckpointTruncate
     _ => return Err(sqlite_error(SQLITE_MISUSE, "invalid checkpoint mode"))
   }
-  if self.catalog.in_commit_hook || self.catalog.in_transaction() { return Err(sqlite_error(SQLITE_LOCKED, "database table is locked")) }
+  if self.catalog.in_commit_hook || self.catalog.in_transaction() {
+    return Err(sqlite_error(SQLITE_LOCKED, "database table is locked"))
+  }
+  if self.streaming_stmts.length() > 0 { self.drain_streaming_stmts()? }
   if self.file is Some(file) {
     if self.readonly {
       return self.with_file_view(file, false, false, false, fn() {
@@ -2877,6 +2900,9 @@ fn connection_local_pragma(name : String) -> Bool {
 }
 
 fn Db::connection_pragma(self : Db, name : String, arg : Option[sqlite_sql::PragmaArg]) -> Option[Result[sqlite_sql::ExecResult, SqliteError]] {
+  if self.streaming_stmts.length() > 0 && (name == "wal_checkpoint" || arg is Some(_)) {
+    if self.drain_streaming_stmts() is Err(err) { return Some(Err(err)) }
+  }
   let expr = pragma_argument(arg)
   match name {
     "locking_mode" => {
