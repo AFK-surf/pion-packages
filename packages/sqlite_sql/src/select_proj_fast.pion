@@ -1,0 +1,187 @@
+///| Fast `BoundColumn` projection and lazy zero-subtype helpers for `execute_select_core_full`.
+
+enum FastBoundProj {
+  NoFastProj
+  IdentityProj(Int)
+  PermuteProj(Array[Int])
+}
+
+///| Classifies `bound_proj_exprs` with zero allocations for non-fast and identity projections.
+fn classify_fast_bound_proj(bound_proj_exprs : Array[Expr]) -> FastBoundProj {
+  let n = bound_proj_exprs.length()
+  let mut is_identity = true
+  for i in 0..<n {
+    match bound_proj_exprs[i] {
+      BoundColumn(cidx) if cidx >= 0 => if cidx != i { is_identity = false }
+      _ => return NoFastProj
+    }
+  }
+  if is_identity { return IdentityProj(n) }
+  let cols : Array[Int] = Array::with_capacity(n)
+  for pe in bound_proj_exprs {
+    match pe {
+      BoundColumn(cidx) => cols.push(cidx)
+      _ => return NoFastProj
+    }
+  }
+  PermuteProj(cols)
+}
+
+///| Computes the exact row-capacity upper bound when no post-WHERE filter is active.
+fn select_fast_row_cap(total_rows : Int, eff_offset_n : Int, limit_opt : Option[Int]) -> Int {
+  let avail = if total_rows > eff_offset_n { total_rows - eff_offset_n } else { 0 }
+  match limit_opt {
+    Some(lim) => if lim <= 0 { 0 } else if lim < avail { lim } else { avail }
+    None => avail
+  }
+}
+
+///| Returns true when `source.rows` are uniquely owned by the current SELECT and safe to return
+///| directly on identity projection without aliasing a CTE or cached subquery.
+fn select_source_row_reusable(from_opt : Option[TableRef], ctx : EvalCtx) -> Bool {
+  match from_opt {
+    None => true
+    Some(tref) => match tref {
+      RefTable(schema_opt, name, _, _) => !(schema_opt is None && find_cte_in_list(ctx.ctes, name) is Some(_))
+      RefJoin(_, _, _, _) => true
+      RefTableValued(_, _, _) => true
+      RefSubquery(sub, _) => sub.update_cache_slot is None && ctx.ctes.length() == 0
+    }
+  }
+}
+
+///| Projects a row whose expressions are all non-negative `BoundColumn(cidx)`.
+///| Preserves exact per-column `tick_vm_step` ordering before bounds checking when `has_vm_hook`.
+fn project_fast_bound_proj(
+  fast_proj : FastBoundProj,
+  can_reuse_row : Bool,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  deferred_rows : Option[DeferredRowStore],
+  has_deferred : Bool,
+  has_vm_hook : Bool,
+  ext : CatalogExtHooks,
+) -> Result[Array[Value], SqlError] {
+  let rlen = row.values.length()
+  match fast_proj {
+    IdentityProj(proj_len) => {
+      if can_reuse_row && !has_deferred && rlen == proj_len {
+        if has_vm_hook { tick_vm_steps(ext, proj_len)? }
+        return Ok(row.values)
+      }
+      let out_row : Array[Value] = Array::with_capacity(proj_len)
+      if !has_vm_hook && !has_deferred {
+        for ci in 0..<proj_len {
+          if ci >= rlen { return Err(Bind("no row available for column")) }
+          out_row.push(row.values[ci])
+        }
+        return Ok(out_row)
+      }
+      for ci in 0..<proj_len {
+        if has_vm_hook { tick_vm_step(ext)? }
+        if ci >= rlen { return Err(Bind("no row available for column")) }
+        let pv = if has_deferred { deferred_get_value(deferred_rows, cols, row, ci)? } else { row.values[ci] }
+        out_row.push(pv)
+      }
+      Ok(out_row)
+    }
+    PermuteProj(proj_cols) => {
+      let proj_len = proj_cols.length()
+      let out_row : Array[Value] = Array::with_capacity(proj_len)
+      if !has_vm_hook && !has_deferred {
+        for ci in 0..<proj_len {
+          let cidx = proj_cols[ci]
+          if cidx >= rlen { return Err(Bind("no row available for column")) }
+          out_row.push(row.values[cidx])
+        }
+        return Ok(out_row)
+      }
+      for ci in 0..<proj_len {
+        if has_vm_hook { tick_vm_step(ext)? }
+        let cidx = proj_cols[ci]
+        if cidx >= rlen { return Err(Bind("no row available for column")) }
+        let pv = if has_deferred { deferred_get_value(deferred_rows, cols, row, cidx)? } else { row.values[cidx] }
+        out_row.push(pv)
+      }
+      Ok(out_row)
+    }
+    NoFastProj => Err(Bind("no row available for column"))
+  }
+}
+
+///| Projects a mixed-expression row with fast `BoundColumn` shortcut and lazy subtype allocation.
+fn project_row_lazy_subs[C : ReadCatalog](
+  catalog : C,
+  bound_proj_exprs : Array[Expr],
+  cols : Array[BoundCol],
+  row : EvalRow,
+  grp_opt : Option[Array[EvalRow]],
+  params : QueryParams,
+  rctx : EvalCtx,
+  fast_col : Bool,
+  has_deferred : Bool,
+  has_vm_hook : Bool,
+) -> Result[(Array[Value], Option[Array[Int]]), SqlError] {
+  let proj_len = bound_proj_exprs.length()
+  let out_row : Array[Value] = Array::with_capacity(proj_len)
+  let mut out_sub : Option[Array[Int]] = None
+  let allow_fast = fast_col && grp_opt is None
+  for ci in 0..<proj_len {
+    let pe = bound_proj_exprs[ci]
+    if allow_fast && pe is BoundColumn(cidx) {
+      if has_vm_hook { tick_vm_step(rctx.ext)? }
+      if cidx < 0 || cidx >= row.values.length() { return Err(Bind("no row available for column")) }
+      let pv = if has_deferred { deferred_get_value(rctx.deferred_rows, cols, row, cidx)? } else { row.values[cidx] }
+      out_row.push(pv)
+    } else {
+      let (pv, psub) = eval_expr_sub(catalog, pe, cols, row, grp_opt, params, rctx)?
+      out_row.push(pv)
+      if psub != 0 {
+        let arr = match out_sub { Some(existing) => existing; None => Array::make(proj_len, 0) }
+        arr[ci] = psub
+        out_sub = Some(arr)
+      }
+    }
+  }
+  Ok((out_row, out_sub))
+}
+
+///| Lazily records a row's subtype vector so all-zero SELECT results never allocate subtype arrays,
+///| while preserving explicit `[0, ...]` rows when `keep_zero_subs` (VIEW + `on_vm_step`).
+fn push_lazy_row_subtypes(
+  subs : Array[Array[Int]],
+  row_count_before : Int,
+  out_sub : Option[Array[Int]],
+  proj_len : Int,
+  keep_zero_subs : Bool,
+) -> Unit {
+  match out_sub {
+    Some(s) => {
+      while subs.length() < row_count_before {
+        subs.push([])
+      }
+      subs.push(s)
+    }
+    None =>
+    if keep_zero_subs {
+      subs.push(Array::make(proj_len, 0))
+    } else if subs.length() > 0 {
+      subs.push([])
+    }
+  }
+}
+
+///| Reuses `base_ctx` when a row needs neither row subtypes nor group aggregate cache.
+fn select_proj_row_ctx(
+  base_ctx : EvalCtx,
+  lrctx_opt : Option[EvalCtx],
+  rsub : Array[Int],
+  rcache : Option[Array[CachedAggResult]],
+) -> EvalCtx {
+  match rcache {
+    Some(cache) => EvalCtx::{ ..base_ctx, row_subtypes: rsub, group_agg_cache: Some(cache) }
+    None => if rsub.length() == 0 { base_ctx } else {
+      match lrctx_opt { Some(lrctx) => { lrctx.row_subtypes = rsub; lrctx }; None => base_ctx.with_row_subtypes(rsub) }
+    }
+  }
+}
