@@ -1,0 +1,281 @@
+///| Unit and adversarial boundary tests for `scalar_agg_from.pion`,
+///| outer `BoundCol` stabilization, and `KeyOuterCol` slot cache.
+
+fn saf_assert_scratch_clean(core : PreparedSelectCore, label : String) -> Unit {
+  if core.scalar_agg_scratch is Some(sc) {
+    if sc.busy { panic(label + ": scalar_agg_scratch.busy not cleared") }
+    if sc.rb[0] is Some(_) { panic(label + ": scalar_agg_scratch.rb[0] not cleared") }
+    if sc.keys[0] is Some(_) { panic(label + ": scalar_agg_scratch.keys[0] not cleared") }
+  }
+}
+
+fn saf_find_agg_core(plan : PreparedSelectPlan) -> PreparedSelectCore {
+  for c in plan.cores {
+    if c.is_agg && c.proj_exprs.length() == 1 { return c }
+  }
+  panic("expected PreparedSelectCore with is_agg")
+}
+
+fn saf_exec_pair(cat : MemoryCatalog, sql : String) -> (String, String, PreparedSelectPlan) {
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse failed: " + sql) }
+  let ext_fast = cat.ext_hooks()
+  let ext_slow = CatalogExtHooks::{ ..ext_fast, plan_probe: Some(PlanProbe::new()) }
+  guard prepare_select_plan(cat, stmt, ext_fast) is Ok(plan_fast) else { panic("prepare fast failed") }
+  guard prepare_select_plan(cat, stmt, ext_slow) is Ok(plan_slow) else { panic("prepare slow failed") }
+  let r_fast = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext_fast, plan_fast) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("fast err: " + e.to_string())
+  }
+  let r_slow = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext_slow, plan_slow) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("slow err: " + e.to_string())
+  }
+  if r_fast != r_slow {
+    panic("fast/slow mismatch for [" + sql + "]\nfast:\n" + r_fast + "\nslow:\n" + r_slow)
+  }
+  (r_fast, r_slow, plan_fast)
+}
+
+fn saf_setup_cat() -> MemoryCatalog {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE o(id INTEGER PRIMARY KEY, k TEXT, tag TEXT)")
+  let _ = must_exec(cat, "CREATE TABLE t1(id INTEGER PRIMARY KEY, k TEXT, active INT, rid INT)")
+  let _ = must_exec(cat, "CREATE TABLE t2(id INTEGER PRIMARY KEY, v INT, name TEXT, anyv)")
+  let _ = must_exec(cat, "CREATE INDEX idx_t1_k ON t1(k, active)")
+  let _ = must_exec(cat, "INSERT INTO o VALUES (1,'a','x'),(2,'b','y'),(3,'c','z'),(4,'d','w'),(5,'e','q')")
+  let _ = must_exec(
+    cat,
+    "INSERT INTO t1 VALUES (1,'a',1,10),(2,'a',1,11),(3,'a',0,12)," +
+    "(4,'b',1,20),(5,'b',1,21),(6,'c',1,30),(7,'d',0,40)",
+  )
+  let _ = must_exec(
+    cat,
+    "INSERT INTO t2 VALUES (10,15,'beta',100),(11,42,'Alpha',3.5),(12,99,'zzz','hi')," +
+    "(20,NULL,'gamma  ',NULL),(21,NULL,'gamma',NULL),(30,7,'delta',X'0102'),(40,88,'eps',9)",
+  )
+  cat
+}
+
+test "scalar_agg_from whitebox: MAX/MIN/COALESCE/NULL, scratch lifecycle, busy, clone_fresh_runtime" {
+  let cat = saf_setup_cat()
+  let sql_max =
+  "SELECT o.id, COALESCE((SELECT MAX(t2.v) FROM t1 JOIN t2 ON t2.id = t1.rid " +
+  "WHERE t1.k = o.k AND t1.active = 1), 0) FROM o ORDER BY o.id"
+  let (r1, _, plan) = saf_exec_pair(cat, sql_max)
+  if r1 != "I:1\tI:42\nI:2\tI:0\nI:3\tI:7\nI:4\tI:0\nI:5\tI:0" { panic("max mismatch: " + r1) }
+  let ac = saf_find_agg_core(plan)
+  guard ac.scalar_agg_scratch is Some(sc) else { panic("expected scalar_agg_scratch initialized") }
+  saf_assert_scratch_clean(ac, "after exec1")
+
+  // Reentrant busy simulation
+  guard parse_stmt(sql_max) is Ok(Select(stmt)) else { panic("parse failed") }
+  let ext = cat.ext_hooks()
+  sc.busy = true
+  let r_busy = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("busy err: " + e.to_string())
+  }
+  if r_busy != r1 { panic("busy mismatch: " + r_busy) }
+  if !sc.busy { panic("busy fallback must not clear outer busy flag") }
+  sc.busy = false
+
+  // clone_fresh_runtime must clear scalar_agg_scratch and outer_cache
+  let cloned = plan.clone_fresh_runtime(cat.plan_epoch())
+  let cloned_ac = saf_find_agg_core(cloned)
+  if cloned_ac.scalar_agg_scratch is Some(_) { panic("clone_fresh_runtime must clear scalar_agg_scratch") }
+  let r2 = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, cloned) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("cloned err: " + e.to_string())
+  }
+  if r2 != r1 { panic("cloned mismatch: " + r2) }
+  saf_assert_scratch_clean(cloned_ac, "after cloned exec")
+
+  // Raw NULL (no COALESCE) + MIN + mixed NULL ignoring NULL
+  let _ = must_exec(cat, "INSERT INTO t1 VALUES (8,'b',1,10)")
+  let sql_min =
+  "SELECT o.id, (SELECT MIN(t2.v) FROM t1 JOIN t2 ON t2.id = t1.rid " +
+  "WHERE t1.k = o.k AND t1.active = 1) FROM o ORDER BY o.id"
+  let (rmin, _, _) = saf_exec_pair(cat, sql_min)
+  if rmin != "I:1\tI:15\nI:2\tI:15\nI:3\tI:7\nI:4\tNULL\nI:5\tNULL" { panic("min mismatch: " + rmin) }
+}
+
+test "scalar_agg_from: cross-type ordering, explicit COLLATE, expressions, and outer shadowing" {
+  let cat = saf_setup_cat()
+  let _ = must_exec(cat, "INSERT INTO t1 VALUES (9,'a',1,30),(10,'a',1,20),(11,'a',1,21)")
+  let _ = must_exec(cat, "INSERT INTO t2 VALUES (50,5,'alpha','text_val')")
+  let _ = must_exec(cat, "INSERT INTO t1 VALUES (12,'a',1,50)")
+
+  // Cross-type Int/Real/Text/Blob/NULL ordering
+  let _ = saf_exec_pair(
+    cat,
+    "SELECT o.id, (SELECT MAX(t2.anyv) FROM t1 JOIN t2 ON t2.id = t1.rid WHERE t1.k = o.k AND t1.active = 1), " +
+    "(SELECT MIN(t2.anyv) FROM t1 JOIN t2 ON t2.id = t1.rid WHERE t1.k = o.k AND t1.active = 1) FROM o ORDER BY o.id",
+  )
+
+  // Explicit COLLATE BINARY / NOCASE / RTRIM
+  let _ = saf_exec_pair(
+    cat,
+    "SELECT o.id, " +
+    "(SELECT MIN(t2.name COLLATE BINARY) FROM t1 JOIN t2 ON t2.id = t1.rid WHERE t1.k = o.k AND t1.active = 1), " +
+    "(SELECT MIN(t2.name COLLATE NOCASE) FROM t1 JOIN t2 ON t2.id = t1.rid WHERE t1.k = o.k AND t1.active = 1), " +
+    "(SELECT MAX(t2.name COLLATE RTRIM) FROM t1 JOIN t2 ON t2.id = t1.rid WHERE t1.k = o.k AND t1.active = 1) " +
+    "FROM o ORDER BY o.id",
+  )
+
+  // Non-column expression + outer shadowing (unqualified tag resolves to outer o.tag, t1.k shadows outer k)
+  let _ = saf_exec_pair(
+    cat,
+    "SELECT o.id, (SELECT MAX(t2.v + length(tag)) FROM t1 JOIN t2 ON t2.id = t1.rid " +
+    "WHERE t1.k = o.k AND t1.active = 1) FROM o ORDER BY o.id",
+  )
+}
+
+test "scalar_agg_from: DDL invalidation, fallback clauses, errors, and progress interrupt" {
+  let cat = saf_setup_cat()
+  let sql =
+  "SELECT o.id, COALESCE((SELECT MAX(t2.v) FROM t1 JOIN t2 ON t2.id = t1.rid " +
+  "WHERE t1.k = o.k AND t1.active = 1), -1) FROM o ORDER BY o.id"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse failed") }
+  let ext = cat.ext_hooks()
+  guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic("prepare failed") }
+  let r0 = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("r0 err: " + e.to_string())
+  }
+  let _ = must_exec(cat, "DROP INDEX idx_t1_k")
+  let r1 = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("r1 err: " + e.to_string())
+  }
+  if r1 != r0 { panic("after DROP INDEX mismatch") }
+  let _ = must_exec(cat, "CREATE INDEX idx_t1_k2 ON t1(k, active, rid)")
+  let _ = must_exec(cat, "ALTER TABLE t2 ADD COLUMN extra INT DEFAULT 1")
+  let r2 = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("r2 err: " + e.to_string())
+  }
+  if r2 != r0 { panic("after CREATE INDEX + ALTER TABLE mismatch") }
+
+  // Fallback clauses: GROUP BY, HAVING, FILTER, LEFT JOIN, volatile function
+  let _ = saf_exec_pair(
+    cat,
+    "SELECT o.id, (SELECT MAX(t2.v) FROM t1 JOIN t2 ON t2.id = t1.rid WHERE t1.k = o.k " +
+    "GROUP BY t1.active HAVING MAX(t2.v) > 10 LIMIT 1) FROM o ORDER BY o.id",
+  )
+  let _ = saf_exec_pair(
+    cat,
+    "SELECT o.id, (SELECT MAX(t2.v) FILTER (WHERE t2.v < 30) FROM t1 JOIN t2 ON t2.id = t1.rid " +
+    "WHERE t1.k = o.k AND t1.active = 1) FROM o ORDER BY o.id",
+  )
+  let _ = saf_exec_pair(
+    cat,
+    "SELECT o.id, (SELECT MAX(t2.v) FROM t1 LEFT JOIN t2 ON t2.id = t1.rid WHERE t1.k = o.k) FROM o ORDER BY o.id",
+  )
+  let _ = saf_exec_pair(
+    cat,
+    "SELECT o.id, (SELECT MAX(CASE WHEN changes() >= 0 THEN t2.v ELSE 0 END) FROM t1 JOIN t2 " +
+    "ON t2.id = t1.rid WHERE t1.k = o.k AND t1.active = 1) FROM o ORDER BY o.id",
+  )
+
+  // Error expression inside MAX argument must propagate error and clean up scratch
+  let err_sql =
+  "SELECT o.id, (SELECT MAX(abs(-9223372036854775808)) FROM t1 JOIN t2 ON t2.id = t1.rid " +
+  "WHERE t1.k = o.k AND t1.active = 1) FROM o ORDER BY o.id"
+  guard parse_stmt(err_sql) is Ok(Select(err_stmt)) else { panic("parse err_sql failed") }
+  guard prepare_select_plan(cat, err_stmt, ext) is Ok(err_plan) else { panic("prepare err_plan failed") }
+  match execute_select_with_plan(cat, err_stmt, QueryParams::empty(), ext, err_plan) {
+    Ok(_) => panic("expected integer overflow error")
+    Err(_) => ()
+  }
+  saf_assert_scratch_clean(saf_find_agg_core(err_plan), "after error expr")
+
+  // Progress handler interrupt must propagate Interrupted and clean up scratch
+  let ticks = [0]
+  let ext_int = CatalogExtHooks::{
+    ..ext,
+    on_vm_step: Some(fn() {
+      ticks[0] = ticks[0] + 1
+      if ticks[0] >= 12 { Err(SqlError::Runtime("interrupted")) } else { Ok(()) }
+    }),
+  }
+  match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext_int, plan) {
+    Err(SqlError::Runtime("interrupted")) => ()
+    Ok(_) => panic("expected Interrupted")
+    Err(e) => panic("expected Interrupted, got: " + e.to_string())
+  }
+  saf_assert_scratch_clean(saf_find_agg_core(plan), "after interrupt")
+}
+
+test "scalar_agg_from: P0-1 non-covering secondary index deferred_rows materializes payload" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE o(id INTEGER PRIMARY KEY, k TEXT)")
+  let _ = must_exec(cat, "CREATE TABLE t1(id INTEGER PRIMARY KEY, k TEXT, active INT, rid INT, payload INT)")
+  let _ = must_exec(cat, "CREATE TABLE t2(id INTEGER PRIMARY KEY, v INT)")
+  let _ = must_exec(cat, "CREATE INDEX idx_t1_ka ON t1(k, active)")
+  let _ = must_exec(cat, "INSERT INTO o VALUES (1,'a'),(2,'b'),(3,'c')")
+  let _ = must_exec(cat, "INSERT INTO t1 VALUES (1,'a',1,10,15),(2,'a',1,11,42),(3,'a',0,12,99),(4,'b',1,20,NULL)")
+  let _ = must_exec(cat, "INSERT INTO t2 VALUES (10,1),(11,2),(12,3),(20,4)")
+  let def_calls = [0]
+  let ext_fast = CatalogExtHooks::{
+    ..cat.ext_hooks(),
+    seek_index_deferred: Some(fn(index, prefix, lower, upper, reverse, _needed, visit) {
+      def_calls[0] = def_calls[0] + 1
+      let first = fn(bound : Option[(Array[Value], Bool)]) -> Option[(Value, Bool)] {
+        match bound { Some((key, inclusive)) => Some((key[0], inclusive)); None => None }
+      }
+      let each = fn(row : Row) -> Result[Bool, SqlError] {
+        let v = row.values
+        // Index idx_t1_ka covers (k, active) only; rid (3) and payload (4) are deferred!
+        visit(Row::{ rowid: row.rowid, values: [v[0], v[1], v[2], v[3], Null] }, [true, true, true, true, false], fn() { Ok(v) })
+      }
+      if reverse { cat.seek_index_range_reverse(index, prefix, first(lower), first(upper), each) }
+      else { cat.seek_index_range(index, prefix, first(lower), first(upper), each) }
+    }),
+  }
+  let ext_slow = CatalogExtHooks::{ ..ext_fast, plan_probe: Some(PlanProbe::new()) }
+  let sql =
+  "SELECT o.id, (SELECT MAX(t1.payload) FROM t1 JOIN t2 ON t2.id = t1.rid " +
+  "WHERE t1.k = o.k AND t1.active = 1) FROM o ORDER BY o.id"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse failed") }
+  guard prepare_select_plan(cat, stmt, ext_fast) is Ok(plan_fast) else { panic("prepare fast failed") }
+  guard prepare_select_plan(cat, stmt, ext_slow) is Ok(plan_slow) else { panic("prepare slow failed") }
+  let r_fast = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext_fast, plan_fast) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("fast deferred err: " + e.to_string())
+  }
+  if def_calls[0] == 0 { panic("expected seek_index_deferred to fire") }
+  let r_slow = match execute_select_with_plan(cat, stmt, QueryParams::empty(), ext_slow, plan_slow) {
+    Ok(r) => astra_rows_str(r.rows)
+    Err(e) => panic("slow deferred err: " + e.to_string())
+  }
+  if r_fast != "I:1\tI:42\nI:2\tNULL\nI:3\tNULL" { panic("deferred payload mismatch: " + r_fast) }
+  if r_fast != r_slow { panic("deferred fast/slow mismatch:\n" + r_fast + "\nvs\n" + r_slow) }
+  let ac = saf_find_agg_core(plan_fast)
+  guard ac.scalar_agg_scratch is Some(_) else { panic("expected scalar_agg_from fast path hit") }
+  saf_assert_scratch_clean(ac, "after deferred exec")
+}
+
+test "scalar_agg_from: P1-1 outer WITH CTE caches meta and multi-CTE push shadowing stays sound" {
+  let cat = saf_setup_cat()
+  // 1. Single outer CTE WITH req(k) must cache scratch.meta with ctes_len == 1
+  let sql_cte =
+  "WITH req(id, k) AS MATERIALIZED (SELECT id, k FROM o) " +
+  "SELECT req.id, COALESCE((SELECT MAX(t2.v) FROM t1 JOIN t2 ON t2.id = t1.rid " +
+  "WHERE t1.k = req.k AND t1.active = 1), 0) FROM req ORDER BY req.id"
+  let (r_cte, _, plan_cte) = saf_exec_pair(cat, sql_cte)
+  if r_cte != "I:1\tI:42\nI:2\tI:0\nI:3\tI:7\nI:4\tI:0\nI:5\tI:0" { panic("cte mismatch: " + r_cte) }
+  let ac = saf_find_agg_core(plan_cte)
+  guard ac.scalar_agg_scratch is Some(sc) && sc.meta is Some(m) && m.ctes_len == 1 else {
+    panic("expected scratch.meta cached with ctes_len == 1 under outer CTE")
+  }
+  saf_assert_scratch_clean(ac, "after outer CTE exec")
+
+  // 2. Multi-CTE WITH c1 AS (...), c2 AS (...) in-place push where c2 shadows base table t2
+  let sql_shadow =
+  "WITH c1(id, k) AS (SELECT id, k FROM o WHERE id <= 3), " +
+  "t2(id, v) AS (SELECT 10, 500 UNION ALL SELECT 11, 600 UNION ALL SELECT 30, 700) " +
+  "SELECT c1.id, COALESCE((SELECT MAX(t2.v) FROM t1 JOIN t2 ON t2.id = t1.rid " +
+  "WHERE t1.k = c1.k AND t1.active = 1), 0) FROM c1 ORDER BY c1.id"
+  let (r_sh, _, _) = saf_exec_pair(cat, sql_shadow)
+  if r_sh != "I:1\tI:600\nI:2\tI:0\nI:3\tI:700" { panic("multi-CTE shadow mismatch: " + r_sh) }
+}

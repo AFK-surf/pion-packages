@@ -1,0 +1,243 @@
+///| Direct single-extreme (`MIN`/`MAX`) evaluator for correlated scalar subqueries
+///| backed by a prepared `PreparedFromPlan` JOIN, bypassing `execute_select_core_full`.
+
+import "sqlite_verify_core"
+
+struct ScalarAggCachedMeta {
+  plan_epoch : Int64
+  fp : PreparedFromPlan
+  ext_is_vtab : Option[(String) -> Bool]
+  ext_has_scalar : Option[(String, Int) -> Bool]
+  ext_scalar_det : Option[(String, Int) -> Bool]
+  ext_call_scalar : Option[(String, Array[(Value, Int)]) -> Option[Result[(Value, Int), SqlError]]]
+  ext_has_agg : Option[(String, Int) -> Bool]
+  ctes : Array[CteTable]
+  ctes_len : Int
+  is_max : Bool
+  arg_expr : Expr
+  step : PreparedJoinStep
+  hp : Option[Expr]
+  left_short : Bool
+  mut arg_cols : Option[Array[BoundCol]]
+  mut bound_arg : Expr
+  mut arg_slot : Int
+  mut arg_coll : sqlite_verify_core::Collation
+}
+
+struct ScalarAggScratch {
+  mut busy : Bool
+  rb : Array[Option[Expr]]
+  keys : Array[Option[JoinFilterKeys]]
+  mut meta : Option[ScalarAggCachedMeta]
+}
+
+fn scalar_agg_meta_matches(
+  m : ScalarAggCachedMeta,
+  cur_epoch : Int64,
+  fp : PreparedFromPlan,
+  ext : CatalogExtHooks,
+  ctes : Array[CteTable],
+) -> Bool {
+  m.plan_epoch == cur_epoch && physical_equal(m.fp, fp) && physical_equal(m.ext_is_vtab, ext.is_virtual_table) &&
+  physical_equal(m.ext_has_scalar, ext.has_scalar_ext) && physical_equal(m.ext_scalar_det, ext.scalar_ext_deterministic) &&
+  physical_equal(m.ext_call_scalar, ext.call_scalar_ext) && physical_equal(m.ext_has_agg, ext.has_aggregate_ext) &&
+  ((m.ctes_len == 0 && ctes.length() == 0) || (physical_equal(m.ctes, ctes) && m.ctes_len == ctes.length()))
+}
+
+fn scalar_agg_direct_slot(bound : Expr) -> Int {
+  match bound {
+    BoundColumn(slot) => slot
+    Collate(BoundColumn(slot), _) => slot
+    _ => -1
+  }
+}
+
+fn try_eval_scalar_agg_from[C : ReadCatalog](
+  cat : C,
+  sub : SelectStmt,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group : Option[Array[EvalRow]],
+  ps : QueryParams,
+  parent : EvalCtx,
+) -> Result[Option[Value], SqlError] {
+  if sub.update_cache_slot is Some(_) || sub.with_clause is Some(_) || sub.compound_terms.length() > 0 ||
+  sub.values_rows is Some(_) || sub.order_by.length() > 0 || sub.limit is Some(_) || sub.offset is Some(_) ||
+  parent.covering_expressions is Some(_) || parent.ext.plan_probe is Some(_) {
+    return Ok(None)
+  }
+  guard parent.prepared_plan is Some(plan) && planned_core_for(sub, plan) is Some(core) else { return Ok(None) }
+  if !core.is_agg || core.has_window || core.where_has_match || core.has_subquery ||
+  core.resolved_group_by.length() > 0 || core.resolved_having is Some(_) ||
+  core.cte_plan is Some(_) || core.fresh_slots.length() > 0 ||
+  core.out_names.length() != 1 || core.proj_exprs.length() != 1 {
+    return Ok(None)
+  }
+  let cur_epoch = cat.plan_epoch()
+  if core.from_plan_state != 2 || core.from_plan_epoch != cur_epoch { return Ok(None) }
+  guard core.from_plan is Some(fp) && !fp.has_order_by && !fp.needs_driver_coverage &&
+  fp.join_steps.length() > 0 && fp.subquery_steps.length() == 0 else {
+    return Ok(None)
+  }
+  guard sub.from is Some(tr) && tr is RefJoin(_, _, _, cond) else { return Ok(None) }
+  if parent.outer_scopes.length() + 1 != fp.compiled_outer_cols.length() { return Ok(None) }
+  if core.scalar_agg_scratch is Some(sc) && sc.busy { return Ok(None) }
+  let scratch = match core.scalar_agg_scratch {
+    Some(sc) => sc
+    None => {
+      let sc = ScalarAggScratch::{ busy: false, rb: [None], keys: [None], meta: None }
+      core.scalar_agg_scratch = Some(sc)
+      sc
+    }
+  }
+  let meta = if scratch.meta is Some(m) &&
+  scalar_agg_meta_matches(m, cur_epoch, fp, parent.ext, parent.ctes) {
+    m
+  } else {
+    guard core.proj_exprs[0] is Call(fname, _, args, false) && args.length() == 1 else { return Ok(None) }
+    let is_max = if ascii_eq_ignore_case(fname, "MAX") { true }
+    else if ascii_eq_ignore_case(fname, "MIN") { false }
+    else { return Ok(None) }
+    if parent.ext.has_aggregate_ext is Some(f) && f(fname, 1) { return Ok(None) }
+    let arg_expr = args[0]
+    if expr_contains_aggregate_ctx(arg_expr, parent.ext) { return Ok(None) }
+    guard leftmost_join_table(tr) is RefTable(db_opt, lname, _, _) &&
+    !table_ref_has_tvf(tr) && !table_ref_has_query(tr) && !ext_is_vtab(parent.ext, lname) &&
+    !(db_opt is None && find_cte_in_list(parent.ctes, lname) is Some(_)) else {
+      return Ok(None)
+    }
+    let on_expr = match cond { JoinOn(e) => Some(e); NoJoinCond | JoinUsing(_) => None }
+    let hp = select_eval_hint_predicates(sub.where_clause, core.resolved_where, core.resolved_where)
+    guard find_prepared_join_step(fp, tr) is Some(step) &&
+    same_opt_expr(core.resolved_where, step.compiled_where) &&
+    same_opt_expr(hp, step.compiled_hint_predicates) &&
+    same_opt_expr(on_expr, step.orig_on) else {
+      return Ok(None)
+    }
+    let left_short = if tr is RefJoin(RefTable(_, _, _, _), kind, RefTable(rdb, rname, _, NoIndexHint), _) {
+      (kind is Left || (kind is Inner && step.probe is Some(_))) && step.static_predicates &&
+      !ext_is_vtab(parent.ext, rname) && !(rdb is None && find_cte_in_list(parent.ctes, rname) is Some(_)) &&
+      cat.get_table(rname) is Some(_) && cat.get_view(rname) is None &&
+      exists_where_pure_const(core.resolved_where, core.schema_cols, parent.ext)
+    } else { false }
+    let built = ScalarAggCachedMeta::{
+      plan_epoch: cur_epoch, fp,
+      ext_is_vtab: parent.ext.is_virtual_table,
+      ext_has_scalar: parent.ext.has_scalar_ext,
+      ext_scalar_det: parent.ext.scalar_ext_deterministic,
+      ext_call_scalar: parent.ext.call_scalar_ext,
+      ext_has_agg: parent.ext.has_aggregate_ext,
+      ctes: parent.ctes,
+      ctes_len: parent.ctes.length(),
+      is_max, arg_expr, step, hp, left_short,
+      arg_cols: None, bound_arg: arg_expr, arg_slot: -1,
+      arg_coll: sqlite_verify_core::Collation::Binary,
+    }
+    scratch.meta = Some(built)
+    built
+  }
+  let child = parent.push_outer_for_core(cat, core, cols, row, group)
+  if !check_from_plan_valid(core, fp, core.resolved_where, child) || !outer_scopes_strict_match(fp, child) {
+    return Ok(None)
+  }
+  scratch.busy = true
+  let res = run_scalar_agg_from(cat, sub, core, fp, tr, meta, ps, child, scratch)
+  scratch.rb[0] = None
+  scratch.keys[0] = None
+  scratch.busy = false
+  match res {
+    Ok(v) => Ok(Some(v))
+    Err(e) => Err(e)
+  }
+}
+
+fn run_scalar_agg_from[C : ReadCatalog](
+  cat : C,
+  stmt : SelectStmt,
+  core : PreparedSelectCore,
+  fp : PreparedFromPlan,
+  tr : TableRef,
+  meta : ScalarAggCachedMeta,
+  ps : QueryParams,
+  child : EvalCtx,
+  scratch : ScalarAggScratch,
+) -> Result[Value, SqlError] {
+  tick_vm_step(child.ext)?
+  let mut pre = PreloadedLeft::PreNone
+  if meta.left_short && meta.step.left_access is LeftBuilt(Some(_)) {
+    let lp = eval_prepared_left_access(cat, meta.step, fp.base_proj_map, Some(fp.alias_counts), ps, child, [])?
+    match lp {
+      Some((ls, la)) => { if ls.rows.length() == 0 { return Ok(Null) }; pre = PreloadedLeft::PreHit(ls, la) }
+      None => pre = PreloadedLeft::PreMiss
+    }
+  }
+  let rw = core.resolved_where
+  scratch.rb[0] = rw
+  scratch.keys[0] = None
+  let pp = join_probe_projection(
+    cat, stmt, tr, core.schema_cols, core.proj_exprs, core.aliases, rw,
+    core.resolved_group_by, core.resolved_having, core=Some(core), residual=scratch.rb,
+  )
+  let (src, applied) = eval_from_ctx(
+    cat, tr, rw, None, ps, child, [],
+    proj_map=fp.base_proj_map,
+    alias_counts=Some(fp.alias_counts),
+    hint_predicates=meta.hp,
+    join_filter_keys_out=Some(scratch.keys),
+    probe_projection=Some(pp),
+    from_plan=Some(fp),
+    preloaded_left=pre,
+    covering_scan=Some(stmt),
+  )?
+  if src.rows.length() == 0 { return Ok(Null) }
+  let (bound_arg, arg_slot, coll) = match meta.arg_cols {
+    Some(ac) if physical_equal(ac, src.cols) => (meta.bound_arg, meta.arg_slot, meta.arg_coll)
+    _ => {
+      let c = match expr_collation_ctx(meta.arg_expr, src.cols, child)? {
+        Some(cc) => cc
+        None => sqlite_verify_core::Collation::Binary
+      }
+      let ba = bind_expr_columns(meta.arg_expr, src.cols)
+      let sl = scalar_agg_direct_slot(ba)
+      meta.arg_cols = Some(src.cols)
+      meta.bound_arg = ba
+      meta.arg_slot = sl
+      meta.arg_coll = c
+      (ba, sl, c)
+    }
+  }
+  let post = build_post_where_filter(core, rw, applied, pp.residual[0], src.cols, Some(pp), scratch.keys[0])
+  let needs_ctx = match post { Some((flt, _)) => flt.needs_row_ctx() || arg_slot < 0; None => arg_slot < 0 }
+  let lctx_opt = if needs_ctx { Some(EvalCtx::{ ..child, join_key_rows: None }) } else { None }
+  let is_max = meta.is_max
+  let enc = child.ext.text_encoding
+  let has_deferred = match child.deferred_rows { Some(st) => st.tables.length() > 0; None => false }
+  let mut best : Option[Value] = None
+  for ri in 0..<src.rows.length() {
+    tick_vm_step(child.ext)?
+    let r = src.rows[ri]
+    let row_ctx = match lctx_opt {
+      Some(l) => {
+        l.row_subtypes = if ri < src.row_subtypes.length() { src.row_subtypes[ri] } else { [] }
+        l.join_key_rows = match post { Some((_, Some(k))) => k.row(ri); _ => None }
+        l
+      }
+      None => child
+    }
+    if post is Some((flt, _)) && !flt.test(cat, r, ps, row_ctx)? { continue }
+    let v = if arg_slot >= 0 && arg_slot < r.values.length() {
+      if has_deferred { deferred_get_value(child.deferred_rows, src.cols, r, arg_slot)? } else { r.values[arg_slot] }
+    } else {
+      eval_expr_ctx(cat, bound_arg, src.cols, r, None, ps, row_ctx)?
+    }
+    if v.is_null() { continue }
+    match best {
+      None => best = Some(v)
+      Some(cur) => {
+        let ord = compare_values(v, cur, coll, enc)
+        if (is_max && ord > 0) || (!is_max && ord < 0) { best = Some(v) }
+      }
+    }
+  }
+  Ok(match best { Some(v) => v; None => Null })
+}
