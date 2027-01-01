@@ -1,15 +1,27 @@
 ///| Streaming derived-table (`CO-ROUTINE`) execution & scalar subquery single-value fast path.
 
-struct DerivedStreamPlan {
-  inner_stmt : SelectStmt
-  inner_core : PreparedSelectCore
-  outer_all_bound_cols : Bool
-  outer_proj_slots : Array[Int]
+struct DerivedStreamBranch {
+  stmt : SelectStmt
+  core : PreparedSelectCore
   direct_remap : Bool
   remapped_where : Option[Expr]
   remapped_where_prog : ProgSlot
   remapped_proj_slots : Array[Int]
   remapped_proj_exprs : Array[Expr]
+}
+
+struct DerivedStreamPlan {
+  inner_stmt : SelectStmt
+  inner_core : PreparedSelectCore
+  outer_all_bound_cols : Bool
+  outer_proj_slots : Array[Int]
+  outer_bound_where : Option[Expr]
+  direct_remap : Bool
+  remapped_where : Option[Expr]
+  remapped_where_prog : ProgSlot
+  remapped_proj_slots : Array[Int]
+  remapped_proj_exprs : Array[Expr]
+  extra_branches : Array[DerivedStreamBranch]
   mut probe_warm : Bool
   mut probe_handle : Option[IndexProbeHandle]
   mut probe_valid : Option[(CatalogExtHooks) -> Bool]
@@ -108,7 +120,54 @@ fn seek_index_stream[C : ReadCatalog](
 
 fn is_streamable_core(s : SelectStmt, c : PreparedSelectCore) -> Bool {
   s.with_clause is None && s.compound_terms.length() == 0 && s.values_rows is None && !c.is_agg &&
-  !c.has_window && !s.distinct && c.resolved_group_by.length() == 0 && c.resolved_having is None && !c.where_has_match
+  !c.has_window && !s.distinct && c.resolved_group_by.length() == 0 && c.resolved_having is None && !c.where_has_real_match
+}
+
+fn build_derived_branch_remap(
+  core : PreparedSelectCore, outer_bound_where : Option[Expr], b_core : PreparedSelectCore,
+  all_bound : Bool, slots : Array[Int],
+) -> (Bool, Option[Expr], Array[Int], Array[Expr]) {
+  let mut direct_remap = !core.has_subquery && b_core.bound_proj_exprs.length() == core.schema_cols.length()
+  let islots : Array[Int] = []
+  if direct_remap {
+    for pe in b_core.bound_proj_exprs {
+      match pe {
+        BoundColumn(s) if s >= 0 && s < b_core.schema_cols.length() => islots.push(s)
+        _ => { direct_remap = false; break }
+      }
+    }
+  }
+  if direct_remap {
+    for k in 0..<islots.length() {
+      let (oc, ic) = (core.schema_cols[k], b_core.schema_cols[islots[k]])
+      if oc.affinity != ic.affinity || oc.collation != ic.collation || oc.het_compound_scalar != ic.het_compound_scalar {
+        direct_remap = false; break
+      }
+    }
+  }
+  let remapped_where = if direct_remap {
+    match remap_bound_cols_opt(outer_bound_where, islots) { Some(rw) => rw; None => { direct_remap = false; None } }
+  } else { None }
+  let remapped_proj_slots : Array[Int] = []
+  let remapped_proj_exprs = if direct_remap && !all_bound {
+    match remap_bound_cols_arr(core.bound_proj_exprs, islots) { Some(arr) => arr; None => { direct_remap = false; [] } }
+  } else { [] }
+  if direct_remap && all_bound {
+    for s in slots {
+      if s >= 0 && s < islots.length() { remapped_proj_slots.push(islots[s]) } else { direct_remap = false; break }
+    }
+  }
+  (direct_remap, remapped_where, remapped_proj_slots, remapped_proj_exprs)
+}
+
+fn derived_branch_streamable(b_stmt : SelectStmt, b_core : PreparedSelectCore, ext : CatalogExtHooks, allow_order : Bool) -> Bool {
+  if !is_streamable_core(b_stmt, b_core) || b_core.has_subquery { return false }
+  if b_stmt.order_by.length() > 0 && (!allow_order || !select_order_by_safe_for_index(b_stmt.order_by, b_stmt.columns)) { return false }
+  guard b_stmt.from is Some(RefTable(None, _, _, hint)) && !(hint is NotIndexed) else { return false }
+  for pe in b_core.bound_proj_exprs {
+    if !(pe is BoundColumn(_)) && !predicate_is_pure_infallible(pe, ext) { return false }
+  }
+  true
 }
 
 fn build_derived_stream_plan(
@@ -117,42 +176,223 @@ fn build_derived_stream_plan(
   if !is_streamable_core(stmt, core) || stmt.order_by.length() > 0 { return None }
   if core.resolved_where is Some(p) && is_false_literal(p) { return None }
   guard stmt.from is Some(RefSubquery(inner_stmt, _)) && planned_core_for(inner_stmt, plan) is Some(inner_core) else { return None }
-  if inner_core.resolved_where is Some(p) && is_false_literal(p) { return None }
-  if !is_streamable_core(inner_stmt, inner_core) || inner_core.has_subquery || (inner_stmt.order_by.length() > 0 && !select_order_by_safe_for_index(inner_stmt.order_by, inner_stmt.columns)) { return None }
-  guard inner_stmt.from is Some(RefTable(None, _, _, hint)) && !(hint is NotIndexed) else { return None }
-  for pe in inner_core.bound_proj_exprs {
-    if !(pe is BoundColumn(_)) && !predicate_is_pure_infallible(pe, ext) { return None }
-  }
   let slots : Array[Int] = []
   let mut all_bound = true
   for pe in core.bound_proj_exprs { match pe { BoundColumn(idx) => slots.push(idx); _ => { all_bound = false; break } } }
-  let mut direct_remap = !core.has_subquery && inner_core.bound_proj_exprs.length() == core.schema_cols.length()
-  let islots : Array[Int] = []
-  if direct_remap {
-    for pe in inner_core.bound_proj_exprs { match pe { BoundColumn(s) if s >= 0 && s < inner_core.schema_cols.length() => islots.push(s); _ => { direct_remap = false; break } } }
+  let outer_bound_where = match core.bound_where {
+    Some(w) => Some(w)
+    None => if core.schema_cols.length() == 0 { core.resolved_where } else { bind_opt_expr(core.resolved_where, core.schema_cols) }
   }
-  if direct_remap {
-    for k in 0..<islots.length() {
-      let (oc, ic) = (core.schema_cols[k], inner_core.schema_cols[islots[k]])
-      if oc.affinity != ic.affinity || oc.collation != ic.collation || oc.het_compound_scalar != ic.het_compound_scalar { direct_remap = false; break }
+  let extra_branches : Array[DerivedStreamBranch] = []
+  if inner_stmt.compound_terms.length() > 0 {
+    if inner_stmt.with_clause is Some(_) || inner_stmt.values_rows is Some(_) || inner_stmt.order_by.length() > 0 { return None }
+    let left_stmt = SelectStmt::{ ..inner_stmt, compound_terms: [], order_by: [], limit: None, offset: None }
+    if !derived_branch_streamable(left_stmt, inner_core, ext, false) || inner_core.bound_proj_exprs.length() != core.schema_cols.length() {
+      return None
     }
+    for term in inner_stmt.compound_terms {
+      let (op, b_stmt) = term
+      if !(op is UnionAll) || b_stmt.limit is Some(_) || b_stmt.offset is Some(_) { return None }
+      guard planned_core_for(b_stmt, plan) is Some(b_core) else { return None }
+      if !derived_branch_streamable(b_stmt, b_core, ext, false) || b_core.bound_proj_exprs.length() != core.schema_cols.length() {
+        return None
+      }
+      let (bdr, brw, brps, brpe) = build_derived_branch_remap(core, outer_bound_where, b_core, all_bound, slots)
+      extra_branches.push(DerivedStreamBranch::{
+        stmt: b_stmt, core: b_core, direct_remap: bdr, remapped_where: brw,
+        remapped_where_prog: ProgSlot::new(), remapped_proj_slots: brps, remapped_proj_exprs: brpe,
+      })
+    }
+  } else {
+    if inner_core.resolved_where is Some(p) && is_false_literal(p) { return None }
+    if !derived_branch_streamable(inner_stmt, inner_core, ext, true) { return None }
   }
-  let remapped_where = if direct_remap {
-    match remap_bound_cols_opt(core.bound_where, islots) { Some(rw) => rw; None => { direct_remap = false; None } }
-  } else { None }
-  let remapped_proj_slots : Array[Int] = []
-  let remapped_proj_exprs = if direct_remap && !all_bound {
-    match remap_bound_cols_arr(core.bound_proj_exprs, islots) { Some(arr) => arr; None => { direct_remap = false; [] } }
-  } else { [] }
-  if direct_remap && all_bound {
-    for s in slots { if s >= 0 && s < islots.length() { remapped_proj_slots.push(islots[s]) } else { direct_remap = false; break } }
-  }
+  let (direct_remap, remapped_where, remapped_proj_slots, remapped_proj_exprs) = build_derived_branch_remap(
+    core, outer_bound_where, inner_core, all_bound, slots,
+  )
   Some(DerivedStreamPlan::{
-    inner_stmt, inner_core, outer_all_bound_cols: all_bound, outer_proj_slots: slots,
+    inner_stmt, inner_core, outer_all_bound_cols: all_bound, outer_proj_slots: slots, outer_bound_where,
     direct_remap, remapped_where, remapped_where_prog: ProgSlot::new(), remapped_proj_slots, remapped_proj_exprs,
+    extra_branches,
     probe_warm: false, probe_handle: None, probe_valid: None, probe_prep: None, probe_owner: None,
     probe_index: "", probe_reverse: false, probe_needed: None,
   })
+}
+
+struct PreparedCompoundBranchScan {
+  core : PreparedSelectCore
+  ctx : EvalCtx
+  direct_remap : Bool
+  remapped_where : Option[Expr]
+  remapped_where_prog : ProgSlot
+  remapped_proj_slots : Array[Int]
+  remapped_proj_exprs : Array[Expr]
+  alias : String
+  has_rid : Bool
+  index_name : String
+  is_range : Bool
+  reverse : Bool
+  eq_prefix : Array[Value]
+  lower : Option[(Value, Bool)]
+  upper : Option[(Value, Bool)]
+  bound_residual : Option[Expr]
+  residual_prog : ProgSlot
+  needed_mask : Option[Array[Bool]]
+  all_bound_cols : Bool
+  proj_slots : Array[Int]
+  is_empty : Bool
+}
+
+fn make_compound_branch_scan(
+  core : PreparedSelectCore, ctx : EvalCtx, direct_remap : Bool,
+  remapped_where : Option[Expr], remapped_where_prog : ProgSlot, remapped_proj_slots : Array[Int],
+  remapped_proj_exprs : Array[Expr], alias : String, has_rid : Bool, index_name : String,
+  is_range : Bool, reverse : Bool, eq_prefix : Array[Value], lower : Option[(Value, Bool)],
+  upper : Option[(Value, Bool)], bound_residual : Option[Expr], residual_prog : ProgSlot,
+  needed_mask : Option[Array[Bool]], all_bound_cols : Bool, proj_slots : Array[Int], is_empty : Bool,
+) -> PreparedCompoundBranchScan {
+  PreparedCompoundBranchScan::{
+    core, ctx, direct_remap, remapped_where, remapped_where_prog, remapped_proj_slots, remapped_proj_exprs,
+    alias, has_rid, index_name, is_range, reverse, eq_prefix, lower, upper, bound_residual, residual_prog,
+    needed_mask, all_bound_cols, proj_slots, is_empty,
+  }
+}
+
+fn prepare_compound_branch_scan[C : ReadCatalog](
+  catalog : C, b_stmt : SelectStmt, b_core : PreparedSelectCore, direct_remap : Bool,
+  remapped_where : Option[Expr], remapped_where_prog : ProgSlot, remapped_proj_slots : Array[Int],
+  remapped_proj_exprs : Array[Expr], params : QueryParams, ext : CatalogExtHooks,
+  plan : PreparedSelectPlan,
+) -> Result[Option[PreparedCompoundBranchScan], SqlError] {
+  let b_ctx = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan).with_table_aliases(b_core.table_aliases)
+  let mk_empty = fn() {
+    make_compound_branch_scan(
+      b_core, b_ctx, direct_remap, remapped_where, remapped_where_prog, remapped_proj_slots, remapped_proj_exprs,
+      "", false, "", false, false, [], None, None, None, b_core.index_prog, None, false, [], true,
+    )
+  }
+  if b_core.resolved_where is Some(p) && is_false_literal(p) { return Ok(Some(mk_empty())) }
+  if b_core.where_has_match && b_core.resolved_where is Some(rw) {
+    let folded = prepare_match_predicate(catalog, rw, b_core.schema_cols, params, b_ctx, true)?
+    if is_false_literal(folded) { return Ok(Some(mk_empty())) }
+  }
+  let use_fi = match b_core.fast_index {
+    Some(fi) if !fi.plan.has_tuple && !(fi.plan.reverse && ext.seek_index_range_reverse is None) => true
+    _ => false
+  }
+  let resolved_ta = if use_fi { None } else {
+    if b_core.table_access_state == 0 { b_core.table_access_state = 1 }
+    let branch_has_limit = b_stmt.limit is Some(_)
+    guard resolve_prepared_table_access(catalog, b_stmt, b_core, b_ctx, [], branch_has_limit) is Some(ta) &&
+    ta.can_stream_top && !(ta.template.reverse && ext.seek_index_range_reverse is None) else { return Ok(None) }
+    if !check_access_cache_valid(
+      b_core, ta, b_stmt, b_core.schema_cols, b_core.resolved_where, b_core.is_agg, b_core.has_window,
+      b_core.resolved_group_by, b_core.resolved_having, branch_has_limit, [], b_ctx,
+    ) { return Ok(None) }
+    Some(ta)
+  }
+  match (use_fi, b_core.fast_index, resolved_ta) {
+    (true, Some(fi), _) => match materialize_static_index_plan(catalog, fi.plan, params, b_ctx) {
+      StaticFallback => Ok(None)
+      StaticEmpty => Ok(Some(mk_empty()))
+      StaticReady(eq, lo, hi, _, _) => Ok(Some(make_compound_branch_scan(
+        b_core, b_ctx, direct_remap, remapped_where, remapped_where_prog, remapped_proj_slots, remapped_proj_exprs,
+        fi.alias, fi.has_rid, fi.plan.index_name, fi.plan.is_range, fi.plan.reverse, eq, lo, hi,
+        fi.bound_residual, b_core.index_prog, fi.needed_mask, fi.all_bound_cols, fi.proj_slots, false,
+      )))
+    }
+    (_, _, Some(ta)) => match materialize_table_access(catalog, b_core.schema_cols, ta, params, b_ctx)? {
+      AccessFallback => Ok(None)
+      AccessEmpty => Ok(Some(mk_empty()))
+      AccessReady(ip) => Ok(Some(make_compound_branch_scan(
+        b_core, b_ctx, direct_remap, remapped_where, remapped_where_prog, remapped_proj_slots, remapped_proj_exprs,
+        ta.alias, ta.has_rid, ip.index_name, ip.is_range, ip.reverse, ip.eq_prefix, ip.lower, ip.upper,
+        ta.bound_residual, ta.residual_prog, ta.needed_mask, ta.all_bound_cols, ta.proj_slots, false,
+      )))
+    }
+    _ => Ok(None)
+  }
+}
+
+fn exec_compound_derived_stream[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, params : QueryParams, ext : CatalogExtHooks,
+  plan : PreparedSelectPlan, core : PreparedSelectCore, ds : DerivedStreamPlan,
+  update_cache : Option[Array[Option[CachedUpdateQuery]]],
+) -> Result[Option[QueryResult], SqlError] {
+  let left_stmt = SelectStmt::{ ..ds.inner_stmt, compound_terms: [], order_by: [], limit: None, offset: None }
+  let scans : Array[PreparedCompoundBranchScan] = Array::with_capacity(1 + ds.extra_branches.length())
+  guard prepare_compound_branch_scan(
+    catalog, left_stmt, ds.inner_core, ds.direct_remap, ds.remapped_where, ds.remapped_where_prog,
+    ds.remapped_proj_slots, ds.remapped_proj_exprs, params, ext, plan,
+  )? is Some(b0) else { return Ok(None) }
+  scans.push(b0)
+  for br in ds.extra_branches {
+    guard prepare_compound_branch_scan(
+      catalog, br.stmt, br.core, br.direct_remap, br.remapped_where, br.remapped_where_prog,
+      br.remapped_proj_slots, br.remapped_proj_exprs, params, ext, plan,
+    )? is Some(bi) else { return Ok(None) }
+    scans.push(bi)
+  }
+  let mut outer_ctx = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan).with_table_aliases(core.table_aliases)
+  if update_cache is Some(c) { outer_ctx = EvalCtx::{ ..outer_ctx, update_cache: Some(c) } }
+  tick_vm_step(ext)?
+  let outer_limit = eval_select_limit_opt(catalog, stmt.limit, params, outer_ctx)?
+  if outer_limit is Some(0) { return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] })) }
+  let outer_offset = eval_select_offset_n(catalog, stmt.offset, params, outer_ctx)?
+  let inner_ctx = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan).with_table_aliases(ds.inner_core.table_aliases)
+  let inner_limit = eval_select_limit_opt(catalog, ds.inner_stmt.limit, params, inner_ctx)?
+  if inner_limit is Some(0) { return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] })) }
+  let inner_offset = eval_select_offset_n(catalog, ds.inner_stmt.offset, params, inner_ctx)?
+  let (inner_skip, inner_yielded, outer_skip) = ([inner_offset], [0], [outer_offset])
+  let out_rows : Array[Array[Value]] = []
+  for sc in scans {
+    if (outer_limit is Some(m) && out_rows.length() >= m) || (inner_limit is Some(im) && inner_yielded[0] >= im) { break }
+    if sc.is_empty { continue }
+    let inner_flt = WhereFilter::from_opt(sc.bound_residual, sc.core.schema_cols, slot=Some(sc.residual_prog))
+    let (outer_flt, ocols, oslots, oexprs) = if sc.direct_remap {
+      (WhereFilter::from_opt(sc.remapped_where, sc.core.schema_cols, slot=Some(sc.remapped_where_prog)),
+        sc.core.schema_cols, sc.remapped_proj_slots, sc.remapped_proj_exprs)
+    } else {
+      (WhereFilter::from_opt(ds.outer_bound_where, core.schema_cols, slot=Some(core.where_prog)),
+        core.schema_cols, ds.outer_proj_slots, core.bound_proj_exprs)
+    }
+    let visit = fn(r : Row) -> Result[Bool, SqlError] {
+      if (outer_limit is Some(m) && out_rows.length() >= m) || (inner_limit is Some(im) && inner_yielded[0] >= im) {
+        return Ok(false)
+      }
+      tick_vm_step(ext)?
+      let mut ier_opt : Option[EvalRow] = None
+      if inner_flt is Some(iflt) {
+        let ier = EvalRow::{ values: r.values, table_rowids: [(sc.alias, sc.has_rid, r.rowid)] }
+        if !iflt.test(catalog, ier, params, sc.ctx)? { return Ok(true) }
+        ier_opt = Some(ier)
+      }
+      if inner_skip[0] > 0 { inner_skip[0] = inner_skip[0] - 1; return Ok(true) }
+      inner_yielded[0] = inner_yielded[0] + 1
+      let inner_cont = match inner_limit { Some(im) => inner_yielded[0] < im; None => true }
+      let ovals = if sc.direct_remap { r.values } else {
+        let v : Array[Value] = Array::with_capacity(sc.core.bound_proj_exprs.length())
+        if sc.all_bound_cols { for s in sc.proj_slots { v.push(r.values[s]) } } else {
+          let ier = match ier_opt { Some(e) => e; None => EvalRow::{ values: r.values, table_rowids: [(sc.alias, sc.has_rid, r.rowid)] } }
+          for pe in sc.core.bound_proj_exprs { v.push(eval_expr_ctx(catalog, pe, sc.core.schema_cols, ier, None, params, sc.ctx)?) }
+        }
+        v
+      }
+      let oer = EvalRow::{ values: ovals, table_rowids: [] }
+      if outer_flt is Some(flt) && !flt.test(catalog, oer, params, outer_ctx)? { return Ok(inner_cont) }
+      if outer_skip[0] > 0 { outer_skip[0] = outer_skip[0] - 1; return Ok(inner_cont) }
+      let proj_row : Array[Value] = Array::with_capacity(core.bound_proj_exprs.length())
+      if ds.outer_all_bound_cols { for slot in oslots { proj_row.push(ovals[slot]) } } else {
+        for pe in oexprs { proj_row.push(eval_expr_ctx(catalog, pe, ocols, oer, None, params, outer_ctx)?) }
+      }
+      out_rows.push(proj_row)
+      Ok((match outer_limit { Some(m) => out_rows.length() < m; None => true }) && inner_cont)
+    }
+    if !seek_index_stream(
+      catalog, sc.index_name, sc.is_range, sc.reverse, sc.eq_prefix, sc.lower, sc.upper, sc.needed_mask, sc.ctx, visit,
+    )? { return Ok(None) }
+  }
+  Ok(Some(QueryResult::{ columns: core.out_names, rows: out_rows }))
 }
 
 fn try_execute_derived_stream[C : ReadCatalog](
@@ -165,7 +405,7 @@ fn try_execute_derived_stream[C : ReadCatalog](
   }
   if core.derived_stream_state == 0 {
     guard stmt.from is Some(RefSubquery(is_, _)) && planned_core_for(is_, plan) is Some(ic) else { core.derived_stream_state = 2; return Ok(None) }
-    if ic.fast_index is None { core.derived_stream_state = 1; return Ok(None) }
+    if ic.fast_index is None && is_.compound_terms.length() == 0 { core.derived_stream_state = 1; return Ok(None) }
   }
   let cur_epoch = catalog.plan_epoch()
   if core.derived_stream_state == 2 && core.derived_stream_epoch != cur_epoch {
@@ -178,6 +418,9 @@ fn try_execute_derived_stream[C : ReadCatalog](
     core.derived_stream_state = 2; core.derived_stream_epoch = cur_epoch
   }
   guard core.derived_stream_plan is Some(ds) else { return Ok(None) }
+  if ds.extra_branches.length() > 0 {
+    return exec_compound_derived_stream(catalog, stmt, params, ext, plan, core, ds, update_cache)
+  }
   let inner_ctx = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan).with_table_aliases(ds.inner_core.table_aliases)
   let use_fi = match ds.inner_core.fast_index { Some(fi) if !fi.plan.has_tuple && !(fi.plan.reverse && ext.seek_index_range_reverse is None) => true; _ => false }
   let resolved_ta = if use_fi { None } else {
@@ -214,7 +457,10 @@ fn try_execute_derived_stream[C : ReadCatalog](
   let (outer_flt, ocols, oslots, oexprs) = if ds.direct_remap {
     (WhereFilter::from_opt(ds.remapped_where, ds.inner_core.schema_cols, slot=Some(ds.remapped_where_prog)), ds.inner_core.schema_cols, ds.remapped_proj_slots, ds.remapped_proj_exprs)
   } else {
-    (WhereFilter::from_opt(core.bound_where, core.schema_cols, slot=Some(core.where_prog)), core.schema_cols, ds.outer_proj_slots, core.bound_proj_exprs)
+    (
+      WhereFilter::from_opt(ds.outer_bound_where, core.schema_cols, slot=Some(core.where_prog)),
+      core.schema_cols, ds.outer_proj_slots, core.bound_proj_exprs,
+    )
   }
   let (inner_skip, inner_yielded, outer_skip) = ([inner_offset], [0], [outer_offset])
   let out_rows : Array[Array[Value]] = []
