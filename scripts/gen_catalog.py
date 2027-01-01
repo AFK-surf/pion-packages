@@ -408,6 +408,8 @@ PACKAGE_META = {
             ["svg", "path", "bezier", "transform", "vector", "optimize", "矢量图"]),
     "cpio": ("compression-archive", "Streaming POSIX ODC writer and bounded ODC, newc, and crc archive reader",
              ["cpio", "archive", "odc", "newc", "crc", "streaming", "归档"]),
+    "rar": ("compression-archive", "Sans-IO RAR4/RAR5 archive container parser with streaming seek, LHD_UNICODE, and CRC-verified store extract",
+            ["rar", "rar4", "rar5", "archive", "unrar", "sfx", "归档"]),
     "tar": ("compression-archive", "USTAR/PAX/GNU tar streaming reader/writer with sparse files and path-traversal guards",
             ["tar", "archive", "ustar", "pax", "gnu", "sparse", "归档"]),
     "template": ("markup-docs", "Jinja2/MiniJinja-compatible template engine with inheritance, macros and auto-escaping",

@@ -602,7 +602,8 @@ def render(root):
         f"- {mldsa65.summary(root)}[完整指标]({mldsa65.OUTPUTS[0]}) · [数据]({mldsa65.SOURCES[0]})",
         f"- {threep.summary(root)}[完整指标]({threep.OUTPUTS[0]}) · [数据]({threep.SOURCES[0]})",
         f"- {chisel.summary(root)}[完整指标]({chisel.OUTPUTS[0]}) · [数据]({chisel.SOURCES[0]})",
-        "- CPIO 流式读取与 GNU cpio 对照。[完整指标](packages/cpio/BENCHMARKS.md)",
+        "- 归档容器流式读取对照：CPIO 对比 GNU cpio（[完整指标](packages/cpio/BENCHMARKS.md)）、"
+        "RAR4/RAR5 对比 libarchive `bsdtar`（[完整指标](packages/rar/BENCHMARKS.md)）。",
         "- 邮件解析和协议路径的历史结果覆盖签验、MIME 树、握手、数据报和吞吐。"
         "各包页给出比较口径、历史数据和当前样本缺口。",
         "  " + " · ".join(f"[`{pkg}`]({REPORTS[pkg]})" for pkg in pkg_benchmarks.PACKAGES),
