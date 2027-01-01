@@ -54,11 +54,108 @@ fn resolve_join_key(expr : Expr, left : BoundSource, right : BoundSource, cols :
 fn compare_value_tuples(a : Array[Value], b : Array[Value], colls : Array[sqlite_verify_core::Collation], enc : sqlite_verify_core::TextEnc) -> Int {
   let mut i = 0
   while i < a.length() && i < b.length() {
-    let c = compare_values(a[i], b[i], colls[i], enc)
+    let c = compare_val_fast(a[i], b[i], colls[i], enc)
     if c != 0 { return c }
     i = i + 1
   }
   if a.length() < b.length() { -1 } else if a.length() > b.length() { 1 } else { 0 }
+}
+
+fn compare_flat_key_rows(
+  flat : Array[Value], klen : Int, a : Int, b : Int, colls : Array[sqlite_verify_core::Collation], enc : sqlite_verify_core::TextEnc,
+) -> Int {
+  let ba = a * klen
+  let bb = b * klen
+  for k in 0..<klen {
+    let c = compare_val_fast(flat[ba + k], flat[bb + k], colls[k], enc)
+    if c != 0 { return c }
+  }
+  0
+}
+
+fn compare_flat_key_probe(
+  flat : Array[Value], klen : Int, row_idx : Int, probe : Array[Value],
+  colls : Array[sqlite_verify_core::Collation], enc : sqlite_verify_core::TextEnc,
+) -> Int {
+  let base = row_idx * klen
+  for k in 0..<klen {
+    let c = compare_val_fast(flat[base + k], probe[k], colls[k], enc)
+    if c != 0 { return c }
+  }
+  0
+}
+
+fn build_equality_join_flat(
+  right_rows : Array[EvalRow], key_specs : Array[EqualityJoinKey], right_keys : Array[JoinKey],
+  colls : Array[sqlite_verify_core::Collation], residuals : Array[Expr], enc : sqlite_verify_core::TextEnc,
+) -> EqualityJoin {
+  let klen = key_specs.length()
+  let nright = right_rows.length()
+  let rows : Array[Int] = Array::with_capacity(nright)
+  let flat_keys : Array[Value] = Array::make(nright * klen, Value::Null)
+  for i, row in right_rows {
+    let base = i * klen
+    let mut any_null = false
+    for k in 0..<klen {
+      let spec = key_specs[k]
+      let kv = apply_comparison_affinities(Null, spec.left_affinity, right_keys[k].value(row, i), spec.right_affinity).1
+      if kv.is_null() && !spec.null_matches { any_null = true; break }
+      flat_keys[base + k] = kv
+    }
+    if !any_null { rows.push(i) }
+  }
+  let sorted_rows = if klen == 1 {
+    let coll0 = colls[0]
+    merge_sort_by_index(rows, fn(a, b) { compare_val_fast(flat_keys[a], flat_keys[b], coll0, enc) })
+  } else {
+    merge_sort_by_index(rows, fn(a, b) { compare_flat_key_rows(flat_keys, klen, a, b, colls, enc) })
+  }
+  let mut residual : Option[Expr] = None
+  for r in residuals {
+    residual = Some(match residual { Some(prev) => Binary(And, prev, r); None => r })
+  }
+  let probe_buf = if klen == 1 { [] } else { Array::make(klen, Value::Null) }
+  EqualityJoin::{ encoding: enc, klen, key_specs, colls, flat_keys, rows: sorted_rows, residual, probe_buf }
+}
+
+fn EqualityJoin::matching_range(self : EqualityJoin, row : EvalRow, index : Int) -> (Int, Int) {
+  let klen = self.klen
+  let n = self.rows.length()
+  if klen == 1 {
+    let spec = self.key_specs[0]
+    let kv = apply_comparison_affinities(spec.left_key.value(row, index), spec.left_affinity, Null, spec.right_affinity).0
+    if kv.is_null() && !spec.null_matches { return (0, 0) }
+    let coll0 = self.colls[0]
+    let mut lo = 0
+    let mut hi = n
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      if compare_val_fast(self.flat_keys[self.rows[mid]], kv, coll0, self.encoding) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    let first = lo
+    while lo < n && compare_val_fast(self.flat_keys[self.rows[lo]], kv, coll0, self.encoding) == 0 { lo = lo + 1 }
+    return (first, lo)
+  }
+  for k in 0..<klen {
+    let spec = self.key_specs[k]
+    let kv = apply_comparison_affinities(spec.left_key.value(row, index), spec.left_affinity, Null, spec.right_affinity).0
+    if kv.is_null() && !spec.null_matches { return (0, 0) }
+    self.probe_buf[k] = kv
+  }
+  let mut lo = 0
+  let mut hi = n
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if compare_flat_key_probe(self.flat_keys, klen, self.rows[mid], self.probe_buf, self.colls, self.encoding) < 0 {
+      lo = mid + 1
+    } else { hi = mid }
+  }
+  let first = lo
+  while lo < n &&
+  compare_flat_key_probe(self.flat_keys, klen, self.rows[lo], self.probe_buf, self.colls, self.encoding) == 0 {
+    lo = lo + 1
+  }
+  (first, lo)
 }
 
 fn distinct_key_tuples(tuples : Array[Array[Value]], colls : Array[sqlite_verify_core::Collation], enc : sqlite_verify_core::TextEnc) -> Array[Array[Value]] {
@@ -271,6 +368,56 @@ fn join_cond_has_row_value_eq_subquery(cond : JoinCondition) -> Bool {
   cs.length() > 0 && extract_row_value_eq_subquery(cs[0]) is Some(_)
 }
 
+fn build_probe_tuples(
+  driver : BoundSource, best_cols : Array[JoinProbeCol], has_scalar : Bool, ctx : EvalCtx,
+) -> Result[(Array[Array[Value]], Array[Int]), SqlError] {
+  let (tuples, sources) : (Array[Array[Value]], Array[Int]) = ([], [])
+  let klen = best_cols.length()
+  for index, row in driver.rows {
+    let mut single : Array[Value] = Array::with_capacity(klen)
+    let mut multi : Option[Array[Array[Value]]] = None
+    let mut drop = false
+    for bc in best_cols {
+      match bc {
+        ProbeDriver(source_key, source_aff, target_aff, _, null_matches) => {
+          let raw = join_key_value_deferred(source_key, driver.cols, row, index, ctx)?
+          let v = apply_comparison_affinities(Null, target_aff, raw, source_aff).1
+          if v.is_null() && !null_matches { drop = true; break }
+          match multi { Some(ms) => { for p in ms { p.push(v) } }; None => single.push(v) }
+        }
+        ProbeConst(v, _, null_matches) => {
+          if v.is_null() && !null_matches { drop = true; break }
+          match multi { Some(ms) => { for p in ms { p.push(v) } }; None => single.push(v) }
+        }
+        ProbeIn(vals, _) => {
+          if vals.length() == 0 { drop = true; break }
+          if vals.length() == 1 {
+            match multi { Some(ms) => { for p in ms { p.push(vals[0]) } }; None => single.push(vals[0]) }
+          } else {
+            let base = match multi { Some(ms) => ms; None => [single] }
+            let exp : Array[Array[Value]] = Array::with_capacity(base.length() * vals.length())
+            for p in base {
+              for v in vals {
+                let cp : Array[Value] = Array::with_capacity(klen)
+                for x in p { cp.push(x) }
+                cp.push(v); exp.push(cp)
+              }
+            }
+            multi = Some(exp)
+          }
+        }
+      }
+    }
+    if !drop {
+      match multi {
+        Some(ms) => { for t in ms { tuples.push(t); if has_scalar { sources.push(index) } } }
+        None => { tuples.push(single); if has_scalar { sources.push(index) } }
+      }
+    }
+  }
+  Ok((tuples, sources))
+}
+
 fn execute_probe_index_cols[C : ReadCatalog](
   catalog : C, schema : TableSchema, alias : String, cols : Array[BoundCol], ix : IndexMeta,
   best_cols : Array[JoinProbeCol], best_needed : Option[Array[Bool]], combined_pred : Option[Expr],
@@ -288,31 +435,7 @@ fn execute_probe_index_cols[C : ReadCatalog](
     let outer = ctx.push_outer(driver.cols, make_null_eval_row(driver.cols.length(), driver.table_rowid_flags))
     join_scalar_index_bound(catalog, predicate_join_scalar_range(catalog, conjuncts, cols, outer), ix.columns[best_cols.length()], alias, cols, outer)
   } else { None }
-  let (tuples, sources) : (Array[Array[Value]], Array[Int]) = ([], [])
-  for index, row in driver.rows {
-    let mut partials : Array[Array[Value]] = [[]]
-    for bc in best_cols {
-      if partials.length() == 0 { break }
-      match bc {
-        ProbeDriver(source_key, source_aff, target_aff, _, null_matches) => {
-          let value = apply_comparison_affinities(Null, target_aff, join_key_value_deferred(source_key, driver.cols, row, index, ctx)?, source_aff).1
-          if value.is_null() && !null_matches { partials = []; break }
-          for p in partials { p.push(value) }
-        }
-        ProbeConst(value, _, null_matches) => { if value.is_null() && !null_matches { partials = []; break }; for p in partials { p.push(value) } }
-        ProbeIn(vals, _) => {
-          if vals.length() == 0 { partials = []; break }
-          if vals.length() == 1 { for p in partials { p.push(vals[0]) } }
-          else {
-            let expanded : Array[Array[Value]] = []
-            for p in partials { for v in vals { let copy : Array[Value] = []; for x in p { copy.push(x) }; copy.push(v); expanded.push(copy) } }
-            partials = expanded
-          }
-        }
-      }
-    }
-    for t in partials { tuples.push(t); if scalar_bound is Some(_) { sources.push(index) } }
-  }
+  let (tuples, sources) = build_probe_tuples(driver, best_cols, scalar_bound is Some(_), ctx)?
   if scalar_bound is Some(bound) && probe_join_scalar_ranges(catalog, schema, ix, empty, driver, tuples, sources, key_colls, bound, best_needed, params, ctx)? is Some(rows) { return Ok(Some(rows)) }
   probe_index_tuples_with_residual(catalog, schema, alias, cols, ix, tuples, key_colls, best_needed, combined_pred, combined, empty, params, ctx, preserve_table_order=preserve_table_order)
 }

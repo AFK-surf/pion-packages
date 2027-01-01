@@ -16,10 +16,16 @@ enum DirectRightKey {
   DRConst(Value)
 }
 
+struct DirectExistsInfo {
+  left_len : Int; right_len : Int; lalias : String; lhas_rid : Bool; ralias : String; rhas_rid : Bool
+  filter : Option[WhereFilter]; needs_outer : Bool; comb_row : EvalRow
+}
+
 struct DirectRightPlan {
   index_name : String; is_left : Bool; needed_mask : Option[Array[Bool]]
   keys : Array[DirectRightKey]; eq_buf : Array[Value]
   val_slot : Int; val_from_left : Bool; coll : sqlite_verify_core::Collation
+  exists_info : Option[DirectExistsInfo]
   mut probe : Option[(IndexProbeHandle, (CatalogExtHooks) -> Bool)]
 }
 
@@ -155,21 +161,83 @@ fn build_direct_left_plan[C : ReadCatalog](
   })
 }
 
-fn build_direct_right_plan[C : ReadCatalog](
-  cat : C, step : PreparedJoinStep, core : PreparedSelectCore, arg_expr : Expr, params : QueryParams, parent : EvalCtx,
-) -> Option[DirectRightPlan] {
-  guard step.join_ref is RefJoin(RefTable(_, _, _, _), kind, RefTable(_, _, _, NoIndexHint), _) &&
-  (kind is Inner || kind is Left) && step.right_where is None && step.bound_cross_prefilter is None else { return None }
-  if core.resolved_where is Some(_) && !same_opt_expr(core.resolved_where, step.left_where) { return None }
-  guard step.probe is Some(RightDriverIndex(_, _, ix, _, _, needed, _, _, guards, ccols, _, _, false, Some(uplan))) else { return None }
-  if guards.length() > 0 || uplan.res_right_expr is Some(_) || uplan.res_combined_expr is Some(_) ||
-  ix.where_clause is Some(_) || !ix.unique || ccols.length() != ix.columns.length() { return None }
+fn build_direct_exists_rem(
+  step : PreparedJoinStep, core : PreparedSelectCore, cond : JoinCondition,
+) -> Option[Option[Expr]] {
+  let on_expr = match cond { JoinOn(e) => Some(e); NoJoinCond => None; JoinUsing(_) => return None }
+  if on_expr is Some(oe) && where_needs_match_prep(oe) { return None }
+  let lw_conjs : Array[Expr] = []
+  if step.left_where is Some(lw) { collect_and_conjuncts(lw, lw_conjs) }
+  let all_conjs : Array[Expr] = []
+  if combine_opt_and(on_expr, core.resolved_where) is Some(pred) { collect_and_conjuncts(pred, all_conjs) }
+  let mut rem : Option[Expr] = None
+  for c in all_conjs {
+    let mut covered_by_left = false
+    for lwc in lw_conjs { if exprs_structurally_eq(c, lwc) { covered_by_left = true; break } }
+    if !covered_by_left { rem = combine_opt_and(rem, Some(c)) }
+  }
+  Some(rem)
+}
+
+fn finish_direct_exists_info(
+  dl : DirectLeftPlan, step : PreparedJoinStep, ralias : String, rhas_rid : Bool, rem : Option[Expr],
+) -> DirectExistsInfo {
   let left_len = step.expected_left_cols.length()
-  let raw_slot = scalar_agg_direct_slot(bind_expr_columns(arg_expr, step.combined_cols))
-  if raw_slot < 0 || raw_slot >= step.combined_cols.length() { return None }
-  let (val_from_left, val_slot) = if raw_slot < left_len { (true, raw_slot) } else { (false, raw_slot - left_len) }
-  let coll = match expr_collation_ctx(arg_expr, step.combined_cols, parent) {
-    Ok(Some(cc)) => cc; Ok(None) => sqlite_verify_core::Collation::Binary; Err(_) => return None
+  let right_len = step.right_cols.length()
+  let (filter, needs_outer) = match rem {
+    None => (None, false)
+    Some(re) => {
+      let bound = prebind_expr_slots(re, step.combined_cols)
+      let loc = fn(t : Option[String], n : String) -> Bool {
+        resolve_column_index(step.combined_cols, t, n) is Ok(Some(_)) || is_rowid_name(n)
+      }
+      let has_sub = expr_has_subquery(bound)
+      let has_ext_col = expr_refs_column(bound, fn(t, n) { !loc(t, n) }, None, local_bound_matches=false)
+      (Some(WhereFilter::new(bound, step.combined_cols, slot=Some(ProgSlot::new()))), has_sub || has_ext_col)
+    }
+  }
+  let lhas_rid = dl.ta.has_rid
+  let comb_row = EvalRow::{
+    values: Array::make(left_len + right_len, Value::Null),
+    table_rowids: [(dl.ta.alias, lhas_rid, None), (ralias, rhas_rid, None)],
+  }
+  DirectExistsInfo::{
+    left_len, right_len, lalias: dl.ta.alias, lhas_rid, ralias, rhas_rid,
+    filter, needs_outer, comb_row,
+  }
+}
+
+fn build_direct_right_plan[C : ReadCatalog](
+  cat : C, dl : DirectLeftPlan, step : PreparedJoinStep, core : PreparedSelectCore,
+  arg_expr : Option[Expr], cond : JoinCondition, params : QueryParams, parent : EvalCtx,
+) -> Option[DirectRightPlan] {
+  guard step.join_ref is RefJoin(RefTable(_, _, _, _), kind, RefTable(_, rname, _, NoIndexHint), _) &&
+  step.bound_cross_prefilter is None else { return None }
+  guard step.probe is Some(
+    RightDriverIndex(_, ralias, ix, _, _, needed, _, _, guards, ccols, _, _, check_scalar, uplan_opt),
+  ) else { return None }
+  if guards.length() > 0 || ix.where_clause is Some(_) || ccols.length() == 0 { return None }
+  let left_len = step.expected_left_cols.length()
+  let (val_slot, val_from_left, coll, exists_info) = match arg_expr {
+    Some(ae) => {
+      if !(kind is Inner || kind is Left) || step.right_where is Some(_) || check_scalar ||
+      (core.resolved_where is Some(_) && !same_opt_expr(core.resolved_where, step.left_where)) { return None }
+      guard uplan_opt is Some(uplan) && uplan.res_right_expr is None && uplan.res_combined_expr is None &&
+      ix.unique && ccols.length() == ix.columns.length() else { return None }
+      let raw_slot = scalar_agg_direct_slot(bind_expr_columns(ae, step.combined_cols))
+      if raw_slot < 0 || raw_slot >= step.combined_cols.length() { return None }
+      let (vfl, vs) = if raw_slot < left_len { (true, raw_slot) } else { (false, raw_slot - left_len) }
+      guard expr_collation_ctx(ae, step.combined_cols, parent) is Ok(c_opt) else { return None }
+      let c = match c_opt { Some(cc) => cc; None => sqlite_verify_core::Collation::Binary }
+      (vs, vfl, c, None)
+    }
+    None => {
+      guard kind is Inner && cat.get_table(rname) is Some(rschema) else { return None }
+      guard build_direct_exists_rem(step, core, cond) is Some(rem) else { return None }
+      if rem is Some(re) && expr_has_volatile_call_with_catalog(cat, re, parent.ext, []) { return None }
+      let info = finish_direct_exists_info(dl, step, ralias, !rschema.without_rowid, rem)
+      (-1, false, sqlite_verify_core::Collation::Binary, Some(info))
+    }
   }
   let keys : Array[DirectRightKey] = Array::with_capacity(ccols.length())
   for cc in ccols {
@@ -189,7 +257,7 @@ fn build_direct_right_plan[C : ReadCatalog](
   }
   Some(DirectRightPlan::{
     index_name: ix.name, is_left: kind is Left, needed_mask: needed, keys,
-    eq_buf: Array::make(keys.length(), Null), val_slot, val_from_left, coll, probe: None,
+    eq_buf: Array::make(keys.length(), Null), val_slot, val_from_left, coll, exists_info, probe: None,
   })
 }
 
@@ -245,49 +313,96 @@ fn exec_correlated_index_probe[C : ReadCatalog](
   }
 }
 
-fn run_direct_stream_extreme[C : ReadCatalog](
-  cat : C, dl : DirectLeftPlan, dr : DirectRightPlan, is_max : Bool, ctx : EvalCtx,
+fn fill_direct_right_keys(dr : DirectRightPlan, lrow : Row) -> Int {
+  for ki in 0..<dr.keys.length() {
+    match dr.keys[ki] {
+      DRLeftSlot(slot, saff, taff, qcoll) => {
+        if slot >= lrow.values.length() { return -1 }
+        let lv = lrow.values[slot]
+        if lv.is_null() { return 0 }
+        match fast_exact_seek_value(lv, taff, saff, qcoll) {
+          Some(sv) => dr.eq_buf[ki] = sv; None => return -1
+        }
+      }
+      DRConst(sv) => dr.eq_buf[ki] = sv
+    }
+  }
+  1
+}
+
+fn fill_exists_comb_left(ei : DirectExistsInfo, lrow : Row) -> Bool {
+  if ei.filter is None { return true }
+  if lrow.values.length() < ei.left_len { return false }
+  for i in 0..<ei.left_len { ei.comb_row.values[i] = lrow.values[i] }
+  ei.comb_row.table_rowids[0] = (ei.lalias, ei.lhas_rid, lrow.rowid)
+  true
+}
+
+fn fill_exists_comb_right(ei : DirectExistsInfo, rrow : Row) -> Bool {
+  if rrow.values.length() < ei.right_len { return false }
+  for i in 0..<ei.right_len { ei.comb_row.values[ei.left_len + i] = rrow.values[i] }
+  ei.comb_row.table_rowids[1] = (ei.ralias, ei.rhas_rid, rrow.rowid)
+  true
+}
+
+fn clear_exists_comb(dr : DirectRightPlan) -> Unit {
+  if dr.exists_info is Some(ei) && ei.filter is Some(_) {
+    clear_val_buf(ei.comb_row.values)
+    ei.comb_row.table_rowids[0] = (ei.lalias, ei.lhas_rid, None)
+    ei.comb_row.table_rowids[1] = (ei.ralias, ei.rhas_rid, None)
+  }
+}
+
+fn run_direct_stream_right[C : ReadCatalog](
+  cat : C, dl : DirectLeftPlan, dr : DirectRightPlan, is_max : Bool, params : QueryParams, ctx : EvalCtx,
 ) -> Result[Option[Value], SqlError] {
   let lprobe = ta_get_or_open_probe(dl.ta, ctx.ext)
   let rprobe = dr_get_or_open_probe(dr, ctx.ext)
   let (coll, enc) = (dr.coll, ctx.ext.text_encoding)
-  let mut best : Option[Value] = None; let mut fell_back = false
+  let mut best : Option[Value] = None; let mut found = false; let mut fell_back = false
   let left_vis = fn(lrow : Row) -> Result[Bool, SqlError] {
     tick_vm_step(ctx.ext)?
-    let mut r_null = false
-    for ki in 0..<dr.keys.length() {
-      match dr.keys[ki] {
-        DRLeftSlot(slot, saff, taff, qcoll) => {
-          if slot >= lrow.values.length() { fell_back = true; return Ok(false) }
-          let lv = lrow.values[slot]
-          if lv.is_null() { r_null = true; break }
-          match fast_exact_seek_value(lv, taff, saff, qcoll) {
-            Some(sv) => dr.eq_buf[ki] = sv; None => { fell_back = true; return Ok(false) }
-          }
-        }
-        DRConst(sv) => dr.eq_buf[ki] = sv
-      }
+    let kst = fill_direct_right_keys(dr, lrow)
+    if kst < 0 { fell_back = true; return Ok(false) }
+    if dr.exists_info is Some(ei) {
+      if kst == 0 { return Ok(true) }
+      if !fill_exists_comb_left(ei, lrow) { fell_back = true; return Ok(false) }
     }
     let mut r_hit = false
-    if !r_null {
+    if kst > 0 {
       let r_vis = fn(rrow : Row) -> Result[Bool, SqlError] {
         r_hit = true; tick_vm_step(ctx.ext)?
-        let v = if dr.val_from_left { lrow.values[dr.val_slot] } else { rrow.values[dr.val_slot] }
-        best = update_extreme(best, v, is_max, coll, enc)
-        Ok(false)
+        match dr.exists_info {
+          Some(ei) => match ei.filter {
+            None => { found = true; Ok(false) }
+            Some(wf) => {
+              if !fill_exists_comb_right(ei, rrow) { fell_back = true; return Ok(false) }
+              if wf.test(cat, ei.comb_row, params, ctx)? { found = true; Ok(false) } else { Ok(true) }
+            }
+          }
+          None => {
+            let v = if dr.val_from_left { lrow.values[dr.val_slot] } else { rrow.values[dr.val_slot] }
+            best = update_extreme(best, v, is_max, coll, enc)
+            Ok(false)
+          }
+        }
       }
       let r_res = exec_correlated_index_probe(cat, rprobe, dr.index_name, dr.eq_buf, dr.needed_mask, r_vis, ctx.ext)
       clear_val_buf(dr.eq_buf); r_res?
     }
+    if dr.exists_info is Some(_) { return Ok(!found && !fell_back) }
     if !r_hit && dr.is_left {
       tick_vm_step(ctx.ext)?
       if dr.val_from_left && dr.val_slot < lrow.values.length() { best = update_extreme(best, lrow.values[dr.val_slot], is_max, coll, enc) }
     }
-    Ok(true)
+    Ok(!fell_back)
   }
   let res = exec_correlated_index_probe(cat, lprobe, dl.ta.template.index_name, dl.eq_buf, dl.ta.needed_mask, left_vis, ctx.ext)
-  clear_val_buf(dl.eq_buf); res?
+  clear_val_buf(dl.eq_buf)
+  clear_exists_comb(dr)
+  res?
   if fell_back { return Ok(None) }
+  if dr.exists_info is Some(_) { return Ok(Some(bool_to_value(found))) }
   Ok(Some(match best { Some(v) => v; None => Null }))
 }
 
@@ -462,13 +577,32 @@ fn eval_correlated_exists[C : ReadCatalog](
   }
   let mut pre = PreloadedLeft::PreNone
   if ensure_direct_left(cat, meta, cols, ps, parent) is Some(dl) {
-    sc.busy = true
-    let d_res = run_direct_left_exists(cat, dl, meta.step, row, ps, parent)
-    sc.busy = false
-    match d_res? {
-      PreMiss => return Ok(Some(bool_to_value(negated)))
-      PreHit(ls, la) => pre = PreHit(ls, la)
-      PreNone => ()
+    if !dl.stream_right_checked {
+      dl.stream_right_checked = true
+      dl.stream_right = build_direct_right_plan(cat, dl, meta.step, core, None, cond, ps, parent)
+    }
+    if dl.stream_right is Some(dr) && dr.exists_info is Some(ei) {
+      let fill = fill_direct_left_keys(dl, row, ps)
+      if fill == 0 { clear_val_buf(dl.eq_buf); tick_vm_step(parent.ext)?; return Ok(Some(bool_to_value(negated))) }
+      if fill > 0 {
+        let eval_ctx = if ei.needs_outer { parent.push_outer_for_core(cat, core, cols, row, group) } else { parent }
+        sc.busy = true
+        let sres = run_direct_stream_right(cat, dl, dr, false, ps, eval_ctx)
+        sc.busy = false
+        if sres? is Some(hit_v) {
+          let found = hit_v is Integer(i) && i != 0L
+          return Ok(Some(bool_to_value(if negated { !found } else { found })))
+        }
+      } else { clear_val_buf(dl.eq_buf) }
+    } else {
+      sc.busy = true
+      let d_res = run_direct_left_exists(cat, dl, meta.step, row, ps, parent)
+      sc.busy = false
+      match d_res? {
+        PreMiss => return Ok(Some(bool_to_value(negated)))
+        PreHit(ls, la) => pre = PreHit(ls, la)
+        PreNone => ()
+      }
     }
   }
   let child = parent.push_outer_for_core(cat, core, cols, row, group)
@@ -533,14 +667,14 @@ fn eval_correlated_scalar_from[C : ReadCatalog](
   if ensure_direct_left(cat, meta, cols, ps, parent) is Some(dl) {
     if !dl.stream_right_checked {
       dl.stream_right_checked = true
-      dl.stream_right = build_direct_right_plan(cat, meta.step, core, arg_expr, ps, parent)
+      dl.stream_right = build_direct_right_plan(cat, dl, meta.step, core, Some(arg_expr), cond, ps, parent)
     }
     if dl.stream_right is Some(dr) {
       let fill = fill_direct_left_keys(dl, row, ps)
       if fill == 0 { clear_val_buf(dl.eq_buf); tick_vm_step(parent.ext)?; return Ok(Some(Null)) }
       if fill > 0 {
         sc.busy = true
-        let sres = run_direct_stream_extreme(cat, dl, dr, meta.is_max, parent)
+        let sres = run_direct_stream_right(cat, dl, dr, meta.is_max, ps, parent)
         sc.busy = false
         if sres? is Some(v) { return Ok(Some(v)) }
       } else { clear_val_buf(dl.eq_buf) }
