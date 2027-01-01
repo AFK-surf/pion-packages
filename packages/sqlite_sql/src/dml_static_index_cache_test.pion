@@ -1,0 +1,267 @@
+///| Unit tests for lightweight static index plan caching on prepared and trigger
+///| DML (`UPDATE`/`DELETE`) with pure column-free key expressions, leading
+///| guards, trailing non-indexable residuals, and `plan_epoch` DDL invalidation.
+
+fn dml_cache_exec(cat : MemoryCatalog, sql : String, params : Array[Value] = []) -> ExecResult {
+  guard parse_stmt(sql) is Ok(stmt) else { panic("parse failed for " + sql) }
+  match execute_stmt(cat, stmt, QueryParams::from_positional(params)) {
+    Ok(res) => res
+    Err(err) => panic("exec failed for " + sql + ": " + err.to_string())
+  }
+}
+
+fn dml_cache_query_i64(cat : MemoryCatalog, sql : String) -> Int64 {
+  let res = dml_cache_exec(cat, sql)
+  if res.rows.length() != 1 || res.rows[0].length() != 1 {
+    panic("expected 1x1 result for " + sql)
+  }
+  match res.rows[0][0] {
+    Integer(v) => v
+    other => panic("expected integer, got " + other.type_name())
+  }
+}
+
+test "dml static index cache: pure key exprs, guards, and trailing residuals" {
+  let spy = SpyDmlRowidCatalog::new()
+  let ext = CatalogExtHooks::none()
+  let _ = dml_cache_exec(
+    spy.inner,
+    "CREATE TABLE counts (k TEXT NOT NULL, p TEXT NOT NULL, pnull INTEGER NOT NULL, " +
+    "n INTEGER NOT NULL, PRIMARY KEY (k, p, pnull)) WITHOUT ROWID",
+  )
+  let _ = dml_cache_exec(spy.inner, "INSERT INTO counts VALUES ('s1', '', 1, 5), ('s1', 'proj', 0, 3), ('s2', '', 1, 1)")
+
+  let upd_sql =
+  "UPDATE counts SET n = n - 1 WHERE ?1 = 0 AND coalesce(?2, 0) = 0 AND k = ?3 AND p = coalesce(?4, '') AND pnull = (?4 IS NULL)"
+  guard parse_stmt(upd_sql) is Ok(upd_stmt) else { panic("parse upd") }
+  guard prepare_dml_plan(spy, upd_stmt, ext) is Ok(Some(upd_plan)) else {
+    panic("expected PreparedDmlPlan for guarded coalesce UPDATE")
+  }
+  match upd_plan {
+    DmlUpdate(up) => {
+      if up.static_index is None || up.point is None {
+        panic("expected static_index and DmlPointPlan for guarded coalesce UPDATE")
+      }
+    }
+    _ => panic("expected DmlUpdate")
+  }
+
+  // Guard false (?1 = 1) must short-circuit with 0 scans and 0 index seeks.
+  spy.reset_counts()
+  let r0 = match execute_dml_with_plan(
+    spy, upd_stmt, QueryParams::from_positional([Integer(1L), Null, Text("s1"), Null]), ext, upd_plan,
+  ) {
+    Ok(r) => r
+    Err(err) => panic("exec guard-false: " + err.to_string())
+  }
+  if r0.changes != 0L || spy.scan_calls != 0 || spy.index_seek_calls != 0 {
+    panic("guard-false should skip scan and seek")
+  }
+
+  // Guard true + NULL ?4 resolves coalesce(?4, '') = '' and (?4 IS NULL) = 1.
+  spy.reset_counts()
+  let r1 = match execute_dml_with_plan(
+    spy, upd_stmt, QueryParams::from_positional([Integer(0L), Null, Text("s1"), Null]), ext, upd_plan,
+  ) {
+    Ok(r) => r
+    Err(err) => panic("exec guard-true null: " + err.to_string())
+  }
+  if r1.changes != 1L || spy.scan_calls != 0 || spy.index_seek_calls == 0 {
+    panic("guard-true should seek index with 0 table scans")
+  }
+  if dml_cache_query_i64(spy.inner, "SELECT n FROM counts WHERE k = 's1' AND p = '' AND pnull = 1") != 4L {
+    panic("expected decremented n=4")
+  }
+
+  // Non-null ?4 hits ('s1', 'proj', 0) with 0 scans.
+  spy.reset_counts()
+  let r2 = match execute_dml_with_plan(
+    spy, upd_stmt, QueryParams::from_positional([Integer(0L), Integer(0L), Text("s1"), Text("proj")]), ext, upd_plan,
+  ) {
+    Ok(r) => r
+    Err(err) => panic("exec guard-true proj: " + err.to_string())
+  }
+  if r2.changes != 1L || spy.scan_calls != 0 {
+    panic("expected 1 change and 0 scans for proj")
+  }
+  if dml_cache_query_i64(spy.inner, "SELECT n FROM counts WHERE k = 's1' AND p = 'proj' AND pnull = 0") != 2L {
+    panic("expected decremented n=2")
+  }
+
+  // NULL key expression (?3 = NULL) returns 0 changes without scanning.
+  spy.reset_counts()
+  let r3 = match execute_dml_with_plan(
+    spy, upd_stmt, QueryParams::from_positional([Integer(0L), Integer(0L), Null, Text("proj")]), ext, upd_plan,
+  ) {
+    Ok(r) => r
+    Err(err) => panic("exec null key: " + err.to_string())
+  }
+  if r3.changes != 0L || spy.scan_calls != 0 || spy.index_seek_calls != 0 {
+    panic("null key should return 0 changes with 0 scans/seeks")
+  }
+}
+
+test "dml static index cache: trailing NOT IN and OR+IN residuals" {
+  let spy = SpyDmlRowidCatalog::new()
+  let ext = CatalogExtHooks::none()
+  let _ = dml_cache_exec(
+    spy.inner,
+    "CREATE TABLE tags (s TEXT NOT NULL, a INTEGER NOT NULL, id TEXT NOT NULL, " +
+    "t TEXT NOT NULL, v INTEGER NOT NULL, PRIMARY KEY (s, a, id, t)) WITHOUT ROWID",
+  )
+  let _ = dml_cache_exec(spy.inner, "CREATE INDEX tags_row ON tags (s, a, id)")
+  let _ = dml_cache_exec(spy.inner, "CREATE TABLE keep_t (t TEXT)")
+  let _ = dml_cache_exec(spy.inner, "INSERT INTO keep_t VALUES ('a')")
+  let _ = dml_cache_exec(spy.inner, "INSERT INTO tags VALUES ('s1', 0, 'c1', 'a', 1), ('s1', 0, 'c1', 'b', 2)")
+
+  let del_sql = "DELETE FROM tags WHERE s = ?1 AND a = ?2 AND id = ?3 AND t NOT IN (SELECT t FROM keep_t)"
+  guard parse_stmt(del_sql) is Ok(del_stmt) else { panic("parse del") }
+  guard prepare_dml_plan(spy, del_stmt, ext) is Ok(Some(del_plan)) else {
+    panic("expected PreparedDmlPlan for trailing NOT IN DELETE")
+  }
+  match del_plan {
+    DmlDelete(dp) => {
+      if dp.static_index is None || dp.point is None {
+        panic("expected static_index and DmlPointPlan for trailing NOT IN DELETE")
+      }
+    }
+    _ => panic("expected DmlDelete")
+  }
+
+  // Miss on ('s1', 0, 'missing') must skip residual subquery and table scan.
+  spy.reset_counts()
+  let rm = match execute_dml_with_plan(
+    spy, del_stmt, QueryParams::from_positional([Text("s1"), Integer(0L), Text("missing")]), ext, del_plan,
+  ) {
+    Ok(r) => r
+    Err(err) => panic("exec del miss: " + err.to_string())
+  }
+  if rm.changes != 0L || spy.scan_calls != 0 || spy.index_seek_calls == 0 {
+    panic("expected 0 changes, 0 scans, >0 seeks on miss")
+  }
+
+  // Hit on ('s1', 0, 'c1') deletes only 'b' (keeps 'a').
+  let rh = match execute_dml_with_plan(
+    spy, del_stmt, QueryParams::from_positional([Text("s1"), Integer(0L), Text("c1")]), ext, del_plan,
+  ) {
+    Ok(r) => r
+    Err(err) => panic("exec del hit: " + err.to_string())
+  }
+  if rh.changes != 1L || dml_cache_query_i64(spy.inner, "SELECT count(*) FROM tags") != 1L {
+    panic("expected exactly 1 row deleted and 1 row remaining")
+  }
+
+  // Trailing OR + IN subquery still uses tags_row prefix without scanning.
+  let upd_sql = "UPDATE tags SET v = 9 WHERE s = ?1 AND a = ?2 AND id = ?3 AND (v IS NOT 9 OR t IS NOT 'z') AND t IN (SELECT t FROM keep_t)"
+  guard parse_stmt(upd_sql) is Ok(upd_stmt) else { panic("parse upd or+in") }
+  guard prepare_dml_plan(spy, upd_stmt, ext) is Ok(Some(upd_plan)) else {
+    panic("expected PreparedDmlPlan for OR+IN UPDATE")
+  }
+  match upd_plan {
+    DmlUpdate(up) => {
+      if up.static_index is None || up.point is None {
+        panic("expected static_index and DmlPointPlan for OR+IN UPDATE")
+      }
+    }
+    _ => panic("expected DmlUpdate")
+  }
+  let ru = match execute_dml_with_plan(
+    spy, upd_stmt, QueryParams::from_positional([Text("s1"), Integer(0L), Text("c1")]), ext, upd_plan,
+  ) {
+    Ok(r) => r
+    Err(err) => panic("exec upd or+in: " + err.to_string())
+  }
+  if ru.changes != 1L || dml_cache_query_i64(spy.inner, "SELECT v FROM tags WHERE t = 'a'") != 9L {
+    panic("expected tag 'a' updated to v=9")
+  }
+}
+
+test "dml static index cache: trigger reuse and plan_epoch DDL invalidation" {
+  let cat = MemoryCatalog::new()
+  let ext = CatalogExtHooks::none()
+  let _ = dml_cache_exec(cat, "CREATE TABLE src (id INTEGER PRIMARY KEY, s TEXT, p TEXT, arch INTEGER)")
+  let _ = dml_cache_exec(
+    cat,
+    "CREATE TABLE cnt (s TEXT NOT NULL, p TEXT NOT NULL, pnull INTEGER NOT NULL, " +
+    "n INTEGER NOT NULL, PRIMARY KEY (s, p, pnull)) WITHOUT ROWID",
+  )
+  let _ = dml_cache_exec(cat, "CREATE TABLE aux (s TEXT, id INTEGER, v INTEGER)")
+  let _ = dml_cache_exec(cat, "CREATE INDEX aux_s_id ON aux (s, id)")
+  let _ = dml_cache_exec(
+    cat,
+    "CREATE TRIGGER src_upd AFTER UPDATE ON src BEGIN " +
+    "UPDATE cnt SET n = n - 1 WHERE old.arch = 0 AND s = old.s AND p = coalesce(old.p, '') AND pnull = (old.p IS NULL); " +
+    "DELETE FROM cnt WHERE old.arch = 0 AND s = old.s AND p = coalesce(old.p, '') AND pnull = (old.p IS NULL) AND n <= 0; " +
+    "DELETE FROM aux WHERE s = old.s AND id = old.id AND v NOT IN (SELECT 999); " +
+    "END",
+  )
+  let _ = dml_cache_exec(cat, "INSERT INTO src VALUES (1, 'a', NULL, 0), (2, 'a', 'p1', 0), (3, 'a', NULL, 1)")
+  let _ = dml_cache_exec(cat, "INSERT INTO cnt VALUES ('a', '', 1, 2), ('a', 'p1', 0, 1)")
+  let _ = dml_cache_exec(cat, "INSERT INTO aux VALUES ('a', 1, 10), ('a', 2, 20), ('a', 3, 999)")
+
+  let cc = ConstraintCache::new()
+  guard parse_stmt("UPDATE src SET arch = 1 WHERE id = ?1") is Ok(upd_stmt) else { panic("parse src upd") }
+  let ctx = ExecCtx::root_with_ext(ext, Some(cc))
+  let _ = match execute_stmt_internal(cat, upd_stmt, QueryParams::from_positional([Integer(1L)]), ctx) {
+    Ok(_) => ()
+    Err(err) => panic("exec src upd 1: " + err.to_string())
+  }
+  if dml_cache_query_i64(cat, "SELECT n FROM cnt WHERE s = 'a' AND p = '' AND pnull = 1") != 1L {
+    panic("expected cnt('a','',1) = 1 after first trigger")
+  }
+  if dml_cache_query_i64(cat, "SELECT count(*) FROM aux WHERE id = 1") != 0L {
+    panic("expected aux id=1 deleted by trigger")
+  }
+
+  // Drop index + ANALYZE bumps plan_epoch; trigger plan cache must invalidate and stay exact.
+  let epoch_before = cat.plan_epoch()
+  let _ = dml_cache_exec(cat, "DROP INDEX aux_s_id")
+  let _ = dml_cache_exec(cat, "ANALYZE")
+  if cat.plan_epoch() == epoch_before {
+    panic("expected plan_epoch to advance after DROP INDEX / ANALYZE")
+  }
+  let _ = match execute_stmt_internal(cat, upd_stmt, QueryParams::from_positional([Integer(2L)]), ctx) {
+    Ok(_) => ()
+    Err(err) => panic("exec src upd 2: " + err.to_string())
+  }
+  if dml_cache_query_i64(cat, "SELECT count(*) FROM cnt WHERE s = 'a' AND p = 'p1' AND pnull = 0") != 0L {
+    panic("expected cnt('a','p1',0) deleted after n<=0")
+  }
+  if dml_cache_query_i64(cat, "SELECT count(*) FROM aux WHERE id = 2") != 0L {
+    panic("expected aux id=2 deleted after DROP INDEX")
+  }
+
+  // Recreate index and verify archived row (old.arch = 1) keeps cnt unchanged and keeps aux v=999.
+  let _ = dml_cache_exec(cat, "CREATE INDEX aux_s_id ON aux (s, id)")
+  let _ = match execute_stmt_internal(cat, upd_stmt, QueryParams::from_positional([Integer(3L)]), ctx) {
+    Ok(_) => ()
+    Err(err) => panic("exec src upd 3: " + err.to_string())
+  }
+  if dml_cache_query_i64(cat, "SELECT n FROM cnt WHERE s = 'a' AND p = '' AND pnull = 1") != 1L {
+    panic("archived row should not decrement cnt")
+  }
+  if dml_cache_query_i64(cat, "SELECT count(*) FROM aux WHERE id = 3") != 1L {
+    panic("aux v=999 should be preserved by NOT IN")
+  }
+}
+
+test "dml static index cache: leading IN list preserves multi-key lookup" {
+  let cat = MemoryCatalog::new()
+  let ext = CatalogExtHooks::none()
+  let _ = dml_cache_exec(cat, "CREATE TABLE items (k1 TEXT, k2 INTEGER, v INTEGER)")
+  let _ = dml_cache_exec(cat, "CREATE INDEX items_k1_k2 ON items (k1, k2)")
+  let _ = dml_cache_exec(cat, "INSERT INTO items VALUES ('a', 1, 0), ('a', 2, 0), ('a', 3, 0), ('b', 1, 0)")
+  guard parse_stmt("UPDATE items SET v = 7 WHERE k1 = ?1 AND k2 IN (?2, ?3)") is Ok(stmt) else { panic("parse in upd") }
+  guard prepare_dml_plan(cat, stmt, ext) is Ok(Some(plan)) else {
+    panic("expected PreparedDmlPlan for IN UPDATE")
+  }
+  let res = match execute_dml_with_plan(
+    cat, stmt, QueryParams::from_positional([Text("a"), Integer(1L), Integer(3L)]), ext, plan,
+  ) {
+    Ok(r) => r
+    Err(err) => panic("exec in upd: " + err.to_string())
+  }
+  if res.changes != 2L || dml_cache_query_i64(cat, "SELECT sum(v) FROM items") != 14L {
+    panic("expected exactly 2 rows updated to 7 (sum=14)")
+  }
+}

@@ -2316,7 +2316,7 @@ fn prepare_update_plan[C : ReadCatalog + WriteCatalog](
     build_static_rowid_plan(schema, alias, planned_where, eval_cols, ext)
   } else { None }
   let static_index = if upd.index_hint is NoIndexHint && static_rowid is None {
-    build_static_index_plan(catalog, schema, alias, planned_where, eval_cols, ext, allow_static_guards=true)
+    build_dml_static_index(catalog, schema, alias, planned_where, eval_cols, ext)
   } else { None }
   let table_triggers = catalog.list_triggers(schema.name)
   let (has_before_upd, has_after_upd) = classify_table_triggers(table_triggers, 2, upd_col_names)
@@ -2394,7 +2394,7 @@ fn prepare_delete_plan[C : ReadCatalog + WriteCatalog](
     build_static_rowid_plan(schema, alias, planned_where, bcols, ext)
   } else { None }
   let static_index = if del.index_hint is NoIndexHint && static_rowid is None {
-    build_static_index_plan(catalog, schema, alias, planned_where, bcols, ext, allow_static_guards=true)
+    build_dml_static_index(catalog, schema, alias, planned_where, bcols, ext)
   } else { None }
   let table_triggers = catalog.list_triggers(schema.name)
   let (has_before_del, has_after_del) = classify_table_triggers(table_triggers, 1, [])
@@ -2901,6 +2901,129 @@ fn compile_point_residual[C : ReadCatalog](
   }
 }
 
+fn dml_plan_eval_ctx(alias : String, table_name : String, ext : CatalogExtHooks) -> EvalCtx {
+  EvalCtx::empty().with_ext(CatalogExtHooks::{ ..ext, on_vm_step: None }).with_table_aliases([(alias, table_name)])
+}
+
+fn finish_dml_static_index_plan(
+  schema : TableSchema,
+  alias : String,
+  w : Expr,
+  safe_prefix : Expr,
+  plan : IndexPlan,
+  indexes : Array[IndexMeta],
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Option[StaticIndexPlan] {
+  if plan.eq_prefix.length() == 0 || plan.is_range || plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_) ||
+  (dml_where_in_mask(safe_prefix) & 1) != 0 {
+    return None
+  }
+  let safe_conjuncts : Array[Expr] = []
+  collect_and_conjuncts(safe_prefix, safe_conjuncts)
+  if (dml_where_in_mask(w) & 1) != 0 {
+    let mut in_reachable = true
+    for c in safe_conjuncts {
+      if c is Binary(Or, _, _) { in_reachable = false; break }
+    }
+    if in_reachable {
+      let all_raw : Array[Expr] = []
+      collect_and_conjuncts(w, all_raw)
+      if safe_conjuncts.length() < all_raw.length() &&
+      (match all_raw[safe_conjuncts.length()] { InList(_, _, false) | InSubquery(_, _, false) => true; _ => false }) {
+        return None
+      }
+    }
+  }
+  let mut matched_ix : Option[IndexMeta] = None
+  for ix in indexes {
+    if ascii_eq_ignore_case(ix.name, plan.index_name) { matched_ix = Some(ix); break }
+  }
+  guard matched_ix is Some(ix) && ix.where_clause is None else { return None }
+  let check_rid = !schema.without_rowid && plan.eq_prefix.length() < ix.columns.length()
+  let guard_exprs : Array[Expr] = []
+  for c in safe_conjuncts {
+    if check_rid && c is Binary(_, lhs, rhs) &&
+    (is_rowid_target_expr(schema, alias, lhs) || is_rowid_target_expr(schema, alias, rhs)) {
+      return None
+    }
+    if !expr_refs_column(c, fn(_, _) { true }) && !expr_has_subquery(c) && predicate_is_pure_infallible(c, ctx.ext) {
+      guard_exprs.push(c)
+    }
+  }
+  let eq_exprs : Array[(Expr, Affinity)] = []
+  for ci in 0..<plan.eq_prefix.length() {
+    if ci >= ix.columns.length() { return None }
+    let ic = ix.columns[ci]
+    if !(strip_outer_collate(ic.expr) is Column(_, _)) { return None }
+    let col_aff = expr_affinity(ic.expr, cols)
+    guard index_order_collation(ic, cols) is Some(ix_coll) else { return None }
+    let mut found_eq : Option[Expr] = None
+    for conj in safe_conjuncts {
+      guard conj is Binary(Eq, lhs, rhs) else { continue }
+      let rhs_e = if expr_matches_index_key(lhs, ic.expr, alias, cols) {
+        rhs
+      } else if expr_matches_index_key(rhs, ic.expr, alias, cols) {
+        lhs
+      } else { continue }
+      if expr_refs_column(rhs_e, fn(_, _) { true }) ||
+      !predicate_probe_expr_safe(rhs_e, ctx.ext, fn(_) { false }, allow_fallible=false) {
+        continue
+      }
+      guard pick_comparison_collation_ctx(lhs, rhs, cols, ctx) is Ok(qcoll) else { continue }
+      if sqlite_verify_core::index_usable(
+        affinity_to_verify_index_aff(col_aff), ix_coll, qcoll,
+        sqlite_verify_core::IndexPredicate::IndexEq,
+        affinity_to_verify_index_aff(expr_affinity(rhs_e, cols)), false, true,
+      ) {
+        found_eq = Some(rhs_e)
+        break
+      }
+    }
+    guard found_eq is Some(re) else { return None }
+    eq_exprs.push((re, col_aff))
+  }
+  Some(StaticIndexPlan::{
+    index_name: plan.index_name, is_primary_key: plan.is_primary_key, is_range: false, reverse: plan.reverse,
+    all_where_consumed: false, has_tuple: false, eq_exprs,
+    lower_expr: None, upper_expr: None, lower_tuple_exprs: None, upper_tuple_exprs: None, guard_exprs,
+  })
+}
+
+fn build_dml_static_index[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  ext : CatalogExtHooks,
+) -> Option[StaticIndexPlan] {
+  if build_static_index_plan(catalog, schema, alias, where_clause, cols, ext, allow_static_guards=true) is Some(sip) {
+    return Some(sip)
+  }
+  if ext_is_vtab(ext, schema.name) { return None }
+  guard where_clause is Some(w) && (dml_where_in_mask(w) & 2) == 0 else { return None }
+  let ctx = dml_plan_eval_ctx(alias, schema.name, ext)
+  let ep = QueryParams::empty()
+  guard dml_safe_index_prefix(catalog, w, ep, ctx, eqp_mode=true) is Some(safe_prefix) &&
+  plan_secondary_index_access(catalog, schema, alias, Some(safe_prefix), cols, ep, ctx, eqp_mode=true) is Some(plan) else {
+    return None
+  }
+  finish_dml_static_index_plan(schema, alias, w, safe_prefix, plan, catalog.list_indexes(schema.name), cols, ctx)
+}
+
+fn eval_dml_point_const[C : ReadCatalog](
+  catalog : C, expr : Expr, params : QueryParams, ext : CatalogExtHooks, frame : Option[TriggerExecFrame],
+) -> Option[Value] {
+  match eval_static_const_or_param(expr, params) {
+    Some(v) => Some(v)
+    None => {
+      let ec = match frame { Some(fr) => fr.get_eval_ctx(); None => eval_ctx_for_ext(ext) }
+      if eval_expr_ctx(catalog, expr, [], EvalRow::empty(), None, params, ec) is Ok(v) { Some(v) } else { None }
+    }
+  }
+}
+
 fn build_dml_point_plan[C : ReadCatalog](
   catalog : C, schema : TableSchema, alias : String, planned_where : Option[Expr], bound_where : Option[Expr], cols : Array[BoundCol],
   static_rowid : Option[StaticRowidPlan], static_index : Option[StaticIndexPlan], ext : CatalogExtHooks,
@@ -2914,8 +3037,9 @@ fn build_dml_point_plan[C : ReadCatalog](
       no_rows: [], eq_buf: [], index_buf: None, eq_buf_in_use: false, probe_warm: false, probe_handle: None, probe_owner: None,
     })
   }
-  guard static_index is Some(sip) && !sip.is_range && !sip.has_tuple && sip.guard_exprs.length() == 0 && sip.eq_exprs.length() > 0 else { return None }
-  let consumed = sip.all_where_consumed || static_index_eq_consumes_where(catalog, schema, alias, planned_where, cols, sip)
+  guard static_index is Some(sip) && !sip.is_range && !sip.has_tuple && sip.eq_exprs.length() > 0 else { return None }
+  let consumed = sip.all_where_consumed ||
+  (sip.guard_exprs.length() == 0 && static_index_eq_consumes_where(catalog, schema, alias, planned_where, cols, sip))
   let residual = if consumed { None } else { bound_where }
   let (compiled_residual, residual_needs_rowid) = compile_point_residual(catalog, schema, residual, cols, ext)
   let residual_slot = if residual is Some(_) && compiled_residual is None { Some(LazyProgSlot::new()) } else { None }
@@ -2933,6 +3057,7 @@ fn build_dml_point_plan[C : ReadCatalog](
 /// value to seek with and the statement must look for its rows another way.
 fn seek_dml_point_rows[C : ReadCatalog](
   catalog : C, schema : TableSchema, pt : DmlPointPlan, params : QueryParams, ext : CatalogExtHooks,
+  frame : Option[TriggerExecFrame] = None,
 ) -> Result[Option[Array[Row]], SqlError] {
   if pt.rowid_key is Some(key) {
     guard eval_static_const_or_param(key, params) is Some(key_val) else { return Ok(None) }
@@ -2940,12 +3065,16 @@ fn seek_dml_point_rows[C : ReadCatalog](
     return Ok(Some([row]))
   }
   guard pt.index is Some(sip) && pt.index_buf is Some(ib) else { return Ok(None) }
+  for g in sip.guard_exprs {
+    guard eval_dml_point_const(catalog, g, params, ext, frame) is Some(v) else { return Ok(None) }
+    if !value_is_truthy(v) { return Ok(Some(pt.no_rows)) }
+  }
   let n = sip.eq_exprs.length()
   let borrow = !pt.eq_buf_in_use
   let eq_prefix = if borrow { pt.eq_buf_in_use = true; pt.eq_buf } else { Array::make(n, Null) }
   let mut status = 0
   for i, pair in sip.eq_exprs {
-    match eval_static_const_or_param(pair.0, params) {
+    match eval_dml_point_const(catalog, pair.0, params, ext, frame) {
       None => { status = 2; break }
       Some(v) if v.is_null() => { status = 1; break }
       Some(v) => match safe_index_seek_value(v, pair.1) { Some(sv) => eq_prefix[i] = sv; None => { status = 2; break } }
@@ -3018,7 +3147,7 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
     (Update(upd), DmlUpdate(p)) => {
       let eff_or = match ctx.inherited_or { Some(a) => Some(a); None => upd.or_action }
       let mut point_rows : Option[(Array[Row], DmlPointPlan)] = None
-      if p.point is Some(pt) && seek_dml_point_rows(catalog, p.schema, pt, params, ext)? is Some(rows) {
+      if p.point is Some(pt) && seek_dml_point_rows(catalog, p.schema, pt, params, ext, frame=frame)? is Some(rows) {
         if rows.length() == 0 { return Ok(empty_dml_result_framed(catalog, p.ret_cols, ctx.trigger_depth, frame)) }
         point_rows = Some((rows, pt))
       }
@@ -3049,7 +3178,7 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
         }
       }
       let mut point_rows : Option[(Array[Row], DmlPointPlan)] = None
-      if p.point is Some(pt) && seek_dml_point_rows(catalog, p.schema, pt, params, ext)? is Some(rows) {
+      if p.point is Some(pt) && seek_dml_point_rows(catalog, p.schema, pt, params, ext, frame=frame)? is Some(rows) {
         if rows.length() == 0 { return Ok(if ctx.trigger_depth > 0 && p.ret_cols.length() == 0 && frame is Some(fr) { fr.get_empty_trig_result() } else { empty_dml_result(catalog, p.ret_cols, p.empty_ret_rows, ctx.trigger_depth) }) }
         if pt.residual is None { return finish_fast_delete_hits(catalog, del, p, rows, params, ctx, frame=frame) }
         point_rows = Some((rows, pt))
