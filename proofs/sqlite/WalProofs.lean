@@ -652,4 +652,38 @@ theorem wal_incremental_backfill_truncate_sound {frames₁ frames₂ : Pion.Arra
     walPage_split frames₁.val k.val.toNat pgno]
   cases walPage tail pgno <;> cases walPage (frames₁.val.drop k.val.toNat) pgno <;> simp
 
+
+/-- Resetting a fully backfilled WAL (`nBackfill = log`, matching `walRestartLog`)
+    and appending a fresh transaction `fresh` over the backfilled main image yields
+    the exact same page contents as appending `fresh` without resetting the WAL. -/
+theorem wal_restart_log_preserves_pages {frames fresh combined : Pion.Array WalFrame}
+    {log freshMx combMx : I32} (h : WalReachable frames log)
+    (hlog : log.val = frames.val.length)
+    (hfresh : freshMx.val = fresh.val.length)
+    (hcomb_val : combined.val = frames.val ++ fresh.val)
+    (hcomb_mx : combMx.val = combined.val.length)
+    (hcomb_len : combined.val.length ≤ 2147483647)
+    (main₀ main₁ : U32 → Option U64)
+    (hbackfill : ∀ page, wal_backfill_page frames 0#i32 log page (main₀ page) = ok (main₁ page))
+    (pgno : U32) :
+    wal_resolve_page fresh freshMx freshMx pgno (main₁ pgno) =
+      wal_resolve_page combined combMx combMx pgno (main₀ pgno) := by
+  have hsize := (wal_reachable_commit_boundary h).1
+  have hbf := hbackfill pgno
+  rw [backfill_image _ _ _ _ _ hsize] at hbf
+  have hfresh_len : fresh.val.length ≤ 2147483647 := by
+    rw [hcomb_val, List.length_append] at hcomb_len; omega
+  rw [wal_resolve_page_prefix _ _ _ _ _ hfresh_len,
+    wal_resolve_page_prefix _ _ _ _ _ hcomb_len, ← Result.ok_injective hbf]
+  have hjoin : walPage (frames.val ++ fresh.val) pgno =
+      (walPage fresh.val pgno).or (walPage frames.val pgno) := by
+    simpa using walPage_split (frames.val ++ fresh.val) frames.val.length pgno
+  have hnil : walPage [] pgno = none := rfl
+  simp only [backfillImage, hcomb_val, Nat.min_self,
+    show freshMx.val.toNat = fresh.val.length by omega,
+    show combMx.val.toNat = (frames.val ++ fresh.val).length by rw [← hcomb_val]; omega,
+    show (0#i32).val.toNat = 0 from rfl, show log.val.toNat = frames.val.length by omega,
+    List.take_length, List.drop_zero, List.drop_length, hnil, ↓ite_true, hjoin]
+  cases walPage fresh.val pgno <;> cases walPage frames.val pgno <;> simp
+
 end SqliteProofs

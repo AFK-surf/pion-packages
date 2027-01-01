@@ -256,6 +256,7 @@ pub fn Pager::open_shm_snapshot(
   reuse_cache : Option[Pager] = None, cache_size : Int64 = -2000L,
   cached_main : Option[ShmMainHeader] = None,
 ) -> Result[Pager, StorageError] {
+  let storage = match reuse_cache { Some(prev) => prev.storage; None => storage }
   let m = match cached_main {
     Some(cm) => cm
     None => read_shm_main_header(storage)?
@@ -328,6 +329,7 @@ pub struct ShmWalWriter {
   mut frame_scratch : Bytes
   mut batch_scratch : Bytes
   pub mut excl_held : Bool
+  pub mut journal_size_limit : Int64
   pub mut last_committed : Option[(WalIndexHdr, Bytes)]
   pub mut fail_sync_for_test : Bool
 }
@@ -335,12 +337,11 @@ pub struct ShmWalWriter {
 pub fn ShmWalWriter::open(
   conn : ShmConn, storage : FileStorage, snap : ShmReadSnapshot, page_size : Int,
   codec : Option[dyn PageCodec], encoding : sqlite_verify_core::TextEnc = sqlite_verify_core::TextEnc::Utf8,
-  excl_held~ : Bool = false,
-) -> Result[ShmWalWriter, StorageError] {
+  excl_held~ : Bool = false, journal_size_limit~ : Int64 = -1L,) -> Result[ShmWalWriter, StorageError] {
   (storage as dyn WalStorage).wal_claim()?
   storage.io_counter.note_wal_page_size(page_size)
   Ok(ShmWalWriter::{
-    conn, storage, snap, page_size, codec, default_encoding: encoding, active: false, excl_held,
+    conn, storage, snap, page_size, codec, default_encoding: encoding, active: false, excl_held, journal_size_limit,
     frame_scratch: Bytes::new(0), batch_scratch: Bytes::new(0), last_committed: None, fail_sync_for_test: false,
   })
 }
@@ -363,26 +364,54 @@ fn wal_shm_commit_frames(
   // C SQLite walRestartLog (wal.c:3685-3735): when all frames have been checkpointed
   // (nBackfill == mxFrame) and no reader holds read_lock[1..4], write the new WAL header first
   // and only then reset -shm nBackfill/aReadMark/mx_frame so a WAL write error leaves -shm valid.
-  if start > 0L && writer.snap.read_slot <= 0 {
+  if start > 0L {
     if writer.conn.map_region(0, false)? is Some(_) {
       let v0 = writer.conn.views[0]
       if v0.load_u32(WALINDEX_NBACKFILL_OFF).to_int64() == start {
+        // Align with C walRestartLog (sqlite3.c:72220): writer already holds WRITE_LOCK,
+        // so lock SHM_READ_LOCK(1..4) excluding the writer's own read_slot.
         let need_locks = !writer.excl_held
-        let got_ckpt = if need_locks { writer.conn.shm_lock(SHM_CKPT_LOCK, 1, true, true)? } else { true }
-        let got_r14 = if got_ckpt {
-          if need_locks { writer.conn.shm_lock(SHM_READ_LOCK_0 + 1, 4, true, true)? } else { true }
-        } else { false }
-        if got_ckpt && got_r14 {
+        let own_slot = writer.snap.read_slot
+        let mut locked_mask = 0
+        let mut got_r14 = true
+        if need_locks {
+          for i in 1..<5 {
+            if i != own_slot {
+              if writer.conn.shm_lock(SHM_READ_LOCK_0 + i, 1, true, true)? {
+                locked_mask = locked_mask | (1 << i)
+              } else {
+                got_r14 = false
+                break
+              }
+            }
+          }
+        }
+        if got_r14 {
           let mut reset_err : Option[StorageError] = None
           if v0.load_u32(WALINDEX_NBACKFILL_OFF).to_int64() == start {
             let s1 = if hdr.a_salt.0 == 0U && hdr.a_salt.1 == 0U {
-              match ws.wal_random_word() { Ok(w) => w; Err(e) => { reset_err = Some(e); 0U } }
-            } else { hdr.a_salt.0 + 1U }
+              match ws.wal_random_word() {
+                Ok(w) => w
+                Err(e) => { reset_err = Some(e); 0U }
+              }
+            } else {
+              hdr.a_salt.0 + 1U
+            }
             let s2 = if reset_err is None {
-              match ws.wal_random_word() { Ok(w) => w; Err(e) => { reset_err = Some(e); 0U } }
-            } else { 0U }
+              match ws.wal_random_word() {
+                Ok(w) => w
+                Err(e) => { reset_err = Some(e); 0U }
+              }
+            } else {
+              0U
+            }
             if reset_err is None {
-              let st = WalHeader::{ little: true, checkpoint_seq: 0U, salt1: s1, salt2: s2 }
+              let next_change = if hdr.i_change + 1U == 0U { 1U } else { hdr.i_change + 1U }
+              let prev_seq = match (writer.storage as dyn Storage).read_wal(0L, 32) {
+                Ok(ow) if ow.length() >= 32 => be32(ow, 12)
+                _ => 0U
+              }
+              let st = WalHeader::{ little: true, checkpoint_seq: prev_seq + 1U, salt1: s1, salt2: s2 }
               let wh = encode_wal_header(st, size)
               match ws.wal_write(0L, wh) {
                 Err(e) => reset_err = Some(e)
@@ -396,8 +425,10 @@ fn wal_shm_commit_frames(
                 v0.store_u32(WALINDEX_NBACKFILL_OFF, 0U)
                 v0.store_u32(WALINDEX_NBACKFILL_ATTEMPTED_OFF, 0U)
                 v0.store_u32(WALINDEX_READMARK_OFF + 4, 0U)
-                for i in 2..<5 { v0.store_u32(WALINDEX_READMARK_OFF + i * 4, READMARK_NOT_USED) }
-                let next_change = if hdr.i_change + 1U == 0U { 1U } else { hdr.i_change + 1U }
+                for i in 2..<5 {
+                  let v = if i == own_slot { 0U } else { READMARK_NOT_USED }
+                  v0.store_u32(WALINDEX_READMARK_OFF + i * 4, v)
+                }
                 let reset_hdr = WalIndexHdr::{
                   ..hdr, i_change: next_change, mx_frame: 0U, a_frame_cksum: (0U, 0U), a_salt: (s1, s2),
                 }
@@ -413,12 +444,19 @@ fn wal_shm_commit_frames(
             }
           }
           if need_locks {
-            let _ = writer.conn.shm_lock(SHM_READ_LOCK_0 + 1, 4, true, false)
-            let _ = writer.conn.shm_lock(SHM_CKPT_LOCK, 1, true, false)
+            for i in 1..<5 {
+              if (locked_mask & (1 << i)) != 0 {
+                let _ = writer.conn.shm_lock(SHM_READ_LOCK_0 + i, 1, true, false)
+              }
+            }
           }
           if reset_err is Some(e) { return Err(e) }
-        } else if need_locks && got_ckpt {
-          let _ = writer.conn.shm_lock(SHM_CKPT_LOCK, 1, true, false)
+        } else if need_locks {
+          for i in 1..<5 {
+            if (locked_mask & (1 << i)) != 0 {
+              let _ = writer.conn.shm_lock(SHM_READ_LOCK_0 + i, 1, true, false)
+            }
+          }
         }
       }
     }
@@ -427,12 +465,27 @@ fn wal_shm_commit_frames(
   let (stamp, init_rolling, be_ck) = if restarted is Some(r) {
     r
   } else if start == 0L {
-    let s1 = if hdr.a_salt.0 == 0U && hdr.a_salt.1 == 0U { ws.wal_random_word()? } else { hdr.a_salt.0 + 1U }
-    let st = WalHeader::{ little: true, checkpoint_seq: 0U, salt1: s1, salt2: ws.wal_random_word()? }
-    let wh = encode_wal_header(st, size)
-    ws.wal_write(0L, wh)?
-    if (sync_mode is Full || sync_mode is Extra) { ws.wal_sync()? }
-    (st, (be32(wh, 24), be32(wh, 28)), 0.to_byte())
+    let existing = match (writer.storage as dyn Storage).read_wal(0L, 32) {
+      Ok(ow) if ow.length() >= 32 && (be32(ow, 0) == 0x377F0682U || be32(ow, 0) == 0x377F0683U) &&
+      be32(ow, 8) == size.to_uint() && be32(ow, 16) == hdr.a_salt.0 && be32(ow, 20) == hdr.a_salt.1 &&
+      (hdr.a_salt.0 != 0U || hdr.a_salt.1 != 0U) => Some(ow)
+      _ => None
+    }
+    match existing {
+      Some(ow) => {
+        let little = be32(ow, 0) == 0x377F0682U
+        let st = WalHeader::{ little, checkpoint_seq: be32(ow, 12), salt1: hdr.a_salt.0, salt2: hdr.a_salt.1 }
+        (st, (be32(ow, 24), be32(ow, 28)), if little { 0.to_byte() } else { 1.to_byte() })
+      }
+      None => {
+        let s1 = if hdr.a_salt.0 == 0U && hdr.a_salt.1 == 0U { ws.wal_random_word()? } else { hdr.a_salt.0 + 1U }
+        let st = WalHeader::{ little: true, checkpoint_seq: 0U, salt1: s1, salt2: ws.wal_random_word()? }
+        let wh = encode_wal_header(st, size)
+        ws.wal_write(0L, wh)?
+        if (sync_mode is Full || sync_mode is Extra) { ws.wal_sync()? }
+        (st, (be32(wh, 24), be32(wh, 28)), 0.to_byte())
+      }
+    }
   } else {
     (WalHeader::{ little: hdr.big_end_cksum.to_int() == 0, checkpoint_seq: 0U, salt1: hdr.a_salt.0, salt2: hdr.a_salt.1 },
       hdr.a_frame_cksum, hdr.big_end_cksum)
@@ -504,12 +557,25 @@ fn wal_shm_commit_frames(
       tx.base.clean_pages.retag(new_raw)
     } else { tx.base.clean_pages.clear_and_tag(new_raw) }
   }
+  if restarted is Some(_) && writer.journal_size_limit >= 0L {
+    let end_off = 32L + (start + pages.length().to_int64()) * (24L + size.to_int64())
+    let target = if writer.journal_size_limit > end_off { writer.journal_size_limit } else { end_off }
+    if (writer.storage as dyn Storage).wal_len() > target {
+      ws.wal_truncate(target)?
+    }
+  }
   writer.last_committed = Some((new_hdr, new_raw))
   Ok(new_mx.to_int())
 }
 
 impl ShmWalOwnerHandle for ShmWalWriter {
-  fn is_empty_wal(self : ShmWalWriter) -> Bool { self.snap.mx_frame == 0L }
+  fn is_empty_wal(self : ShmWalWriter) -> Bool {
+    if self.snap.mx_frame == 0L { return true }
+    match self.conn.map_region(0, false) {
+      Ok(Some(_)) => self.conn.views[0].load_u32(WALINDEX_NBACKFILL_OFF).to_int64() == self.snap.mx_frame
+      _ => false
+    }
+  }
   fn clear_active(self : ShmWalWriter) -> Unit { self.active = false }
   fn commit_shm_frames(
     self : ShmWalWriter, tx : WriteTxn, pages : Array[UInt], sync_mode : WalSyncMode,
@@ -622,7 +688,8 @@ pub fn ShmConn::hdr_zeroed(self : ShmConn) -> Bool {
 pub fn wal_shm_checkpoint(
   conn : ShmConn, storage : FileStorage, mode : CheckpointMode, sync_mode : WalSyncMode,
   page_size : Int, codec : Option[dyn PageCodec], wait_excl : (Int, Int) -> Result[Bool, StorageError],
-  excl_held : Bool = false,
+  excl_held : Bool = false, own_read_slot : Int = -1, journal_size_limit : Int64 = -1L,
+  expected_hdr : Option[Bytes] = None, hdr_matched : Option[Array[Bool]] = None,
 ) -> Result[(Bool, Int, Int), StorageError] {
   if conn.readonly { return Err(Io("SQLite file was opened read-only")) }
   let passive = mode is CheckpointPassive
@@ -643,37 +710,44 @@ pub fn wal_shm_checkpoint(
       if !wait_or_excl(SHM_WRITE_LOCK, 1)? { return Ok((true, -1, -1)) }
       if !excl_held { hold_write = true }
     }
-    let mut hdr_opt = match try_usable_hdr(conn, page_size)? { (_, Some((h, _))) => Some(h); _ => None }
+    let mut hdr_opt = match try_usable_hdr(conn, page_size)? { (_, Some(pair)) => Some(pair); _ => None }
     if hdr_opt is None {
       if !hold_write && !excl_held {
         if !lock_excl(SHM_WRITE_LOCK, 1)? { return Ok((true, -1, -1)) }
         hold_write = true
       }
-      hdr_opt = match try_usable_hdr(conn, page_size)? { (_, Some((h, _))) => Some(h); _ => None }
+      hdr_opt = match try_usable_hdr(conn, page_size)? { (_, Some(pair)) => Some(pair); _ => None }
       if hdr_opt is None {
         if !lock_excl(SHM_RECOVER_LOCK, 6)? { return Ok((true, -1, -1)) }
         let rec = wal_index_recover(conn, storage, page_size)
         if !excl_held { let _ = conn.shm_lock(SHM_RECOVER_LOCK, 6, true, false) }
         rec?
-        hdr_opt = match try_usable_hdr(conn, page_size)? { (_, Some((h, _))) => Some(h); _ => None }
+        hdr_opt = match try_usable_hdr(conn, page_size)? { (_, Some(pair)) => Some(pair); _ => None }
       }
     }
-    guard hdr_opt is Some(hdr) else { return Err(Corrupt) }
+    guard hdr_opt is Some((hdr, raw_hdr)) else { return Err(Corrupt) }
+    if expected_hdr is Some(eh) && hdr_matched is Some(out) && out.length() > 0 {
+      out[0] = shm_headers_equal(eh, raw_hdr)
+    }
     guard conn.map_region(0, true)? is Some(_) else { return Err(Io("shm map")) }
     let v0 = conn.views[0]
     let mx_frame = hdr.mx_frame.to_int64()
     let sz_page = wal_index_decode_page_size(hdr.sz_page)
     let mut n_backfill = v0.load_u32(WALINDEX_NBACKFILL_OFF).to_int64()
     let mut mx_safe = mx_frame
+    let mut own_blocked = false
     if n_backfill < mx_frame {
-      if !lock_excl(SHM_READ_LOCK_0, 1)? {
-        return Ok((!passive, mx_frame.to_int(), n_backfill.to_int()))
+      if own_read_slot == 0 || !lock_excl(SHM_READ_LOCK_0, 1)? {
+        return Ok((!passive || own_read_slot == 0, mx_frame.to_int(), n_backfill.to_int()))
       }
       if !excl_held { hold_read0 = true }
       for i in 1..<5 {
         let rm = v0.load_u32(WALINDEX_READMARK_OFF + i * 4)
         if rm != READMARK_NOT_USED && rm.to_int64() < mx_safe {
-          if lock_excl(SHM_READ_LOCK_0 + i, 1)? {
+          if i == own_read_slot {
+            own_blocked = true
+            mx_safe = rm.to_int64()
+          } else if lock_excl(SHM_READ_LOCK_0 + i, 1)? {
             let next_rm = if i == 1 { mx_safe.to_int().to_uint() } else { READMARK_NOT_USED }
             v0.store_u32(WALINDEX_READMARK_OFF + i * 4, next_rm)
             if !excl_held { let _ = conn.shm_lock(SHM_READ_LOCK_0 + i, 1, true, false)? }
@@ -691,13 +765,30 @@ pub fn wal_shm_checkpoint(
         hold_read0 = false
       }
     }
-    if passive { return Ok((false, mx_frame.to_int(), n_backfill.to_int())) }
+    if passive { return Ok((own_blocked && n_backfill < mx_frame, mx_frame.to_int(), n_backfill.to_int())) }
     if n_backfill < mx_frame { return Ok((true, mx_frame.to_int(), n_backfill.to_int())) }
-    if mode is CheckpointFull { return Ok((false, mx_frame.to_int(), n_backfill.to_int())) }
+    if mode is CheckpointFull {
+      if journal_size_limit >= 0L {
+        let live_end = if mx_frame > 0L { 32L + mx_frame * (24L + sz_page.to_int64()) } else { 0L }
+        let target = if journal_size_limit > live_end { journal_size_limit } else { live_end }
+        if (storage as dyn Storage).wal_len() > target {
+          let had_claim = storage.wal_claimed
+          if !had_claim { (storage as dyn WalStorage).wal_claim()? }
+          storage.set_shm_write_locked(true, reset_verified=true)
+          let tr = (storage as dyn WalStorage).wal_truncate(target)
+          storage.set_shm_write_locked(false, reset_verified=true)
+          if !had_claim { (storage as dyn WalStorage).wal_release() }
+          tr?
+        }
+      }
+      return Ok((false, mx_frame.to_int(), n_backfill.to_int()))
+    }
     if mx_frame == 0L && (mode is CheckpointRestart || (storage as dyn Storage).wal_len() <= 0L) {
       return Ok((false, 0, 0))
     }
-    if !wait_or_excl(SHM_READ_LOCK_0 + 1, 4)? { return Ok((true, mx_frame.to_int(), n_backfill.to_int())) }
+    if own_read_slot >= 1 || !wait_or_excl(SHM_READ_LOCK_0 + 1, 4)? {
+      return Ok((true, mx_frame.to_int(), n_backfill.to_int()))
+    }
     if !excl_held { hold_read14 = true }
     if mode is CheckpointTruncate && (mx_frame > 0L || (storage as dyn Storage).wal_len() > 0L) {
       let had_claim = storage.wal_claimed
@@ -708,15 +799,44 @@ pub fn wal_shm_checkpoint(
       if !had_claim { (storage as dyn WalStorage).wal_release() }
       tr?
     }
+    let next_chg = if hdr.i_change + 1U == 0U { 1U } else { hdr.i_change + 1U }
+    let next_salt1 = hdr.a_salt.0 + 1U
+    let next_salt2 = (storage as dyn WalStorage).wal_random_word()?
+    if mode is CheckpointRestart && mx_frame > 0L {
+      let prev_seq = match (storage as dyn Storage).read_wal(0L, 32) {
+        Ok(ow) if ow.length() >= 32 => be32(ow, 12)
+        _ => 0U
+      }
+      let st = WalHeader::{ little: true, checkpoint_seq: prev_seq + 1U, salt1: next_salt1, salt2: next_salt2 }
+      let wh = encode_wal_header(st, sz_page)
+      let had_claim = storage.wal_claimed
+      if !had_claim { (storage as dyn WalStorage).wal_claim()? }
+      storage.set_shm_write_locked(true, reset_verified=true)
+      let mut w_err : Option[StorageError] = None
+      match (storage as dyn WalStorage).wal_write(0L, wh) {
+        Err(e) => w_err = Some(e)
+        Ok(_) => {
+          if (sync_mode is Full || sync_mode is Extra) && (storage as dyn WalStorage).wal_sync() is Err(e) {
+            w_err = Some(e)
+          } else if journal_size_limit >= 0L {
+            let target = if journal_size_limit > 32L { journal_size_limit } else { 32L }
+            if (storage as dyn Storage).wal_len() > target {
+              if (storage as dyn WalStorage).wal_truncate(target) is Err(e) { w_err = Some(e) }
+            }
+          }
+        }
+      }
+      storage.set_shm_write_locked(false, reset_verified=true)
+      if !had_claim { (storage as dyn WalStorage).wal_release() }
+      if w_err is Some(e) { return Err(e) }
+    }
     v0.store_u32(WALINDEX_READMARK_OFF + 4, 0U)
     for i in 2..<5 { v0.store_u32(WALINDEX_READMARK_OFF + i * 4, READMARK_NOT_USED) }
     v0.store_u32(WALINDEX_NBACKFILL_OFF, 0U)
     v0.store_u32(WALINDEX_NBACKFILL_ATTEMPTED_OFF, 0U)
-    let next_chg = if hdr.i_change + 1U == 0U { 1U } else { hdr.i_change + 1U }
-    let next_salt2 = (storage as dyn WalStorage).wal_random_word()?
     let reset_hdr = WalIndexHdr::{
       ..hdr, i_change: next_chg, mx_frame: 0U, a_frame_cksum: (0U, 0U),
-      a_salt: (hdr.a_salt.0 + 1U, next_salt2), a_cksum: (0U, 0U),
+      a_salt: (next_salt1, next_salt2), a_cksum: (0U, 0U),
     }
     wal_index_write_hdr(conn, reset_hdr)?
     if mode is CheckpointTruncate { Ok((false, 0, 0)) } else { Ok((false, mx_frame.to_int(), n_backfill.to_int())) }
