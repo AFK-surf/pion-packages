@@ -1,0 +1,255 @@
+import "sqlite_sql"
+import "sqlite_storage"
+
+fn StorageCatalog::rewrite_table_with_rows(
+  self : StorageCatalog,
+  old_name : String,
+  new_schema : sqlite_sql::TableSchema,
+  rows : Array[sqlite_sql::Row],
+) -> Result[Unit, sqlite_sql::SqlError] {
+  let saved_indexes : Array[sqlite_sql::IndexMeta] = []
+  for ix in self.list_indexes(old_name) {
+    if ix.origin == "c" {
+      saved_indexes.push(sqlite_sql::IndexMeta::{ ..ix, table_name: new_schema.name })
+    }
+  }
+  let saved_triggers : Array[sqlite_sql::TriggerSchema] = []
+  for tr in self.list_triggers(old_name) {
+    saved_triggers.push(sqlite_sql::TriggerSchema::{ ..tr, table_name: new_schema.name })
+  }
+  let saved_seq = self.get_sqlite_sequence(old_name)
+  self.drop_table(old_name)?
+  self.create_table(new_schema)?
+  for r in rows {
+    let _ = self.insert_row_raw(new_schema.name, r.rowid, r.values)?
+  }
+  if saved_seq > 0L {
+    self.set_sqlite_sequence(new_schema.name, saved_seq)
+  }
+  for ix in saved_indexes {
+    self.create_index(ix)?
+  }
+  for tr in saved_triggers {
+    self.create_trigger(tr)?
+  }
+  Ok(())
+}
+
+fn StorageCatalog::update_table_schema(
+  self : StorageCatalog,
+  old_name : String,
+  new_schema : sqlite_sql::TableSchema,
+  new_rows : Option[Array[sqlite_sql::Row]],
+) -> Result[Unit, sqlite_sql::SqlError] {
+  let (ns, bare_old) = split_qualified_name(old_name)
+  let is_temp = ns == 1 || new_schema.temp || is_temp_schema_opt(new_schema.schema_name)
+  if is_temp {
+    let sql = canonical_schema_sql("table", new_schema.name, new_schema.sql, allow_temp=true)?
+    let temp_schema = sqlite_sql::TableSchema::{ ..new_schema, temp: true, schema_name: Some("temp"), sql }
+    self.temp_db.update_table_schema(bare_old, temp_schema, new_rows)?
+    self.bump_temp_schema_version()
+    return Ok(())
+  }
+  if new_rows is Some(rows) {
+    return self.rewrite_table_with_rows(bare_old, new_schema, rows)
+  }
+  self.note_stat_write(bare_old)
+  let renamed = !sqlite_sql::ascii_eq_ignore_case(bare_old, new_schema.name)
+  if renamed { self.note_stat_write(new_schema.name) }
+  let old_entry = self.require_object(bare_old)?
+  guard old_entry.object is Table(_, _) else {
+    return Err(sqlite_sql::SqlError::Bind("no such table: " + bare_old))
+  }
+  let canon_sql = canonical_schema_sql("table", new_schema.name, new_schema.sql)?
+  let (final_table, new_autos) = table_index_metadata(sqlite_sql::TableSchema::{ ..new_schema, sql: canon_sql })?
+  let new_stored_autos : Array[sqlite_sql::IndexMeta] = []
+  for ix in new_autos {
+    if !(final_table.without_rowid && ix.origin == "pk") {
+      new_stored_autos.push(ix)
+    }
+  }
+  let mut old_stored_auto_count = 0
+  for entry in self.objects.entries {
+    if entry.object is Index(ix) && ix.origin != "c" &&
+    sqlite_sql::ascii_eq_ignore_case(entry.schema.tbl_name, bare_old) {
+      old_stored_auto_count = old_stored_auto_count + 1
+    }
+  }
+  if old_stored_auto_count != new_stored_autos.length() {
+    let rows = self.scan_table(bare_old)?
+    return self.rewrite_table_with_rows(bare_old, final_table, rows)
+  }
+  let txn = self.ensure_txn()?
+  let enc = page_encoding(txn.view())
+  let new_entries : Array[StoredObject] = []
+  let mut ai = 0
+  for entry in self.objects.entries {
+    if entry.id == old_entry.id {
+      let obj = CatalogObject::Table(final_table, new_autos)
+      storage_result(txn.insert_row(1U, entry.id, [
+        encode_text("table", enc),
+        encode_text(final_table.name, enc),
+        encode_text(final_table.name, enc),
+        sqlite_storage::SqlValue::Int(entry.root.to_int64()),
+        encode_text(final_table.sql, enc),
+      ], true))?
+      new_entries.push(StoredObject::{ id: entry.id, root: entry.root, schema: obj.schema(entry.root), object: obj })
+    } else if entry.object is Index(ix) && ix.origin != "c" &&
+    sqlite_sql::ascii_eq_ignore_case(entry.schema.tbl_name, bare_old) {
+      let next_ix = new_stored_autos[ai]
+      ai = ai + 1
+      let obj = CatalogObject::Index(next_ix)
+      if entry.schema.name != next_ix.name || entry.schema.tbl_name != next_ix.table_name {
+        storage_result(txn.insert_row(1U, entry.id, [
+          encode_text("index", enc),
+          encode_text(next_ix.name, enc),
+          encode_text(next_ix.table_name, enc),
+          sqlite_storage::SqlValue::Int(entry.root.to_int64()),
+          sqlite_storage::SqlValue::Null,
+        ], true))?
+      }
+      new_entries.push(StoredObject::{ id: entry.id, root: entry.root, schema: obj.schema(entry.root), object: obj })
+    } else if renamed && entry.object is Index(ix) && ix.origin == "c" &&
+    sqlite_sql::ascii_eq_ignore_case(entry.schema.tbl_name, bare_old) {
+      let next_ix = sqlite_sql::IndexMeta::{ ..ix, table_name: final_table.name }
+      let obj = CatalogObject::Index(next_ix)
+      let def = if next_ix.sql == "" { sqlite_storage::SqlValue::Null } else { encode_text(next_ix.sql, enc) }
+      storage_result(txn.insert_row(1U, entry.id, [
+        encode_text("index", enc),
+        encode_text(next_ix.name, enc),
+        encode_text(next_ix.table_name, enc),
+        sqlite_storage::SqlValue::Int(entry.root.to_int64()),
+        def,
+      ], true))?
+      new_entries.push(StoredObject::{ id: entry.id, root: entry.root, schema: obj.schema(entry.root), object: obj })
+    } else if renamed && entry.object is Trigger(tr) &&
+    sqlite_sql::ascii_eq_ignore_case(entry.schema.tbl_name, bare_old) {
+      let next_tr = sqlite_sql::TriggerSchema::{ ..tr, table_name: final_table.name }
+      let obj = CatalogObject::Trigger(next_tr)
+      storage_result(txn.insert_row(1U, entry.id, [
+        encode_text("trigger", enc),
+        encode_text(next_tr.name, enc),
+        encode_text(next_tr.table_name, enc),
+        sqlite_storage::SqlValue::Int(entry.root.to_int64()),
+        encode_text(next_tr.sql, enc),
+      ], true))?
+      new_entries.push(StoredObject::{ id: entry.id, root: entry.root, schema: obj.schema(entry.root), object: obj })
+    } else {
+      new_entries.push(entry)
+    }
+  }
+  if renamed {
+    if self.find_sequence(bare_old)? is Some((seq_rowid, seq_val)) {
+      let (_, seq_root) = self.get_table_entry("sqlite_sequence")?
+      storage_result(txn.insert_row(seq_root, seq_rowid, [
+        encode_text(final_table.name, enc),
+        sqlite_storage::SqlValue::Int(seq_val),
+      ], true))?
+    }
+  }
+  self.objects = self.new_objects(new_entries)
+  Ok(())
+}
+
+fn StorageCatalog::replace_index(
+  self : StorageCatalog,
+  old_name : String,
+  new_idx : sqlite_sql::IndexMeta,
+) -> Result[Unit, sqlite_sql::SqlError] {
+  let (ns, bare_old) = split_qualified_name(old_name)
+  let (tns, bare_tbl) = split_qualified_name(new_idx.table_name)
+  let is_temp = ns == 1 || tns == 1 ||
+  (ns == 0 && tns == 0 && self.temp_db.get_index(bare_old) is Some(_) && self.temp_db.get_table(bare_tbl) is Some(_))
+  if is_temp {
+    let sql = if new_idx.sql == "" { "" } else {
+      canonical_schema_sql("index", new_idx.name, new_idx.sql, allow_temp=true)?
+    }
+    self.temp_db.replace_index(bare_old, sqlite_sql::IndexMeta::{ ..new_idx, table_name: bare_tbl, sql })?
+    self.bump_temp_schema_version()
+    return Ok(())
+  }
+  let old_entry = self.require_object(bare_old)?
+  guard old_entry.object is Index(_) else {
+    return Err(sqlite_sql::SqlError::Bind("no such index: " + bare_old))
+  }
+  let sql = if new_idx.sql == "" { "" } else { canonical_schema_sql("index", new_idx.name, new_idx.sql)? }
+  let updated_idx = sqlite_sql::IndexMeta::{ ..new_idx, table_name: bare_tbl, sql }
+  let txn = self.ensure_txn()?
+  let enc = page_encoding(txn.view())
+  let def = if updated_idx.sql == "" { sqlite_storage::SqlValue::Null } else { encode_text(updated_idx.sql, enc) }
+  storage_result(txn.insert_row(1U, old_entry.id, [
+    encode_text("index", enc),
+    encode_text(updated_idx.name, enc),
+    encode_text(updated_idx.table_name, enc),
+    sqlite_storage::SqlValue::Int(old_entry.root.to_int64()),
+    def,
+  ], true))?
+  let new_obj = CatalogObject::Index(updated_idx)
+  let new_entries : Array[StoredObject] = []
+  for entry in self.objects.entries {
+    if entry.id == old_entry.id {
+      new_entries.push(StoredObject::{
+        id: entry.id,
+        root: entry.root,
+        schema: new_obj.schema(entry.root),
+        object: new_obj,
+      })
+    } else {
+      new_entries.push(entry)
+    }
+  }
+  self.objects = self.new_objects(new_entries)
+  Ok(())
+}
+
+fn StorageCatalog::replace_trigger(
+  self : StorageCatalog,
+  old_name : String,
+  new_trig : sqlite_sql::TriggerSchema,
+) -> Result[Unit, sqlite_sql::SqlError] {
+  let (ns, bare_old) = split_qualified_name(old_name)
+  let (tns, bare_tbl) = split_qualified_name(new_trig.table_name)
+  let is_temp = ns == 1 ||
+  (ns == 0 && self.has_temp_trigger(bare_old) && (is_temp_create_sql(new_trig.sql) || self.find_trigger(bare_old) is None))
+  if is_temp {
+    let target_is_temp = if tns == 1 { true } else if tns == 2 { false } else {
+      self.has_temp_table_or_view(bare_tbl)
+    }
+    let stored_target = if target_is_temp { bare_tbl } else { main_name_prefix + bare_tbl }
+    let sql = canonical_schema_sql("trigger", new_trig.name, new_trig.sql, allow_temp=true)?
+    let updated = sqlite_sql::TriggerSchema::{ ..new_trig, table_name: stored_target, sql }
+    self.temp_db.replace_trigger(bare_old, updated)?
+    self.bump_temp_schema_version()
+    return Ok(())
+  }
+  guard self.find_trigger(bare_old) is Some(old_entry) else {
+    return Err(sqlite_sql::SqlError::Bind("no such trigger: " + bare_old))
+  }
+  let sql = canonical_schema_sql("trigger", new_trig.name, new_trig.sql)?
+  let updated_trig = sqlite_sql::TriggerSchema::{ ..new_trig, table_name: bare_tbl, sql }
+  let txn = self.ensure_txn()?
+  let enc = page_encoding(txn.view())
+  storage_result(txn.insert_row(1U, old_entry.id, [
+    encode_text("trigger", enc),
+    encode_text(updated_trig.name, enc),
+    encode_text(updated_trig.table_name, enc),
+    sqlite_storage::SqlValue::Int(old_entry.root.to_int64()),
+    encode_text(updated_trig.sql, enc),
+  ], true))?
+  let new_obj = CatalogObject::Trigger(updated_trig)
+  let new_entries : Array[StoredObject] = []
+  for entry in self.objects.entries {
+    if entry.id == old_entry.id {
+      new_entries.push(StoredObject::{
+        id: entry.id,
+        root: entry.root,
+        schema: new_obj.schema(entry.root),
+        object: new_obj,
+      })
+    } else {
+      new_entries.push(entry)
+    }
+  }
+  self.objects = self.new_objects(new_entries)
+  Ok(())
+}
