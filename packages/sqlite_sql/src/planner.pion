@@ -42,6 +42,7 @@ pub struct IndexInPlan {
   subquery : Option[SelectStmt]
   group_by_satisfied : Bool
   order_by_satisfied : Bool
+  distinct_ordered : Bool
   reverse : Bool
   has_stat : Bool
   est_cost : Double
@@ -972,6 +973,32 @@ fn plan_index_in_access[C : ReadCatalog](
     }
     _ => (false, 0.0)
   }
+  let in_distinct_ordered = match select_for_covering {
+    Some(sel) if sel.distinct && sel.columns.length() > 0 && sel.group_by.length() == 0 &&
+    sel.having is None && sel.windows.length() == 0 && best_total_cols > 0 => {
+      let mut all_ok = true
+      for item in sel.columns {
+        guard item is Expr(expr, _, _) && strip_outer_collate(expr) is Column(_, _) &&
+        expr_collation(expr, cols) is Ok(coll_opt) else { all_ok = false; break }
+        let qcoll = coll_opt.unwrap_or(sqlite_verify_core::Collation::Binary)
+        let mut found = false
+        let mut ci = 0
+        while ci < best_total_cols && ci < chosen_ix.columns.length() {
+          let key = chosen_ix.columns[ci]
+          if strip_outer_collate(key.expr) is Column(_, _) &&
+          exprs_same_in_scope(strip_outer_collate(expr), strip_outer_collate(key.expr), cols) &&
+          index_order_collation(key, cols) is Some(icoll) && collations_equal(icoll, qcoll) {
+            found = true
+            break
+          }
+          ci = ci + 1
+        }
+        if !found { all_ok = false; break }
+      }
+      all_ok
+    }
+    _ => false
+  }
   let plan = IndexInPlan::{
     index_name: chosen_ix.name,
     is_primary_key: is_pk,
@@ -987,6 +1014,7 @@ fn plan_index_in_access[C : ReadCatalog](
     subquery,
     group_by_satisfied: best_groups,
     order_by_satisfied: best_orders,
+    distinct_ordered: in_distinct_ordered,
     reverse: best_reverse,
     has_stat,
     est_cost,
@@ -2431,6 +2459,97 @@ fn order_by_matches_left[C : ReadCatalog](
   true
 }
 
+fn rewrite_order_by_for_left[C : ReadCatalog](
+  catalog : C,
+  left_ref : TableRef,
+  right_ref : TableRef,
+  join_type : JoinType,
+  on_expr : Option[Expr],
+  where_clause : Option[Expr],
+  order_by : Array[OrderByItem],
+  ctx : EvalCtx,
+) -> Array[OrderByItem] {
+  if order_by.length() == 0 || !(join_type is Inner || join_type is Cross || join_type is Left) {
+    return []
+  }
+  if order_by_matches_left(catalog, left_ref, right_ref, order_by, ctx) {
+    return order_by
+  }
+  if !(join_type is Inner || join_type is Cross) {
+    return []
+  }
+  let l_aliases : Array[String] = []
+  let r_aliases : Array[String] = []
+  collect_tref_aliases(left_ref, l_aliases)
+  collect_tref_aliases(right_ref, r_aliases)
+  let outer_meta = execution_outer_meta(ctx)
+  let l_cols = match bind_from_schema_ctx(catalog, Some(left_ref), outer_meta, ctx.ctes, [], ctx.ext) {
+    Ok((cs, _)) => cs
+    Err(_) => return []
+  }
+  let r_cols = match bind_from_schema_ctx(catalog, Some(right_ref), outer_meta, ctx.ctes, [], ctx.ext) {
+    Ok((cs, _)) => cs
+    Err(_) => return []
+  }
+  let eq_pairs : Array[(BoundCol, BoundCol, Expr)] = []
+  let conjuncts : Array[Expr] = []
+  if on_expr is Some(oe) { collect_and_conjuncts(oe, conjuncts) }
+  if where_clause is Some(wc) { collect_and_conjuncts(wc, conjuncts) }
+  for c in conjuncts {
+    guard c is Binary(Eq, a, b) else { continue }
+    guard a is Column(aq, an) && b is Column(bq, bn) else { continue }
+    let a_in_l = resolve_column_index(l_cols, aq, an) is Ok(Some(ai)) &&
+    !(resolve_column_index(r_cols, aq, an) is Ok(Some(_)))
+    let b_in_r = resolve_column_index(r_cols, bq, bn) is Ok(Some(bi)) &&
+    !(resolve_column_index(l_cols, bq, bn) is Ok(Some(_)))
+    let b_in_l = resolve_column_index(l_cols, bq, bn) is Ok(Some(_)) &&
+    !(resolve_column_index(r_cols, bq, bn) is Ok(Some(_)))
+    let a_in_r = resolve_column_index(r_cols, aq, an) is Ok(Some(_)) &&
+    !(resolve_column_index(l_cols, aq, an) is Ok(Some(_)))
+    if a_in_l && b_in_r {
+      guard resolve_column_index(l_cols, aq, an) is Ok(Some(li)) &&
+      resolve_column_index(r_cols, bq, bn) is Ok(Some(ri)) else { continue }
+      let lc = l_cols[li]
+      let rc = r_cols[ri]
+      if lc.affinity == rc.affinity && collations_equal(lc.collation, rc.collation) {
+        eq_pairs.push((rc, lc, Column(Some(lc.table_alias), lc.col_name)))
+      }
+    } else if b_in_l && a_in_r {
+      guard resolve_column_index(l_cols, bq, bn) is Ok(Some(li)) &&
+      resolve_column_index(r_cols, aq, an) is Ok(Some(ri)) else { continue }
+      let lc = l_cols[li]
+      let rc = r_cols[ri]
+      if lc.affinity == rc.affinity && collations_equal(lc.collation, rc.collation) {
+        eq_pairs.push((rc, lc, Column(Some(lc.table_alias), lc.col_name)))
+      }
+    }
+  }
+  if eq_pairs.length() == 0 { return [] }
+  let out : Array[OrderByItem] = Array::with_capacity(order_by.length())
+  for ob in order_by {
+    if order_by_matches_left(catalog, left_ref, right_ref, [ob], ctx) {
+      out.push(ob)
+      continue
+    }
+    guard strip_outer_collate(ob.expr) is Column(q, name) &&
+    resolve_column_index(r_cols, q, name) is Ok(Some(ri)) &&
+    !(resolve_column_index(l_cols, q, name) is Ok(Some(_))) else { return [] }
+    let rc = r_cols[ri]
+    let mut mapped : Option[Expr] = None
+    for pair in eq_pairs {
+      if ascii_eq_ignore_case(pair.0.table_alias, rc.table_alias) && ascii_eq_ignore_case(pair.0.col_name, rc.col_name) {
+        mapped = Some(match ob.expr { Collate(_, cname) => Collate(pair.2, cname); _ => pair.2 })
+        break
+      }
+    }
+    match mapped {
+      Some(le) => out.push(OrderByItem::{ ..ob, expr: le })
+      None => return []
+    }
+  }
+  out
+}
+
 fn order_by_all_in_table(
   schema : TableSchema,
   alias : String,
@@ -3588,8 +3707,19 @@ fn plan_secondary_index_access_runtime[C : ReadCatalog](
         None => (false, 0)
       }
     }
-    let distinct_ordered = is_covering && full_covering_candidate && select_for_covering is Some(sel) &&
-    sel.distinct && index_distinct_prefix(sel, ix, cols)
+    let distinct_ordered = match select_for_covering {
+      Some(sel) if sel.distinct && sel.columns.length() > 0 && sel.group_by.length() == 0 &&
+      sel.having is None && sel.windows.length() == 0 => {
+        if full_covering_candidate && is_covering && index_distinct_prefix(sel, ix, cols) {
+          true
+        } else if eq_prefix.length() > 0 {
+          index_distinct_after_prefix(sel, ix, cols, eq_prefix.length())
+        } else {
+          false
+        }
+      }
+      _ => false
+    }
     let full_covering_scan = full_covering_candidate && is_covering &&
     ((distinct_ordered && !schema.without_rowid) || ix.columns.length() < cols.length())
     if eq_prefix.length() == 0 && !has_range && forced_index is None && !full_scan_for_order && !group_by_satisfied &&
@@ -3990,6 +4120,10 @@ fn explain_stmt_plan[C : ReadCatalog](
       }
     }
     Update(upd) => {
+      if upd.from is Some(from_ref) &&
+      explain_update_from_plan(catalog, upd, from_ref, parent, eqp, params, ctx, rows)? {
+        return Ok(())
+      }
       // With FROM, validate INDEXED BY against the original WHERE clause, but
       // skip index access so EQP matches exec_update's full target scan.
       explain_dml_target_plan(
@@ -4429,6 +4563,22 @@ fn explain_table_ref_plan[C : ReadCatalog](
             explain_select_plan(catalog, sub, sid, nested_eqp, params, sub_ctx, rows)?
             return Ok(())
           }
+          if forced is None &&
+          find_eqp_rowid_expr_subqueries(catalog, schema, alias, cols, join_on, outer_aliases, ctx) is Some(expr_subs) {
+            if order_by_all_in_table(schema, alias, cols, order_by) { order_by_prefix[0] = order_by.length() }
+            if group_by.length() > 0 { group_by_satisfied[0] = true }
+            access(None, false, RowidLookup, false, false)
+            let _ = push_eqp_row(rows, eqp, parent, "SEARCH " + label + " USING INTEGER PRIMARY KEY (rowid=?)" + lj_suffix)
+            let sub_ctx = make_eqp_outer_ctx(ctx, outer_aliases)
+            let nested_eqp = ExplainPlanState::{ ..eqp, scalar_context: true }
+            for pair in expr_subs {
+              let (sub, is_corr) = pair
+              let sub_label = (if is_corr { "CORRELATED " } else { "" }) + "SCALAR SUBQUERY " + eqp_select_number(sub, eqp).to_string()
+              let sid = push_eqp_row(rows, eqp, parent, sub_label)
+              explain_select_plan(catalog, sub, sid, nested_eqp, params, sub_ctx, rows)?
+            }
+            return Ok(())
+          }
           let sec_plan = if hint is NotIndexed { None } else { plan_secondary_index_access(
             catalog,
             schema,
@@ -4495,6 +4645,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
             access(Some(ip.index_name), ip.is_covering, IndexSeek(Some(true), Some(true)), ip.reverse, ip.order_by_satisfied)
             if ip.order_by_satisfied { order_by_prefix[0] = order_by.length() }
             if ip.group_by_satisfied { group_by_satisfied[0] = true }
+            if ip.distinct_ordered { distinct_ordered[0] = true }
             let detail = format_eqp_index_access(
               ip.is_primary_key,
               ip.index_name,
@@ -4647,9 +4798,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
       let base_hints = match hint_predicates { Some(_) => hint_predicates; None => collapse_parse_false_opt(where_clause) }
       let l_where = if join_type is Left { where_clause } else { combine_opt_and(where_clause, on_expr) }
       let l_hints = if join_type is Left { base_hints } else { combine_opt_and(base_hints, on_hint) }
-      let l_order_by = if (join_type is Inner || join_type is Cross || join_type is Left) && order_by_matches_left(catalog, l, r, order_by, ctx) {
-        order_by
-      } else { [] }
+      let l_order_by = rewrite_order_by_for_left(catalog, l, r, join_type, on_expr, where_clause, order_by, ctx)
       let counts : Map[String, Int] = Map::new()
       count_from_aliases(tref, counts)
       if order_by.length() == 0 && select_for_covering is Some(sel) && sel.from is Some(source) && physical_equal(source, tref) &&

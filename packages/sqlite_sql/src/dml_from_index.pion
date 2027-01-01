@@ -1,0 +1,235 @@
+///| Indexed DML execution and EXPLAIN QUERY PLAN helpers:
+///| - Leading `rowid IN (<subquery>)` / `rowid = (<subquery>)` conjunct lookup for DELETE/UPDATE
+///| - Driving `UPDATE ... FROM <source> WHERE <target key = source col>` from `<source>` via
+///|   target PK/index lookup instead of full target table scan.
+
+fn rowid_subquery_key(value : Value, affinity : Affinity) -> Option[Int64] {
+  match apply_comparison_affinities(Null, AffInteger, value, affinity).1 {
+    Integer(id) => Some(id)
+    Real(number) => double_to_exact_i64(number)
+    _ => None
+  }
+}
+
+fn dml_subquery_rowids[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, where_clause : Option[Expr],
+  params : QueryParams, ctx : EvalCtx,
+) -> Option[Array[Value]] {
+  if schema.without_rowid || ctx.update_cache is None { return None }
+  guard where_clause is Some(w) else { return None }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(w, conjuncts)
+  if conjuncts.length() == 0 { return None }
+  match conjuncts[0] {
+    Binary(Eq, target, Subquery(sub)) | Binary(Eq, Subquery(sub), target) if
+    sub.update_cache_slot is Some(_) && is_rowid_target_expr(schema, alias, target) => {
+      let rhs = Subquery(sub)
+      guard eval_expr_ctx(catalog, rhs, [], EvalRow::empty(), None, params, ctx) is Ok(value) else { return None }
+      let affinity = expr_affinity_ctx(catalog, rhs, [], ctx)
+      Some(match rowid_subquery_key(value, affinity) { Some(id) => [Integer(id)]; None => [] })
+    }
+    InSubquery(target, sub, false) if
+    sub.update_cache_slot is Some(_) && is_rowid_target_expr(schema, alias, target) => {
+      guard execute_select_full(catalog, sub, params, ctx, []) is Ok((result, meta, _)) &&
+      result.columns.length() == 1 else { return None }
+      let affinity = if meta.length() == 0 { AffNone } else { meta[0].0 }
+      let rowids : Array[Value] = []
+      for row in result.rows {
+        if rowid_subquery_key(row[0], affinity) is Some(id) { rowids.push(Integer(id)) }
+      }
+      Some(distinct_index_keys(rowids, sqlite_verify_core::Collation::Binary, ctx.ext.text_encoding))
+    }
+    _ => None
+  }
+}
+
+fn update_from_has_indexed_probe[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  hint : IndexHint,
+  where_clause : Option[Expr],
+  from_aliases : Array[String],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Bool, SqlError] {
+  if !(hint is NoIndexHint) || from_aliases.length() == 0 {
+    return Ok(false)
+  }
+  guard where_clause is Some(w) else { return Ok(false) }
+  let cols = table_bound_cols(schema, alias)
+  let forced = validate_index_hint(catalog, schema, alias, hint, collapse_parse_false_opt(where_clause), cols)?
+  let forced_name = match forced { Some(ix) => Some(ix.name); None => None }
+  if !schema.without_rowid && forced is None && (has_eqp_rowid_lookup(schema, alias, Some(w), cols, from_aliases) ||
+    try_plan_rowid_range_access(catalog, schema, alias, Some(w), cols, params, ctx,
+      outer_aliases=from_aliases, eqp_mode=true, include_equality=true)? is Some(_)) {
+    return Ok(true)
+  }
+  match plan_secondary_index_access(
+    catalog, schema, alias, Some(w), cols, params, ctx,
+    forced_index=forced_name, outer_aliases=from_aliases, eqp_mode=true, eqp_join_input=true,
+  ) {
+    Some(plan) if plan.eq_prefix.length() > 0 || plan.is_range => Ok(true)
+    _ => Ok(false)
+  }
+}
+
+fn explain_update_from_plan[C : ReadCatalog](
+  catalog : C,
+  upd : UpdateStmt,
+  from_ref : TableRef,
+  parent : Int64,
+  eqp : ExplainPlanState,
+  params : QueryParams,
+  ctx : EvalCtx,
+  rows : Array[Array[Value]],
+) -> Result[Bool, SqlError] {
+  let ctx = match upd.with_clause {
+    Some(wc) if ctx.ctes.length() == 0 =>
+    match bind_with_cte_stubs(catalog, wc, None, [], [], [], ctx.ext) {
+      Ok(stubs) => EvalCtx::{ ..ctx, ctes: stubs }
+      Err(_) => ctx
+    }
+    _ => ctx
+  }
+  guard catalog.get_table(upd.table_name) is Some(schema) && !ext_is_vtab(ctx.ext, schema.name) else {
+    return Ok(false)
+  }
+  let alias = upd.table_alias.unwrap_or(schema.name)
+  let from_aliases : Array[String] = []
+  collect_tref_aliases(from_ref, from_aliases)
+  if !update_from_has_indexed_probe(
+    catalog, schema, alias, upd.index_hint, upd.where_clause, from_aliases, params, ctx,
+  )? {
+    return Ok(false)
+  }
+  if upd.with_clause is Some(wc) {
+    for cte in wc.ctes {
+      let cte_id = push_eqp_row(rows, eqp, parent, "MATERIALIZE " + cte.name)
+      explain_select_plan(catalog, cte.query, cte_id, eqp, params, ctx, rows)?
+    }
+  }
+  explain_table_ref_plan(catalog, from_ref, None, parent, eqp, params, ctx, rows)?
+  let target = RefTable(None, upd.table_name, upd.table_alias, upd.index_hint)
+  explain_table_ref_plan(
+    catalog, target, upd.where_clause, parent, eqp, params, ctx, rows,
+    outer_aliases=from_aliases, join_input=true,
+  )?
+  Ok(true)
+}
+
+fn row_pk_dedup_key(schema : TableSchema, r : Row) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<schema.primary_key_columns.length() {
+    if i > 0 { sb.write_string("\u{0}") }
+    let pk_name = schema.primary_key_columns[i]
+    let slot = match schema.find_column(pk_name) { Some(s) => s; None => -1 }
+    if slot >= 0 && slot < r.values.length() {
+      match r.values[slot] {
+        Null => sb.write_string("N")
+        Integer(n) => { sb.write_string("I"); sb.write_string(n.to_string()) }
+        Real(f) => if f == 0.0 { sb.write_string("R0") } else { sb.write_string("R"); sb.write_string(f.to_bits().to_string()) }
+        Text(s) => { sb.write_string("T"); sb.write_string(s.length().to_string()); sb.write_string(":"); sb.write_string(s) }
+        Blob(b) => { sb.write_string("B"); sb.write_string(b.length().to_string()); sb.write_string(":"); sb.write_string(b.to_string()) }
+      }
+    }
+  }
+  sb.to_string()
+}
+
+fn exec_update_from_indexed[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  hint : IndexHint,
+  where_clause : Option[Expr],
+  bound_upd_where : Option[Expr],
+  target_cols : Array[BoundCol],
+  eval_cols : Array[BoundCol],
+  from_ref : TableRef,
+  params : QueryParams,
+  upd_eval_ctx : EvalCtx,
+) -> Result[Option[Array[(Row, EvalRow)]], SqlError] {
+  if !(hint is NoIndexHint) { return Ok(None) }
+  guard where_clause is Some(w) else { return Ok(None) }
+  let from_aliases : Array[String] = []
+  collect_tref_aliases(from_ref, from_aliases)
+  if !update_from_has_indexed_probe(
+    catalog, schema, alias, hint, where_clause, from_aliases, params, upd_eval_ctx,
+  )? {
+    return Ok(None)
+  }
+  let forced = validate_index_hint(catalog, schema, alias, hint, collapse_parse_false_opt(where_clause), target_cols)?
+  let forced_name = match forced { Some(ix) => Some(ix.name); None => None }
+  let (from_src, _) = eval_from_ctx(catalog, from_ref, None, None, params, upd_eval_ctx, [])?
+  let matched : Array[(Row, EvalRow)] = []
+  if from_src.rows.length() == 0 {
+    return Ok(Some(matched))
+  }
+  let seen_rowids : Map[Int64, Bool] = Map::new()
+  let seen_pks : Map[String, Bool] = Map::new()
+  for fr in from_src.rows {
+    let probe_ctx = upd_eval_ctx.push_outer(from_src.cols, fr)
+    let candidates : Array[Row] = []
+    let mut probed = false
+    if !schema.without_rowid && forced is None {
+      if try_plan_rowid_range_access(
+        catalog, schema, alias, Some(w), target_cols, params, probe_ctx,
+        outer_aliases=from_aliases, include_equality=true,
+      )? is Some(rp) {
+        probed = true
+        if !rp.empty {
+          if rp.pred_desc == "rowid=?" {
+            if rp.lower is Some((Integer(rid), true)) {
+              if catalog.get_row_by_rowid(schema.name, rid)? is Some(row) {
+                candidates.push(row)
+              }
+            }
+          } else {
+            let all = catalog.scan_table(schema.name)?
+            for row in all { candidates.push(row) }
+          }
+        }
+      }
+    }
+    if !probed {
+      match plan_secondary_index_access(
+        catalog, schema, alias, Some(w), target_cols, params, probe_ctx,
+        forced_index=forced_name, outer_aliases=from_aliases,
+      ) {
+        Some(plan) if plan.eq_prefix.length() > 0 || plan.is_range => {
+          probed = true
+          seek_scalar_index_plan(catalog, plan, None, probe_ctx, fn(row) {
+            tick_vm_step(upd_eval_ctx.ext)?
+            candidates.push(row)
+            Ok(true)
+          })?
+        }
+        _ => ()
+      }
+    }
+    if !probed {
+      return Ok(None)
+    }
+    for r in candidates {
+      let pk_key = if schema.without_rowid { row_pk_dedup_key(schema, r) } else { "" }
+      if schema.without_rowid {
+        if seen_pks.get(pk_key) is Some(true) { continue }
+      } else if r.rowid is Some(rid) && seen_rowids.get(rid) is Some(true) {
+        continue
+      }
+      let terow = EvalRow::{ values: r.values, table_rowids: [(alias, !schema.without_rowid, r.rowid)] }
+      let merged = merge_eval_rows(terow, fr)
+      let keep = match bound_upd_where {
+        Some(bw) => eval_predicate(catalog, bw, eval_cols, merged, None, params, upd_eval_ctx)?
+        None => true
+      }
+      if keep {
+        if schema.without_rowid { seen_pks.set(pk_key, true) }
+        else if r.rowid is Some(rid) { seen_rowids.set(rid, true) }
+        matched.push((r, merged))
+      }
+    }
+  }
+  Ok(Some(matched))
+}
