@@ -25,6 +25,7 @@ enum InsertValExpr {
   ValConst(Value)
   ValPosParam(Int)
   ValNamedParam(String)
+  ValLen(InsertValExpr)
   ValGeneral(Expr)
 }
 
@@ -239,6 +240,7 @@ struct PrecompiledInsertPlan {
   row_constraints : RowConstraintPlan
   has_autoinc : Bool
   has_rowid_target : Bool
+  all_cols_in_order : Bool
   compiled_rows : Array[Array[InsertValExpr]]
   static_row_source : Option[InsertRowSource]
   has_general_values : Bool
@@ -252,6 +254,27 @@ enum InsertRowSource {
   MaterializedRows(Array[Array[Value]])
   /// The one row of a FROM-less SELECT, in the array kept in `nofrom_scratch`.
   ScratchRow(Array[Value])
+}
+
+fn compile_insert_val_expr_ext(e : Expr, ext : CatalogExtHooks) -> InsertValExpr {
+  match e {
+    Call(name, false, args, false) if args.length() == 1 && ascii_eq_ignore_case(name, "length") && !ext_has_scalar(ext, name, 1) => {
+      let inner = compile_insert_val_expr_ext(args[0], ext)
+      if !(inner is ValGeneral(_)) { return ValLen(inner) }
+      ValGeneral(e)
+    }
+    _ => compile_insert_val_expr(e)
+  }
+}
+
+fn eval_insert_val_simple(ve : InsertValExpr, params : QueryParams) -> Value {
+  match ve {
+    ValConst(v) => v
+    ValPosParam(idx) => if idx >= 1 && idx <= params.positional.length() { params.positional[idx - 1] } else { Null }
+    ValNamedParam(name) => params.get_named(name)
+    ValLen(inner) => match value_length(eval_insert_val_simple(inner, params)) { Some(n) => Integer(n); None => Null }
+    ValGeneral(_) => Null
+  }
 }
 
 fn compile_insert_val_expr(e : Expr) -> InsertValExpr {
@@ -353,7 +376,11 @@ fn compile_insert_plan(
     }
   }
   let mut has_rowid_target = false
-  for slot in target_col_idxs { if slot == -1 { has_rowid_target = true; break } }
+  let mut all_cols_in_order = target_col_idxs.length() == schema.columns.length()
+  for k, slot in target_col_idxs {
+    if slot == -1 { has_rowid_target = true }
+    if slot != k { all_cols_in_order = false }
+  }
   let compiled_rows : Array[Array[InsertValExpr]] = []
   let mut has_general_values = false
   if vrows_opt is Some(vrows) {
@@ -385,7 +412,7 @@ fn compile_insert_plan(
   }
   PrecompiledInsertPlan::{
     single_unique: match unique_probe { Some(up) => classify_single_unique(schema, up); None => NotSingle },
-    row_constraints, has_autoinc, has_rowid_target, compiled_rows, static_row_source,
+    row_constraints, has_autoinc, has_rowid_target, all_cols_in_order, compiled_rows, static_row_source,
     has_general_values, needs_eval_ctx, empty_ret_rows: [],
   }
 }
@@ -441,6 +468,7 @@ fn eval_insert_val_fast[C : ReadCatalog](
     ValConst(v) => Ok(v)
     ValPosParam(idx) => Ok(params.get_positional(idx))
     ValNamedParam(name) => Ok(params.get_named(name))
+    ValLen(inner) => Ok(match value_length(eval_insert_val_simple(inner, params)) { Some(n) => Integer(n); None => Null })
     ValGeneral(e) => eval_expr_ctx(catalog, e, [], EvalRow::empty(), None, params, match eval_ctx_opt { Some(c) => c; None => EvalCtx::empty().with_ext(ext) })
   }
 }
@@ -563,12 +591,15 @@ fn build_adhoc_insert_plan[C : ReadCatalog](
     Some(rr) => rr
     None => insert_replace_reachable(schema, ins, target_col_idxs, unique_probe, upsert_targets)
   }
+  let single_unique_upsert_idx = compute_single_unique_upsert_idx(precompiled.single_unique, unique_probe, upsert_targets)
+  let is_virtual_table = ext_is_vtab(ctx.ext, schema.name)
   Ok((PreparedInsertPlan::{
     schema, alias, target_col_idxs, supplied, table_triggers,
     has_insert_trigger: has_before_ins || has_after_ins, has_before_ins, has_after_ins,
     ret_cols, bound_ret, unique_probe, precompiled,
     with_clause: None, subquery_plan: None, select_source: None, nofrom_source: None, nofrom_scratch: None, planned_select: None,
-    upsert_targets, upsert_comb_cols, bound_upsert_actions, has_do_update, replace_reachable,
+    upsert_targets, upsert_comb_cols, bound_upsert_actions, has_do_update, single_unique_upsert_idx,
+    is_virtual_table, vtab_hook: ctx.ext.is_virtual_table, replace_reachable,
     reuse_sp_state: -1,
   }, eff_upsert_ctx))
 }
@@ -662,6 +693,428 @@ fn resolve_insert_row_source[C : ReadCatalog + WriteCatalog](
   }
 }
 
+enum CompiledSetExpr {
+  SetConst(Value)
+  SetPosParam(Int)
+  SetNamedParam(String)
+  SetTargetCol(Int)
+  SetExclCol(Int)
+  SetIsNull(CompiledSetExpr, Bool)
+  SetAnd(CompiledSetExpr, CompiledSetExpr)
+  SetOr(CompiledSetExpr, CompiledSetExpr)
+  SetCmp(BinaryOp, CompiledSetExpr, CompiledSetExpr, ComparisonRule)
+  SetArith(BinaryOp, CompiledSetExpr, CompiledSetExpr)
+  SetMinMax2(Bool, CompiledSetExpr, CompiledSetExpr, sqlite_verify_core::Collation)
+  SetCoalesce2(CompiledSetExpr, CompiledSetExpr)
+  SetCaseWhen(Array[(CompiledSetExpr, CompiledSetExpr)], Option[CompiledSetExpr])
+  SetGeneral(Expr)
+}
+
+fn compile_set_expr[C : ReadCatalog](
+  catalog : C, e : Expr, ncols : Int, allow_excl : Bool, cols : Array[BoundCol], ctx : EvalCtx,
+) -> CompiledSetExpr {
+  match e {
+    NullLit => SetConst(Null)
+    IntLit(n) => SetConst(Integer(n))
+    RealLit(d) => SetConst(Value::from_double(d))
+    StringLit(s) => SetConst(Text(s))
+    BlobLit(b) => SetConst(Blob(b))
+    BoolLit(b) => SetConst(Integer(if b { 1L } else { 0L }))
+    Unary(Minus, IntLit(n)) if n != i64_min() => SetConst(Integer(0L - n))
+    Param(Anonymous(idx)) | Param(Indexed(idx)) => SetPosParam(idx)
+    Param(Named(name)) => SetNamedParam(name)
+    ColumnSlot(slot, _, _) | BoundColumn(slot) =>
+    if slot >= 0 && slot < ncols { SetTargetCol(slot) }
+    else if allow_excl && slot >= ncols && slot < ncols * 2 { SetExclCol(slot - ncols) }
+    else { SetGeneral(e) }
+    IsNull(inner, not_null) => {
+      let ci = compile_set_expr(catalog, inner, ncols, allow_excl, cols, ctx)
+      if ci is SetGeneral(_) { SetGeneral(e) } else { SetIsNull(ci, not_null) }
+    }
+    Binary(op, a, b) => match op {
+      And | Or => {
+        let ca = compile_set_expr(catalog, a, ncols, allow_excl, cols, ctx)
+        if ca is SetGeneral(_) { return SetGeneral(e) }
+        let cb = compile_set_expr(catalog, b, ncols, allow_excl, cols, ctx)
+        if cb is SetGeneral(_) { SetGeneral(e) }
+        else if op is And { SetAnd(ca, cb) } else { SetOr(ca, cb) }
+      }
+      Add | Sub | Mul | Div | Mod => {
+        let ca = compile_set_expr(catalog, a, ncols, allow_excl, cols, ctx)
+        if ca is SetGeneral(_) { return SetGeneral(e) }
+        let cb = compile_set_expr(catalog, b, ncols, allow_excl, cols, ctx)
+        if cb is SetGeneral(_) { SetGeneral(e) } else { SetArith(op, ca, cb) }
+      }
+      Is | IsNot if b is NullLit => {
+        let ca = compile_set_expr(catalog, a, ncols, allow_excl, cols, ctx)
+        if ca is SetGeneral(_) { SetGeneral(e) } else { SetIsNull(ca, op is IsNot) }
+      }
+      Is | IsNot if a is NullLit => {
+        let cb = compile_set_expr(catalog, b, ncols, allow_excl, cols, ctx)
+        if cb is SetGeneral(_) { SetGeneral(e) } else { SetIsNull(cb, op is IsNot) }
+      }
+      Eq | Neq | Lt | Le | Gt | Ge | Is | IsNot => {
+        let ca = compile_set_expr(catalog, a, ncols, allow_excl, cols, ctx)
+        if ca is SetGeneral(_) { return SetGeneral(e) }
+        let cb = compile_set_expr(catalog, b, ncols, allow_excl, cols, ctx)
+        if cb is SetGeneral(_) { return SetGeneral(e) }
+        match comparison_rule(catalog, a, b, cols, ctx) {
+          Ok(rule) => SetCmp(op, ca, cb, rule)
+          Err(_) => SetGeneral(e)
+        }
+      }
+      _ => SetGeneral(e)
+    }
+    Call(name, false, args, false) if args.length() == 2 => {
+      let low = ascii_lower_cow(name)
+      if (low == "min" || low == "max") && !ext_has_scalar(ctx.ext, name, 2) {
+        let mut coll = sqlite_verify_core::Collation::Binary
+        let mut found_explicit = false
+        let mut found_col = false
+        for a in args {
+          match expr_collation_ctx(a, cols, ctx) {
+            Ok(Some(cc)) =>
+            if has_explicit_collate(a) && !found_explicit { coll = cc; found_explicit = true }
+            else if !found_explicit && !found_col { coll = cc; found_col = true }
+            Ok(None) => ()
+            Err(_) => return SetGeneral(e)
+          }
+        }
+        let c0 = compile_set_expr(catalog, args[0], ncols, allow_excl, cols, ctx)
+        if c0 is SetGeneral(_) { return SetGeneral(e) }
+        let c1 = compile_set_expr(catalog, args[1], ncols, allow_excl, cols, ctx)
+        if c1 is SetGeneral(_) { SetGeneral(e) } else { SetMinMax2(low == "max", c0, c1, coll) }
+      } else if (low == "coalesce" || low == "ifnull") && !ext_has_scalar(ctx.ext, name, 2) {
+        let c0 = compile_set_expr(catalog, args[0], ncols, allow_excl, cols, ctx)
+        if c0 is SetGeneral(_) { return SetGeneral(e) }
+        let c1 = compile_set_expr(catalog, args[1], ncols, allow_excl, cols, ctx)
+        if c1 is SetGeneral(_) { SetGeneral(e) } else { SetCoalesce2(c0, c1) }
+      } else { SetGeneral(e) }
+    }
+    Case(None, whens, else_opt) => {
+      let cwhens : Array[(CompiledSetExpr, CompiledSetExpr)] = Array::with_capacity(whens.length())
+      for pair in whens {
+        let cw = compile_set_expr(catalog, pair.0, ncols, allow_excl, cols, ctx)
+        if cw is SetGeneral(_) { return SetGeneral(e) }
+        let ct = compile_set_expr(catalog, pair.1, ncols, allow_excl, cols, ctx)
+        if ct is SetGeneral(_) { return SetGeneral(e) }
+        cwhens.push((cw, ct))
+      }
+      let celse = match else_opt {
+        Some(el) => {
+          let ce = compile_set_expr(catalog, el, ncols, allow_excl, cols, ctx)
+          if ce is SetGeneral(_) { return SetGeneral(e) }
+          Some(ce)
+        }
+        None => None
+      }
+      SetCaseWhen(cwhens, celse)
+    }
+    _ => SetGeneral(e)
+  }
+}
+
+fn eval_set_arith_values(op : BinaryOp, lv : Value, rv : Value) -> Value {
+  if lv.is_null() || rv.is_null() { return Null }
+  if lv is Integer(a) && rv is Integer(b) {
+    match op {
+      Add => {
+        if (b > 0L && a > i64_max() - b) || (b < 0L && a < i64_min() - b) {
+          return Value::from_double(a.to_double() + b.to_double())
+        }
+        return Integer(a + b)
+      }
+      Sub => {
+        if (b < 0L && a > i64_max() + b) || (b > 0L && a < i64_min() + b) {
+          return Value::from_double(a.to_double() - b.to_double())
+        }
+        return Integer(a - b)
+      }
+      _ => ()
+    }
+  }
+  eval_arith(op, lv, rv)
+}
+
+fn eval_compiled_set_cmp(
+  op : BinaryOp, lv : Value, rv : Value, rule : ComparisonRule, enc : sqlite_verify_core::TextEnc,
+) -> Value {
+  if op is Is || op is IsNot {
+    let eq = if lv.is_null() && rv.is_null() { true }
+    else if lv.is_null() || rv.is_null() { false }
+    else {
+      let (al, ar) = apply_comparison_affinities(lv, rule.left, rv, rule.right)
+      compare_values(al, ar, rule.coll, enc) == 0
+    }
+    return Integer(if (op is Is) == eq { 1L } else { 0L })
+  }
+  if lv.is_null() || rv.is_null() { return Null }
+  let ord = match (lv, rv) {
+    (Integer(a), Integer(b)) if rule.left != AffReal && rule.right != AffReal && rule.left != AffText && rule.right != AffText =>
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+    _ => {
+      let (al, ar) = apply_comparison_affinities(lv, rule.left, rv, rule.right)
+      compare_values(al, ar, rule.coll, enc)
+    }
+  }
+  let ok = match op { Eq => ord == 0; Neq => ord != 0; Lt => ord < 0; Le => ord <= 0; Gt => ord > 0; Ge => ord >= 0; _ => false }
+  Integer(if ok { 1L } else { 0L })
+}
+
+fn eval_compiled_set_bool(
+  ce : CompiledSetExpr, target_vals : Array[Value], excl_vals : Array[Value],
+  params : QueryParams, enc : sqlite_verify_core::TextEnc,
+) -> Bool {
+  match ce {
+    SetIsNull(inner, not_null) => eval_compiled_set_expr(inner, target_vals, excl_vals, params, enc).is_null() != not_null
+    SetAnd(a, b) =>
+    eval_compiled_set_bool(a, target_vals, excl_vals, params, enc) &&
+    eval_compiled_set_bool(b, target_vals, excl_vals, params, enc)
+    SetOr(a, b) =>
+    eval_compiled_set_bool(a, target_vals, excl_vals, params, enc) ||
+    eval_compiled_set_bool(b, target_vals, excl_vals, params, enc)
+    SetCmp(op, a, b, rule) => {
+      let lv = eval_compiled_set_expr(a, target_vals, excl_vals, params, enc)
+      let rv = eval_compiled_set_expr(b, target_vals, excl_vals, params, enc)
+      match eval_compiled_set_cmp(op, lv, rv, rule, enc) { Integer(n) => n != 0L; _ => false }
+    }
+    _ => match value_to_bool(eval_compiled_set_expr(ce, target_vals, excl_vals, params, enc)) { Some(b) => b; None => false }
+  }
+}
+
+fn eval_compiled_set_expr(
+  ce : CompiledSetExpr, target_vals : Array[Value], excl_vals : Array[Value],
+  params : QueryParams, enc : sqlite_verify_core::TextEnc,
+) -> Value {
+  match ce {
+    SetConst(v) => v
+    SetPosParam(idx) => if idx >= 1 && idx <= params.positional.length() { params.positional[idx - 1] } else { Null }
+    SetNamedParam(name) => params.get_named(name)
+    SetTargetCol(idx) => if idx < target_vals.length() { target_vals[idx] } else { Null }
+    SetExclCol(idx) => if idx < excl_vals.length() { excl_vals[idx] } else { Null }
+    SetIsNull(inner, not_null) => {
+      let matched = eval_compiled_set_expr(inner, target_vals, excl_vals, params, enc).is_null() != not_null
+      Integer(if matched { 1L } else { 0L })
+    }
+    SetAnd(a, b) =>
+    eval_three_valued_and(
+      eval_compiled_set_expr(a, target_vals, excl_vals, params, enc),
+      eval_compiled_set_expr(b, target_vals, excl_vals, params, enc),
+    )
+    SetOr(a, b) =>
+    eval_three_valued_or(
+      eval_compiled_set_expr(a, target_vals, excl_vals, params, enc),
+      eval_compiled_set_expr(b, target_vals, excl_vals, params, enc),
+    )
+    SetCmp(op, a, b, rule) => {
+      let lv = eval_compiled_set_expr(a, target_vals, excl_vals, params, enc)
+      let rv = eval_compiled_set_expr(b, target_vals, excl_vals, params, enc)
+      eval_compiled_set_cmp(op, lv, rv, rule, enc)
+    }
+    SetArith(op, a, b) => {
+      let lv = eval_compiled_set_expr(a, target_vals, excl_vals, params, enc)
+      let rv = eval_compiled_set_expr(b, target_vals, excl_vals, params, enc)
+      eval_set_arith_values(op, lv, rv)
+    }
+    SetMinMax2(is_max, a, b, coll) => {
+      let v0 = eval_compiled_set_expr(a, target_vals, excl_vals, params, enc)
+      let v1 = eval_compiled_set_expr(b, target_vals, excl_vals, params, enc)
+      if v0.is_null() || v1.is_null() { return Null }
+      if v0 is Integer(x) && v1 is Integer(y) {
+        return if is_max { if y > x { v1 } else { v0 } } else if y <= x { v1 } else { v0 }
+      }
+      let ord = compare_values(v1, v0, coll, enc)
+      if (!is_max && ord <= 0) || (is_max && ord > 0) { v1 } else { v0 }
+    }
+    SetCoalesce2(a, b) => {
+      let v0 = eval_compiled_set_expr(a, target_vals, excl_vals, params, enc)
+      if !v0.is_null() { v0 } else { eval_compiled_set_expr(b, target_vals, excl_vals, params, enc) }
+    }
+    SetCaseWhen(whens, else_opt) => {
+      for pair in whens {
+        if eval_compiled_set_bool(pair.0, target_vals, excl_vals, params, enc) {
+          return eval_compiled_set_expr(pair.1, target_vals, excl_vals, params, enc)
+        }
+      }
+      match else_opt { Some(el) => eval_compiled_set_expr(el, target_vals, excl_vals, params, enc); None => Null }
+    }
+    SetGeneral(_) => Null
+  }
+}
+
+fn coerce_col_value_fast(schema : TableSchema, col : ColumnSchema, v : Value) -> Result[Value, SqlError] {
+  if !schema.strict && !col.is_rowid_alias {
+    match v {
+      Null | Blob(_) => return Ok(v)
+      Integer(_) => match col.affinity { AffInteger | AffNumeric | AffNone | AffBlob => return Ok(v); _ => () }
+      Text(_) => match col.affinity { AffText | AffNone | AffBlob => return Ok(v); _ => () }
+      Real(_) => match col.affinity { AffReal | AffNone | AffBlob => return Ok(v); _ => () }
+    }
+  }
+  coerce_column_value(schema, col, v)
+}
+
+fn col_idx_in_unique_probe(schema : TableSchema, up : UniqueProbePlan, col_idx : Int) -> Bool {
+  if schema.rowid_alias_col is Some(pk) && pk == col_idx { return true }
+  for eu in up.explicit_uniques {
+    match eu.simple_slots {
+      Some(slots) => { for s in slots { if s.col_idx == col_idx { return true } } }
+      None => return true
+    }
+  }
+  for au in up.auto_uniques {
+    for s in au.slots { if s.col_idx == col_idx { return true } }
+  }
+  false
+}
+
+fn upsert_touches_unique(schema : TableSchema, up : UniqueProbePlan, target_slots : Array[Array[Int]]) -> Bool {
+  for slots in target_slots {
+    for idx in slots { if col_idx_in_unique_probe(schema, up, idx) { return true } }
+  }
+  false
+}
+
+fn update_touches_unique(schema : TableSchema, up : UniqueProbePlan, target_slots : Array[Array[BoundUpdateTarget]]) -> Bool {
+  for slots in target_slots {
+    for t in slots {
+      match t {
+        UpdateRowid => return true
+        UpdateCol(idx) => if col_idx_in_unique_probe(schema, up, idx) { return true }
+        UpdateMissing(_) => ()
+      }
+    }
+  }
+  false
+}
+
+fn compute_single_unique_upsert_idx(
+  single_unique : SingleUnique, up : UniqueProbePlan, upsert_targets : Array[UpsertTargetKind],
+) -> Int {
+  if single_unique is NotSingle || upsert_targets.length() == 0 { return -1 }
+  let cid = if up.explicit_uniques.length() > 0 { up.explicit_uniques[0].conflict_id } else { up.auto_uniques[0].conflict_id }
+  for ui, ut in upsert_targets {
+    if upsert_target_matches_id(ut, cid) { return ui }
+  }
+  -1
+}
+
+fn exec_upsert_do_update[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  p : PreparedInsertPlan,
+  u : BoundUpsertUpdate,
+  target_row : Row,
+  vals : Array[Value],
+  params : QueryParams,
+  ext : CatalogExtHooks,
+  eff_ctx_opt : Option[ExecCtx],
+  constraint_cache : Option[ConstraintCache],
+  ins_eval_ctx_opt : Option[EvalCtx],
+  upsert_ctx_opt : Option[EvalCtx],
+  ret_rows : Array[Array[Value]],
+  frame : Option[TriggerExecFrame],
+) -> Result[Int64, SqlError] {
+  let schema = p.schema
+  let mut comb_erow_opt : Option[EvalRow] = None
+  if u.needs_comb_row {
+    let alias_is_excluded = ascii_eq_ignore_case(p.alias, "excluded")
+    let cap = if alias_is_excluded { target_row.values.length() } else { target_row.values.length() + vals.length() }
+    let comb_vals : Array[Value] = Array::with_capacity(cap)
+    for v in target_row.values { comb_vals.push(v) }
+    if !alias_is_excluded { for v in vals { comb_vals.push(v) } }
+    comb_erow_opt = Some(EvalRow::{ values: comb_vals, table_rowids: [(p.alias, !schema.without_rowid, target_row.rowid)] })
+  }
+  if u.compiled_where is Some(cw) {
+    if !eval_compiled_set_bool(cw, target_row.values, vals, params, ext.text_encoding) { return Ok(0L) }
+  } else if u.upd_where is Some(we) {
+    let upsert_eval_ctx = match upsert_ctx_opt { Some(ec) => ec; None => EvalCtx::empty().with_ext(ext) }
+    let comb_erow = match comb_erow_opt { Some(er) => er; None => EvalRow::empty() }
+    let keep = match acquire_lazy_slot(u.upd_where_slot) {
+      Some(s) => WhereFilter::new(we, p.upsert_comb_cols, slot=Some(s)).test(catalog, comb_erow, params, upsert_eval_ctx)?
+      None => eval_predicate(catalog, we, p.upsert_comb_cols, comb_erow, None, params, upsert_eval_ctx)?
+    }
+    if !keep { return Ok(0L) }
+  }
+  let new_vals = clone_values(target_row.values)
+  let mut new_rid = target_row.rowid
+  let enc = ext.text_encoding
+  let locked = match eff_ctx_opt { Some(c) => c.locked_tables is Some(_); None => false }
+  let direct = u.can_direct_update && !locked && !catalog.get_foreign_keys()
+  if u.direct_assigns is Some(da) {
+    for item in da {
+      let (idx, ce) = item
+      let col = schema.columns[idx]
+      let ev = eval_compiled_set_expr(ce, target_row.values, vals, params, enc)
+      let coerced = coerce_col_value_fast(schema, col, ev)?
+      if direct && col.not_null && coerced.is_null() {
+        return Err(ConstraintAction(RaiseAbort, Constraint("NOT NULL constraint failed: " + schema.name + "." + col.name)))
+      }
+      new_vals[idx] = coerced
+      if col.is_rowid_alias && coerced is Integer(id) { new_rid = Some(id) }
+    }
+  } else {
+    for asi, asgn in u.assigns {
+      let mask = u.live_masks[asi]
+      let slots = u.target_slots[asi]
+      let ce = u.compiled_assigns[asi]
+      if !(ce is SetGeneral(_)) {
+        if !mask[0] { continue }
+        let idx = slots[0]
+        let col = schema.columns[idx]
+        let ev = eval_compiled_set_expr(ce, target_row.values, vals, params, enc)
+        let coerced = coerce_col_value_fast(schema, col, ev)?
+        if direct && col.not_null && coerced.is_null() {
+          return Err(ConstraintAction(RaiseAbort, Constraint("NOT NULL constraint failed: " + schema.name + "." + col.name)))
+        }
+        new_vals[idx] = coerced
+        if col.is_rowid_alias && coerced is Integer(id) { new_rid = Some(id) }
+      } else {
+        let (acols, aexpr) = asgn
+        let upsert_eval_ctx = match upsert_ctx_opt { Some(ec) => ec; None => EvalCtx::empty().with_ext(ext) }
+        let comb_erow = match comb_erow_opt { Some(er) => er; None => EvalRow::empty() }
+        let vals_out = eval_set_assignment_values(catalog, acols, aexpr, p.upsert_comb_cols, comb_erow, params, upsert_eval_ctx, mask)?
+        for ai in 0..<acols.length() {
+          if !mask[ai] { continue }
+          let idx = slots[ai]
+          let col = schema.columns[idx]
+          let coerced = coerce_col_value_fast(schema, col, vals_out[ai])?
+          if direct && col.not_null && coerced.is_null() {
+            return Err(ConstraintAction(RaiseAbort, Constraint("NOT NULL constraint failed: " + schema.name + "." + col.name)))
+          }
+          new_vals[idx] = coerced
+          if col.is_rowid_alias && coerced is Integer(id) { new_rid = Some(id) }
+        }
+      }
+    }
+  }
+  if direct {
+    let updated_row = catalog.update_row_exact(schema.name, target_row.rowid, target_row.values, new_rid, new_vals)?
+    if p.bound_ret is Some(br) {
+      let ret_ctx = match ins_eval_ctx_opt { Some(ec) => EvalCtx::{ ..ec, update_cache: None }; None => EvalCtx::empty().with_ext(ext) }
+      ret_rows.push(eval_bound_returning_row(catalog, br, updated_row, params, ret_ctx)?)
+    }
+    return Ok(1L)
+  }
+  let eff_ctx = ensure_exec_ctx(eff_ctx_opt, ext, constraint_cache)
+  // SQLite: DO UPDATE always enforces ABORT (never inherits outer OR REPLACE / OR IGNORE)!
+  match update_single_row(
+    catalog, schema, target_row, new_rid, new_vals, u.upd_col_names, Some(Abort), params, eff_ctx,
+    prelisted_triggers=Some(p.table_triggers), has_before=u.has_before, has_after=u.has_after,
+    probe_plan=Some(p.unique_probe), reusable_eval_ctx=upsert_ctx_opt,
+    precomputed_fk_cols=Some(u.fk_updated_cols), row_constraints=Some(p.precompiled.row_constraints),
+    skip_unique_check=!u.touches_unique && !u.has_before, frame=frame,
+  )? {
+    Some(updated_row) => {
+      if p.bound_ret is Some(br) {
+        let ret_ctx = match ins_eval_ctx_opt { Some(ec) => EvalCtx::{ ..ec, update_cache: None }; None => EvalCtx::empty().with_ext(ext) }
+        ret_rows.push(eval_bound_returning_row(catalog, br, updated_row, params, ret_ctx)?)
+      }
+      Ok(1L)
+    }
+    None => Ok(0L)
+  }
+}
+
 fn exec_upsert_conflicts[C : ReadCatalog + WriteCatalog](
   catalog : C,
   ins : InsertStmt,
@@ -674,10 +1127,8 @@ fn exec_upsert_conflicts[C : ReadCatalog + WriteCatalog](
   ins_eval_ctx_opt : Option[EvalCtx],
   upsert_ctx_opt : Option[EvalCtx],
   ret_rows : Array[Array[Value]],
+  frame : Option[TriggerExecFrame] = None,
 ) -> Result[(Bool, Int64), SqlError] {
-  let schema = p.schema
-  let alias_is_excluded = ascii_eq_ignore_case(p.alias, "excluded")
-  let upsert_eval_ctx = match upsert_ctx_opt { Some(ec) => ec; None => EvalCtx::empty().with_ext(ext) }
   let mut ui = 0
   while ui < ins.on_conflict.length() {
     let utarget = p.upsert_targets[ui]
@@ -688,49 +1139,12 @@ fn exec_upsert_conflicts[C : ReadCatalog + WriteCatalog](
     guard matched_cf is Some(primary_conflict) else { ui = ui + 1; continue }
     match p.bound_upsert_actions[ui] {
       BoundDoNothing => return Ok((true, 0L))
-      BoundDoUpdate(assigns, upd_where, upd_where_slot, live_masks, target_slots, upd_col_names, has_before, has_after) => {
-        let target_row = primary_conflict.conflicting_row
-        let comb_vals : Array[Value] = Array::with_capacity(if alias_is_excluded { target_row.values.length() } else { target_row.values.length() + vals.length() })
-        for v in target_row.values { comb_vals.push(v) }
-        if !alias_is_excluded { for v in vals { comb_vals.push(v) } }
-        let comb_erow = EvalRow::{ values: comb_vals, table_rowids: [(p.alias, !schema.without_rowid, target_row.rowid)] }
-        if upd_where is Some(we) {
-          let keep = match acquire_lazy_slot(upd_where_slot) {
-            Some(s) => WhereFilter::new(we, p.upsert_comb_cols, slot=Some(s)).test(catalog, comb_erow, params, upsert_eval_ctx)?
-            None => eval_predicate(catalog, we, p.upsert_comb_cols, comb_erow, None, params, upsert_eval_ctx)?
-          }
-          if !keep { return Ok((true, 0L)) }
-        }
-        let new_vals = clone_values(target_row.values)
-        let mut new_rid = target_row.rowid
-        for asi, asgn in assigns {
-          let (acols, aexpr) = asgn
-          let mask = live_masks[asi]
-          let slots = target_slots[asi]
-          let vals_out = eval_set_assignment_values(catalog, acols, aexpr, p.upsert_comb_cols, comb_erow, params, upsert_eval_ctx, mask)?
-          for ai in 0..<acols.length() {
-            if !mask[ai] { continue }
-            let idx = slots[ai]
-            let coerced = coerce_column_value(schema, schema.columns[idx], vals_out[ai])?
-            new_vals[idx] = coerced
-            if schema.columns[idx].is_rowid_alias && coerced is Integer(id) { new_rid = Some(id) }
-          }
-        }
-        // SQLite: DO UPDATE always enforces ABORT (never inherits outer OR REPLACE / OR IGNORE)!
-        match update_single_row(
-          catalog, schema, target_row, new_rid, new_vals, upd_col_names, Some(Abort), params, eff_ctx,
-          prelisted_triggers=Some(p.table_triggers), has_before=has_before, has_after=has_after,
-          probe_plan=Some(p.unique_probe), row_constraints=Some(p.precompiled.row_constraints),
-        )? {
-          Some(updated_row) => {
-            if p.bound_ret is Some(br) {
-              let ret_ctx = match ins_eval_ctx_opt { Some(ec) => EvalCtx::{ ..ec, update_cache: None }; None => EvalCtx::empty().with_ext(ext) }
-              ret_rows.push(eval_bound_returning_row(catalog, br, updated_row, params, ret_ctx)?)
-            }
-            return Ok((true, 1L))
-          }
-          None => return Ok((true, 0L))
-        }
+      BoundDoUpdate(u) => {
+        let delta = exec_upsert_do_update(
+          catalog, p, u, primary_conflict.conflicting_row, vals, params, ext,
+          Some(eff_ctx), eff_ctx.constraint_cache, ins_eval_ctx_opt, upsert_ctx_opt, ret_rows, frame,
+        )?
+        return Ok((true, delta))
       }
     }
   }
@@ -1039,18 +1453,27 @@ fn delete_unique_conflicts[C : ReadCatalog + WriteCatalog](
   Ok(may_mutate_peers || any_skipped)
 }
 
+struct BoundUpsertUpdate {
+  assigns : Array[(Array[String], Expr)]
+  compiled_assigns : Array[CompiledSetExpr]
+  direct_assigns : Option[Array[(Int, CompiledSetExpr)]]
+  upd_where : Option[Expr]
+  upd_where_slot : Option[LazyProgSlot]
+  compiled_where : Option[CompiledSetExpr]
+  needs_comb_row : Bool
+  live_masks : Array[Array[Bool]]
+  target_slots : Array[Array[Int]]
+  upd_col_names : Array[String]
+  fk_updated_cols : Array[String]
+  has_before : Bool
+  has_after : Bool
+  touches_unique : Bool
+  can_direct_update : Bool
+}
+
 enum BoundUpsertAction {
   BoundDoNothing
-  BoundDoUpdate(
-    Array[(Array[String], Expr)],
-    Option[Expr],
-    Option[LazyProgSlot],
-    Array[Array[Bool]],
-    Array[Array[Int]],
-    Array[String],
-    Bool,
-    Bool,
-  )
+  BoundDoUpdate(BoundUpsertUpdate)
 }
 
 pub struct PreparedInsertPlan {
@@ -1075,6 +1498,9 @@ pub struct PreparedInsertPlan {
   upsert_comb_cols : Array[BoundCol]
   bound_upsert_actions : Array[BoundUpsertAction]
   has_do_update : Bool
+  single_unique_upsert_idx : Int
+  is_virtual_table : Bool
+  vtab_hook : Option[(String) -> Bool]
   replace_reachable : Bool
   priv mut nofrom_scratch : Option[Array[Value]]
   priv mut reuse_sp_state : Int
@@ -1092,6 +1518,8 @@ pub struct PreparedUpdatePlan {
   live_masks : Array[Array[Bool]]
   target_slots : Array[Array[BoundUpdateTarget]]
   upd_col_names : Array[String]
+  fk_updated_cols : Array[String]
+  touches_unique : Bool
   planned_order_by : Array[OrderByItem]
   planned_limit : Option[Expr]
   planned_offset : Option[Expr]
@@ -1379,7 +1807,11 @@ fn prepare_adhoc_upsert_state[C : ReadCatalog](
           planned.push((assignment.0, plan_set_assignment_expr(catalog, assignment.0, assignment.1, outer, base_upsert_ctx, cache)))
         }
         let predicate = if where_clause is Some(expr) { Some(plan(expr)) } else { None }
-        bacts.push(compile_bound_upsert_update(schema, table_triggers, planned, predicate)?)
+        bacts.push(
+          compile_bound_upsert_update(
+            catalog, schema, alias, table_triggers, planned, predicate, ccols, base_upsert_ctx, None, None, false,
+          )?,
+        )
       }
       DoNothing => bacts.push(BoundDoNothing)
     }
@@ -1387,14 +1819,23 @@ fn prepare_adhoc_upsert_state[C : ReadCatalog](
   Ok((ccols, bacts, Some(EvalCtx::{ ..base_upsert_ctx, update_cache: Some(cache) }), alias_is_excluded))
 }
 
-fn compile_bound_upsert_update(
+fn compile_bound_upsert_update[C : ReadCatalog](
+  catalog : C,
   schema : TableSchema,
+  alias : String,
   table_triggers : Array[TriggerSchema],
   bound_asgns : Array[(Array[String], Expr)],
   bound_uw : Option[Expr],
+  comb_cols : Array[BoundCol],
+  eval_ctx : EvalCtx,
+  unique_probe : Option[UniqueProbePlan],
+  row_constraints : Option[RowConstraintPlan],
+  is_vtab : Bool,
 ) -> Result[BoundUpsertAction, SqlError] {
   let target_slots : Array[Array[Int]] = []
   let upd_col_names : Array[String] = []
+  let ncols = schema.columns.length()
+  let allow_excl = !ascii_eq_ignore_case(alias, "excluded")
   for a in bound_asgns {
     let slots : Array[Int] = []
     for ac in a.0 {
@@ -1407,9 +1848,48 @@ fn compile_bound_upsert_update(
     target_slots.push(slots)
   }
   let live_masks = compute_live_assignment_mask(schema, bound_asgns)
+  let compiled_assigns : Array[CompiledSetExpr] = Array::with_capacity(bound_asgns.length())
+  let mut needs_comb_row = false
+  let mut all_compiled = true
+  for asi, a in bound_asgns {
+    if a.0.length() == 1 {
+      let ce = compile_set_expr(catalog, a.1, ncols, allow_excl, comb_cols, eval_ctx)
+      if ce is SetGeneral(_) && live_masks[asi][0] { needs_comb_row = true; all_compiled = false }
+      compiled_assigns.push(ce)
+    } else {
+      needs_comb_row = true
+      all_compiled = false
+      compiled_assigns.push(SetGeneral(a.1))
+    }
+  }
+  let direct_assigns : Option[Array[(Int, CompiledSetExpr)]] = if all_compiled {
+    let da : Array[(Int, CompiledSetExpr)] = []
+    for asi, ce in compiled_assigns {
+      if live_masks[asi][0] { da.push((target_slots[asi][0], ce)) }
+    }
+    Some(da)
+  } else { None }
+  let compiled_where : Option[CompiledSetExpr] = match bound_uw {
+    Some(we) => {
+      let cw = compile_set_expr(catalog, we, ncols, allow_excl, comb_cols, eval_ctx)
+      if cw is SetGeneral(_) { needs_comb_row = true; None } else { Some(cw) }
+    }
+    None => None
+  }
   let (hbu, hau) = classify_table_triggers(table_triggers, 2, upd_col_names)
-  let where_slot = if bound_uw is Some(_) { Some(LazyProgSlot::new()) } else { None }
-  Ok(BoundDoUpdate(bound_asgns, bound_uw, where_slot, live_masks, target_slots, upd_col_names, hbu, hau))
+  let fk_updated_cols = resolve_fk_updated_cols(schema, upd_col_names)
+  let touches_unique = match unique_probe {
+    Some(up) => upsert_touches_unique(schema, up, target_slots)
+    None => true
+  }
+  let has_checks = match row_constraints { Some(rc) => rc.bound_checks.has_checks; None => true }
+  let can_direct_update = !hbu && !hau && !touches_unique && !has_checks && !is_vtab
+  let where_slot = if bound_uw is Some(_) && compiled_where is None { Some(LazyProgSlot::new()) } else { None }
+  Ok(BoundDoUpdate(BoundUpsertUpdate::{
+    assigns: bound_asgns, compiled_assigns, direct_assigns, upd_where: bound_uw, upd_where_slot: where_slot, compiled_where,
+    needs_comb_row, live_masks, target_slots, upd_col_names, fk_updated_cols,
+    has_before: hbu, has_after: hau, touches_unique, can_direct_update,
+  }))
 }
 
 fn plan_dml_order_limit[C : ReadCatalog](
@@ -1503,6 +1983,16 @@ fn prepare_insert_plan[C : ReadCatalog + WriteCatalog](
       match tr.timing { Before => has_before_ins = true; After => has_after_ins = true; InsteadOf => () }
     }
   }
+  let is_virtual_table = ext_is_vtab(ext, schema.name)
+  let supplied : Array[Bool] = []
+  for _ in schema.columns { supplied.push(false) }
+  if !(ins.source is DefaultValues) {
+    for slot in target_col_idxs { if slot >= 0 { supplied[slot] = true } }
+  }
+  let unique_probe = compile_unique_probe_plan(schema, catalog.list_indexes(schema.name), constraint_cache)
+  let precompiled = compile_insert_plan(
+    schema, supplied, target_col_idxs, ins.source is DefaultValues, planned_vrows_opt, Some(unique_probe),
+  )
   let mut upsert_targets : Array[UpsertTargetKind] = []
   let mut upsert_comb_cols : Array[BoundCol] = []
   let bound_upsert_actions : Array[BoundUpsertAction] = []
@@ -1525,7 +2015,10 @@ fn prepare_insert_plan[C : ReadCatalog + WriteCatalog](
             Some(we) => Some(prebind_expr_slots(plan_dml_expr(catalog, we, upsert_scope, cte_stubs, ext, b, true)?, upsert_comb_cols))
             None => None
           }
-          bound_upsert_actions.push(compile_bound_upsert_update(schema, table_triggers, bound_asgns, bound_uw)?)
+          bound_upsert_actions.push(compile_bound_upsert_update(
+            catalog, schema, alias, table_triggers, bound_asgns, bound_uw, upsert_comb_cols, base_eval_ctx,
+            Some(unique_probe), Some(precompiled.row_constraints), is_virtual_table,
+          )?)
         }
       }
     }
@@ -1545,23 +2038,213 @@ fn prepare_insert_plan[C : ReadCatalog + WriteCatalog](
     ret_cols = names
     bound_ret = Some(BoundReturning::{ cols: bcols, exprs: bind_expr_list(planned_rexprs, bcols), has_rid: !schema.without_rowid, alias })
   }
-  let supplied : Array[Bool] = []
-  for _ in schema.columns { supplied.push(false) }
-  if !(ins.source is DefaultValues) {
-    for slot in target_col_idxs { if slot >= 0 { supplied[slot] = true } }
-  }
-  let unique_probe = compile_unique_probe_plan(schema, catalog.list_indexes(schema.name), constraint_cache)
   let subquery_plan = finish_dml_subquery_plan(b)
-  let precompiled = compile_insert_plan(schema, supplied, target_col_idxs, ins.source is DefaultValues, planned_vrows_opt, Some(unique_probe))
+  let single_unique_upsert_idx = compute_single_unique_upsert_idx(precompiled.single_unique, unique_probe, upsert_targets)
   let replace_reachable = insert_replace_reachable(schema, ins, target_col_idxs, unique_probe, upsert_targets)
   note_plan_build(ext)
   Ok(Some(DmlInsert(PreparedInsertPlan::{
     schema, alias, target_col_idxs, supplied, table_triggers,
     has_insert_trigger, has_before_ins, has_after_ins, ret_cols, bound_ret, unique_probe, precompiled,
     with_clause, subquery_plan, select_source, nofrom_source, nofrom_scratch: None, planned_select,
-    upsert_targets, upsert_comb_cols, bound_upsert_actions, has_do_update, replace_reachable,
+    upsert_targets, upsert_comb_cols, bound_upsert_actions, has_do_update, single_unique_upsert_idx,
+    is_virtual_table, vtab_hook: ext.is_virtual_table, replace_reachable,
     reuse_sp_state: 0,
   })))
+}
+
+fn any_alias_is_vtab(ext : CatalogExtHooks, table_name : String, aliases : Array[(String, String)]) -> Bool {
+  if ext_is_vtab(ext, table_name) { return true }
+  for entry in aliases {
+    if ext_is_vtab(ext, entry.1) { return true }
+  }
+  false
+}
+
+fn exec_view_insert[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  vschema : TableSchema,
+  ins : InsertStmt,
+  params : QueryParams,
+  ctx : ExecCtx,
+) -> Result[ExecResult, SqlError] {
+  let eval_ctx = EvalCtx::empty().with_ext(ctx.ext)
+  let alias = match ins.table_alias { Some(a) => a; None => vschema.name }
+  let vbcols = table_bound_cols(vschema, alias)
+  let vflags = [(alias, false)]
+  let mut ret_cols : Array[String] = []
+  if ins.returning.length() > 0 {
+    let (names, rexprs, _) = expand_select_list(ins.returning, vbcols)?
+    for re in rexprs {
+      validate_expr_ctx(catalog, re, vbcols, vflags, [], [], [], [], ctx.ext)?
+    }
+    ret_cols = names
+  }
+  let target_idxs : Array[Int] = []
+  match ins.columns {
+    None => {
+      let mut i = 0
+      while i < vschema.columns.length() {
+        target_idxs.push(i)
+        i = i + 1
+      }
+    }
+    Some(cnames) => {
+      for cn in cnames {
+        match vschema.find_column(cn) {
+          Some(idx) => target_idxs.push(idx)
+          None => return Err(Bind("table " + vschema.name + " has no column named " + cn))
+        }
+      }
+    }
+  }
+  let input_rows : Array[Array[Value]] = []
+  match ins.source {
+    DefaultValues => input_rows.push([])
+    Values(vrows) => {
+      bind_insert_values(catalog, vrows, eval_ctx)?
+      for vr in vrows {
+        if vr.length() != target_idxs.length() {
+          return Err(Bind("column count mismatch in view INSERT"))
+        }
+        let vals : Array[Value] = []
+        for e in vr {
+          vals.push(eval_expr_ctx(catalog, e, [], EvalRow::empty(), None, params, eval_ctx)?)
+        }
+        input_rows.push(vals)
+      }
+    }
+    SelectSource(sel) => {
+      let qres = execute_select_with_ext(catalog, sel, params, ctx.ext)?
+      if qres.columns.length() != target_idxs.length() {
+        return Err(Bind("column count mismatch in view INSERT SELECT"))
+      }
+      for r in qres.rows { input_rows.push(r) }
+    }
+  }
+  let is_def = match ins.source { DefaultValues => true; _ => false }
+  let eff_or = match ctx.inherited_or { Some(a) => Some(a); None => ins.or_action }
+  let ret_rows : Array[Array[Value]] = []
+  for raw_in in input_rows {
+    let vals : Array[Value] = []
+    let mut ci = 0
+    while ci < vschema.columns.length() {
+      vals.push(Null)
+      ci = ci + 1
+    }
+    if !is_def {
+      let mut k = 0
+      while k < target_idxs.length() {
+        vals[target_idxs[k]] = raw_in[k]
+        k = k + 1
+      }
+    }
+    let new_row = Row::{ rowid: None, values: vals }
+    let keep = fire_triggers(catalog, vschema, 2, 0, [], None, Some(new_row), eff_or, params, ctx)?
+    if keep && ins.returning.length() > 0 {
+      let (_, rrow) = eval_returning_row_ctx(catalog, vschema, alias, new_row, ins.returning, params, eval_ctx)?
+      ret_rows.push(rrow)
+    }
+  }
+  Ok(ExecResult::{
+    columns: ret_cols,
+    rows: ret_rows,
+    changes: 0L,
+    last_insert_rowid: catalog.get_last_insert_rowid(),
+  })
+}
+
+fn exec_view_update[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  vschema : TableSchema,
+  vw : ViewSchema,
+  upd : UpdateStmt,
+  upd_cols : Array[String],
+  params : QueryParams,
+  ctx : ExecCtx,
+) -> Result[ExecResult, SqlError] {
+  let eval_ctx = EvalCtx::empty().with_ext(ctx.ext)
+  let alias = match upd.table_alias { Some(a) => a; None => vw.name }
+  let bcols = table_bound_cols(vschema, alias)
+  let vflags = [(alias, false)]
+  for asgn in upd.assignments {
+    let (acols, aexpr) = asgn
+    validate_set_assignment_ctx(catalog, acols, aexpr, bcols, vflags, [], [], [], ctx.ext, [])?
+    for ac in acols {
+      if vschema.find_column(ac) is None {
+        return Err(Bind("no such column: " + ac))
+      }
+    }
+  }
+  match upd.where_clause {
+    Some(w) => validate_expr_ctx(catalog, w, bcols, vflags, [], [], [], [], ctx.ext)?
+    None => ()
+  }
+  let mut ret_cols : Array[String] = []
+  if upd.returning.length() > 0 {
+    let (names, rexprs, _) = expand_select_list(upd.returning, bcols)?
+    for re in rexprs {
+      validate_expr_ctx(catalog, re, bcols, vflags, [], [], [], [], ctx.ext)?
+    }
+    ret_cols = names
+  }
+  let view_outer = OuterMeta::{ cols: bcols, rowid_flags: vflags }
+  let view_cache : Array[Option[CachedUpdateQuery]] = []
+  let planned_view_assignments : Array[(Array[String], Expr)] = []
+  for asgn in upd.assignments {
+    let pe = plan_set_assignment_expr(catalog, asgn.0, asgn.1, [view_outer], eval_ctx, view_cache)
+    planned_view_assignments.push((asgn.0, pe))
+  }
+  let view_eval_ctx = EvalCtx::{ ..eval_ctx, update_cache: Some(view_cache) }
+  let view_live_masks = compute_live_assignment_mask(vschema, planned_view_assignments)
+  let qres = execute_select_with_ext(catalog, vw.select_stmt, params, ctx.ext)?
+  let eff_or = match ctx.inherited_or { Some(a) => Some(a); None => upd.or_action }
+  let ret_rows : Array[Array[Value]] = []
+  let mut count = 0L
+  for rvals in qres.rows {
+    let old_row = Row::{ rowid: None, values: rvals }
+    let erow = EvalRow::{ values: rvals, table_rowids: [] }
+    let keep =
+    match upd.where_clause {
+      Some(w) => eval_predicate(catalog, w, bcols, erow, None, params, eval_ctx)?
+      None => true
+    }
+    if !keep { continue }
+    let new_vals = clone_values(rvals)
+    let mut asi = 0
+    while asi < planned_view_assignments.length() {
+      let (acols, aexpr) = planned_view_assignments[asi]
+      let mask = view_live_masks[asi]
+      let vals_out = eval_set_assignment_values(catalog, acols, aexpr, bcols, erow, params, view_eval_ctx, mask)?
+      let mut ai = 0
+      while ai < acols.length() {
+        let ac = acols[ai]
+        if mask[ai] {
+          let ev = vals_out[ai]
+          match vschema.find_column(ac) {
+            Some(idx) => new_vals[idx] = ev
+            None => return Err(Bind("no such column: " + ac))
+          }
+        }
+        ai = ai + 1
+      }
+      asi = asi + 1
+    }
+    let new_row = Row::{ rowid: None, values: new_vals }
+    let fired = fire_triggers(catalog, vschema, 2, 2, upd_cols, Some(old_row), Some(new_row), eff_or, params, ctx)?
+    if fired {
+      count = count + 1L
+      if upd.returning.length() > 0 {
+        let (_, rrow) = eval_returning_row_ctx(catalog, vschema, alias, new_row, upd.returning, params, eval_ctx)?
+        ret_rows.push(rrow)
+      }
+    }
+  }
+  Ok(ExecResult::{
+    columns: ret_cols,
+    rows: ret_rows,
+    changes: 0L,
+    last_insert_rowid: catalog.get_last_insert_rowid(),
+  })
 }
 
 fn prepare_update_plan[C : ReadCatalog + WriteCatalog](
@@ -1633,15 +2316,18 @@ fn prepare_update_plan[C : ReadCatalog + WriteCatalog](
   let (has_before_upd, has_after_upd) = classify_table_triggers(table_triggers, 2, upd_col_names)
   let unique_probe = compile_unique_probe_plan(schema, catalog.list_indexes(schema.name), constraint_cache)
   let row_constraints = compile_row_constraint_plan(schema)
+  let fk_updated_cols = resolve_fk_updated_cols(schema, upd_col_names)
+  let touches_unique = update_touches_unique(schema, unique_probe, target_slots)
+  let eff_source_aliases = if any_alias_is_vtab(ext, schema.name, source_aliases) { source_aliases } else { [] }
   let point = if upd.returning.length() == 0 && with_clause is None && planned_order_by.length() == 0 && planned_limit is None && planned_offset is None {
-    build_dml_point_plan(catalog, schema, alias, planned_where, bound_where, eval_cols, static_rowid, static_index)
+    build_dml_point_plan(catalog, schema, alias, planned_where, bound_where, eval_cols, static_rowid, static_index, ext)
   } else { None }
   let subquery_plan = finish_dml_subquery_plan(b)
   note_plan_build(ext)
   Ok(Some(DmlUpdate(PreparedUpdatePlan::{
-    schema, alias, target_cols: eval_cols, source_aliases, planned_where, bound_where,
+    schema, alias, target_cols: eval_cols, source_aliases: eff_source_aliases, planned_where, bound_where,
     where_slot: if bound_where is Some(_) { Some(LazyProgSlot::new()) } else { None },
-    bound_assignments, live_masks, target_slots, upd_col_names,
+    bound_assignments, live_masks, target_slots, upd_col_names, fk_updated_cols, touches_unique,
     planned_order_by, planned_limit, planned_offset, ret_cols, bound_ret,
     static_rowid, static_index,
     where_has_static_guard: match planned_where { Some(w) => where_needs_match_prep(w); None => false },
@@ -1707,12 +2393,13 @@ fn prepare_delete_plan[C : ReadCatalog + WriteCatalog](
   let table_triggers = catalog.list_triggers(schema.name)
   let (has_before_del, has_after_del) = classify_table_triggers(table_triggers, 1, [])
   let subquery_plan = finish_dml_subquery_plan(b)
+  let eff_table_aliases = if any_alias_is_vtab(ext, schema.name, table_aliases) { table_aliases } else { [] }
   let point = if del.returning.length() == 0 && with_clause is None && planned_order_by.length() == 0 && planned_limit is None && planned_offset is None {
-    build_dml_point_plan(catalog, schema, alias, planned_where, bound_where, bcols, static_rowid, static_index)
+    build_dml_point_plan(catalog, schema, alias, planned_where, bound_where, bcols, static_rowid, static_index, ext)
   } else { None }
   note_plan_build(ext)
   Ok(Some(DmlDelete(PreparedDeletePlan::{
-    schema, alias, bcols, table_aliases, planned_where, bound_where,
+    schema, alias, bcols, table_aliases: eff_table_aliases, planned_where, bound_where,
     where_slot: if bound_where is Some(_) { Some(LazyProgSlot::new()) } else { None },
     planned_order_by, planned_limit, planned_offset, ret_cols, bound_ret,
     static_rowid, static_index,
@@ -1869,52 +2556,93 @@ fn make_dml_eval_ctx[C : ReadCatalog](
 
 fn exec_prepared_update_body[C : ReadCatalog + WriteCatalog](
   catalog : C, upd : UpdateStmt, p : PreparedUpdatePlan, eff_or : Option[ConflictAction],
-  params : QueryParams, ctx : ExecCtx, upd_eval_ctx : EvalCtx, point_rows : Option[(Array[Row], Option[Expr], Option[LazyProgSlot])],
+  params : QueryParams, ctx : ExecCtx, upd_eval_ctx : EvalCtx, point_rows : Option[(Array[Row], DmlPointPlan)],
   frame : Option[TriggerExecFrame] = None,
 ) -> Result[ExecResult, SqlError] {
-  let (target_rows, where_already_filtered, eval_where, eval_slot) = if point_rows is Some((rows, residual, rslot)) { (rows, residual is None, residual, rslot) } else { match p.static_rowid {
-    Some(srp) => match seek_static_rowid_rows(catalog, p.schema, srp, params)? {
-      Some(rows) => (rows, srp.bound_residual is None, srp.bound_residual, None)
-      None => {
-        let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, p.planned_where, p.target_cols, params, upd_eval_ctx)?
-        (rows, done, p.bound_where, p.where_slot)
-      }
-    }
-    None => match p.static_index {
-      Some(sip) if !sip.has_tuple => match materialize_static_index_plan(catalog, sip, params, upd_eval_ctx) {
-        StaticEmpty => ([], true, p.bound_where, p.where_slot)
-        StaticReady(eq_prefix, lower, upper, _, _) =>
-        (seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, upd_eval_ctx)?, sip.all_where_consumed, p.bound_where, p.where_slot)
-        StaticFallback => {
-          let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, p.planned_where, p.target_cols, params, upd_eval_ctx)?
-          (rows, done, p.bound_where, p.where_slot)
-        }
-      }
-      _ => {
-        if upd.index_hint is NoIndexHint && p.where_has_static_guard && p.planned_where is Some(pw) &&
-        prepare_match_predicate(catalog, pw, p.target_cols, params, upd_eval_ctx)? is BoolLit(false) {
-          ([], true, p.bound_where, p.where_slot)
-        } else {
-          let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, p.planned_where, p.target_cols, params, upd_eval_ctx)?
-          (rows, done, p.bound_where, p.where_slot)
-        }
-      }
-    }
-  } }
-  let matched : Array[(Row, EvalRow)] = []
   let has_rid = !p.schema.without_rowid
-  let wf_opt = if where_already_filtered { None } else { WhereFilter::from_opt(eval_where, p.target_cols, slot=acquire_lazy_slot(eval_slot)) }
-  for r in target_rows {
-    let erow = EvalRow::{ values: r.values, table_rowids: [(p.alias, has_rid, r.rowid)] }
-    let keep = match wf_opt {
-      Some(wf) => wf.test(catalog, erow, params, upd_eval_ctx)?
-      None => true
+  let mut matched_fast : Option[Array[(Row, EvalRow)]] = None
+  if point_rows is Some((rows, pt)) && rows.length() == 1 &&
+  p.planned_order_by.length() == 0 && p.planned_limit is None && p.planned_offset is None {
+    let r = rows[0]
+    let keep = match pt.compiled_residual {
+      Some(cr) => eval_compiled_set_bool(cr, r.values, pt.empty_vals, params, ctx.ext.text_encoding)
+      None => match pt.residual {
+        Some(we) => {
+          let rids = if pt.residual_needs_rowid { [(p.alias, has_rid, r.rowid)] } else { pt.empty_rowids }
+          let erow = EvalRow::{ values: r.values, table_rowids: rids }
+          match acquire_lazy_slot(pt.residual_slot) {
+            Some(s) => WhereFilter::new(we, p.target_cols, slot=Some(s)).test(catalog, erow, params, upd_eval_ctx)?
+            None => eval_predicate(catalog, we, p.target_cols, erow, None, params, upd_eval_ctx)?
+          }
+        }
+        None => true
+      }
     }
-    if keep { matched.push((r, erow)) }
+    if !keep { return Ok(empty_dml_result_framed(catalog, p.ret_cols, ctx.trigger_depth, frame)) }
+    matched_fast = Some([(r, EvalRow::{ values: r.values, table_rowids: [(p.alias, has_rid, r.rowid)] })])
   }
-  let final_targets = if p.planned_order_by.length() > 0 || p.planned_limit is Some(_) || p.planned_offset is Some(_) {
-    apply_dml_order_limit(catalog, matched, p.target_cols, p.planned_order_by, p.planned_limit, p.planned_offset, params, upd_eval_ctx)?
-  } else { matched }
+  let final_targets = match matched_fast {
+    Some(m) => m
+    None => {
+      let (target_rows, where_already_filtered, eval_where, eval_slot) =
+      if point_rows is Some((rows, pt)) {
+        (rows, pt.residual is None, pt.residual, pt.residual_slot)
+      } else {
+        match p.static_rowid {
+          Some(srp) => match seek_static_rowid_rows(catalog, p.schema, srp, params)? {
+            Some(rows) => (rows, srp.bound_residual is None, srp.bound_residual, None)
+            None => {
+              let (rows, done) = dml_candidate_rows(
+                catalog, p.schema, p.alias, upd.index_hint, p.planned_where, p.target_cols, params, upd_eval_ctx,
+              )?
+              (rows, done, p.bound_where, p.where_slot)
+            }
+          }
+          None => match p.static_index {
+            Some(sip) if !sip.has_tuple => match materialize_static_index_plan(catalog, sip, params, upd_eval_ctx) {
+              StaticEmpty => ([], true, p.bound_where, p.where_slot)
+              StaticReady(eq_prefix, lower, upper, _, _) => {
+                let srows = seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, upd_eval_ctx)?
+                (srows, sip.all_where_consumed, p.bound_where, p.where_slot)
+              }
+              StaticFallback => {
+                let (rows, done) = dml_candidate_rows(
+                  catalog, p.schema, p.alias, upd.index_hint, p.planned_where, p.target_cols, params, upd_eval_ctx,
+                )?
+                (rows, done, p.bound_where, p.where_slot)
+              }
+            }
+            _ => {
+              if upd.index_hint is NoIndexHint && p.where_has_static_guard && p.planned_where is Some(pw) &&
+              prepare_match_predicate(catalog, pw, p.target_cols, params, upd_eval_ctx)? is BoolLit(false) {
+                ([], true, p.bound_where, p.where_slot)
+              } else {
+                let (rows, done) = dml_candidate_rows(
+                  catalog, p.schema, p.alias, upd.index_hint, p.planned_where, p.target_cols, params, upd_eval_ctx,
+                )?
+                (rows, done, p.bound_where, p.where_slot)
+              }
+            }
+          }
+        }
+      }
+      let matched : Array[(Row, EvalRow)] = []
+      let wf_opt = if where_already_filtered { None } else {
+        WhereFilter::from_opt(eval_where, p.target_cols, slot=acquire_lazy_slot(eval_slot))
+      }
+      for r in target_rows {
+        let erow = EvalRow::{ values: r.values, table_rowids: [(p.alias, has_rid, r.rowid)] }
+        let keep = match wf_opt {
+          Some(wf) => wf.test(catalog, erow, params, upd_eval_ctx)?
+          None => true
+        }
+        if keep { matched.push((r, erow)) }
+      }
+      if p.planned_order_by.length() > 0 || p.planned_limit is Some(_) || p.planned_offset is Some(_) {
+        apply_dml_order_limit(catalog, matched, p.target_cols, p.planned_order_by, p.planned_limit, p.planned_offset, params, upd_eval_ctx)?
+      } else { matched }
+    }
+  }
   if final_targets.length() == 0 { return Ok(empty_dml_result_framed(catalog, p.ret_cols, ctx.trigger_depth, frame)) }
   if ctx.trigger_depth == 0 {
     catalog.set_stmt_fk_count(0L)
@@ -1939,52 +2667,91 @@ fn exec_prepared_update_body[C : ReadCatalog + WriteCatalog](
 
 fn exec_prepared_delete_body[C : ReadCatalog + WriteCatalog](
   catalog : C, del : DeleteStmt, p : PreparedDeletePlan, params : QueryParams, ctx : ExecCtx, del_eval_ctx : EvalCtx,
-  point_rows : Option[(Array[Row], Option[Expr], Option[LazyProgSlot])],
+  point_rows : Option[(Array[Row], DmlPointPlan)],
   frame : Option[TriggerExecFrame] = None,
 ) -> Result[ExecResult, SqlError] {
-  let (all_rows, where_already_filtered, eval_where, eval_slot) = if point_rows is Some((rows, residual, rslot)) { (rows, residual is None, residual, rslot) } else { match p.static_rowid {
-    Some(srp) => match seek_static_rowid_rows(catalog, p.schema, srp, params)? {
-      Some(rows) => (rows, srp.bound_residual is None, srp.bound_residual, None)
-      None => {
-        let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, p.planned_where, p.bcols, params, del_eval_ctx)?
-        (rows, done, p.bound_where, p.where_slot)
-      }
-    }
-    None => match p.static_index {
-      Some(sip) if !sip.has_tuple => match materialize_static_index_plan(catalog, sip, params, del_eval_ctx) {
-        StaticEmpty => ([], true, p.bound_where, p.where_slot)
-        StaticReady(eq_prefix, lower, upper, _, _) =>
-        (seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, del_eval_ctx)?, sip.all_where_consumed, p.bound_where, p.where_slot)
-        StaticFallback => {
-          let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, p.planned_where, p.bcols, params, del_eval_ctx)?
-          (rows, done, p.bound_where, p.where_slot)
-        }
-      }
-      _ => {
-        if del.index_hint is NoIndexHint && p.where_has_static_guard && p.planned_where is Some(pw) &&
-        prepare_match_predicate(catalog, pw, p.bcols, params, del_eval_ctx)? is BoolLit(false) {
-          ([], true, p.bound_where, p.where_slot)
-        } else {
-          let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, p.planned_where, p.bcols, params, del_eval_ctx)?
-          (rows, done, p.bound_where, p.where_slot)
-        }
-      }
-    }
-  } }
-  let matched : Array[(Row, EvalRow)] = []
   let has_rid = !p.schema.without_rowid
-  let wf_opt = if where_already_filtered { None } else { WhereFilter::from_opt(eval_where, p.bcols, slot=acquire_lazy_slot(eval_slot)) }
-  for r in all_rows {
-    let erow = EvalRow::{ values: r.values, table_rowids: [(p.alias, has_rid, r.rowid)] }
-    let keep = match wf_opt {
-      Some(wf) => wf.test(catalog, erow, params, del_eval_ctx)?
-      None => true
+  let mut matched_fast : Option[Array[(Row, EvalRow)]] = None
+  if point_rows is Some((rows, pt)) && rows.length() == 1 &&
+  p.planned_order_by.length() == 0 && p.planned_limit is None && p.planned_offset is None {
+    let r = rows[0]
+    let keep = match pt.compiled_residual {
+      Some(cr) => eval_compiled_set_bool(cr, r.values, pt.empty_vals, params, ctx.ext.text_encoding)
+      None => match pt.residual {
+        Some(we) => {
+          let rids = if pt.residual_needs_rowid { [(p.alias, has_rid, r.rowid)] } else { pt.empty_rowids }
+          let erow = EvalRow::{ values: r.values, table_rowids: rids }
+          match acquire_lazy_slot(pt.residual_slot) {
+            Some(s) => WhereFilter::new(we, p.bcols, slot=Some(s)).test(catalog, erow, params, del_eval_ctx)?
+            None => eval_predicate(catalog, we, p.bcols, erow, None, params, del_eval_ctx)?
+          }
+        }
+        None => true
+      }
     }
-    if keep { matched.push((r, erow)) }
+    if !keep { return Ok(empty_dml_result_framed(catalog, p.ret_cols, ctx.trigger_depth, frame)) }
+    matched_fast = Some([(r, EvalRow::{ values: r.values, table_rowids: [(p.alias, has_rid, r.rowid)] })])
   }
-  let final_targets = if p.planned_order_by.length() > 0 || p.planned_limit is Some(_) || p.planned_offset is Some(_) {
-    apply_dml_order_limit(catalog, matched, p.bcols, p.planned_order_by, p.planned_limit, p.planned_offset, params, del_eval_ctx)?
-  } else { matched }
+  let final_targets = match matched_fast {
+    Some(m) => m
+    None => {
+      let (all_rows, where_already_filtered, eval_where, eval_slot) =
+      if point_rows is Some((rows, pt)) {
+        (rows, pt.residual is None, pt.residual, pt.residual_slot)
+      } else {
+        match p.static_rowid {
+          Some(srp) => match seek_static_rowid_rows(catalog, p.schema, srp, params)? {
+            Some(rows) => (rows, srp.bound_residual is None, srp.bound_residual, None)
+            None => {
+              let (rows, done) = dml_candidate_rows(
+                catalog, p.schema, p.alias, del.index_hint, p.planned_where, p.bcols, params, del_eval_ctx,
+              )?
+              (rows, done, p.bound_where, p.where_slot)
+            }
+          }
+          None => match p.static_index {
+            Some(sip) if !sip.has_tuple => match materialize_static_index_plan(catalog, sip, params, del_eval_ctx) {
+              StaticEmpty => ([], true, p.bound_where, p.where_slot)
+              StaticReady(eq_prefix, lower, upper, _, _) => {
+                let srows = seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, del_eval_ctx)?
+                (srows, sip.all_where_consumed, p.bound_where, p.where_slot)
+              }
+              StaticFallback => {
+                let (rows, done) = dml_candidate_rows(
+                  catalog, p.schema, p.alias, del.index_hint, p.planned_where, p.bcols, params, del_eval_ctx,
+                )?
+                (rows, done, p.bound_where, p.where_slot)
+              }
+            }
+            _ => {
+              if del.index_hint is NoIndexHint && p.where_has_static_guard && p.planned_where is Some(pw) &&
+              prepare_match_predicate(catalog, pw, p.bcols, params, del_eval_ctx)? is BoolLit(false) {
+                ([], true, p.bound_where, p.where_slot)
+              } else {
+                let (rows, done) = dml_candidate_rows(
+                  catalog, p.schema, p.alias, del.index_hint, p.planned_where, p.bcols, params, del_eval_ctx,
+                )?
+                (rows, done, p.bound_where, p.where_slot)
+              }
+            }
+          }
+        }
+      }
+      let matched : Array[(Row, EvalRow)] = []
+      let wf_opt = if where_already_filtered { None } else { WhereFilter::from_opt(eval_where, p.bcols, slot=acquire_lazy_slot(eval_slot)) }
+      for r in all_rows {
+        let erow = EvalRow::{ values: r.values, table_rowids: [(p.alias, has_rid, r.rowid)] }
+        let keep = match wf_opt {
+          Some(wf) => wf.test(catalog, erow, params, del_eval_ctx)?
+          None => true
+        }
+        if keep { matched.push((r, erow)) }
+      }
+      if p.planned_order_by.length() > 0 || p.planned_limit is Some(_) || p.planned_offset is Some(_) {
+        apply_dml_order_limit(catalog, matched, p.bcols, p.planned_order_by, p.planned_limit, p.planned_offset, params, del_eval_ctx)?
+      } else { matched }
+    }
+  }
   if final_targets.length() == 0 { return Ok(empty_dml_result_framed(catalog, p.ret_cols, ctx.trigger_depth, frame)) }
   if ctx.trigger_depth == 0 {
     catalog.set_stmt_fk_count(0L)
@@ -2102,6 +2869,10 @@ struct DmlPointPlan {
   index : Option[StaticIndexPlan]
   residual : Option[Expr]
   residual_slot : Option[LazyProgSlot]
+  compiled_residual : Option[CompiledSetExpr]
+  residual_needs_rowid : Bool
+  empty_vals : Array[Value]
+  empty_rowids : Array[(String, Bool, Option[Int64])]
   no_rows : Array[Row]
   eq_buf : Array[Value]
   index_buf : Option[DmlIndexBuf]
@@ -2111,25 +2882,42 @@ struct DmlPointPlan {
   priv mut probe_owner : Option[DmlProbeOwner]
 }
 
+fn compile_point_residual[C : ReadCatalog](
+  catalog : C, schema : TableSchema, residual : Option[Expr], cols : Array[BoundCol], ext : CatalogExtHooks,
+) -> (Option[CompiledSetExpr], Bool) {
+  match residual {
+    Some(we) => {
+      let needs_rid = check_expr_needs_rowid(we)
+      let c = compile_set_expr(catalog, we, schema.columns.length(), false, cols, eval_ctx_for_ext(ext))
+      (if c is SetGeneral(_) { None } else { Some(c) }, needs_rid)
+    }
+    None => (None, false)
+  }
+}
+
 fn build_dml_point_plan[C : ReadCatalog](
   catalog : C, schema : TableSchema, alias : String, planned_where : Option[Expr], bound_where : Option[Expr], cols : Array[BoundCol],
-  static_rowid : Option[StaticRowidPlan], static_index : Option[StaticIndexPlan],
+  static_rowid : Option[StaticRowidPlan], static_index : Option[StaticIndexPlan], ext : CatalogExtHooks,
 ) -> Option[DmlPointPlan] {
   if static_rowid is Some(srp) {
-    let residual_slot = if srp.bound_residual is Some(_) { Some(LazyProgSlot::new()) } else { None }
+    let (compiled_residual, residual_needs_rowid) = compile_point_residual(catalog, schema, srp.bound_residual, cols, ext)
+    let residual_slot = if srp.bound_residual is Some(_) && compiled_residual is None { Some(LazyProgSlot::new()) } else { None }
     return Some(DmlPointPlan::{
       rowid_key: Some(srp.key_expr), index: None, residual: srp.bound_residual, residual_slot,
+      compiled_residual, residual_needs_rowid, empty_vals: [], empty_rowids: [],
       no_rows: [], eq_buf: [], index_buf: None, eq_buf_in_use: false, probe_warm: false, probe_handle: None, probe_owner: None,
     })
   }
   guard static_index is Some(sip) && !sip.is_range && !sip.has_tuple && sip.guard_exprs.length() == 0 && sip.eq_exprs.length() > 0 else { return None }
   let consumed = sip.all_where_consumed || static_index_eq_consumes_where(catalog, schema, alias, planned_where, cols, sip)
   let residual = if consumed { None } else { bound_where }
-  let residual_slot = if residual is Some(_) { Some(LazyProgSlot::new()) } else { None }
+  let (compiled_residual, residual_needs_rowid) = compile_point_residual(catalog, schema, residual, cols, ext)
+  let residual_slot = if residual is Some(_) && compiled_residual is None { Some(LazyProgSlot::new()) } else { None }
   let hits : Array[Row] = []
   let visit = fn(row : Row) -> Result[Bool, SqlError] { hits.push(row); Ok(true) }
   Some(DmlPointPlan::{
     rowid_key: None, index: static_index, residual, residual_slot,
+    compiled_residual, residual_needs_rowid, empty_vals: [], empty_rowids: [],
     no_rows: [], eq_buf: Array::make(sip.eq_exprs.length(), Null), index_buf: Some(DmlIndexBuf::{ hits, visit }), eq_buf_in_use: false,
     probe_warm: false, probe_handle: None, probe_owner: None,
   })
@@ -2223,13 +3011,19 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
     }
     (Update(upd), DmlUpdate(p)) => {
       let eff_or = match ctx.inherited_or { Some(a) => Some(a); None => upd.or_action }
-      let mut point_rows : Option[(Array[Row], Option[Expr], Option[LazyProgSlot])] = None
+      let mut point_rows : Option[(Array[Row], DmlPointPlan)] = None
       if p.point is Some(pt) && seek_dml_point_rows(catalog, p.schema, pt, params, ext)? is Some(rows) {
         if rows.length() == 0 { return Ok(empty_dml_result_framed(catalog, p.ret_cols, ctx.trigger_depth, frame)) }
-        point_rows = Some((rows, pt.residual, pt.residual_slot))
+        point_rows = Some((rows, pt))
       }
-      let (upd_eval_ctx, lease) = if frame is Some(fr) && p.with_clause is None && p.subquery_plan is None && p.source_aliases.length() == 0 {
-        (fr.get_eval_ctx(), None)
+      let (upd_eval_ctx, lease) = if frame is Some(fr) && p.with_clause is None && p.source_aliases.length() == 0 {
+        match p.subquery_plan {
+          Some(sp) => {
+            let (cache, borrowed) = sp.acquire_update_cache(catalog)
+            (EvalCtx::{ ..fr.get_eval_ctx(), prepared_plan: Some(sp), update_cache: Some(cache) }, Some((sp, borrowed)))
+          }
+          None => (fr.get_eval_ctx(), None)
+        }
       } else {
         make_dml_eval_ctx(catalog, p.with_clause, p.subquery_plan, params, ext, p.source_aliases)?
       }
@@ -2248,14 +3042,20 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
           return Ok(res)
         }
       }
-      let mut point_rows : Option[(Array[Row], Option[Expr], Option[LazyProgSlot])] = None
+      let mut point_rows : Option[(Array[Row], DmlPointPlan)] = None
       if p.point is Some(pt) && seek_dml_point_rows(catalog, p.schema, pt, params, ext)? is Some(rows) {
         if rows.length() == 0 { return Ok(if ctx.trigger_depth > 0 && p.ret_cols.length() == 0 && frame is Some(fr) { fr.get_empty_trig_result() } else { empty_dml_result(catalog, p.ret_cols, p.empty_ret_rows, ctx.trigger_depth) }) }
         if pt.residual is None { return finish_fast_delete_hits(catalog, del, p, rows, params, ctx, frame=frame) }
-        point_rows = Some((rows, pt.residual, pt.residual_slot))
+        point_rows = Some((rows, pt))
       }
-      let (del_eval_ctx, lease) = if frame is Some(fr) && p.with_clause is None && p.subquery_plan is None && p.table_aliases.length() == 0 {
-        (fr.get_eval_ctx(), None)
+      let (del_eval_ctx, lease) = if frame is Some(fr) && p.with_clause is None && p.table_aliases.length() == 0 {
+        match p.subquery_plan {
+          Some(sp) => {
+            let (cache, borrowed) = sp.acquire_update_cache(catalog)
+            (EvalCtx::{ ..fr.get_eval_ctx(), prepared_plan: Some(sp), update_cache: Some(cache) }, Some((sp, borrowed)))
+          }
+          None => (fr.get_eval_ctx(), None)
+        }
       } else {
         make_dml_eval_ctx(catalog, p.with_clause, p.subquery_plan, params, ext, p.table_aliases)?
       }
