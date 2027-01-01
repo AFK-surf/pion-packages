@@ -1,0 +1,218 @@
+///| Error returned when acquiring a weighted slot + byte permit fails.
+pub enum PermitError {
+  ExceedsLimit
+  Busy
+  Cancelled
+  TimedOut
+}
+
+#into
+pub fn PermitError::to_string(self : PermitError) -> String {
+  match self {
+    PermitError::ExceedsLimit => "permit exceeds configured limit"
+    PermitError::Busy => "permit busy"
+    PermitError::Cancelled => "permit cancelled"
+    PermitError::TimedOut => "permit timed out"
+  }
+}
+
+impl Eq for PermitError {
+  fn equal(self : PermitError, other : PermitError) -> Bool {
+    match (self, other) {
+      (PermitError::ExceedsLimit, PermitError::ExceedsLimit) => true
+      (PermitError::Busy, PermitError::Busy) => true
+      (PermitError::Cancelled, PermitError::Cancelled) => true
+      (PermitError::TimedOut, PermitError::TimedOut) => true
+      _ => false
+    }
+  }
+}
+
+struct PermitWaiter {
+  bytes : Int64
+  priority : Int
+  seq : Int64
+  cancel : CancelToken
+  start_us : Int64
+  timeout_ms : Int64
+  gate : Channel[Unit]
+  status : AtomicInt // 0 = waiting, 1 = granted, 2 = cancelled, 3 = timed_out
+}
+
+struct PermitState {
+  mut used_slots : Int
+  mut used_bytes : Int64
+  mut next_seq : Int64
+  waiters : Array[PermitWaiter]
+}
+
+///| Weighted slot + byte admission semaphore with priority ordering,
+///| cancellation, timeouts, and single-lock grant/cancel/timeout arbitration.
+pub struct Permits {
+  priv max_slots : Int
+  priv max_bytes : Int64
+  priv state : Mutex[PermitState]
+}
+
+pub fn Permits::new(slots : Int, bytes : Int64) -> Permits {
+  Permits::{
+    max_slots: if slots > 0 { slots } else { 0 },
+    max_bytes: if bytes > 0L { bytes } else { 0L },
+    state: Mutex::new(PermitState::{ used_slots: 0, used_bytes: 0L, next_seq: 0L, waiters: [] }),
+  }
+}
+
+pub fn Permits::used(self : Permits) -> (Int, Int64) {
+  self.state.with_lock(fn(st : PermitState) -> (Int, Int64) { (st.used_slots, st.used_bytes) })
+}
+
+fn Permits::grant_locked(self : Permits, st : PermitState) -> Unit {
+  while !st.waiters.is_empty() && st.used_slots < self.max_slots {
+    let head = st.waiters[0]
+    if head.cancel.is_cancelled() {
+      head.status.store(2)
+      let _ = st.waiters.remove(0)
+      head.gate.close()
+      continue
+    }
+    if is_expired_positive(head.start_us, head.timeout_ms) {
+      head.status.store(3)
+      let _ = st.waiters.remove(0)
+      head.gate.close()
+      continue
+    }
+    if head.bytes > self.max_bytes - st.used_bytes {
+      break
+    }
+    st.used_slots = st.used_slots + 1
+    st.used_bytes = st.used_bytes + head.bytes
+    head.status.store(1)
+    let _ = st.waiters.remove(0)
+    head.gate.close()
+  }
+}
+
+fn Permits::release(self : Permits, bytes : Int64) -> Unit {
+  self.state.with_lock(fn(st : PermitState) -> Unit {
+    st.used_slots = st.used_slots - 1
+    st.used_bytes = st.used_bytes - bytes
+    self.grant_locked(st)
+  })
+}
+
+fn Permits::acquire(
+  self : Permits,
+  bytes : Int64,
+  cancel : CancelToken,
+  timeout_ms : Int64,
+  priority : Int,
+) -> Result[Unit, PermitError] {
+  if bytes < 0L || bytes > self.max_bytes || self.max_slots <= 0 {
+    return Err(PermitError::ExceedsLimit)
+  }
+  let start = if timeout_ms > 0L { clock_monotonic_us() } else { 0L }
+  let mut queued : Option[PermitWaiter] = None
+  let fast = self.state.with_lock(fn(st : PermitState) -> Result[Bool, PermitError] {
+    if cancel.is_cancelled() {
+      return Err(PermitError::Cancelled)
+    }
+    if is_expired_positive(start, timeout_ms) {
+      return Err(PermitError::TimedOut)
+    }
+    self.grant_locked(st)
+    if (st.waiters.is_empty() || priority > st.waiters[0].priority) &&
+    st.used_slots < self.max_slots &&
+    bytes <= self.max_bytes - st.used_bytes {
+      st.used_slots = st.used_slots + 1
+      st.used_bytes = st.used_bytes + bytes
+      return Ok(true)
+    }
+    if timeout_ms == 0L || is_single_thread() {
+      return Err(PermitError::TimedOut)
+    }
+    let w = PermitWaiter::{ bytes, priority, seq: st.next_seq, cancel, start_us: start, timeout_ms, gate: Channel::new(1), status: AtomicInt::new(0) }
+    st.next_seq = st.next_seq + 1L
+    let mut pos = st.waiters.length()
+    for i in 0..st.waiters.length() {
+      if priority > st.waiters[i].priority || (priority == st.waiters[i].priority && w.seq < st.waiters[i].seq) {
+        pos = i
+        break
+      }
+    }
+    st.waiters.insert(pos, w)
+    queued = Some(w)
+    Ok(false)
+  })
+  match fast {
+    Ok(true) => return Ok(())
+    Err(e) => return Err(e)
+    Ok(false) => ()
+  }
+  let w = match queued {
+    Some(v) => v
+    None => return Err(PermitError::TimedOut)
+  }
+  let key = attach_gate_raw(cancel, w.gate)
+  let mut res : Option[Result[Unit, PermitError]] = None
+  while res.is_none() {
+    res = self.state.with_lock(fn(st : PermitState) -> Option[Result[Unit, PermitError]] {
+      let s = w.status.load()
+      if s == 1 {
+        if cancel.is_cancelled() {
+          st.used_slots = st.used_slots - 1
+          st.used_bytes = st.used_bytes - bytes
+          self.grant_locked(st)
+          return Some(Err(PermitError::Cancelled))
+        }
+        return Some(Ok(()))
+      }
+      if s == 2 {
+        return Some(Err(PermitError::Cancelled))
+      }
+      if s == 3 {
+        return Some(Err(PermitError::TimedOut))
+      }
+      let stopped = cancel.is_cancelled()
+      if stopped || is_expired_positive(start, timeout_ms) {
+        w.status.store(if stopped { 2 } else { 3 })
+        for i in 0..st.waiters.length() {
+          if physical_equal(st.waiters[i], w) {
+            let _ = st.waiters.remove(i)
+            break
+          }
+        }
+        self.grant_locked(st)
+        return Some(Err(if stopped { PermitError::Cancelled } else { PermitError::TimedOut }))
+      }
+      None
+    })
+    if res.is_none() {
+      wait_on_gate(w.gate, start, timeout_ms)
+    }
+  }
+  detach_gate_raw(cancel, key)
+  res.unwrap_or(Err(PermitError::TimedOut))
+}
+
+///| Acquires 1 slot + `bytes`, runs `run`, and always releases on return.
+pub fn Permits::with_permit[T](
+  self : Permits,
+  bytes : Int64,
+  cancel : CancelToken,
+  run : () -> T,
+  timeout_ms~ : Int64 = -1L,
+  priority~ : Int = 0,
+) -> Result[T, PermitError] {
+  self.acquire(bytes, cancel, timeout_ms, priority)?
+  let out = run()
+  self.release(bytes)
+  Ok(out)
+}
+
+///| Non-blocking permit acquisition: `Err(ExceedsLimit)` or `Err(Busy)`, else runs and releases.
+pub fn Permits::try_with_permit[T](self : Permits, bytes : Int64, run : () -> T) -> Result[T, PermitError] {
+  match self.with_permit(bytes, CancelToken::new(), run, timeout_ms=0L) {
+    Err(PermitError::TimedOut) => Err(PermitError::Busy)
+    r => r
+  }
+}
