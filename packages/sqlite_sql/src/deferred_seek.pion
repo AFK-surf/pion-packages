@@ -339,8 +339,171 @@ fn deferred_mark_unconditional_cols(expr : Expr, cols : Array[BoundCol], out : A
     Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) | Like(a, b, _, _) => { deferred_mark_unconditional_cols(a, cols, out); deferred_mark_unconditional_cols(b, cols, out) }
     Call(name, _, args, _) => if ascii_eq_ignore_case(name, "coalesce") || ascii_eq_ignore_case(name, "ifnull") || ascii_eq_ignore_case(name, "iif") { if args.length() > 0 { deferred_mark_unconditional_cols(args[0], cols, out) } } else { for a in args { deferred_mark_unconditional_cols(a, cols, out) } }
     RowValue(elems) => if elems.length() > 0 { deferred_mark_unconditional_cols(elems[0], cols, out) }
-    Case(None, _, _) | NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) | MatchRowids(_, _, _) | RaiseExpr(_, _) | Subquery(_) | Exists(_, _) | WindowCall(_, _, _, _, _, _, _) => ()
+    Case(None, whens, _) => if whens.length() > 0 { deferred_mark_unconditional_cols(whens[0].0, cols, out) }
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => ()
+    MatchRowids(_, _, _) | RaiseExpr(_, _) | Subquery(_) | Exists(_, _) | WindowCall(_, _, _, _, _, _, _) => ()
   }
+}
+
+fn deferred_mark_all_expr_cols(
+  expr : Expr,
+  scope_cols : Array[BoundCol],
+  alias : String,
+  col_offset : Int,
+  n_local : Int,
+  out : Array[Bool],
+) -> Bool {
+  let rec = fn(e : Expr) {
+    deferred_mark_all_expr_cols(e, scope_cols, alias, col_offset, n_local, out)
+  }
+  let col_end = col_offset + n_local
+  match expr {
+    ColumnSlot(idx, _, _) | BoundColumn(idx) => {
+      if idx >= col_offset && idx < col_end { out[idx - col_offset] = true }
+      true
+    }
+    Column(qual, name) =>
+    match resolve_column_index(scope_cols, qual, name) {
+      Ok(Some(idx)) => {
+        if idx >= col_offset && idx < col_end { out[idx - col_offset] = true }
+        true
+      }
+      Ok(None) =>
+      match qual {
+        Some(q) if ascii_eq_ignore_case(q, alias) => false
+        _ => true
+      }
+      Err(_) => false
+    }
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) => rec(e)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) => rec(a) && rec(b)
+    Like(a, b, esc, _) => rec(a) && rec(b) && (match esc { Some(e) => rec(e); None => true })
+    Between(a, b, c, _) => rec(a) && rec(b) && rec(c)
+    InList(a, items, _) => {
+      if !rec(a) { return false }
+      for it in items { if !rec(it) { return false } }
+      true
+    }
+    Call(_, _, args, _) | RowValue(args) => {
+      for a in args { if !rec(a) { return false } }
+      true
+    }
+    Case(base, whens, els) => {
+      if base is Some(b) && !rec(b) { return false }
+      for w in whens { if !rec(w.0) || !rec(w.1) { return false } }
+      match els { Some(e) => rec(e); None => true }
+    }
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
+    RaiseExpr(_, _) | Subquery(_) | Exists(_, _) | InSubquery(_, _, _) |
+    MatchRowids(_, _, _) | WindowCall(_, _, _, _, _, _, _) => false
+  }
+}
+
+fn deferred_find_unique_alias_block(
+  schema_cols : Array[BoundCol],
+  alias : String,
+  cols : Array[BoundCol],
+) -> Option[Int] {
+  let n_local = cols.length()
+  if n_local == 0 || schema_cols.length() < n_local { return None }
+  let mut first = -1
+  let mut count = 0
+  for i, sc in schema_cols {
+    if ascii_eq_ignore_case(sc.table_alias, alias) {
+      if first < 0 { first = i }
+      count = count + 1
+    }
+  }
+  if count != n_local || first < 0 || first + n_local > schema_cols.length() { return None }
+  for bi in 0..<n_local {
+    let sc = schema_cols[first + bi]
+    if !ascii_eq_ignore_case(sc.table_alias, alias) ||
+    !ascii_eq_ignore_case(sc.col_name, cols[bi].col_name) {
+      return None
+    }
+  }
+  Some(first)
+}
+
+fn deferred_join_probe_eager_mask(
+  store : DeferredRowStore,
+  schema : TableSchema,
+  ix : IndexMeta,
+  alias : String,
+  cols : Array[BoundCol],
+  needed : Array[Bool],
+  combined_pred : Option[Expr],
+  combined_cols : Array[BoundCol],
+) -> Option[Array[Bool]] {
+  guard store.core_slot_ref is Some((core, _)) else { return None }
+  if core.exists_probe || core.is_agg || core.has_window || core.where_has_match ||
+  core.resolved_group_by.length() > 0 || core.resolved_having is Some(_) ||
+  core.bound_having is Some(_) || core.bound_proj_exprs.length() == 0 {
+    return None
+  }
+  guard deferred_find_unique_alias_block(core.schema_cols, alias, cols) is Some(block_start) else {
+    return None
+  }
+  let n_local = cols.length()
+  let eager = Array::make(n_local, false)
+  let pred_offset = combined_cols.length() - n_local
+  if pred_offset < 0 { return None }
+  if combined_pred is Some(pred) {
+    if !deferred_mark_all_expr_cols(pred, combined_cols, alias, pred_offset, n_local, eager) {
+      return None
+    }
+  }
+  let core_where = match core.bound_where {
+    Some(w) => Some(w)
+    None => core.resolved_where
+  }
+  if core_where is Some(w) {
+    if !deferred_mark_all_expr_cols(w, core.schema_cols, alias, block_start, n_local, eager) {
+      return None
+    }
+  }
+  let full_uncond = Array::make(core.schema_cols.length(), false)
+  for pe in core.bound_proj_exprs {
+    deferred_mark_unconditional_cols(pe, core.schema_cols, full_uncond)
+  }
+  for ob in core.bound_order_by {
+    match ob {
+      OrderInputSlot(i, _) => if i >= 0 && i < full_uncond.length() { full_uncond[i] = true }
+      OrderOrdinal(oi, _) | OrderOutputCol(oi, _) =>
+      if oi >= 0 && oi < core.bound_proj_exprs.length() {
+        deferred_mark_unconditional_cols(core.bound_proj_exprs[oi], core.schema_cols, full_uncond)
+      }
+      OrderExpr(e, _) => deferred_mark_unconditional_cols(e, core.schema_cols, full_uncond)
+    }
+  }
+  for ci in 0..<n_local {
+    if full_uncond[block_start + ci] { eager[ci] = true }
+  }
+  let covered = index_covered_col_mask(schema, ix, cols)
+  let mut has_uncovered_eager = false
+  let mut has_deferred_post = false
+  let mut has_deferred_large_post = false
+  for ci in 0..<n_local {
+    if ci < needed.length() && needed[ci] && !covered[ci] {
+      if eager[ci] {
+        has_uncovered_eager = true
+      } else {
+        has_deferred_post = true
+        if ci < schema.columns.length() {
+          match schema.columns[ci].affinity {
+            AffText | AffBlob | AffNone => has_deferred_large_post = true
+            AffInteger | AffReal | AffNumeric => ()
+          }
+        }
+      }
+    }
+  }
+  let worth_staging = if has_uncovered_eager {
+    has_deferred_large_post
+  } else {
+    has_deferred_post
+  }
+  if worth_staging { Some(eager) } else { None }
 }
 
 struct ScanBits { mut u : UInt64; mut a : UInt64; mut ov : Bool }
