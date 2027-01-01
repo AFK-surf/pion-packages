@@ -4,6 +4,19 @@
 
 import "sqlite_verify_core"
 
+struct GuardVariantCache {
+  key : UInt64
+  folded_where : Expr
+  bound_where : Expr
+  where_prog : ProgSlot
+  mut proj_epoch : Int64
+  mut proj_map : Option[Map[String, Array[Bool]]]
+  mut partial_driver_cache : Option[(Int64, String, Option[Expr], Option[Expr], Array[Bool])]
+  mut table_access_state : Int
+  mut table_access_epoch : Int64
+  mut table_access : Option[PreparedTableAccess]
+}
+
 pub struct PreparedSelectCore {
   table_aliases : Array[(String, String)]
   schema_cols : Array[BoundCol]
@@ -16,6 +29,7 @@ pub struct PreparedSelectCore {
   resolved_where : Option[Expr]
   bound_where : Option[Expr]
   where_has_match : Bool
+  where_has_real_match : Bool
   resolved_group_by : Array[Expr]
   resolved_having : Option[Expr]
   bound_having : Option[Expr]
@@ -37,6 +51,10 @@ pub struct PreparedSelectCore {
   priv mut derived_stream_plan : Option[DerivedStreamPlan]
   priv mut deferred_slot_epoch : Int64
   priv mut deferred_slot_cache : Option[(Array[Option[(Array[BoundCol], Array[String], Array[Int])]], Array[Int])]
+  priv mut static_proj_epoch : Int64
+  priv mut static_proj_map : Option[Map[String, Array[Bool]]]
+  priv mut partial_driver_cache : Option[(Int64, String, Option[Expr], Option[Expr], Array[Bool])]
+  priv guard_variants : Array[GuardVariantCache]
   ///| Programs of `bound_where` and of the residual of either fast path.
   priv where_prog : ProgSlot
   priv index_prog : ProgSlot
@@ -488,6 +506,10 @@ fn PreparedSelectCore::clone_fresh_runtime(self : PreparedSelectCore, plan_epoch
   PreparedSelectCore::{
     ..self, table_access_epoch: if self.table_access_state == 2 { plan_epoch } else { -1L }, table_access,
     from_plan_epoch: if self.from_plan_state == 2 { plan_epoch } else { -1L }, from_plan,
+    static_proj_epoch: -1L,
+    static_proj_map: None,
+    partial_driver_cache: None,
+    guard_variants: [],
     where_prog: ProgSlot::new(), index_prog: ProgSlot::new(), scan_prog: ProgSlot::new(),
     cached_sarg_len: -1, cached_sarg_terms: None, exists_scratch: None, scalar_agg_scratch: None,
   }
@@ -512,7 +534,8 @@ fn prebuild_core_plans[C : ReadCatalog](
   visited_views : Array[String], allow_table_access : Bool = true, has_limit_override : Option[Bool] = None,
 ) -> Unit {
   guard stmt.from is Some(tref) else { return }
-  let need_ta = allow_table_access && core.table_access_state == 0 && tref is RefTable(None, _, _, _)
+  let need_ta = allow_table_access && core.table_access_state == 0 && tref is RefTable(None, _, _, _) &&
+  !core.is_agg && !stmt.distinct && core.resolved_group_by.length() == 0 && core.resolved_having is None
   let need_fp = core.from_plan_state == 0 && (tref is RefSubquery(_, _) || (tref is RefJoin(_, _, _, _) && !table_ref_has_tvf(tref)))
   if !need_ta && !need_fp { return }
   let can_plan_ob = tref is RefTable(_, _, _, _) || tref is RefJoin(_, _, _, _) || tref is RefTableValued(_, _, _)
@@ -685,6 +708,7 @@ fn build_select_core[C : ReadCatalog](
     if !has_window && expr_contains_window(ob.expr) { has_window = true }
   }
   let where_has_match = match resolved_where { Some(w) => where_needs_match_prep(w); None => false }
+  let where_has_real_match = where_has_match && (match resolved_where { Some(w) => expr_contains_match(w); None => false })
   let bound_order_by = if !has_window && stmt.order_by.length() > 0 {
     bind_order_by_keys(stmt.order_by, out_names, out_meta, aliases, schema_cols)?
   } else {
@@ -702,8 +726,7 @@ fn build_select_core[C : ReadCatalog](
   let fast_nofrom = if with_fast && stmt.from is None {
     try_build_fast_nofrom_select(stmt, out_names, proj_exprs, resolved_where, is_agg, has_window, where_has_match, ext=ctx.ext)
   } else { None }
-  let table_access_state = if fast_index is Some(_) || is_agg || has_window || stmt.distinct ||
-  resolved_group_by.length() > 0 || resolved_having is Some(_) ||
+  let table_access_state = if fast_index is Some(_) || has_window ||
   !(stmt.from is Some(RefTable(None, _, _, hint)) && !(hint is NotIndexed)) {
     2
   } else {
@@ -724,6 +747,7 @@ fn build_select_core[C : ReadCatalog](
     resolved_where,
     bound_where,
     where_has_match,
+    where_has_real_match,
     resolved_group_by,
     resolved_having,
     bound_having,
@@ -745,6 +769,10 @@ fn build_select_core[C : ReadCatalog](
     derived_stream_plan: None,
     deferred_slot_epoch: -1L,
     deferred_slot_cache: None,
+    static_proj_epoch: -1L,
+    static_proj_map: None,
+    partial_driver_cache: None,
+    guard_variants: [],
     where_prog: ProgSlot::new(),
     index_prog: ProgSlot::new(),
     scan_prog: ProgSlot::new(),
@@ -1292,8 +1320,50 @@ fn prepare_select_core_setup[C : ReadCatalog](
   })
 }
 
-fn cached_bound_where_opt(core : PreparedSelectCore, cols : Array[BoundCol]) -> Option[Expr] {
-  if cols.length() == core.schema_cols.length() { core.bound_where } else { None }
+fn resolve_select_where_variant[C : ReadCatalog](
+  catalog : C,
+  core : PreparedSelectCore,
+  stmt : SelectStmt,
+  schema_cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[(Option[Expr], Option[GuardVariantCache]), SqlError] {
+  guard core.resolved_where is Some(predicate) else { return Ok((None, None)) }
+  if !core.where_has_match { return Ok((Some(predicate), None)) }
+  if !core.where_has_real_match {
+    let state : Array[UInt64] = [0UL, 0UL]
+    let status = eval_static_guard_mask(catalog, predicate, params, ctx, state)?
+    if status == 1 { return Ok((Some(BoolLit(false)), None)) }
+    if status == 0 {
+      let key = (state[1] << 56) | state[0]
+      for v in core.guard_variants {
+        if v.key == key { return Ok((Some(v.folded_where), Some(v))) }
+      }
+      let folded = fold_expr_with_guard_mask(predicate, state[0], [0])
+      let bound = if schema_cols.length() == 0 { folded } else { prebind_expr_slots(folded, schema_cols) }
+      let v = GuardVariantCache::{
+        key, folded_where: folded, bound_where: bound, where_prog: ProgSlot::new(),
+        proj_epoch: -1L, proj_map: None, partial_driver_cache: None,
+        table_access_state: if core.has_window ||
+        !(stmt.from is Some(RefTable(None, _, _, hint)) && !(hint is NotIndexed)) { 2 } else { 0 },
+        table_access_epoch: -1L, table_access: None,
+      }
+      if core.guard_variants.length() < 8 { core.guard_variants.push(v) }
+      return Ok((Some(folded), Some(v)))
+    }
+  }
+  let cache_rowids = stmt.from is Some(source) && match_cache_allowed_in_source(source)
+  Ok((Some(prepare_match_predicate(catalog, predicate, schema_cols, params, ctx, cache_rowids)?), None))
+}
+
+fn cached_bound_where_opt(
+  core : PreparedSelectCore, cols : Array[BoundCol], variant : Option[GuardVariantCache] = None,
+) -> Option[Expr] {
+  if cols.length() != core.schema_cols.length() { return None }
+  match variant {
+    Some(v) => Some(v.bound_where)
+    None => core.bound_where
+  }
 }
 
 fn select_post_from_where(
