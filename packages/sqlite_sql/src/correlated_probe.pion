@@ -1,0 +1,555 @@
+///| Unified prepared-FROM executor for correlated `EXISTS` and scalar `MIN`/`MAX`
+///| subqueries: compile once, rebind outer slots in-place, reuse scratch & probe handles.
+
+import "sqlite_verify_core"
+
+enum PreloadedLeft { PreNone; PreMiss; PreHit(BoundSource, Bool) }
+
+enum DirectLeftKey {
+  DLOuterSlot(Int, Affinity, Affinity, sqlite_verify_core::Collation)
+  DLConst(Value)
+  DLParam(ParamRef, Affinity, Affinity, sqlite_verify_core::Collation)
+}
+
+enum DirectRightKey {
+  DRLeftSlot(Int, Affinity, Affinity, sqlite_verify_core::Collation)
+  DRConst(Value)
+}
+
+struct DirectRightPlan {
+  index_name : String; is_left : Bool; needed_mask : Option[Array[Bool]]
+  keys : Array[DirectRightKey]; eq_buf : Array[Value]
+  val_slot : Int; val_from_left : Bool; coll : sqlite_verify_core::Collation
+  mut probe : Option[(IndexProbeHandle, (CatalogExtHooks) -> Bool)]
+}
+
+struct DirectLeftPlan {
+  ta : PreparedTableAccess; keys : Array[DirectLeftKey]; eq_buf : Array[Value]
+  outer_cols : Array[BoundCol]; mut last_outer_cols : Option[Array[BoundCol]]
+  mut stream_right_checked : Bool; mut stream_right : Option[DirectRightPlan]
+}
+
+struct CorrelatedFromMeta {
+  plan_epoch : Int64; fp : PreparedFromPlan
+  ext_is_vtab : Option[(String) -> Bool]; ext_has_scalar : Option[(String, Int) -> Bool]
+  ext_scalar_det : Option[(String, Int) -> Bool]
+  ext_call_scalar : Option[(String, Array[(Value, Int)]) -> Option[Result[(Value, Int), SqlError]]]
+  ext_has_agg : Option[(String, Int) -> Bool]
+  ctes : Array[CteTable]; ctes_len : Int; step : PreparedJoinStep; hp : Option[Expr]; left_short : Bool
+  is_max : Bool; arg_expr : Option[Expr]
+  mut arg_cols : Option[Array[BoundCol]]; mut bound_arg : Expr
+  mut arg_slot : Int; mut arg_coll : sqlite_verify_core::Collation
+  mut direct_left_checked : Bool; mut direct_left : Option[DirectLeftPlan]
+}
+
+struct ExistsScratch {
+  mut busy : Bool; rb : Array[Option[Expr]]; keys : Array[Option[JoinFilterKeys]]; mut meta : Option[CorrelatedFromMeta]
+}
+struct ScalarAggScratch {
+  mut busy : Bool; rb : Array[Option[Expr]]; keys : Array[Option[JoinFilterKeys]]; mut meta : Option[CorrelatedFromMeta]
+}
+
+fn fast_exact_seek_value(v : Value, col_aff : Affinity, rhs_aff : Affinity, qcoll : sqlite_verify_core::Collation) -> Option[Value] {
+  match (v, col_aff) {
+    (Blob(_), AffBlob) | (Blob(_), AffNone) | (Integer(_), AffInteger) | (Integer(_), AffNumeric) => Some(v)
+    (Text(_), AffText) => if qcoll is Binary { Some(v) } else { exact_index_seek_value(v, col_aff, rhs_aff, qcoll) }
+    _ => exact_index_seek_value(v, col_aff, rhs_aff, qcoll)
+  }
+}
+
+fn update_extreme(
+  best : Option[Value], v : Value, is_max : Bool, coll : sqlite_verify_core::Collation, enc : sqlite_verify_core::TextEnc,
+) -> Option[Value] {
+  if v.is_null() { return best }
+  match best {
+    None => Some(v)
+    Some(cur) => { let o = compare_values(v, cur, coll, enc); if (is_max && o > 0) || (!is_max && o < 0) { Some(v) } else { best } }
+  }
+}
+
+fn exists_where_pure_const(rw : Option[Expr], cols : Array[BoundCol], ext : CatalogExtHooks) -> Bool {
+  guard rw is Some(w) else { return true }
+  let loc = fn(t : Option[String], n : String) -> Bool { resolve_column_index(cols, t, n) is Ok(Some(_)) }
+  let cs : Array[Expr] = []; collect_and_conjuncts(w, cs)
+  for c in cs {
+    if !expr_refs_column(c, loc, None, local_bound_matches=true) && !(c is Exists(_, _)) &&
+    !predicate_is_pure_infallible(c, ext) { return false }
+  }
+  true
+}
+
+fn build_post_where_filter(
+  core : PreparedSelectCore, resolved_where : Option[Expr], applied : Bool, residual : Option[Expr],
+  cols : Array[BoundCol], projection : Option[JoinProbeProjection], keys : Option[JoinFilterKeys],
+) -> Option[(WhereFilter, Option[JoinFilterKeys])] {
+  if applied { return None }
+  guard residual is Some(wexpr) else { return None }
+  let (bw, slot) = select_post_filter(core, resolved_where, wexpr, keys is Some(_), cols, projection)
+  Some((WhereFilter::new(bw, cols, slot=slot), keys))
+}
+
+fn bound_cols_strict_match(rcols : Array[BoundCol], ccols : Array[BoundCol]) -> Bool {
+  if physical_equal(rcols, ccols) { return true }
+  if rcols.length() != ccols.length() { return false }
+  for k in 0..<rcols.length() {
+    let (a, b) = (rcols[k], ccols[k])
+    if !ascii_eq_ignore_case(a.table_alias, b.table_alias) || !ascii_eq_ignore_case(a.col_name, b.col_name) ||
+    a.hidden_unqualified != b.hidden_unqualified || a.hidden_star != b.hidden_star ||
+    a.affinity != b.affinity || !collations_equal(a.collation, b.collation) ||
+    a.het_compound_scalar != b.het_compound_scalar { return false }
+  }
+  true
+}
+
+fn outer_scopes_strict_match(fp : PreparedFromPlan, ctx : EvalCtx) -> Bool {
+  for si in 0..<ctx.outer_scopes.length() {
+    if !bound_cols_strict_match(ctx.outer_scopes[si].cols, fp.compiled_outer_cols[si]) { return false }
+  }
+  true
+}
+
+fn correlated_meta_matches(
+  m : CorrelatedFromMeta, cur_epoch : Int64, fp : PreparedFromPlan, ext : CatalogExtHooks, ctes : Array[CteTable],
+) -> Bool {
+  m.plan_epoch == cur_epoch && physical_equal(m.fp, fp) && physical_equal(m.ext_is_vtab, ext.is_virtual_table) &&
+  physical_equal(m.ext_has_scalar, ext.has_scalar_ext) && physical_equal(m.ext_scalar_det, ext.scalar_ext_deterministic) &&
+  physical_equal(m.ext_call_scalar, ext.call_scalar_ext) && physical_equal(m.ext_has_agg, ext.has_aggregate_ext) &&
+  ((m.ctes_len == 0 && ctes.length() == 0) || (physical_equal(m.ctes, ctes) && m.ctes_len == ctes.length()))
+}
+
+fn scalar_agg_direct_slot(bound : Expr) -> Int {
+  match bound { BoundColumn(slot) | Collate(BoundColumn(slot), _) => slot; _ => -1 }
+}
+
+fn build_direct_left_plan[C : ReadCatalog](
+  cat : C, step : PreparedJoinStep, cols : Array[BoundCol], params : QueryParams, parent : EvalCtx,
+) -> Option[DirectLeftPlan] {
+  guard step.left_access is LeftBuilt(Some(ta)) else { return None }
+  if ta.template.is_range || ta.template.reverse || ta.lower_bound is Some(_) || ta.upper_bound is Some(_) ||
+  ta.bound_residual is Some(_) || ta.eq_keys.length() == 0 || parent.outer_scopes.length() != 0 { return None }
+  let keys : Array[DirectLeftKey] = Array::with_capacity(ta.eq_keys.length())
+  for ek in ta.eq_keys {
+    if !(ek.op is SargEq) { return None }
+    match ek.source {
+      KeyOuterCol => {
+        guard strip_outer_collate(ek.expr) is Column(tbl, name) &&
+        !is_synthetic_extreme_col(tbl, name) && !is_rowid_alias_name(name) else { return None }
+        guard resolve_column_index(cols, tbl, name) is Ok(Some(slot)) &&
+        slot >= 0 && slot < cols.length() && !is_rowid_alias_name(cols[slot].col_name) else { return None }
+        keys.push(DLOuterSlot(slot, ek.col_aff, ek.rhs_aff, ek.qcoll))
+      }
+      KeySimple | KeyRowFree => {
+        if strip_outer_collate(ek.expr) is Param(p) { keys.push(DLParam(p, ek.col_aff, ek.rhs_aff, ek.qcoll)) }
+        else if !expr_contains_param_or_column(ek.expr) && ek.facts.allows(Speculative, 0) {
+          guard eval_expr_ctx(cat, ek.expr, [], EvalRow::empty(), None, params, parent) is Ok(rv) &&
+          !rv.is_null() && fast_exact_seek_value(rv, ek.col_aff, ek.rhs_aff, ek.qcoll) is Some(sv) else { return None }
+          keys.push(DLConst(sv))
+        } else { return None }
+      }
+      _ => return None
+    }
+  }
+  Some(DirectLeftPlan::{
+    ta, keys, eq_buf: Array::make(keys.length(), Null), outer_cols: cols,
+    last_outer_cols: Some(cols), stream_right_checked: false, stream_right: None,
+  })
+}
+
+fn build_direct_right_plan[C : ReadCatalog](
+  cat : C, step : PreparedJoinStep, core : PreparedSelectCore, arg_expr : Expr, params : QueryParams, parent : EvalCtx,
+) -> Option[DirectRightPlan] {
+  guard step.join_ref is RefJoin(RefTable(_, _, _, _), kind, RefTable(_, _, _, NoIndexHint), _) &&
+  (kind is Inner || kind is Left) && step.right_where is None && step.bound_cross_prefilter is None else { return None }
+  if core.resolved_where is Some(_) && !same_opt_expr(core.resolved_where, step.left_where) { return None }
+  guard step.probe is Some(RightDriverIndex(_, _, ix, _, _, needed, _, _, guards, ccols, _, _, false, Some(uplan))) else { return None }
+  if guards.length() > 0 || uplan.res_right_expr is Some(_) || uplan.res_combined_expr is Some(_) ||
+  ix.where_clause is Some(_) || !ix.unique || ccols.length() != ix.columns.length() { return None }
+  let left_len = step.expected_left_cols.length()
+  let raw_slot = scalar_agg_direct_slot(bind_expr_columns(arg_expr, step.combined_cols))
+  if raw_slot < 0 || raw_slot >= step.combined_cols.length() { return None }
+  let (val_from_left, val_slot) = if raw_slot < left_len { (true, raw_slot) } else { (false, raw_slot - left_len) }
+  let coll = match expr_collation_ctx(arg_expr, step.combined_cols, parent) {
+    Ok(Some(cc)) => cc; Ok(None) => sqlite_verify_core::Collation::Binary; Err(_) => return None
+  }
+  let keys : Array[DirectRightKey] = Array::with_capacity(ccols.length())
+  for cc in ccols {
+    match cc {
+      CProbeDriver(DriverCol(JoinColumn(slot)), saff, taff, kcoll, false) => {
+        if slot < 0 || slot >= left_len { return None }
+        keys.push(DRLeftSlot(slot, saff, taff, kcoll))
+      }
+      CProbeConst(rhs_e, col_aff, qcoll, false) => {
+        if expr_contains_param_or_column(rhs_e) { return None }
+        guard eval_expr_ctx(cat, rhs_e, [], EvalRow::empty(), None, params, parent) is Ok(rv) &&
+        !rv.is_null() && fast_exact_seek_value(rv, col_aff, AffNone, qcoll) is Some(sv) else { return None }
+        keys.push(DRConst(sv))
+      }
+      _ => return None
+    }
+  }
+  Some(DirectRightPlan::{
+    index_name: ix.name, is_left: kind is Left, needed_mask: needed, keys,
+    eq_buf: Array::make(keys.length(), Null), val_slot, val_from_left, coll, probe: None,
+  })
+}
+
+fn direct_left_cols_match(dl : DirectLeftPlan, cols : Array[BoundCol]) -> Bool {
+  if dl.last_outer_cols is Some(lc) && physical_equal(lc, cols) { return true }
+  if !bound_cols_strict_match(cols, dl.outer_cols) { return false }
+  dl.last_outer_cols = Some(cols); true
+}
+
+fn fill_direct_left_keys(dl : DirectLeftPlan, outer_row : EvalRow, params : QueryParams) -> Int {
+  for i in 0..<dl.keys.length() {
+    let sv_opt = match dl.keys[i] {
+      DLOuterSlot(slot, caff, raff, qcoll) => {
+        if slot >= outer_row.values.length() { return -1 }
+        let rv = outer_row.values[slot]
+        if rv.is_null() { return 0 }
+        fast_exact_seek_value(rv, caff, raff, qcoll)
+      }
+      DLConst(sv) => Some(sv)
+      DLParam(p, caff, raff, qcoll) => {
+        let rv = match p { Anonymous(idx) | Indexed(idx) => params.get_positional(idx); Named(name) => params.get_named(name) }
+        if rv.is_null() { return 0 }
+        fast_exact_seek_value(rv, caff, raff, qcoll)
+      }
+    }
+    match sv_opt { Some(sv) => dl.eq_buf[i] = sv; None => return -1 }
+  }
+  1
+}
+
+fn clear_val_buf(buf : Array[Value]) -> Unit { for i in 0..<buf.length() { buf[i] = Null } }
+
+fn dr_get_or_open_probe(dr : DirectRightPlan, ext : CatalogExtHooks) -> Option[IndexProbeHandle] {
+  guard ext.prepare_index_probe is Some(prep) else { return None }
+  if ext.prepare_index_probe_valid is Some(valid) {
+    if dr.probe is Some((h, sv)) && physical_equal(sv, valid) && valid(ext) { return Some(h) }
+    if !valid(ext) { return None }
+  } else { dr.probe = None }
+  guard prep(ext, dr.index_name, dr.needed_mask, false, false, true) is Some(run) else { return None }
+  let h = IndexProbeHandle::{ run }
+  if ext.prepare_index_probe_valid is Some(valid) { dr.probe = Some((h, valid)) }
+  Some(h)
+}
+
+fn exec_correlated_index_probe[C : ReadCatalog](
+  cat : C, handle : Option[IndexProbeHandle], ix_name : String, eq_buf : Array[Value],
+  mask : Option[Array[Bool]], visitor : (Row) -> Result[Bool, SqlError], ext : CatalogExtHooks,
+) -> Result[Unit, SqlError] {
+  match (handle, ext.seek_index_covering, mask) {
+    (Some(pf), _, _) => (pf.run)(eq_buf, None, None, visitor)
+    (None, Some(cf), Some(m)) => cf(ix_name, eq_buf, None, None, m, visitor)
+    _ => cat.seek_index(ix_name, eq_buf, visitor)
+  }
+}
+
+fn run_direct_stream_extreme[C : ReadCatalog](
+  cat : C, dl : DirectLeftPlan, dr : DirectRightPlan, is_max : Bool, ctx : EvalCtx,
+) -> Result[Option[Value], SqlError] {
+  let lprobe = ta_get_or_open_probe(dl.ta, ctx.ext)
+  let rprobe = dr_get_or_open_probe(dr, ctx.ext)
+  let (coll, enc) = (dr.coll, ctx.ext.text_encoding)
+  let mut best : Option[Value] = None; let mut fell_back = false
+  let left_vis = fn(lrow : Row) -> Result[Bool, SqlError] {
+    tick_vm_step(ctx.ext)?
+    let mut r_null = false
+    for ki in 0..<dr.keys.length() {
+      match dr.keys[ki] {
+        DRLeftSlot(slot, saff, taff, qcoll) => {
+          if slot >= lrow.values.length() { fell_back = true; return Ok(false) }
+          let lv = lrow.values[slot]
+          if lv.is_null() { r_null = true; break }
+          match fast_exact_seek_value(lv, taff, saff, qcoll) {
+            Some(sv) => dr.eq_buf[ki] = sv; None => { fell_back = true; return Ok(false) }
+          }
+        }
+        DRConst(sv) => dr.eq_buf[ki] = sv
+      }
+    }
+    let mut r_hit = false
+    if !r_null {
+      let r_vis = fn(rrow : Row) -> Result[Bool, SqlError] {
+        r_hit = true; tick_vm_step(ctx.ext)?
+        let v = if dr.val_from_left { lrow.values[dr.val_slot] } else { rrow.values[dr.val_slot] }
+        best = update_extreme(best, v, is_max, coll, enc)
+        Ok(false)
+      }
+      let r_res = exec_correlated_index_probe(cat, rprobe, dr.index_name, dr.eq_buf, dr.needed_mask, r_vis, ctx.ext)
+      clear_val_buf(dr.eq_buf); r_res?
+    }
+    if !r_hit && dr.is_left {
+      tick_vm_step(ctx.ext)?
+      if dr.val_from_left && dr.val_slot < lrow.values.length() { best = update_extreme(best, lrow.values[dr.val_slot], is_max, coll, enc) }
+    }
+    Ok(true)
+  }
+  let res = exec_correlated_index_probe(cat, lprobe, dl.ta.template.index_name, dl.eq_buf, dl.ta.needed_mask, left_vis, ctx.ext)
+  clear_val_buf(dl.eq_buf); res?
+  if fell_back { return Ok(None) }
+  Ok(Some(match best { Some(v) => v; None => Null }))
+}
+
+fn run_direct_left_exists[C : ReadCatalog](
+  cat : C, dl : DirectLeftPlan, step : PreparedJoinStep, outer_row : EvalRow, params : QueryParams, ctx : EvalCtx,
+) -> Result[PreloadedLeft, SqlError] {
+  let fill = fill_direct_left_keys(dl, outer_row, params)
+  if fill < 0 { clear_val_buf(dl.eq_buf); return Ok(PreNone) }
+  if fill == 0 { clear_val_buf(dl.eq_buf); tick_vm_step(ctx.ext)?; return Ok(PreMiss) }
+  let lprobe = ta_get_or_open_probe(dl.ta, ctx.ext)
+  let rows : Array[EvalRow] = []
+  let (alias, has_rid) = (dl.ta.alias, dl.ta.has_rid)
+  let vis = fn(r : Row) -> Result[Bool, SqlError] {
+    tick_vm_step(ctx.ext)?
+    rows.push(EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] })
+    Ok(true)
+  }
+  let res = exec_correlated_index_probe(cat, lprobe, dl.ta.template.index_name, dl.eq_buf, dl.ta.needed_mask, vis, ctx.ext)
+  clear_val_buf(dl.eq_buf); res?
+  if rows.length() == 0 { tick_vm_step(ctx.ext)?; return Ok(PreMiss) }
+  Ok(PreHit(BoundSource::{ cols: step.expected_left_cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, false))
+}
+
+fn match_correlated_from[C : ReadCatalog](
+  cat : C, sub : SelectStmt, parent : EvalCtx, is_scalar_agg : Bool,
+) -> Option[(PreparedSelectCore, SelectStmt, PreparedFromPlan, TableRef, JoinCondition, Int64)] {
+  if sub.update_cache_slot is Some(_) || sub.with_clause is Some(_) || sub.compound_terms.length() > 0 ||
+  sub.values_rows is Some(_) || sub.limit is Some(_) || sub.offset is Some(_) ||
+  parent.covering_expressions is Some(_) || parent.ext.plan_probe is Some(_) ||
+  (is_scalar_agg && sub.order_by.length() > 0) { return None }
+  guard parent.prepared_plan is Some(plan) && planned_core_for(sub, plan) is Some(core) else { return None }
+  if core.has_window || core.where_has_match || core.resolved_group_by.length() > 0 ||
+  core.resolved_having is Some(_) || core.cte_plan is Some(_) || core.fresh_slots.length() > 0 { return None }
+  let body = if is_scalar_agg {
+    if !core.is_agg || core.has_subquery || core.out_names.length() != 1 || core.proj_exprs.length() != 1 { return None }
+    sub
+  } else {
+    if !core.exists_probe || core.is_agg || (core.has_subquery && parent.update_cache is None) { return None }
+    if core.resolved_where is Some(p) && is_false_literal(p) { return None }
+    guard core.exists_body is Some(b) else { return None }; b
+  }
+  let cur_epoch = cat.plan_epoch()
+  if core.from_plan_state != 2 || core.from_plan_epoch != cur_epoch { return None }
+  guard core.from_plan is Some(fp) && !fp.has_order_by && !fp.needs_driver_coverage &&
+  fp.join_steps.length() > 0 && fp.subquery_steps.length() == 0 &&
+  body.from is Some(tr) && tr is RefJoin(_, _, _, cond) &&
+  parent.outer_scopes.length() + 1 == fp.compiled_outer_cols.length() else { return None }
+  Some((core, body, fp, tr, cond, cur_epoch))
+}
+
+fn build_correlated_from_meta[C : ReadCatalog](
+  cat : C, stmt : SelectStmt, core : PreparedSelectCore, fp : PreparedFromPlan, tr : TableRef,
+  cond : JoinCondition, cur_epoch : Int64, parent : EvalCtx, is_scalar_agg : Bool,
+) -> Option[CorrelatedFromMeta] {
+  let (is_max, arg_expr) = if is_scalar_agg {
+    guard core.proj_exprs[0] is Call(fname, _, args, false) && args.length() == 1 else { return None }
+    let im = if ascii_eq_ignore_case(fname, "MAX") { true } else if ascii_eq_ignore_case(fname, "MIN") { false } else { return None }
+    if (parent.ext.has_aggregate_ext is Some(f) && f(fname, 1)) || expr_contains_aggregate_ctx(args[0], parent.ext) { return None }
+    (im, Some(args[0]))
+  } else { (false, None) }
+  guard leftmost_join_table(tr) is RefTable(db_opt, lname, _, _) && !table_ref_has_tvf(tr) && !table_ref_has_query(tr) &&
+  !ext_is_vtab(parent.ext, lname) && !(db_opt is None && find_cte_in_list(parent.ctes, lname) is Some(_)) else { return None }
+  let on_expr = match cond { JoinOn(e) => Some(e); NoJoinCond | JoinUsing(_) => None }
+  let hp = select_eval_hint_predicates(stmt.where_clause, core.resolved_where, core.resolved_where)
+  guard find_prepared_join_step(fp, tr) is Some(step) && same_opt_expr(core.resolved_where, step.compiled_where) &&
+  same_opt_expr(hp, step.compiled_hint_predicates) && same_opt_expr(on_expr, step.orig_on) else { return None }
+  let left_short = if tr is RefJoin(RefTable(_, _, _, _), kind, RefTable(rdb, rname, _, NoIndexHint), _) {
+    (kind is Left || (kind is Inner && step.probe is Some(_))) && step.static_predicates &&
+    !ext_is_vtab(parent.ext, rname) && !(rdb is None && find_cte_in_list(parent.ctes, rname) is Some(_)) &&
+    cat.get_table(rname) is Some(_) && (!is_scalar_agg || cat.get_view(rname) is None) &&
+    exists_where_pure_const(core.resolved_where, core.schema_cols, parent.ext)
+  } else { false }
+  Some(CorrelatedFromMeta::{
+    plan_epoch: cur_epoch, fp, ext_is_vtab: parent.ext.is_virtual_table,
+    ext_has_scalar: parent.ext.has_scalar_ext, ext_scalar_det: parent.ext.scalar_ext_deterministic,
+    ext_call_scalar: parent.ext.call_scalar_ext, ext_has_agg: parent.ext.has_aggregate_ext,
+    ctes: parent.ctes, ctes_len: parent.ctes.length(), step, hp, left_short, is_max, arg_expr,
+    arg_cols: None, bound_arg: match arg_expr { Some(e) => e; None => NullLit },
+    arg_slot: -1, arg_coll: sqlite_verify_core::Collation::Binary,
+    direct_left_checked: false, direct_left: None,
+  })
+}
+
+fn eval_correlated_from_body[C : ReadCatalog](
+  cat : C, stmt : SelectStmt, core : PreparedSelectCore, fp : PreparedFromPlan, tr : TableRef,
+  meta : CorrelatedFromMeta, ps : QueryParams, child : EvalCtx,
+  rb : Array[Option[Expr]], keys : Array[Option[JoinFilterKeys]], limit_one : Bool,
+  pre_in : PreloadedLeft = PreNone,
+) -> Result[Option[(BoundSource, Bool, JoinProbeProjection)], SqlError] {
+  tick_vm_step(child.ext)?
+  let mut pre = pre_in
+  if pre is PreNone && meta.left_short && meta.step.left_access is LeftBuilt(Some(_)) {
+    match eval_prepared_left_access(cat, meta.step, fp.base_proj_map, Some(fp.alias_counts), ps, child, [])? {
+      Some((ls, la)) => { if ls.rows.length() == 0 { return Ok(None) }; pre = PreloadedLeft::PreHit(ls, la) }
+      None => pre = PreloadedLeft::PreMiss
+    }
+  }
+  let rw = core.resolved_where
+  rb[0] = rw; keys[0] = None
+  let pp = join_probe_projection(
+    cat, stmt, tr, core.schema_cols, core.proj_exprs, core.aliases, rw,
+    core.resolved_group_by, core.resolved_having, core=Some(core), residual=rb,
+  )
+  let lim = if limit_one { Some(1L) } else { None }
+  let (src, applied) = eval_from_ctx(
+    cat, tr, rw, lim, ps, child, [], proj_map=fp.base_proj_map, alias_counts=Some(fp.alias_counts),
+    hint_predicates=meta.hp, order_by_limit=lim, order_by_has_limit=limit_one,
+    join_filter_keys_out=Some(keys), probe_projection=Some(pp), from_plan=Some(fp),
+    preloaded_left=pre, covering_scan=Some(stmt),
+  )?
+  Ok(Some((src, applied, pp)))
+}
+
+fn fill_row_ctx(lctx_opt : Option[EvalCtx], src : BoundSource, jk : Option[JoinFilterKeys], ri : Int, base : EvalCtx) -> EvalCtx {
+  match lctx_opt {
+    Some(l) => {
+      l.row_subtypes = if ri < src.row_subtypes.length() { src.row_subtypes[ri] } else { [] }
+      l.join_key_rows = match jk { Some(k) => k.row(ri); None => None }
+      l
+    }
+    None => base
+  }
+}
+
+fn ensure_direct_left[C : ReadCatalog](
+  cat : C, meta : CorrelatedFromMeta, cols : Array[BoundCol], ps : QueryParams, parent : EvalCtx,
+) -> Option[DirectLeftPlan] {
+  if !meta.left_short { return None }
+  if !meta.direct_left_checked && meta.step.left_access is LeftBuilt(Some(_)) {
+    meta.direct_left_checked = true
+    meta.direct_left = build_direct_left_plan(cat, meta.step, cols, ps, parent)
+  }
+  let no_def = parent.deferred_rows is None || parent.deferred_rows is Some(st) && st.tables.length() == 0
+  match meta.direct_left { Some(dl) if direct_left_cols_match(dl, cols) && no_def => Some(dl); _ => None }
+}
+
+fn run_exists_from_body[C : ReadCatalog](
+  cat : C, body : SelectStmt, core : PreparedSelectCore, fp : PreparedFromPlan, tr : TableRef,
+  meta : CorrelatedFromMeta, ps : QueryParams, child : EvalCtx, sc : ExistsScratch, pre : PreloadedLeft,
+) -> Result[Bool, SqlError] {
+  guard eval_correlated_from_body(cat, body, core, fp, tr, meta, ps, child, sc.rb, sc.keys, true, pre_in=pre)?
+  is Some((src, applied, pp)) else { return Ok(false) }
+  if src.rows.length() == 0 { return Ok(false) }
+  match build_post_where_filter(core, core.resolved_where, applied, pp.residual[0], src.cols, Some(pp), sc.keys[0]) {
+    None => { tick_vm_step(child.ext)?; Ok(true) }
+    Some((filter, jk)) => {
+      let lctx_opt = if filter.needs_row_ctx() { Some(EvalCtx::{ ..child, join_key_rows: None }) } else { None }
+      for ri in 0..<src.rows.length() {
+        tick_vm_step(child.ext)?
+        let rctx = fill_row_ctx(lctx_opt, src, jk, ri, child)
+        if filter.test(cat, src.rows[ri], ps, rctx)? { tick_vm_step(child.ext)?; return Ok(true) }
+      }
+      Ok(false)
+    }
+  }
+}
+
+fn eval_correlated_exists[C : ReadCatalog](
+  cat : C, sub : SelectStmt, negated : Bool, cols : Array[BoundCol], row : EvalRow,
+  group : Option[Array[EvalRow]], ps : QueryParams, parent : EvalCtx,
+) -> Result[Option[Value], SqlError] {
+  if eval_single_table_correlated_exists(cat, sub, negated, cols, row, group, ps, parent)? is Some(hit) { return Ok(Some(hit)) }
+  guard match_correlated_from(cat, sub, parent, false) is Some((core, body, fp, tr, cond, cur_epoch)) else { return Ok(None) }
+  if core.exists_scratch is Some(sc) && sc.busy { return Ok(None) }
+  let sc = match core.exists_scratch {
+    Some(s) => s
+    None => { let s = ExistsScratch::{ busy: false, rb: [None], keys: [None], meta: None }; core.exists_scratch = Some(s); s }
+  }
+  let meta = if sc.meta is Some(m) && correlated_meta_matches(m, cur_epoch, fp, parent.ext, parent.ctes) { m } else {
+    guard build_correlated_from_meta(cat, body, core, fp, tr, cond, cur_epoch, parent, false) is Some(built) else { return Ok(None) }
+    sc.meta = Some(built); built
+  }
+  let mut pre = PreloadedLeft::PreNone
+  if ensure_direct_left(cat, meta, cols, ps, parent) is Some(dl) {
+    sc.busy = true
+    let d_res = run_direct_left_exists(cat, dl, meta.step, row, ps, parent)
+    sc.busy = false
+    match d_res? {
+      PreMiss => return Ok(Some(bool_to_value(negated)))
+      PreHit(ls, la) => pre = PreHit(ls, la)
+      PreNone => ()
+    }
+  }
+  let child = parent.push_outer_for_core(cat, core, cols, row, group)
+  if !check_from_plan_valid(core, fp, core.resolved_where, child) || !outer_scopes_strict_match(fp, child) { return Ok(None) }
+  sc.busy = true
+  let res = run_exists_from_body(cat, body, core, fp, tr, meta, ps, child, sc, pre)
+  sc.rb[0] = None; sc.keys[0] = None; sc.busy = false
+  match res { Ok(found) => Ok(Some(bool_to_value(if negated { !found } else { found }))); Err(e) => Err(e) }
+}
+
+fn run_scalar_agg_from_body[C : ReadCatalog](
+  cat : C, sub : SelectStmt, core : PreparedSelectCore, fp : PreparedFromPlan, tr : TableRef,
+  meta : CorrelatedFromMeta, arg_expr : Expr, ps : QueryParams, child : EvalCtx, sc : ScalarAggScratch,
+) -> Result[Value, SqlError] {
+  guard eval_correlated_from_body(cat, sub, core, fp, tr, meta, ps, child, sc.rb, sc.keys, false)?
+  is Some((src, applied, pp)) else { return Ok(Null) }
+  if src.rows.length() == 0 { return Ok(Null) }
+  let (bound_arg, arg_slot, coll) = match meta.arg_cols {
+    Some(ac) if physical_equal(ac, src.cols) => (meta.bound_arg, meta.arg_slot, meta.arg_coll)
+    _ => {
+      let c = match expr_collation_ctx(arg_expr, src.cols, child)? { Some(cc) => cc; None => sqlite_verify_core::Collation::Binary }
+      let ba = bind_expr_columns(arg_expr, src.cols)
+      let sl = scalar_agg_direct_slot(ba)
+      meta.arg_cols = Some(src.cols); meta.bound_arg = ba; meta.arg_slot = sl; meta.arg_coll = c
+      (ba, sl, c)
+    }
+  }
+  let post = build_post_where_filter(core, core.resolved_where, applied, pp.residual[0], src.cols, Some(pp), sc.keys[0])
+  let needs_ctx = match post { Some((flt, _)) => flt.needs_row_ctx() || arg_slot < 0; None => arg_slot < 0 }
+  let lctx_opt = if needs_ctx { Some(EvalCtx::{ ..child, join_key_rows: None }) } else { None }
+  let has_def = match child.deferred_rows { Some(st) => st.tables.length() > 0; None => false }
+  let jk = match post { Some((_, k)) => k; None => None }
+  let mut best : Option[Value] = None
+  for ri in 0..<src.rows.length() {
+    tick_vm_step(child.ext)?
+    let r = src.rows[ri]
+    let rctx = fill_row_ctx(lctx_opt, src, jk, ri, child)
+    if post is Some((flt, _)) && !flt.test(cat, r, ps, rctx)? { continue }
+    let v = if arg_slot >= 0 && arg_slot < r.values.length() {
+      if has_def { deferred_get_value(child.deferred_rows, src.cols, r, arg_slot)? } else { r.values[arg_slot] }
+    } else { eval_expr_ctx(cat, bound_arg, src.cols, r, None, ps, rctx)? }
+    best = update_extreme(best, v, meta.is_max, coll, child.ext.text_encoding)
+  }
+  Ok(match best { Some(v) => v; None => Null })
+}
+
+fn eval_correlated_scalar_from[C : ReadCatalog](
+  cat : C, sub : SelectStmt, cols : Array[BoundCol], row : EvalRow,
+  group : Option[Array[EvalRow]], ps : QueryParams, parent : EvalCtx,
+) -> Result[Option[Value], SqlError] {
+  guard match_correlated_from(cat, sub, parent, true) is Some((core, _, fp, tr, cond, cur_epoch)) else { return Ok(None) }
+  if core.scalar_agg_scratch is Some(sc) && sc.busy { return Ok(None) }
+  let sc = match core.scalar_agg_scratch {
+    Some(s) => s
+    None => { let s = ScalarAggScratch::{ busy: false, rb: [None], keys: [None], meta: None }; core.scalar_agg_scratch = Some(s); s }
+  }
+  let meta = if sc.meta is Some(m) && correlated_meta_matches(m, cur_epoch, fp, parent.ext, parent.ctes) { m } else {
+    guard build_correlated_from_meta(cat, sub, core, fp, tr, cond, cur_epoch, parent, true) is Some(built) else { return Ok(None) }
+    sc.meta = Some(built); built
+  }
+  guard meta.arg_expr is Some(arg_expr) else { return Ok(None) }
+  if ensure_direct_left(cat, meta, cols, ps, parent) is Some(dl) {
+    if !dl.stream_right_checked {
+      dl.stream_right_checked = true
+      dl.stream_right = build_direct_right_plan(cat, meta.step, core, arg_expr, ps, parent)
+    }
+    if dl.stream_right is Some(dr) {
+      let fill = fill_direct_left_keys(dl, row, ps)
+      if fill == 0 { clear_val_buf(dl.eq_buf); tick_vm_step(parent.ext)?; return Ok(Some(Null)) }
+      if fill > 0 {
+        sc.busy = true
+        let sres = run_direct_stream_extreme(cat, dl, dr, meta.is_max, parent)
+        sc.busy = false
+        if sres? is Some(v) { return Ok(Some(v)) }
+      } else { clear_val_buf(dl.eq_buf) }
+    }
+  }
+  let child = parent.push_outer_for_core(cat, core, cols, row, group)
+  if !check_from_plan_valid(core, fp, core.resolved_where, child) || !outer_scopes_strict_match(fp, child) { return Ok(None) }
+  sc.busy = true
+  let res = run_scalar_agg_from_body(cat, sub, core, fp, tr, meta, arg_expr, ps, child, sc)
+  sc.rb[0] = None; sc.keys[0] = None; sc.busy = false
+  match res { Ok(v) => Ok(Some(v)); Err(e) => Err(e) }
+}
