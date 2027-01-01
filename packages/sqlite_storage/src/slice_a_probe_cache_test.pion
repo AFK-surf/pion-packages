@@ -1,0 +1,195 @@
+///| Adversarial unit tests for Slice A:
+///| 1. First-probe TableLookupCache build, rowid+1 leaf slot slide, soft park_probe,
+///|    and tag_gen / shrink_memory / dirty-overlay invalidation.
+///| 2. Small PRAGMA cache_size=10 fallback preserves cache_misses parity.
+///| 3. >8 KB overflow payload cleared by clear_payload / park_probe while keeping cache.
+
+fn slice_a_fixture(rows : Int) -> (MemoryStorage, UInt, UInt) {
+  let empty = ImmBytes::new()
+  let storage = MemoryStorage::new(empty, empty)
+  let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "open writer")
+  let tx = must_write(writer.begin(), "begin tx")
+  let table = must_write(tx.allocate_table_btree(), "alloc table")
+  let index = must_write(tx.allocate_index_btree(), "alloc index")
+  let pad = Blob(Bytes::new(40).to_imm())
+  for i in 1..<(rows + 1) {
+    let rid = i.to_int64()
+    let k = Int(rid * 3L)
+    must_write(tx.insert_row(table, rid, [Int(rid * 10L), pad], false), "ins table")
+    must_write(tx.insert_entry(index, [k, Int(rid)], [s3_term(false, false), s3_term(false, false)]), "ins index")
+  }
+  must_write(tx.commit(Delete), "commit fixture")
+  (storage, table, index)
+}
+
+fn slice_a_probe_one(
+  pager : Pager, cur : IndexCursor, table : UInt, ubuf : UnboxedProbeBuf, key : Int64,
+) -> Option[Int64] {
+  ubuf.reset_bound(1, 1)
+  ubuf.set_val_int(0, key)
+  let mut got : Option[Int64] = None
+  let res : Result[Unit, StorageError] = cur.scan_range_rowids_unboxed(
+    ubuf, false, false, fn(e) { e },
+    fn(rid) {
+      let rc = cur.record_cursor()
+      if pager.seek_table_payload_raw(table, rid, [true, false], rc)? {
+        if rc.next_serial() == 1 {
+          got = Some(rc.payload().read_int(rc.body, rc.width))
+        }
+      }
+      Ok(false)
+    },
+  )
+  must_write(res, "probe_one")
+  got
+}
+
+test "slice_a: first-probe TableLookupCache, rowid+1 slide, soft park_probe, and tag_gen/dirty invalidation" {
+  let (storage, table, index) = slice_a_fixture(180)
+  let pager = parsed_pager(storage, -2000L)
+  let cur = must_write(IndexCursor::open(pager, index), "open index")
+  let ubuf = UnboxedProbeBuf::new()
+  ubuf.bind_terms([s3_term(false, false)])
+
+  // 1st probe builds TableLookupCache immediately (no cold bypass), and park_probe keeps p0 + cache.
+  require_write(slice_a_probe_one(pager, cur, table, ubuf, 30L) == Some(100L), "probe 1 value")
+  cur.park_probe()
+  require_write(cur.tree.depth == 0, "park_probe resets depth")
+  require_write(cur.tree.p0 is Some(_), "park_probe retains p0")
+  require_write(cur.tree.cached_tag_gen == pager.clean_pages.tag_gen, "park_probe records tag_gen")
+  let rc = cur.record_cursor()
+  require_write(rc.payload().bytes is None, "park_probe clears payload bytes")
+  guard rc.lookup_cache is Some(c0) else { panic("1st probe must populate TableLookupCache") }
+  require_write(c0.last_rowid == 10L && c0.last_slot_idx >= 0, "1st probe sets last_rowid and last_slot_idx")
+
+  // Sequential rowid+1 probes reuse p0 and hit O(1) last_slot_idx + 1 leaf slide.
+  for r in 11..<25 {
+    let want = (r * 10).to_int64()
+    require_write(slice_a_probe_one(pager, cur, table, ubuf, (r * 3).to_int64()) == Some(want), "seq probe")
+    cur.park_probe()
+    guard rc.lookup_cache is Some(c1) else { panic("lookup_cache must stay alive") }
+    require_write(c1.last_rowid == r.to_int64() && c1.last_slot_idx >= 0, "rowid+1 slide updates slot")
+  }
+  // Exact same rowid probe hits last_slot_idx.
+  require_write(slice_a_probe_one(pager, cur, table, ubuf, 72L) == Some(240L), "repeat probe")
+  cur.park_probe()
+
+  // Simulate SHM tag_gen advance on the same PageCache: soft stack & TableLookupCache must invalidate.
+  pager.clean_pages.tag_gen = pager.clean_pages.tag_gen + 1L
+  let new_gen = pager.clean_pages.tag_gen
+  require_write(slice_a_probe_one(pager, cur, table, ubuf, 30L) == Some(100L), "post tag_gen probe")
+  require_write(cur.tree.cached_tag_gen == -1L, "stale soft stack cleared on tag_gen mismatch")
+  guard rc.lookup_cache is Some(c2) else { panic("lookup_cache rebuilt after tag_gen advance") }
+  require_write(c2.cache_tag_gen == new_gen, "rebuilt cache carries new tag_gen")
+  cur.park_probe()
+
+  // Simulate PRAGMA shrink_memory (replaces PageCache with same tag_gen): must invalidate cleanly.
+  pager.clear_clean_page_cache()
+  require_write(slice_a_probe_one(pager, cur, table, ubuf, 33L) == Some(110L), "post shrink_memory probe")
+  require_write(cur.tree.cached_tag_gen == -1L, "stale soft stack cleared after clear_clean_page_cache")
+  cur.park_probe()
+
+  // Dirty write overlay must never read stale TableLookupCache or stale soft-parked index pages.
+  let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "reopen writer")
+  let tx = must_write(writer.begin(), "begin dirty tx")
+  must_write(tx.insert_row(table, 10L, [Int(9999L), Blob(Bytes::new(40).to_imm())], true), "dirty update")
+  let dirty_pager = Pager::{ ..pager, dirty: Some(tx.dirty) }
+  require_write(must_write(dirty_pager.seek_table_payload_raw(table, 10L, [true, false], rc), "dirty seek"), "dirty found")
+  require_write(rc.next_serial() == 1 && rc.payload().read_int(rc.body, rc.width) == 9999L, "dirty value visible")
+  must_write(tx.commit(Delete), "commit dirty tx")
+  let pager2 = parsed_pager(storage, -2000L)
+  let cur2 = must_write(IndexCursor::open(pager2, index), "open index pager2")
+  require_write(slice_a_probe_one(pager2, cur2, table, ubuf, 30L) == Some(9999L), "committed value visible")
+  cur.park()
+  cur2.park()
+}
+
+test "slice_a: small cache_size=10 park_probe fallback preserves cache_misses parity" {
+  let (storage, table, index) = slice_a_fixture(220)
+  let counted_a = TcCountedStorage::{ inner: storage, root_offset: 0L, reads: 0, root_reads: 0 }
+  let counted_b = TcCountedStorage::{ inner: storage, root_offset: 0L, reads: 0, root_reads: 0 }
+  let pager_a = must_write(Pager::open(counted_a as dyn Storage), "open pager_a")
+  let pager_b = must_write(Pager::open(counted_b as dyn Storage), "open pager_b")
+  pager_a.set_btree_cache_size(10L)
+  pager_b.set_btree_cache_size(10L)
+  let cur_a = must_write(IndexCursor::open(pager_a, index), "open cur_a")
+  let cur_b = must_write(IndexCursor::open(pager_b, index), "open cur_b")
+  let ubuf = UnboxedProbeBuf::new()
+  ubuf.bind_terms([s3_term(false, false)])
+
+  let mut saw_full_fallback = false
+  for i in 0..<60 {
+    let rid = ((i * 37) % 220 + 1).to_int64()
+    let key = rid * 3L
+    let va = slice_a_probe_one(pager_a, cur_a, table, ubuf, key)
+    let vb = slice_a_probe_one(pager_b, cur_b, table, ubuf, key)
+    require_write(va == Some(rid * 10L) && va == vb, "small cache values match")
+    cur_a.park_probe()
+    cur_b.park()
+    if pager_a.clean_pages.len >= pager_a.clean_pages.max_capacity {
+      require_write(cur_a.tree.p0 is None, "full small cache must release p0")
+      require_write(cur_a.tree.cached_tag_gen == -1L, "full small cache resets cached_tag_gen")
+      require_write(cur_a.record_cursor().lookup_cache is None, "full small cache releases lookup_cache")
+      saw_full_fallback = true
+    }
+  }
+  require_write(saw_full_fallback, "expected cache_size=10 to fill and trigger park fallback")
+  require_write(
+    counted_a.reads <= counted_b.reads,
+    "small cache park_probe must not exceed park reads: a=" + counted_a.reads.to_string() +
+    " b=" + counted_b.reads.to_string(),
+  )
+  cur_a.park()
+  cur_b.park()
+}
+
+test "slice_a: clear_payload and park_probe release >8KB overflow RawPayload.bytes" {
+  let empty = ImmBytes::new()
+  let storage = MemoryStorage::new(empty, empty)
+  let writer = must_write(WritePager::open(storage as dyn WritableStorage, 1024), "open ov writer")
+  let tx = must_write(writer.begin(), "begin ov tx")
+  let table = must_write(tx.allocate_table_btree(), "alloc ov table")
+  let index = must_write(tx.allocate_index_btree(), "alloc ov index")
+  let big_bytes = Bytes::new(12288)
+  for i in 0..<12288 { big_bytes[i] = ((i * 13) & 255).to_byte() }
+  let big_blob = Blob(big_bytes.to_imm())
+  must_write(tx.insert_row(table, 1L, [Int(42L), big_blob], false), "ins big row")
+  must_write(tx.insert_entry(index, [Int(42L), Int(1L)], [s3_term(false, false), s3_term(false, false)]), "ins big idx")
+  must_write(tx.commit(Delete), "commit ov tx")
+
+  let pager = parsed_pager(storage, -2000L)
+  let rec = RecordCursor::new()
+  require_write(must_write(pager.seek_table_payload_raw(table, 1L, [true, true], rec), "seek ov"), "ov found")
+  require_write(rec.payload().bytes is Some(_), "ov payload bytes present")
+  require_write(rec.payload().len() > 8192, "ov payload > 8KB")
+  require_write(rec.lookup_cache is Some(_), "ov seek populated lookup_cache")
+  rec.clear_payload()
+  require_write(rec.payload().bytes is None, "clear_payload releases >8KB overflow bytes")
+  require_write(rec.payload().len() == 0, "clear_payload resets payload len")
+  require_write(rec.lookup_cache is Some(_), "clear_payload preserves lookup_cache")
+
+  let cur = must_write(IndexCursor::open(pager, index), "open ov index")
+  let ubuf = UnboxedProbeBuf::new()
+  ubuf.bind_terms([s3_term(false, false)])
+  ubuf.reset_bound(1, 1)
+  ubuf.set_val_int(0, 42L)
+  let mut saw_ov_len = 0
+  let res : Result[Unit, StorageError] = cur.scan_range_rowids_unboxed(
+    ubuf, false, false, fn(e) { e },
+    fn(rid) {
+      let rc = cur.record_cursor()
+      if pager.seek_table_payload_raw(table, rid, [true, true], rc)? {
+        saw_ov_len = rc.payload().len()
+      }
+      Ok(false)
+    },
+  )
+  must_write(res, "scan ov")
+  require_write(saw_ov_len > 8192, "callback saw >8KB overflow payload")
+  require_write(cur.record_cursor().payload().bytes is None, "scan end clear_probe releases >8KB overflow bytes")
+  require_write(cur.record_cursor().lookup_cache is Some(_), "scan end preserves lookup_cache")
+  cur.park_probe()
+  require_write(cur.record_cursor().payload().bytes is None, "park_probe keeps overflow bytes None")
+  require_write(cur.record_cursor().lookup_cache is Some(_), "park_probe preserves lookup_cache")
+  cur.park()
+}

@@ -861,7 +861,10 @@ test "open_shm_snapshot fastpath uses PageCache + TableLookupCache, invalidates 
   guard shm_test_ok(ShmConn::attach(storage, true), "attach shm") is Some(conn) else { panic("attach shm") }
 
   // Tx1: open_shm_snapshot populates PageCache + TableLookupCache and sees WAL overlay v1_wal1.
-  guard shm_test_ok(wal_try_begin_read(conn, 4096, recover_storage=Some(storage)), "begin tx1") is ReadReady(snap1) else { panic("begin tx1") }
+  guard shm_test_ok(
+    wal_try_begin_read(conn, 4096, recover_storage=Some(storage)),
+    "begin tx1",
+  ) is ReadReady(snap1) else { panic("begin tx1") }
   let pager1 = shm_test_ok(Pager::open_shm_snapshot(storage as dyn Storage, snap1), "pager1")
   require_write(pager1.is_clean_view_open(), "pager1 clean view open")
   require_write(pager1.uses_clean_cache(), "pager1 uses clean cache")
@@ -880,7 +883,10 @@ test "open_shm_snapshot fastpath uses PageCache + TableLookupCache, invalidates 
   require_write(proc_exec(world, [cli, db, upd_sql]) == 0, "commit wal2")
 
   // Tx2 reuses pager1 cache: tag_gen bumps, old pager1 cache/view invalidated, pager2 reads v1_wal2!
-  guard shm_test_ok(wal_try_begin_read(conn, 4096, recover_storage=Some(storage)), "begin tx2") is ReadReady(snap2) else { panic("begin tx2") }
+  guard shm_test_ok(
+    wal_try_begin_read(conn, 4096, recover_storage=Some(storage)),
+    "begin tx2",
+  ) is ReadReady(snap2) else { panic("begin tx2") }
   let pager2 = shm_test_ok(Pager::open_shm_snapshot(storage as dyn Storage, snap2, reuse_cache=Some(pager1)), "pager2")
   require_write(!pager1.uses_clean_cache(), "pager1 cache invalidated after header change")
   require_write(!pager1.is_clean_view_open(), "pager1 clean view closed after header change")
@@ -1172,5 +1178,76 @@ test "ShmWalWriter multi-batch coalesced write and mid-commit failure rollback" 
   let _ = snap1.release()
   let _ = conn.detach()
   let _ = storage.close()
+  let _ = fs::remove_all(world, dir)
+}
+
+test "slice_a: SHM external commit advancing tag_gen invalidates soft-parked IndexCursor and TableLookupCache" (world : World) {
+  if fs::is_windows() { return () }
+  let cli = match env_get(world, "SQLITE_STORAGE_ORACLE") { Some(c) if c != "" => c; _ => "sqlite3" }
+  let dir = write_fixture_dir(world)
+  let db = fs::join(dir, "slice_a_shm.db")
+  let init_sql = "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; " +
+  "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v TEXT); CREATE INDEX idx_k ON t(k); " +
+  "INSERT INTO t VALUES(1, 10, 'v1'),(2, 20, 'v2'); PRAGMA wal_checkpoint(TRUNCATE);"
+  require_write(proc_exec(world, [cli, db, init_sql]) == 0, "init slice_a shm db")
+  let storage = shm_test_ok(FileStorage::open_shared(world, db, true, false, wal_shm=true), "open storage")
+  require_write(shm_test_ok(storage.try_lock_main(false), "lock main"), "lock main")
+  guard shm_test_ok(ShmConn::attach(storage, true), "attach shm") is Some(conn) else { panic("attach shm") }
+
+  guard shm_test_ok(
+    wal_try_begin_read(conn, 4096, recover_storage=Some(storage)),
+    "begin tx1",
+  ) is ReadReady(snap1) else { panic("begin tx1") }
+  let pager1 = shm_test_ok(Pager::open_shm_snapshot(storage as dyn Storage, snap1), "pager1")
+  let cur1 = shm_test_ok(IndexCursor::open(pager1, 3U), "open idx cur1")
+  let ubuf = UnboxedProbeBuf::new()
+  ubuf.bind_terms([IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false }])
+  ubuf.reset_bound(1, 1)
+  ubuf.set_val_int(0, 10L)
+  let mut got1 = ""
+  let r1 : Result[Unit, StorageError] = cur1.scan_range_rowids_unboxed(
+    ubuf, false, false, fn(e) { e },
+    fn(rid) {
+      let rc = cur1.record_cursor()
+      if pager1.seek_table_payload_raw(2U, rid, [true, true, true], rc)? {
+        if rc.payload().bytes is Some(b) { got1 = b.slice(rc.payload().start, rc.payload().end).to_string() }
+      }
+      Ok(false)
+    },
+  )
+  shm_test_ok(r1, "tx1 scan")
+  require_write(got1.contains("v1"), "tx1 saw v1")
+  cur1.park_probe()
+  require_write(cur1.tree.p0 is Some(_) && cur1.tree.cached_tag_gen == pager1.clean_pages.tag_gen, "tx1 soft parked")
+  require_write(cur1.record_cursor().lookup_cache is Some(_), "tx1 kept lookup_cache")
+
+  // External sqlite3 commit updates row 1 -> v2_ext and advances SHM header.
+  require_write(proc_exec(world, [cli, db, "PRAGMA wal_autocheckpoint=0; UPDATE t SET v='v2_ext' WHERE id=1;"]) == 0, "ext update")
+  guard shm_test_ok(
+    wal_try_begin_read(conn, 4096, recover_storage=Some(storage)),
+    "begin tx2",
+  ) is ReadReady(snap2) else { panic("begin tx2") }
+  let pager2 = shm_test_ok(Pager::open_shm_snapshot(storage as dyn Storage, snap2, reuse_cache=Some(pager1)), "pager2")
+  cur1.park_probe()
+  require_write(cur1.tree.p0 is None && cur1.tree.cached_tag_gen == -1L, "tag_gen advance drops stale soft stack")
+  let cur2 = shm_test_ok(IndexCursor::open(pager2, 3U), "open idx cur2")
+  let mut got2 = ""
+  let r2 : Result[Unit, StorageError] = cur2.scan_range_rowids_unboxed(
+    ubuf, false, false, fn(e) { e },
+    fn(rid) {
+      let rc = cur2.record_cursor()
+      if pager2.seek_table_payload_raw(2U, rid, [true, true, true], rc)? {
+        if rc.payload().bytes is Some(b) { got2 = b.slice(rc.payload().start, rc.payload().end).to_string() }
+      }
+      Ok(false)
+    },
+  )
+  shm_test_ok(r2, "tx2 scan")
+  require_write(got2.contains("v2_ext"), "tx2 saw v2_ext")
+  cur2.park()
+  shm_test_ok(snap2.release(), "release snap2")
+  shm_test_ok(snap1.release(), "release snap1")
+  shm_test_ok(conn.detach(), "detach conn")
+  shm_test_ok(storage.close(), "close storage")
   let _ = fs::remove_all(world, dir)
 }

@@ -59,10 +59,11 @@ pub fn RawPayload::read_varint(self : RawPayload, rel : Int, limit : Int) -> Res
 }
 
 struct TableLookupCache {
-  pager : Pager; root : UInt; usable : Int; root_page : BtreePage
+  pager : Pager; clean_pages : PageCache; root : UInt; usable : Int; root_page : BtreePage
   mut root_slot : Int; mut leaf : Option[BtreePage]; mut leaf_slot : Int
   mut leaf_path : Option[Array[BtreePage]]; mut leaf_path_slots : Option[Array[Int]]
   mut leaf_min : Int64; mut leaf_max : Int64; mut miss_streak : Int
+  cache_tag_gen : Int64; mut last_rowid : Int64; mut last_slot_idx : Int
 }
 
 /// Read-only payload cursor with in-place serial and body offsets.
@@ -162,16 +163,30 @@ fn RecordCursor::extend_keeping_header(self : RecordCursor, bytes : Bytes, start
   self.serial = 0UL; self.body = 0; self.width = 0
 }
 
-pub fn RecordCursor::clear(self : RecordCursor) -> Unit {
+pub fn RecordCursor::clear_payload(self : RecordCursor) -> Unit {
   self.parsed_cols = -1
   if self.payload.bytes is Some(_) { self.payload.clear() }
   if self.header_next >= 0 {
     self.header_start = -1; self.header_next = -1; self.header_end = 0; self.body_next = 0
     self.serial = 0UL; self.body = 0; self.width = 0
   }
+  if self.fields.length() > 4096 { self.fields = FixedArray::make(0, 0UL) }
+}
+
+pub fn RecordCursor::clear_probe(self : RecordCursor, pager : Pager) -> Unit {
+  if pager.is_clean_view_open() && pager.uses_clean_cache() &&
+  pager.clean_pages.len < pager.clean_pages.max_capacity {
+    self.clear_payload()
+    if self.lookup_cached && self.lookup_cache is None { self.lookup_cached = false; self.lookup_root = 0U }
+  } else {
+    self.clear()
+  }
+}
+
+pub fn RecordCursor::clear(self : RecordCursor) -> Unit {
+  self.clear_payload()
   self.lookup_root = 0U
   if self.lookup_cached { self.lookup_cached = false; self.lookup_cache = None }
-  if self.fields.length() > 4096 { self.fields = FixedArray::make(0, 0UL) }
 }
 
 fn read_record_varint(bytes : Bytes, start : Int, end : Int, mut value : UInt64) -> Int {
@@ -471,6 +486,7 @@ fn update_leaf_cache(
   cache : TableLookupCache, page : BtreePage, slot : Int, path : Option[Array[BtreePage]], streak : Int,
   has_lo : Bool, lo_excl : Int64, has_hi : Bool, hi : Int64,
 ) -> Unit {
+  cache.last_slot_idx = -1
   if page.count <= 0 { cache.leaf = None; cache.leaf_path = None; cache.leaf_path_slots = None; return }
   cache.miss_streak = streak
   let min_id = match rowid_at(page, 0, cache.usable) { Ok(v) => v; Err(Corrupt) | Err(Io(_)) => { cache.leaf = None; cache.leaf_path = None; cache.leaf_path_slots = None; return } }
@@ -541,36 +557,91 @@ fn Pager::descend_table_leaf_bounded(
   Err(Corrupt)
 }
 
-fn search_table_leaf[T, E](
-  pager : Pager, page : BtreePage, rowid : Int64, usable : Int, needed_cols : Array[Bool],
-  cursor : RecordCursor, map_err : (StorageError) -> E, on_row : (RecordCursor) -> Result[T, E],
-  on_overflow : Option[(Pager, BtreePage, Int, UInt64, RecordCursor) -> Result[T, E]],
-) -> Result[Option[T], E] {
-  let bytes = page.bytes; let pointers = page.pointer_start; let content = page.content_start
-  let mut low = 0; let mut high = page.count
-  while low < high {
-    let mid = low + (high - low) / 2; let at = be16(bytes, pointers + 2 * mid)
-    if at < content || at > usable - 4 { return Err(map_err(Corrupt)) }
-    let mut cell_len = 0UL; let lb0 = bytes[at].to_int()
-    let pos = if lb0 < 128 { cell_len = lb0.to_int64().to_uint64(); at + 1 }
-    else if at + 1 < usable && bytes[at + 1].to_int() < 128 { cell_len = (((lb0 & 0x7F) << 7) | bytes[at + 1].to_int()).to_int64().to_uint64(); at + 2 }
-    else { let next = read_record_varint(bytes, at, usable, mut cell_len); if next < 0 { return Err(map_err(Corrupt)) }; next }
-    if pos >= usable { return Err(map_err(Corrupt)) }
-    let b0 = bytes[pos].to_int(); let mut mid_rowid = 0L; let mut payload_pos = pos + 1
-    if b0 < 128 { mid_rowid = b0.to_int64() }
-    else if pos + 1 < usable && bytes[pos + 1].to_int() < 128 { mid_rowid = (((b0 & 0x7F) << 7) | bytes[pos + 1].to_int()).to_int64(); payload_pos = pos + 2 }
-    else { let mut v = 0UL; payload_pos = read_record_varint(bytes, pos, usable, mut v); if payload_pos < 0 { return Err(map_err(Corrupt)) }; mid_rowid = v.to_int64() }
-    if mid_rowid < rowid { low = mid + 1 } else if mid_rowid > rowid { high = mid } else {
-      if cell_len <= (usable - 35).to_int64().to_uint64() {
-        let local = cell_len.to_int(); if payload_pos < 0 || payload_pos > usable - local { return Err(map_err(Corrupt)) }
-        cursor.reset_range(bytes, payload_pos, payload_pos + local, local); return Ok(Some(on_row(cursor)?))
+fn find_in_table_leaf(
+  page : BtreePage, rowid : Int64, usable : Int, cursor : RecordCursor, use_hint : Bool, mut cell_len_out : UInt64,
+) -> Result[Int, StorageError] {
+  let bytes = page.bytes; let pointers = page.pointer_start; let content = page.content_start; let count = page.count
+  if use_hint && cursor.lookup_cache is Some(c) {
+    let last_idx = c.last_slot_idx
+    if last_idx >= 0 {
+      let probe_idx = if rowid == c.last_rowid && last_idx < count {
+        last_idx
+      } else if c.last_rowid < 9223372036854775807L && rowid == c.last_rowid + 1L && last_idx + 1 < count {
+        last_idx + 1
+      } else { -1 }
+      if probe_idx >= 0 {
+        let at = be16(bytes, pointers + 2 * probe_idx)
+        if at < content || at > usable - 4 { return Err(Corrupt) }
+        let mut cell_len = 0UL; let lb0 = bytes[at].to_int()
+        let pos = if lb0 < 128 { cell_len = lb0.to_int64().to_uint64(); at + 1 }
+        else if at + 1 < usable && bytes[at + 1].to_int() < 128 {
+          cell_len = (((lb0 & 0x7F) << 7) | bytes[at + 1].to_int()).to_int64().to_uint64(); at + 2
+        } else {
+          let next = read_record_varint(bytes, at, usable, mut cell_len); if next < 0 { return Err(Corrupt) }; next
+        }
+        if pos >= usable { return Err(Corrupt) }
+        let b0 = bytes[pos].to_int(); let mut mid_rowid = 0L; let mut payload_pos = pos + 1
+        if b0 < 128 { mid_rowid = b0.to_int64() }
+        else if pos + 1 < usable && bytes[pos + 1].to_int() < 128 {
+          mid_rowid = (((b0 & 0x7F) << 7) | bytes[pos + 1].to_int()).to_int64(); payload_pos = pos + 2
+        } else {
+          let mut v = 0UL; payload_pos = read_record_varint(bytes, pos, usable, mut v)
+          if payload_pos < 0 { return Err(Corrupt) }; mid_rowid = v.to_int64()
+        }
+        if mid_rowid == rowid {
+          c.last_rowid = rowid; c.last_slot_idx = probe_idx; cell_len_out = cell_len; return Ok(payload_pos)
+        }
       }
-      if on_overflow is Some(run) { return Ok(Some(run(pager, page, payload_pos, cell_len, cursor)?)) }
-      let (ob, os, oe, rl) = match load_table_overflow_range(pager, page, payload_pos, cell_len, Some(needed_cols)) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
-      cursor.reset_range(ob, os, oe, rl); return Ok(Some(on_row(cursor)?))
     }
   }
-  Ok(None)
+  let mut low = 0; let mut high = count
+  while low < high {
+    let mid = low + (high - low) / 2; let at = be16(bytes, pointers + 2 * mid)
+    if at < content || at > usable - 4 { return Err(Corrupt) }
+    let mut cell_len = 0UL; let lb0 = bytes[at].to_int()
+    let pos = if lb0 < 128 { cell_len = lb0.to_int64().to_uint64(); at + 1 }
+    else if at + 1 < usable && bytes[at + 1].to_int() < 128 {
+      cell_len = (((lb0 & 0x7F) << 7) | bytes[at + 1].to_int()).to_int64().to_uint64(); at + 2
+    } else {
+      let next = read_record_varint(bytes, at, usable, mut cell_len); if next < 0 { return Err(Corrupt) }; next
+    }
+    if pos >= usable { return Err(Corrupt) }
+    let b0 = bytes[pos].to_int(); let mut mid_rowid = 0L; let mut payload_pos = pos + 1
+    if b0 < 128 { mid_rowid = b0.to_int64() }
+    else if pos + 1 < usable && bytes[pos + 1].to_int() < 128 {
+      mid_rowid = (((b0 & 0x7F) << 7) | bytes[pos + 1].to_int()).to_int64(); payload_pos = pos + 2
+    } else {
+      let mut v = 0UL; payload_pos = read_record_varint(bytes, pos, usable, mut v)
+      if payload_pos < 0 { return Err(Corrupt) }; mid_rowid = v.to_int64()
+    }
+    if mid_rowid < rowid { low = mid + 1 } else if mid_rowid > rowid { high = mid } else {
+      if use_hint && cursor.lookup_cache is Some(c) { c.last_rowid = rowid; c.last_slot_idx = mid }
+      cell_len_out = cell_len; return Ok(payload_pos)
+    }
+  }
+  Ok(-1)
+}
+
+fn search_table_leaf[T, E](
+  pager : Pager, page : BtreePage, rowid : Int64, usable : Int, needed_cols : Array[Bool],
+  cursor : RecordCursor, use_hint : Bool, map_err : (StorageError) -> E, on_row : (RecordCursor) -> Result[T, E],
+  on_overflow : Option[(Pager, BtreePage, Int, UInt64, RecordCursor) -> Result[T, E]],
+) -> Result[Option[T], E] {
+  let mut cell_len = 0UL
+  let payload_pos = match find_in_table_leaf(page, rowid, usable, cursor, use_hint, mut cell_len) {
+    Ok(pos) => pos; Err(e) => return Err(map_err(e))
+  }
+  if payload_pos < 0 { return Ok(None) }
+  if cell_len <= (usable - 35).to_int64().to_uint64() {
+    let local = cell_len.to_int()
+    if payload_pos > usable - local { return Err(map_err(Corrupt)) }
+    cursor.reset_range(page.bytes, payload_pos, payload_pos + local, local); return Ok(Some(on_row(cursor)?))
+  }
+  if on_overflow is Some(run) { return Ok(Some(run(pager, page, payload_pos, cell_len, cursor)?)) }
+  let (ob, os, oe, rl) = match load_table_overflow_range(pager, page, payload_pos, cell_len, Some(needed_cols)) {
+    Ok(v) => v; Err(e) => return Err(map_err(e))
+  }
+  cursor.reset_range(ob, os, oe, rl); Ok(Some(on_row(cursor)?))
 }
 
 fn Pager::descend_table_leaf(self : Pager, start : BtreePage, rowid : Int64, usable : Int, record_path : Bool, mut path : Option[Array[BtreePage]]) -> Result[BtreePage, StorageError] {
@@ -587,10 +658,53 @@ fn Pager::descend_table_leaf(self : Pager, start : BtreePage, rowid : Int64, usa
 }
 
 fn search_table_leaf_seek(
-  pager : Pager, page : BtreePage, rowid : Int64, usable : Int, needed_cols : Array[Bool], cursor : RecordCursor,
+  pager : Pager, page : BtreePage, rowid : Int64, usable : Int, needed_cols : Array[Bool],
+  cursor : RecordCursor, use_hint : Bool,
 ) -> Result[Bool, StorageError] {
-  let bytes = page.bytes; let pointers = page.pointer_start; let content = page.content_start
-  let mut low = 0; let mut high = page.count
+  let bytes = page.bytes; let pointers = page.pointer_start; let content = page.content_start; let count = page.count
+  if use_hint {
+    if cursor.lookup_cache is Some(c) {
+      let last_idx = c.last_slot_idx
+      if last_idx >= 0 {
+        let probe_idx = if rowid == c.last_rowid && last_idx < count {
+          last_idx
+        } else if c.last_rowid < 9223372036854775807L && rowid == c.last_rowid + 1L && last_idx + 1 < count {
+          last_idx + 1
+        } else { -1 }
+        if probe_idx >= 0 {
+          let at = be16(bytes, pointers + 2 * probe_idx)
+          if at < content || at > usable - 4 { return Err(Corrupt) }
+          let mut cell_len = 0UL; let lb0 = bytes[at].to_int()
+          let pos = if lb0 < 128 { cell_len = lb0.to_int64().to_uint64(); at + 1 }
+          else if at + 1 < usable && bytes[at + 1].to_int() < 128 {
+            cell_len = (((lb0 & 0x7F) << 7) | bytes[at + 1].to_int()).to_int64().to_uint64(); at + 2
+          } else {
+            let next = read_record_varint(bytes, at, usable, mut cell_len); if next < 0 { return Err(Corrupt) }; next
+          }
+          if pos >= usable { return Err(Corrupt) }
+          let b0 = bytes[pos].to_int(); let mut mid_rowid = 0L; let mut payload_pos = pos + 1
+          if b0 < 128 { mid_rowid = b0.to_int64() }
+          else if pos + 1 < usable && bytes[pos + 1].to_int() < 128 {
+            mid_rowid = (((b0 & 0x7F) << 7) | bytes[pos + 1].to_int()).to_int64(); payload_pos = pos + 2
+          } else {
+            let mut v = 0UL; payload_pos = read_record_varint(bytes, pos, usable, mut v)
+            if payload_pos < 0 { return Err(Corrupt) }; mid_rowid = v.to_int64()
+          }
+          if mid_rowid == rowid {
+            c.last_rowid = rowid; c.last_slot_idx = probe_idx
+            if cell_len <= (usable - 35).to_int64().to_uint64() {
+              let local = cell_len.to_int()
+              if payload_pos > usable - local { return Err(Corrupt) }
+              cursor.reset_range(bytes, payload_pos, payload_pos + local, local); return Ok(true)
+            }
+            let (ob, os, oe, rl) = load_table_overflow_range(pager, page, payload_pos, cell_len, Some(needed_cols))?
+            cursor.reset_range(ob, os, oe, rl); return Ok(true)
+          }
+        }
+      }
+    }
+  }
+  let mut low = 0; let mut high = count
   while low < high {
     let mid = low + (high - low) / 2; let at = be16(bytes, pointers + 2 * mid)
     if at < content || at > usable - 4 { return Err(Corrupt) }
@@ -599,8 +713,7 @@ fn search_table_leaf_seek(
     else if at + 1 < usable && bytes[at + 1].to_int() < 128 {
       cell_len = (((lb0 & 0x7F) << 7) | bytes[at + 1].to_int()).to_int64().to_uint64(); at + 2
     } else {
-      let next = read_record_varint(bytes, at, usable, mut cell_len)
-      if next < 0 { return Err(Corrupt) }; next
+      let next = read_record_varint(bytes, at, usable, mut cell_len); if next < 0 { return Err(Corrupt) }; next
     }
     if pos >= usable { return Err(Corrupt) }
     let b0 = bytes[pos].to_int(); let mut mid_rowid = 0L; let mut payload_pos = pos + 1
@@ -612,9 +725,10 @@ fn search_table_leaf_seek(
       if payload_pos < 0 { return Err(Corrupt) }; mid_rowid = v.to_int64()
     }
     if mid_rowid < rowid { low = mid + 1 } else if mid_rowid > rowid { high = mid } else {
+      if use_hint { if cursor.lookup_cache is Some(c) { c.last_rowid = rowid; c.last_slot_idx = mid } }
       if cell_len <= (usable - 35).to_int64().to_uint64() {
         let local = cell_len.to_int()
-        if payload_pos < 0 || payload_pos > usable - local { return Err(Corrupt) }
+        if payload_pos > usable - local { return Err(Corrupt) }
         cursor.reset_range(bytes, payload_pos, payload_pos + local, local); return Ok(true)
       }
       let (ob, os, oe, rl) = load_table_overflow_range(pager, page, payload_pos, cell_len, Some(needed_cols))?
@@ -625,44 +739,62 @@ fn search_table_leaf_seek(
 }
 
 fn Pager::resolve_table_leaf_cached(
-  self : Pager, root : UInt, rowid : Int64, cursor : RecordCursor,
+  self : Pager, root : UInt, rowid : Int64, cursor : RecordCursor, mut use_hint : Bool,
 ) -> Result[BtreePage, StorageError] {
+  let clean_pages = self.clean_pages
+  let tag_gen = clean_pages.tag_gen
   let cache = match cursor.lookup_cache {
-    Some(c) if physical_equal(c.pager, self) && c.root == root => {
+    Some(c) if physical_equal(c.pager, self) && c.root == root &&
+    physical_equal(c.clean_pages, clean_pages) && c.cache_tag_gen == tag_gen => {
       if self.lease is Some(mark) && !mark.open { return Err(Io("SQLite WAL snapshot is closed")) }
-      c.root_slot = touch_cache_slot(self.clean_pages, c.root_page, c.root_slot, true); c
+      let rs = c.root_slot
+      if rs < 0 || rs >= clean_pages.tags.length() || clean_pages.tags[rs] != (root.to_uint64() | 0x100000000UL) {
+        c.root_slot = touch_cache_slot(clean_pages, c.root_page, rs, true)
+      }
+      c
     }
-    Some(_) => { cursor.lookup_cache = None; return self.resolve_table_leaf_uncached(root, rowid) }
-    None => {
-      if cursor.lookup_cached { return self.resolve_table_leaf_uncached(root, rowid) }
+    Some(c) if !physical_equal(c.pager, self) => {
+      cursor.lookup_cache = None; use_hint = false; return self.resolve_table_leaf_uncached(root, rowid)
+    }
+    _ => {
+      if cursor.lookup_cache is None && cursor.lookup_cached {
+        use_hint = false; return self.resolve_table_leaf_uncached(root, rowid)
+      }
       if root > self.page_count || !valid_page_number(self.header.page_size, root) { return Err(Corrupt) }
       let usable = self.header.usable; if usable < 480 || usable > 65536 { return Err(Corrupt) }
       let root_page = read_node(self, root, true, true)?
-      let root_slot = touch_cache_slot(self.clean_pages, root_page, self.clean_pages.last_slot, true)
+      let root_slot = touch_cache_slot(clean_pages, root_page, clean_pages.last_slot, true)
       let c = TableLookupCache::{
-        pager: self, root, usable, root_page, root_slot, leaf: None, leaf_slot: -1,
+        pager: self, clean_pages, root, usable, root_page, root_slot, leaf: None, leaf_slot: -1,
         leaf_path: None, leaf_path_slots: None, leaf_min: 0L, leaf_max: 0L, miss_streak: 0,
+        cache_tag_gen: tag_gen, last_rowid: 0L, last_slot_idx: -1,
       }
-      cursor.lookup_cached = true; cursor.lookup_cache = Some(c); c
+      cursor.lookup_root = root; cursor.lookup_cached = true; cursor.lookup_cache = Some(c); c
     }
   }
-  if cache.root_page.kind is TableLeaf { return Ok(cache.root_page) }
+  if cache.root_page.kind is TableLeaf { use_hint = true; return Ok(cache.root_page) }
   if cache.leaf is Some(leaf) && rowid >= cache.leaf_min && rowid <= cache.leaf_max {
     cache.miss_streak = 0
     if cache.leaf_path is Some(mp) && cache.leaf_path_slots is Some(ms) {
-      for i in 0..<mp.length() { ms[i] = touch_cache_slot(self.clean_pages, mp[i], ms[i], true) }
+      for i in 0..<mp.length() { ms[i] = touch_cache_slot(clean_pages, mp[i], ms[i], true) }
     }
-    cache.leaf_slot = touch_cache_slot(self.clean_pages, leaf, cache.leaf_slot, false)
+    cache.leaf_slot = touch_cache_slot(clean_pages, leaf, cache.leaf_slot, false)
+    use_hint = true
     return Ok(leaf)
   }
   // Scattered lookups miss the cached leaf again and again: refresh it on misses 1, 2, then every 4th up to 16 and
   // every 16th after that. The other misses keep the cached leaf and descend without tracking separator bounds.
-  let streak = if cache.miss_streak < 1073741823 { cache.miss_streak + 1 } else { 16 }
+  let streak = if cache.leaf is None { 0 } else if cache.miss_streak < 1073741823 { cache.miss_streak + 1 } else { 16 }
   let want_update = streak < 3 || (streak < 16 && (streak & 3) == 0) || (streak & 15) == 0
   if !want_update {
     let mut no_path : Option[Array[BtreePage]] = None
     let leaf = self.descend_table_leaf(cache.root_page, rowid, cache.usable, false, mut no_path)?
-    if leaf.count <= 0 { cache.leaf = None; cache.leaf_path = None; cache.leaf_path_slots = None } else { cache.miss_streak = streak }
+    if leaf.count <= 0 {
+      cache.leaf = None; cache.leaf_path = None; cache.leaf_path_slots = None; cache.last_slot_idx = -1
+    } else {
+      cache.miss_streak = streak
+    }
+    use_hint = false
     return Ok(leaf)
   }
   let mut path : Option[Array[BtreePage]] = None
@@ -670,7 +802,8 @@ fn Pager::resolve_table_leaf_cached(
   let leaf = self.descend_table_leaf_bounded(
     cache.root_page, rowid, cache.usable, true, mut path, mut has_lo, mut lo_excl, mut has_hi, mut hi,
   )?
-  update_leaf_cache(cache, leaf, self.clean_pages.last_slot, path, streak, has_lo, lo_excl, has_hi, hi)
+  update_leaf_cache(cache, leaf, clean_pages.last_slot, path, streak, has_lo, lo_excl, has_hi, hi)
+  use_hint = cache.leaf is Some(_)
   Ok(leaf)
 }
 
@@ -783,13 +916,13 @@ pub fn Pager::seek_table_payload_raw(
 ) -> Result[Bool, StorageError] {
   if self.page_count == 0U && root == 1U { return Ok(false) }
   if self.dirty is None && self.uses_clean_cache() {
-    let leaf = if cursor.lookup_root == root {
-      self.resolve_table_leaf_cached(root, rowid, cursor)?
-    } else {
-      cursor.lookup_root = root; if cursor.lookup_cached { cursor.lookup_cached = false; cursor.lookup_cache = None }
-      self.resolve_table_leaf_uncached(root, rowid)?
+    if cursor.lookup_root != root {
+      cursor.lookup_root = root
+      if cursor.lookup_cached { cursor.lookup_cached = false; cursor.lookup_cache = None }
     }
-    return search_table_leaf_seek(self, leaf, rowid, self.header.usable, needed_cols, cursor)
+    let mut use_hint = false
+    let leaf = self.resolve_table_leaf_cached(root, rowid, cursor, mut use_hint)?
+    return search_table_leaf_seek(self, leaf, rowid, self.header.usable, needed_cols, cursor, use_hint)
   }
   match self.locate_table_cell_direct(root, rowid)? {
     None => Ok(false)
@@ -811,17 +944,9 @@ fn Pager::find_table_payload_cached[T, E](
   cursor : RecordCursor, map_err : (StorageError) -> E, on_row : (RecordCursor) -> Result[T, E],
   on_overflow : Option[(Pager, BtreePage, Int, UInt64, RecordCursor) -> Result[T, E]],
 ) -> Result[Option[T], E] {
-  let leaf = match self.resolve_table_leaf_cached(root, rowid, cursor) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
-  search_table_leaf(self, leaf, rowid, self.header.usable, needed_cols, cursor, map_err, on_row, on_overflow)
-}
-
-fn Pager::find_table_payload_uncached[T, E](
-  self : Pager, root : UInt, rowid : Int64, needed_cols : Array[Bool],
-  cursor : RecordCursor, map_err : (StorageError) -> E, on_row : (RecordCursor) -> Result[T, E],
-  on_overflow : Option[(Pager, BtreePage, Int, UInt64, RecordCursor) -> Result[T, E]],
-) -> Result[Option[T], E] {
-  let leaf = match self.resolve_table_leaf_uncached(root, rowid) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
-  search_table_leaf(self, leaf, rowid, self.header.usable, needed_cols, cursor, map_err, on_row, on_overflow)
+  let mut use_hint = false
+  let leaf = match self.resolve_table_leaf_cached(root, rowid, cursor, mut use_hint) { Ok(v) => v; Err(e) => return Err(map_err(e)) }
+  search_table_leaf(self, leaf, rowid, self.header.usable, needed_cols, cursor, use_hint, map_err, on_row, on_overflow)
 }
 
 fn Pager::find_table_payload_direct[T, E](
@@ -867,9 +992,11 @@ fn Pager::find_table_payload_impl[T, E](
 ) -> Result[Option[T], E] {
   if self.page_count == 0U && root == 1U { return Ok(None) }
   if self.dirty is None && self.uses_clean_cache() {
-    if cursor.lookup_root == root { return self.find_table_payload_cached(root, rowid, needed_cols, cursor, map_err, on_row, on_overflow) }
-    cursor.lookup_root = root; if cursor.lookup_cached { cursor.lookup_cached = false; cursor.lookup_cache = None }
-    return self.find_table_payload_uncached(root, rowid, needed_cols, cursor, map_err, on_row, on_overflow)
+    if cursor.lookup_root != root {
+      cursor.lookup_root = root
+      if cursor.lookup_cached { cursor.lookup_cached = false; cursor.lookup_cache = None }
+    }
+    return self.find_table_payload_cached(root, rowid, needed_cols, cursor, map_err, on_row, on_overflow)
   }
   self.find_table_payload_direct(root, rowid, needed_cols, cursor, map_err, on_row, on_overflow)
 }
@@ -1962,7 +2089,7 @@ pub fn IndexCursor::scan_range_raw_unboxed_ctx[C, E](
   ctx : C, map_err : (StorageError) -> E, visit : (C, RecordCursor) -> Result[Bool, E],
 ) -> Result[Unit, E] {
   let res = self.scan_raw_unboxed_ctx_body(ubuf, reverse, seek_strict, ctx, map_err, visit)
-  if self.row_cursor is Some(r) { r.clear() }; res
+  if self.row_cursor is Some(r) { r.clear_payload() }; res
 }
 
 fn IndexCursor::scan_rowids_unboxed_ctx_body[C, E](
@@ -2004,7 +2131,7 @@ pub fn IndexCursor::scan_range_rowids_unboxed_ctx[C, E](
   ctx : C, map_err : (StorageError) -> E, visit : (C, Int64) -> Result[Bool, E],
 ) -> Result[Unit, E] {
   let res = self.scan_rowids_unboxed_ctx_body(ubuf, reverse, seek_strict, ctx, map_err, visit)
-  if self.row_cursor is Some(r) { r.clear() }; res
+  if self.row_cursor is Some(r) { r.clear_payload() }; res
 }
 
 fn IndexCursor::scan_raw_unboxed_body[E](
@@ -2046,7 +2173,7 @@ pub fn IndexCursor::scan_range_raw_unboxed[E](
   map_err : (StorageError) -> E, visit : (RecordCursor) -> Result[Bool, E],
 ) -> Result[Unit, E] {
   let res = self.scan_raw_unboxed_body(ubuf, reverse, seek_strict, map_err, visit)
-  if self.row_cursor is Some(r) { r.clear() }; res
+  if self.row_cursor is Some(r) { r.clear_payload() }; res
 }
 
 fn IndexCursor::scan_rowids_unboxed_body[E](
@@ -2088,7 +2215,7 @@ pub fn IndexCursor::scan_range_rowids_unboxed[E](
   map_err : (StorageError) -> E, visit : (Int64) -> Result[Bool, E],
 ) -> Result[Unit, E] {
   let res = self.scan_rowids_unboxed_body(ubuf, reverse, seek_strict, map_err, visit)
-  if self.row_cursor is Some(r) { r.clear() }; res
+  if self.row_cursor is Some(r) { r.clear_payload() }; res
 }
 
 /// Positions this index cursor at the first (reverse=false) or last (reverse=true)
