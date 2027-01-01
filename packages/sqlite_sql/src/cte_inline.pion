@@ -85,6 +85,34 @@ fn inline_single_ref_ctes_flagged(stmt : SelectStmt, flatten : Bool = true) -> (
   }
   let mut body = SelectStmt::{ ..stmt, with_clause: None }
   let mut changed = false
+  // Prune unreachable CTEs so unused definitions do not inflate ref counts or materialize.
+  let reachable : Array[Bool] = Array::make(ctes.length(), false)
+  for i in 0..<ctes.length() {
+    if ctes[i] is Some(cte) && count_cte_refs_select(body, cte.name, false).0 > 0 {
+      reachable[i] = true
+    }
+  }
+  let mut grew = true
+  while grew {
+    grew = false
+    for j in 0..<ctes.length() {
+      if reachable[j] && ctes[j] is Some(other) {
+        for i in 0..<ctes.length() {
+          if !reachable[i] && i != j && ctes[i] is Some(cte) &&
+          count_cte_refs_select(other.query, cte.name, false).0 > 0 {
+            reachable[i] = true
+            grew = true
+          }
+        }
+      }
+    }
+  }
+  for i in 0..<ctes.length() {
+    if !reachable[i] && ctes[i] is Some(_) {
+      ctes[i] = None
+      changed = true
+    }
+  }
   for i in 0..<ctes.length() {
     guard ctes[i] is Some(cte) && !(cte.materialized is CteMaterialized) &&
     !cte_is_self_recursive(cte) && !select_references_table_any(cte.query, cte.name) else { continue }
@@ -107,13 +135,25 @@ fn inline_single_ref_ctes_flagged(stmt : SelectStmt, flatten : Bool = true) -> (
         if b { blocked = true }
       }
     }
-    if total_refs == 1 && !blocked {
+    let can_multi_inline = total_refs > 1 && !blocked && cte_is_simple_flattenable(cte.query) &&
+    cte_refs_from_only_select(body, cte.name) &&
+    cte_refs_from_only_others(ctes, i, cte.name)
+    if (total_refs == 1 && !blocked) || can_multi_inline {
       let inlined_query = inline_single_ref_ctes(cte.query, flatten=flatten)
       if apply_cte_column_aliases(CteDef::{ ..cte, query: inlined_query }) is Some(rep) {
-        if body_refs == 1 {
+        if body_refs > 0 {
           body = subst_cte_in_select(body, cte.name, rep, flatten)
-        } else if target_cte >= 0 && ctes[target_cte] is Some(other) {
-          ctes[target_cte] = Some(CteDef::{ ..other, query: subst_cte_in_select(other.query, cte.name, rep, flatten) })
+        }
+        if total_refs == 1 {
+          if body_refs == 0 && target_cte >= 0 && ctes[target_cte] is Some(other) {
+            ctes[target_cte] = Some(CteDef::{ ..other, query: subst_cte_in_select(other.query, cte.name, rep, flatten) })
+          }
+        } else {
+          for j in 0..<ctes.length() {
+            if j != i && ctes[j] is Some(other) && count_cte_refs_select(other.query, cte.name, false).0 > 0 {
+              ctes[j] = Some(CteDef::{ ..other, query: subst_cte_in_select(other.query, cte.name, rep, flatten) })
+            }
+          }
         }
         ctes[i] = None
         changed = true
@@ -332,11 +372,155 @@ fn expr_is_pure_passthrough(e : Expr) -> Bool {
   }
 }
 
+fn is_pure_builtin_tvf(name : String) -> Bool {
+  let low = ascii_lower_string(name)
+  low == "json_each" || low == "json_tree"
+}
+
+fn is_pure_builtin_scalar_fn(name : String, argc : Int) -> Bool {
+  let low = ascii_lower_string(name)
+  if low == "min" || low == "max" { return argc >= 2 }
+  low == "abs" || low == "char" || low == "coalesce" || low == "hex" || low == "ifnull" ||
+  low == "iif" || low == "instr" || low == "length" || low == "lower" || low == "ltrim" ||
+  low == "nullif" || low == "octet_length" || low == "printf" || low == "quote" ||
+  low == "replace" || low == "round" || low == "rtrim" || low == "sign" || low == "substr" ||
+  low == "substring" || low == "trim" || low == "typeof" || low == "unicode" || low == "upper" ||
+  low == "unhex" || low == "json" || low == "json_array" || low == "json_array_length" ||
+  low == "json_extract" || low == "json_insert" || low == "json_object" || low == "json_patch" ||
+  low == "json_quote" || low == "json_remove" || low == "json_replace" || low == "json_set" ||
+  low == "json_type" || low == "json_valid"
+}
+
+fn expr_is_pure_deterministic(e : Expr) -> Bool {
+  match e {
+    Column(_, _) | BoundColumn(_) | ColumnSlot(_, _, _) | NullLit | IntLit(_) | RealLit(_) |
+    StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
+    Unary(_, a) | IsNull(a, _) | IsBool(a, _, _) | Cast(a, _) | Collate(a, _) =>
+    expr_is_pure_deterministic(a)
+    Binary(_, a, b) | Glob(a, b, _) =>
+    expr_is_pure_deterministic(a) && expr_is_pure_deterministic(b)
+    Between(a, b, c, _) =>
+    expr_is_pure_deterministic(a) && expr_is_pure_deterministic(b) && expr_is_pure_deterministic(c)
+    Like(a, b, esc, _) =>
+    expr_is_pure_deterministic(a) && expr_is_pure_deterministic(b) &&
+    match esc { Some(c) => expr_is_pure_deterministic(c); None => true }
+    InList(v, items, _) => {
+      if !expr_is_pure_deterministic(v) { return false }
+      for it in items { if !expr_is_pure_deterministic(it) { return false } }
+      true
+    }
+    Case(base, whens, els) => {
+      if base is Some(b) && !expr_is_pure_deterministic(b) { return false }
+      for br in whens {
+        if !expr_is_pure_deterministic(br.0) || !expr_is_pure_deterministic(br.1) { return false }
+      }
+      match els { Some(el) => expr_is_pure_deterministic(el); None => true }
+    }
+    Call(fn_name, dist, args, is_star) => {
+      if dist || is_star || !is_pure_builtin_scalar_fn(fn_name, args.length()) { return false }
+      for a in args { if !expr_is_pure_deterministic(a) { return false } }
+      true
+    }
+    WindowCall(_, _, _, _, _, _, _) | Subquery(_) | Exists(_, _) | InSubquery(_, _, _) |
+    Match(_, _, _) | MatchRowids(_, _, _) | RowValue(_) | RaiseExpr(_, _) => false
+  }
+}
+
+fn cte_is_simple_flattenable(q : SelectStmt) -> Bool {
+  if q.with_clause is Some(_) || q.values_rows is Some(_) || q.compound_terms.length() > 0 ||
+  q.distinct || q.group_by.length() > 0 || q.having is Some(_) || q.windows.length() > 0 ||
+  q.order_by.length() > 0 || q.limit is Some(_) || q.offset is Some(_) {
+    return false
+  }
+  match q.from {
+    Some(RefTable(_, _, _, NoIndexHint)) => ()
+    Some(RefTableValued(fn_name, args, _)) => {
+      if !is_pure_builtin_tvf(fn_name) { return false }
+      for a in args { if !expr_is_pure_deterministic(a) { return false } }
+    }
+    _ => return false
+  }
+  if q.columns.length() == 0 { return false }
+  for item in q.columns {
+    guard item is Expr(e, _, _) && expr_is_pure_deterministic(e) else { return false }
+  }
+  if q.where_clause is Some(w) && !expr_is_pure_deterministic(w) { return false }
+  true
+}
+
+fn cte_refs_from_only_others(ctes : Array[Option[CteDef]], skip : Int, name : String) -> Bool {
+  for j in 0..<ctes.length() {
+    if j != skip && ctes[j] is Some(other) && !cte_refs_from_only_select(other.query, name) {
+      return false
+    }
+  }
+  true
+}
+
+fn cte_refs_from_only_select(sel : SelectStmt, name : String) -> Bool {
+  if sel.with_clause is Some(wc) {
+    for cte in wc.ctes { if ascii_eq_ignore_case(cte.name, name) { return true } }
+    for cte in wc.ctes { if count_cte_refs_select(cte.query, name, false).0 > 0 { return false } }
+  }
+  let bad = [false]
+  let expr_check = fn(e : Expr) {
+    visit_expr_subqueries(e, fn(sub) {
+      if count_cte_refs_select(sub, name, false).0 > 0 { bad[0] = true }
+    }, visit_in=fn(sub) {
+      if count_cte_refs_select(sub, name, false).0 > 0 { bad[0] = true }
+    })
+  }
+  collect_select_items(sel.columns, expr_check)
+  if sel.values_rows is Some(vrows) { for r in vrows { for e in r { expr_check(e) } } }
+  visit_optional_expr(sel.where_clause, expr_check)
+  for g in sel.group_by { expr_check(g) }
+  visit_optional_expr(sel.having, expr_check)
+  for wd in sel.windows { collect_window_tables(wd.spec, expr_check) }
+  for ob in sel.order_by { expr_check(ob.expr) }
+  visit_optional_expr(sel.limit, expr_check)
+  visit_optional_expr(sel.offset, expr_check)
+  if sel.from is Some(tref) && !cte_refs_from_only_tref(tref, name, expr_check) { return false }
+  if bad[0] { return false }
+  for term in sel.compound_terms {
+    if !cte_refs_from_only_select(term.1, name) { return false }
+  }
+  true
+}
+
+fn cte_refs_from_only_tref(tref : TableRef, name : String, expr_check : (Expr) -> Unit) -> Bool {
+  match tref {
+    RefTable(None, tbl, _, NoIndexHint) if ascii_eq_ignore_case(tbl, name) => true
+    RefTable(_, _, _, _) => true
+    RefTableValued(_, args, _) => { for a in args { expr_check(a) }; true }
+    RefSubquery(sub, _) => count_cte_refs_select(sub, name, false).0 == 0
+    RefJoin(l, jt, r, cond) => {
+      if !(jt is Inner || jt is Cross) {
+        let has_ref = count_cte_refs_tref_only(l, name) + count_cte_refs_tref_only(r, name) > 0
+        if has_ref { return false }
+      }
+      if cond is JoinOn(e) { expr_check(e) }
+      cte_refs_from_only_tref(l, name, expr_check) && cte_refs_from_only_tref(r, name, expr_check)
+    }
+  }
+}
+
+fn count_cte_refs_tref_only(tref : TableRef, name : String) -> Int {
+  match tref {
+    RefTable(None, tbl, _, _) if ascii_eq_ignore_case(tbl, name) => 1
+    RefJoin(l, _, r, _) => count_cte_refs_tref_only(l, name) + count_cte_refs_tref_only(r, name)
+    _ => 0
+  }
+}
+
 ///| Flattens `SELECT ... FROM (<simple inner>) [AS alias] ...` into a single SELECT
 ///| when every projected inner column is a pure column/literal/param reference and
 ///| all outer column references resolve unambiguously to the inner projection.
 fn try_flatten_from_subquery(outer : SelectStmt) -> SelectStmt {
-  guard outer.values_rows is None && outer.compound_terms.length() == 0 else { return outer }
+  guard outer.values_rows is None else { return outer }
+  if outer.from is Some(RefJoin(_, _, _, _)) {
+    return flatten_join_subqueries(outer)
+  }
+  guard outer.compound_terms.length() == 0 else { return outer }
   guard outer.from is Some(RefSubquery(inner, sub_alias_opt)) else { return outer }
   if inner.with_clause is Some(_) || inner.values_rows is Some(_) || inner.compound_terms.length() > 0 ||
   inner.distinct || inner.from is None || inner.group_by.length() > 0 || inner.having is Some(_) ||
@@ -487,6 +671,273 @@ fn try_flatten_from_subquery(outer : SelectStmt) -> SelectStmt {
     order_by: new_ob,
     limit: if lift_inner_ord_lim { inner.limit } else { opt(outer.limit) },
     offset: if lift_inner_ord_lim { inner.offset } else { opt(outer.offset) },
+  }
+}
+
+fn flatten_join_subqueries(outer : SelectStmt) -> SelectStmt {
+  guard outer.values_rows is None else { return outer }
+  guard outer.from is Some(root_tref) else { return outer }
+  let is_compound = outer.compound_terms.length() > 0
+  let sub_aliases : Map[String, Bool] = Map::new()
+  let used_leaf_aliases : Map[String, Bool] = Map::new()
+  let unflattened_aliases : Map[String, Bool] = Map::new()
+  let qualified_map : Map[String, Expr] = Map::new()
+  let unqualified_map : Map[String, Option[Expr]] = Map::new()
+  let lifted_wheres : Array[Expr] = []
+  let has_unflattened = [false]
+  let flattened_count = [0]
+  let ok = [true]
+  collect_unflattened_join_aliases(root_tref, used_leaf_aliases, unflattened_aliases, has_unflattened, ok)
+  if !ok[0] { return outer }
+  let rec_collect = fn(tref : TableRef) -> TableRef {
+    flatten_join_tref_leaf(
+      tref, sub_aliases, used_leaf_aliases, unflattened_aliases, qualified_map, unqualified_map,
+      lifted_wheres, has_unflattened, flattened_count, ok,
+    )
+  }
+  let new_from = rec_collect(root_tref)
+  if !ok[0] || flattened_count[0] == 0 { return outer }
+  let on_col = fn(tbl_opt : Option[String], cname : String) -> Expr {
+    let clow = ascii_lower_string(cname)
+    match tbl_opt {
+      Some(t) => {
+        let tlow = ascii_lower_string(t)
+        match qualified_map.get(tlow + "\u{00}" + clow) {
+          Some(rep) => rep
+          None => {
+            if sub_aliases.get(tlow) is Some(_) { ok[0] = false }
+            if unflattened_aliases.get(tlow) is None && used_leaf_aliases.get(tlow) is Some(_) {
+              ok[0] = false
+            }
+            Column(tbl_opt, cname)
+          }
+        }
+      }
+      None => {
+        if has_unflattened[0] {
+          ok[0] = false
+          return Column(None, cname)
+        }
+        match unqualified_map.get(clow) {
+          Some(Some(rep)) => rep
+          _ => { ok[0] = false; Column(None, cname) }
+        }
+      }
+    }
+  }
+  let rw = fn(e : Expr) { map_expr(e, on_col, fn(_, sub) { ok[0] = false; sub }) }
+  let final_from = rewrite_join_on_exprs(new_from, rw)
+  let new_cols : Array[SelectItem] = []
+  for item in outer.columns {
+    match item {
+      Star | TableStar(_) => return outer
+      Expr(e, alias_opt, raw_sql) => {
+        let e2 = rw(e)
+        let next_alias = match (alias_opt, e, e2) {
+          (Some(a), _, _) => Some(a)
+          (None, Column(_, orig_c), Column(_, new_c)) if new_c == orig_c => None
+          (None, Column(_, orig_c), _) => Some(orig_c)
+          _ => None
+        }
+        new_cols.push(Expr(e2, next_alias, raw_sql))
+      }
+    }
+  }
+  let outer_aliases : Map[String, Bool] = Map::new()
+  for item in new_cols {
+    if item is Expr(_, Some(a), _) { outer_aliases.set(ascii_lower_string(a), true) }
+  }
+  let new_gb : Array[Expr] = []
+  for g in outer.group_by {
+    let g2 = rw(g)
+    if outer_aliases.length() > 0 && expr_refs_unqualified_any(g2, outer_aliases) { ok[0] = false }
+    new_gb.push(g2)
+  }
+  let new_having = match outer.having {
+    Some(h) => {
+      let h2 = rw(h)
+      if outer_aliases.length() > 0 && expr_refs_unqualified_any(h2, outer_aliases) { ok[0] = false }
+      Some(h2)
+    }
+    None => None
+  }
+  let new_ob : Array[OrderByItem] = []
+  if is_compound {
+    for ob in outer.order_by { new_ob.push(ob) }
+  } else {
+    for ob in outer.order_by {
+      let ob_e = match ob.expr {
+        Column(None, ident) | Collate(Column(None, ident), _)
+        if outer_aliases.get(ascii_lower_string(ident)) is Some(_) => ob.expr
+        _ => {
+          let e2 = rw(ob.expr)
+          if outer_aliases.length() > 0 && expr_refs_unqualified_any(e2, outer_aliases) { ok[0] = false }
+          e2
+        }
+      }
+      new_ob.push(OrderByItem::{ ..ob, expr: ob_e })
+    }
+  }
+  let opt = fn(oe : Option[Expr]) { match oe { Some(e) => Some(rw(e)); None => None } }
+  let wins : Array[WindowDef] = []
+  for wd in outer.windows { wins.push(WindowDef::{ ..wd, spec: map_window_spec(wd.spec, rw) }) }
+  let mut merged_where = opt(outer.where_clause)
+  for lw in lifted_wheres {
+    merged_where = combine_opt_and(merged_where, Some(lw))
+  }
+  if !ok[0] { return outer }
+  SelectStmt::{
+    ..outer,
+    from: Some(final_from),
+    columns: new_cols,
+    where_clause: merged_where,
+    group_by: new_gb,
+    having: new_having,
+    windows: wins,
+    order_by: new_ob,
+    limit: if is_compound { outer.limit } else { opt(outer.limit) },
+    offset: if is_compound { outer.offset } else { opt(outer.offset) },
+  }
+}
+
+fn rewrite_join_on_exprs(tref : TableRef, rw : (Expr) -> Expr) -> TableRef {
+  match tref {
+    RefJoin(l, jt, r, cond) =>
+    RefJoin(
+      rewrite_join_on_exprs(l, rw),
+      jt,
+      rewrite_join_on_exprs(r, rw),
+      match cond { JoinOn(e) => JoinOn(rw(e)); c => c },
+    )
+    _ => tref
+  }
+}
+
+fn collect_unflattened_join_aliases(
+  tref : TableRef,
+  used_leaf_aliases : Map[String, Bool],
+  unflattened_aliases : Map[String, Bool],
+  has_unflattened : Array[Bool],
+  ok : Array[Bool],
+) -> Unit {
+  match tref {
+    RefJoin(l, _, r, _) => {
+      collect_unflattened_join_aliases(l, used_leaf_aliases, unflattened_aliases, has_unflattened, ok)
+      collect_unflattened_join_aliases(r, used_leaf_aliases, unflattened_aliases, has_unflattened, ok)
+    }
+    RefTable(_, tbl, alias_opt, _) => {
+      let a = ascii_lower_string(alias_opt.unwrap_or(tbl))
+      if used_leaf_aliases.get(a) is Some(_) { ok[0] = false }
+      has_unflattened[0] = true
+      used_leaf_aliases.set(a, true)
+      unflattened_aliases.set(a, true)
+    }
+    RefTableValued(fn_name, _, alias_opt) => {
+      let a = ascii_lower_string(alias_opt.unwrap_or(fn_name))
+      if used_leaf_aliases.get(a) is Some(_) { ok[0] = false }
+      has_unflattened[0] = true
+      used_leaf_aliases.set(a, true)
+      unflattened_aliases.set(a, true)
+    }
+    RefSubquery(_, _) => ()
+  }
+}
+
+fn flatten_join_tref_leaf(
+  tref : TableRef,
+  sub_aliases : Map[String, Bool],
+  used_leaf_aliases : Map[String, Bool],
+  unflattened_aliases : Map[String, Bool],
+  qualified_map : Map[String, Expr],
+  unqualified_map : Map[String, Option[Expr]],
+  lifted_wheres : Array[Expr],
+  has_unflattened : Array[Bool],
+  flattened_count : Array[Int],
+  ok : Array[Bool],
+) -> TableRef {
+  match tref {
+    RefJoin(l, jt, r, cond) => {
+      if !(jt is Inner || jt is Cross) || cond is JoinUsing(_) {
+        ok[0] = false
+        return tref
+      }
+      let nl = flatten_join_tref_leaf(
+        l, sub_aliases, used_leaf_aliases, unflattened_aliases, qualified_map, unqualified_map,
+        lifted_wheres, has_unflattened, flattened_count, ok,
+      )
+      let nr = flatten_join_tref_leaf(
+        r, sub_aliases, used_leaf_aliases, unflattened_aliases, qualified_map, unqualified_map,
+        lifted_wheres, has_unflattened, flattened_count, ok,
+      )
+      RefJoin(nl, jt, nr, cond)
+    }
+    RefSubquery(inner, sub_alias_opt) => {
+      if !cte_is_simple_flattenable(inner) {
+        ok[0] = false
+        return tref
+      }
+      let sa = match sub_alias_opt { Some(a) => a; None => { ok[0] = false; return tref } }
+      let sa_low = ascii_lower_string(sa)
+      if sub_aliases.get(sa_low) is Some(_) { ok[0] = false; return tref }
+      sub_aliases.set(sa_low, true)
+      let (leaf_tref, eff_alias, orig_inner_alias) = match inner.from {
+        Some(RefTable(sch, tbl, ia_opt, NoIndexHint)) => {
+          let base = ia_opt.unwrap_or(tbl)
+          let base_low = ascii_lower_string(base)
+          if used_leaf_aliases.get(base_low) is None {
+            used_leaf_aliases.set(base_low, true)
+            (RefTable(sch, tbl, ia_opt, NoIndexHint), base, base)
+          } else if used_leaf_aliases.get(sa_low) is None {
+            used_leaf_aliases.set(sa_low, true)
+            (RefTable(sch, tbl, Some(sa), NoIndexHint), sa, base)
+          } else {
+            ok[0] = false
+            return tref
+          }
+        }
+        Some(RefTableValued(fn_name, args, ia_opt)) => {
+          let base = ia_opt.unwrap_or(fn_name)
+          let base_low = ascii_lower_string(base)
+          if used_leaf_aliases.get(base_low) is None {
+            used_leaf_aliases.set(base_low, true)
+            (RefTableValued(fn_name, args, ia_opt), base, base)
+          } else if used_leaf_aliases.get(sa_low) is None {
+            used_leaf_aliases.set(sa_low, true)
+            (RefTableValued(fn_name, args, Some(sa)), sa, base)
+          } else {
+            ok[0] = false
+            return tref
+          }
+        }
+        _ => { ok[0] = false; return tref }
+      }
+      let qual_inner = fn(e : Expr) -> Expr {
+        map_expr(e, fn(t_opt, c) {
+          match t_opt {
+            None => Column(Some(eff_alias), c)
+            Some(t) if ascii_eq_ignore_case(t, orig_inner_alias) => Column(Some(eff_alias), c)
+            Some(_) => { ok[0] = false; Column(t_opt, c) }
+          }
+        }, fn(_, sub) { ok[0] = false; sub })
+      }
+      for item in inner.columns {
+        guard item is Expr(e, alias_opt, raw_sql) else { ok[0] = false; return tref }
+        let cname = match alias_opt { Some(a) => a; None => match e { Column(_, c) => c; _ => raw_sql } }
+        let clow = ascii_lower_string(cname)
+        let qe = qual_inner(e)
+        let qkey = sa_low + "\u{00}" + clow
+        if qualified_map.get(qkey) is Some(_) { ok[0] = false; return tref }
+        qualified_map.set(qkey, qe)
+        match unqualified_map.get(clow) {
+          None => unqualified_map.set(clow, Some(qe))
+          Some(_) => unqualified_map.set(clow, None)
+        }
+      }
+      if inner.where_clause is Some(w) { lifted_wheres.push(qual_inner(w)) }
+      flattened_count[0] = flattened_count[0] + 1
+      leaf_tref
+    }
+    RefTable(_, _, _, _) | RefTableValued(_, _, _) => tref
   }
 }
 
