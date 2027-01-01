@@ -10,6 +10,7 @@ enum ExistsKeySource {
   OuterSlot(Int)
   ParamVal(ParamRef)
   ConstVal(Value)
+  OuterExt2(Int, Value, (Value, Int, Value, Int) -> Result[(Value, Int), SqlError])
   OuterExpr(Expr)
 }
 
@@ -79,6 +80,7 @@ struct CompiledExistsProbe {
   found_flag : FixedArray[Bool]
   visitor_no_tick : (Row) -> Result[Bool, SqlError]
   scalar_res : Option[ExistsScalarProbeReq]
+  fallback_on_key_err : Bool
 }
 
 fn new_exists_found_visitor() -> (FixedArray[Bool], (Row) -> Result[Bool, SqlError]) {
@@ -153,7 +155,9 @@ struct CompiledExistsEntry {
   plan : CompiledExistsPlan
 }
 
-fn classify_exists_key_source(expr : Expr, outer_cols : Array[BoundCol]) -> ExistsKeySource {
+fn classify_exists_key_source(
+  expr : Expr, outer_cols : Array[BoundCol], ext : CatalogExtHooks,
+) -> ExistsKeySource {
   match strip_outer_collate(expr) {
     NullLit => ConstVal(Null)
     IntLit(i) => ConstVal(Integer(i))
@@ -169,6 +173,12 @@ fn classify_exists_key_source(expr : Expr, outer_cols : Array[BoundCol]) -> Exis
       Ok(Some(idx)) => OuterSlot(idx)
       _ => OuterExpr(bind_expr_columns(expr, outer_cols))
     }
+    Call(fn_name, false, args, false) if args.length() == 2 &&
+    !is_special_scalar2(fn_name, ext) && !is_aggregate_call_ctx(fn_name, 2, false, ext) &&
+    ext.prepare_scalar_ext2 is Some(prep) && prep(fn_name) is Some(fn2) &&
+    strip_outer_collate(args[0]) is Column(tbl, cname) && !is_synthetic_extreme_col(tbl, cname) &&
+    resolve_column_index(outer_cols, tbl, cname) is Ok(Some(slot)) &&
+    eval_static_literal(args[1]) is Some(arg2) => OuterExt2(slot, arg2, fn2)
     _ => OuterExpr(bind_expr_columns(expr, outer_cols))
   }
 }
@@ -187,6 +197,14 @@ fn eval_exists_key_source[C : ReadCatalog](
     ParamVal(Anonymous(idx)) | ParamVal(Indexed(idx)) => Ok(params.get_positional(idx))
     ParamVal(Named(name)) => Ok(params.get_named(name))
     ConstVal(v) => Ok(v)
+    OuterExt2(slot, arg2, fn2) => {
+      let v0 = deferred_get_value(ctx.deferred_rows, cols, row, slot)?
+      let st0 = if slot >= 0 && slot < ctx.row_subtypes.length() { ctx.row_subtypes[slot] } else { 0 }
+      match fn2(v0, st0, arg2, 0) {
+        Ok((v, _)) => Ok(v)
+        Err(e) => Err(e)
+      }
+    }
     OuterExpr(e) => eval_expr_ctx(catalog, e, cols, row, group_rows, params, ctx)
   }
 }
@@ -238,6 +256,26 @@ fn rowid_eq_key_value(v : Value) -> Option[Int64] {
     }
     _ => None
   }
+}
+
+fn exists_conjuncts_step12_ok(
+  conjuncts : Array[Expr],
+  resolved_where : Expr,
+  inner_cols : Array[BoundCol],
+  sub_ctx : EvalCtx,
+  ext : CatalogExtHooks,
+) -> (Bool, Bool) {
+  if predicate_all_pure_infallible(conjuncts, ext) { return (true, false) }
+  if expr_has_volatile_call(resolved_where, ext) { return (false, false) }
+  let probes : Array[Expr] = []
+  for c in conjuncts {
+    if predicate_is_pure_infallible(c, ext) { continue }
+    if !(expr_refs_current_table(c, inner_cols) &&
+      collect_nonlocal_outer_probes(c, inner_cols, sub_ctx, true, probes)) {
+      return (false, false)
+    }
+  }
+  (probes.length() > 0, true)
 }
 
 fn combine_conjuncts_and(conjuncts : Array[Expr], skip_mask : Array[Bool]) -> Option[Expr] {
@@ -315,7 +353,10 @@ fn compile_correlated_exists[C : ReadCatalog](
   let has_rid = !schema.without_rowid
   let base_inner_ctx = EvalCtx::empty().with_ext(ctx.ext).with_table_aliases([(alias, schema.name)])
 
-  if hint is NoIndexHint && predicate_all_pure_infallible(conjuncts, ctx.ext) {
+  let (step12_ok, has_speculative_outer) = if hint is NoIndexHint {
+    exists_conjuncts_step12_ok(conjuncts, resolved_where, inner_cols, sub_ctx, ctx.ext)
+  } else { (false, false) }
+  if step12_ok {
     // 1. Direct ROWID / INTEGER PRIMARY KEY equality seek.
     if has_rid {
       let mut ci = 0
@@ -337,7 +378,7 @@ fn compile_correlated_exists[C : ReadCatalog](
               alias,
               has_rid,
               inner_cols,
-              seek: ExistsRowidEq(classify_exists_key_source(re, cols)),
+              seek: ExistsRowidEq(classify_exists_key_source(re, cols, ctx.ext)),
               residual: WhereFilter::from_opt(bound_res, inner_cols, slot=Some(ProgSlot::new())),
               residual_needs_outer: needs_outer,
               limit_expr: bind_opt_expr(sub.limit, cols),
@@ -346,6 +387,7 @@ fn compile_correlated_exists[C : ReadCatalog](
               found_flag,
               visitor_no_tick,
               scalar_res: None,
+              fallback_on_key_err: has_speculative_outer,
             }))
           }
         }
@@ -424,7 +466,7 @@ fn compile_correlated_exists[C : ReadCatalog](
                   ) {
                     found_ci = ci
                     found_key = Some(ExistsEqKey::{
-                      source: classify_exists_key_source(re, cols),
+                      source: classify_exists_key_source(re, cols, ctx.ext),
                       col_aff,
                       rhs_aff: raw_rhs_aff,
                       qcoll,
@@ -470,7 +512,11 @@ fn compile_correlated_exists[C : ReadCatalog](
                     r_verify_aff, r_ix_coll, qcoll, binop_to_index_pred(mop),
                     affinity_to_verify_index_aff(raw_rhs_aff), is_partial, true,
                   ) {
-                    let rb = ExistsRangeBound::{ source: classify_exists_key_source(re, cols), col_aff: r_col_aff, rhs_aff: raw_rhs_aff, qcoll, inclusive: mop is Ge || mop is Le, rc_slot }
+                    let rb = ExistsRangeBound::{
+                      source: classify_exists_key_source(re, cols, ctx.ext),
+                      col_aff: r_col_aff, rhs_aff: raw_rhs_aff, qcoll,
+                      inclusive: mop is Ge || mop is Le, rc_slot,
+                    }
                     if mop is Gt || mop is Ge { if lower_bound is None { lower_bound = Some(rb); consumed[ci] = true } }
                     else if upper_bound is None { upper_bound = Some(rb); consumed[ci] = true }
                   }
@@ -487,8 +533,14 @@ fn compile_correlated_exists[C : ReadCatalog](
                   r_verify_aff, r_ix_coll, qh, sqlite_verify_core::IndexPredicate::IndexLe,
                   affinity_to_verify_index_aff(ha), is_partial, true,
                 ) {
-                  lower_bound = Some(ExistsRangeBound::{ source: classify_exists_key_source(lo_e, cols), col_aff: r_col_aff, rhs_aff: la, qcoll: ql, inclusive: true, rc_slot })
-                  upper_bound = Some(ExistsRangeBound::{ source: classify_exists_key_source(hi_e, cols), col_aff: r_col_aff, rhs_aff: ha, qcoll: qh, inclusive: true, rc_slot })
+                  lower_bound = Some(ExistsRangeBound::{
+                    source: classify_exists_key_source(lo_e, cols, ctx.ext),
+                    col_aff: r_col_aff, rhs_aff: la, qcoll: ql, inclusive: true, rc_slot,
+                  })
+                  upper_bound = Some(ExistsRangeBound::{
+                    source: classify_exists_key_source(hi_e, cols, ctx.ext),
+                    col_aff: r_col_aff, rhs_aff: ha, qcoll: qh, inclusive: true, rc_slot,
+                  })
                   consumed[ci] = true
                 }
               }
@@ -519,7 +571,7 @@ fn compile_correlated_exists[C : ReadCatalog](
               for it in items {
                 if it is RowValue(_) || expr_refs_current_table(it, inner_cols) { ok = false; break }
                 ks.push(ExistsEqKey::{
-                  source: classify_exists_key_source(it, cols),
+                  source: classify_exists_key_source(it, cols, ctx.ext),
                   col_aff: in_col_aff,
                   rhs_aff: AffNone,
                   qcoll,
@@ -527,6 +579,20 @@ fn compile_correlated_exists[C : ReadCatalog](
                 })
               }
               if ok {
+                let mut has_post_in_eq = false
+                if ki + 1 < ix.columns.length() {
+                  let next_ic = ix.columns[ki + 1]
+                  for nci in 0..<conjuncts.length() {
+                    if !consumed[nci] && nci != match_ci &&
+                    conjuncts[nci] is Binary(op, lhs, rhs) && (op is Eq || op is Is) &&
+                    ((expr_matches_index_key(lhs, next_ic.expr, alias, inner_cols) && !expr_refs_current_table(rhs, inner_cols)) ||
+                      (expr_matches_index_key(rhs, next_ic.expr, alias, inner_cols) && !expr_refs_current_table(lhs, inner_cols))) {
+                      has_post_in_eq = true
+                      break
+                    }
+                  }
+                }
+                if has_post_in_eq { continue }
                 in_slot = match strip_outer_collate(inc.expr) { Column(t, c) => match resolve_column_index(inner_cols, t, c) { Ok(Some(s)) => s; _ => -1 }; _ => -1 }
                 in_keys = Some(ks); consumed[match_ci] = true
               }
@@ -588,6 +654,7 @@ fn compile_correlated_exists[C : ReadCatalog](
           found_flag,
           visitor_no_tick,
           scalar_res,
+          fallback_on_key_err: has_speculative_outer,
         })
       }
     }
@@ -640,6 +707,7 @@ fn compile_correlated_exists[C : ReadCatalog](
         found_flag,
         visitor_no_tick,
         scalar_res: None,
+        fallback_on_key_err: false,
       }))
     }
     None => Ok(Fallback)
@@ -826,7 +894,11 @@ fn eval_exists_in_probe[C : ReadCatalog](
 ) -> Result[Option[Value], SqlError] {
   let n_eq = eq_keys.length(); let n_in = in_keys.length()
   for ki in 0..<n_eq {
-    let item = eq_keys[ki]; let raw_v = eval_exists_key_source(catalog, item.source, cols, row, group_rows, params, ctx)?
+    let item = eq_keys[ki]
+    let raw_v = match eval_exists_key_source(catalog, item.source, cols, row, group_rows, params, ctx) {
+      Ok(v) => v
+      Err(e) => return if probe.fallback_on_key_err { Ok(None) } else { Err(e) }
+    }
     if raw_v.is_null() {
       if item.allow_null { eq_prefix[ki] = Null; continue }
       tick_vm_step(ctx.ext)?
@@ -837,7 +909,11 @@ fn eval_exists_in_probe[C : ReadCatalog](
   }
   let in_col_aff = in_keys[0].col_aff; let in_qcoll = in_keys[0].qcoll; let mut non_null = 0; let mut has_inexact = false
   for i in 0..<n_in {
-    let raw_v = eval_exists_key_source(catalog, in_keys[i].source, cols, row, group_rows, params, ctx)?; in_vals[i] = raw_v
+    let raw_v = match eval_exists_key_source(catalog, in_keys[i].source, cols, row, group_rows, params, ctx) {
+      Ok(v) => v
+      Err(e) => return if probe.fallback_on_key_err { Ok(None) } else { Err(e) }
+    }
+    in_vals[i] = raw_v
     if !raw_v.is_null() {
       non_null = non_null + 1
       if !has_inexact {
@@ -989,7 +1065,10 @@ fn eval_compiled_exists_probe[C : ReadCatalog](
   match probe.seek {
     ExistsRowidEq(src) => {
       tick_vm_step(ctx.ext)?
-      let raw_v = eval_exists_key_source(catalog, src, cols, row, group_rows, params, ctx)?
+      let raw_v = match eval_exists_key_source(catalog, src, cols, row, group_rows, params, ctx) {
+        Ok(v) => v
+        Err(e) => return if probe.fallback_on_key_err { Ok(None) } else { Err(e) }
+      }
       guard rowid_eq_key_value(raw_v) is Some(rid) && skip_n == 0 else { return Ok(Some(bool_to_value(negated))) }
       let mut found = false
       if catalog.get_row_by_rowid(probe.table_name, rid)? is Some(r) {
@@ -1010,7 +1089,11 @@ fn eval_compiled_exists_probe[C : ReadCatalog](
       for ki in 0..<eq_keys.length() {
         let item = eq_keys[ki]
         let raw_v = match eval_exists_key_source(catalog, item.source, cols, row, group_rows, params, ctx) {
-          Ok(v) => v; Err(e) => { release_eq_buf(use_buf, eq_prefix, eq_busy); return Err(e) }
+          Ok(v) => v
+          Err(e) => {
+            release_eq_buf(use_buf, eq_prefix, eq_busy)
+            return if probe.fallback_on_key_err { Ok(None) } else { Err(e) }
+          }
         }
         if raw_v.is_null() {
           if item.allow_null { eq_prefix[ki] = Null; continue }
@@ -1041,7 +1124,11 @@ fn eval_compiled_exists_probe[C : ReadCatalog](
       for ki in 0..<eq_keys.length() {
         let item = eq_keys[ki]
         let raw_v = match eval_exists_key_source(catalog, item.source, cols, row, group_rows, params, ctx) {
-          Ok(v) => v; Err(e) => { release_eq_buf(use_buf, eq_prefix, eq_busy); return Err(e) }
+          Ok(v) => v
+          Err(e) => {
+            release_eq_buf(use_buf, eq_prefix, eq_busy)
+            return if probe.fallback_on_key_err { Ok(None) } else { Err(e) }
+          }
         }
         if raw_v.is_null() {
           if item.allow_null { eq_prefix[ki] = Null; continue }
@@ -1057,7 +1144,11 @@ fn eval_compiled_exists_probe[C : ReadCatalog](
       for is_lo in [true, false] {
         if (if is_lo { lower_bound } else { upper_bound }) is Some(rb) {
           let raw_v = match eval_exists_key_source(catalog, rb.source, cols, row, group_rows, params, ctx) {
-            Ok(v) => v; Err(e) => { release_eq_buf(use_buf, eq_prefix, eq_busy); return Err(e) }
+            Ok(v) => v
+            Err(e) => {
+              release_eq_buf(use_buf, eq_prefix, eq_busy)
+              return if probe.fallback_on_key_err { Ok(None) } else { Err(e) }
+            }
           }
           match convert_exists_range_bound(raw_v, rb) {
             RangeBound(sv, incl) => if is_lo { lower_arg = Some((sv, incl)) } else { upper_arg = Some((sv, incl)) }
