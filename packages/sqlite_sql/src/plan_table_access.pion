@@ -571,21 +571,78 @@ fn materialize_table_access[C : ReadCatalog](
   }
 }
 
+fn build_order_prefix_stop(
+  prefix_len : Int,
+  order_by : Array[OrderByItem],
+  order_by_limit : Option[Int64],
+  cols : Array[BoundCol],
+) -> Option[(Int64, Array[(Int, sqlite_verify_core::Collation)])] {
+  guard order_by_limit is Some(cap) && cap >= 0L && prefix_len > 0 && prefix_len < order_by.length() else { return None }
+  let keys : Array[(Int, sqlite_verify_core::Collation)] = Array::with_capacity(prefix_len)
+  for i in 0..<prefix_len {
+    guard strip_outer_collate(order_by[i].expr) is Column(t_opt, cn) &&
+    resolve_column_index(cols, t_opt, cn) is Ok(Some(slot)) &&
+    expr_collation(order_by[i].expr, cols) is Ok(coll_opt) else { return None }
+    keys.push((slot, coll_opt.unwrap_or(sqlite_verify_core::Collation::Binary)))
+  }
+  Some((cap, keys))
+}
+
+fn row_matches_prefix_boundary(
+  values : Array[Value],
+  boundary : Array[Value],
+  keys : Array[(Int, sqlite_verify_core::Collation)],
+  enc : sqlite_verify_core::TextEnc,
+) -> Bool {
+  for k in 0..<keys.length() {
+    let (slot, coll) = keys[k]
+    if slot >= values.length() || compare_values(values[slot], boundary[k], coll, enc) != 0 {
+      return false
+    }
+  }
+  true
+}
+
+fn capture_prefix_boundary(
+  values : Array[Value],
+  keys : Array[(Int, sqlite_verify_core::Collation)],
+) -> Array[Value] {
+  let out : Array[Value] = Array::with_capacity(keys.length())
+  for k in 0..<keys.length() {
+    let slot = keys[k].0
+    out.push(if slot < values.length() { values[slot] } else { Value::Null })
+  }
+  out
+}
+
 fn run_direct_probe[C : ReadCatalog](
   cat : C, ta : PreparedTableAccess, cols : Array[BoundCol], eq_buf : Array[Value],
   lim : Option[Int64], h : IndexProbeHandle, ps : QueryParams, ctx : EvalCtx,
+  prefix_stop : Option[(Int64, Array[(Int, sqlite_verify_core::Collation)])] = None,
 ) -> Result[Option[Array[EvalRow]], SqlError] {
   match materialize_direct_keys(cat, cols, ta, eq_buf, ps, ctx)? {
     MatFallback => Ok(None); MatEmpty => Ok(Some([]))
     MatReady(lo, hi) => {
       let out : Array[EvalRow] = []
+      let boundary : Array[Array[Value]] = []
       let flt = WhereFilter::from_opt(ta.bound_residual, cols, slot=Some(ta.residual_prog))
       let (alias, has_rid) = (ta.alias, ta.has_rid)
       let vis = fn(r : Row) -> Result[Bool, SqlError] {
         if lim is Some(n) && out.length().to_int64() >= n { return Ok(false) }
+        if prefix_stop is Some((cap, pkeys)) {
+          if cap <= 0L { return Ok(false) }
+          if boundary.length() > 0 && !row_matches_prefix_boundary(r.values, boundary[0], pkeys, ctx.ext.text_encoding) {
+            return Ok(false)
+          }
+        }
         tick_vm_step(ctx.ext)?
         let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
-        if (match flt { Some(f) => f.test(cat, er, ps, ctx)?; None => true }) { out.push(er) }
+        if (match flt { Some(f) => f.test(cat, er, ps, ctx)?; None => true }) {
+          out.push(er)
+          if prefix_stop is Some((cap, pkeys)) && boundary.length() == 0 && out.length().to_int64() >= cap {
+            boundary.push(capture_prefix_boundary(r.values, pkeys))
+          }
+        }
         match lim { Some(n) => Ok(out.length().to_int64() < n); None => Ok(true) }
       }
       (h.run)(eq_buf, lo, hi, vis)?; Ok(Some(out))
@@ -596,12 +653,13 @@ fn run_direct_probe[C : ReadCatalog](
 fn exec_prepared_table_access_rows[C : ReadCatalog](
   cat : C, ta : PreparedTableAccess, cols : Array[BoundCol], ac : Option[Map[String, Int]],
   lim : Option[Int64], ps : QueryParams, ctx : EvalCtx,
+  prefix_stop : Option[(Int64, Array[(Int, sqlite_verify_core::Collation)])] = None,
 ) -> Result[Option[Array[EvalRow]], SqlError] {
   if ta.can_direct_probe && ta.template.lower_tuple is None && ta.template.upper_tuple is None {
     if ta_get_or_open_probe(ta, ctx.ext) is Some(h) {
       let ub = !ta.key_buf_busy
       let eb = if ub { ta.key_buf_busy = true; ta.key_buf } else { Array::make(ta.eq_keys.length(), Value::Null) }
-      let res = run_direct_probe(cat, ta, cols, eb, lim, h, ps, ctx)
+      let res = run_direct_probe(cat, ta, cols, eb, lim, h, ps, ctx, prefix_stop=prefix_stop)
       if ub { for i in 0..<eb.length() { eb[i] = Value::Null }; ta.key_buf_busy = false }
       return res
     }
@@ -612,6 +670,7 @@ fn exec_prepared_table_access_rows[C : ReadCatalog](
       cat, ta.schema, ta.alias, ta.has_rid, cols, plan, ta.needed_mask, ac, lim,
       ta.bound_residual, Some(ta.residual_prog), ps, ctx,
       precomputed_uncov=Some((ta.uncov_cnt, ta.uncov_bits, ta.uncov_hi)),
+      prefix_stop=prefix_stop,
     )?))
   }
 }
@@ -629,7 +688,10 @@ fn try_execute_prepared_table_source[C : ReadCatalog](
   let eff_limit = if ta.template.order_by_satisfied {
     match early_stop_limit { Some(l) => Some(l); None => order_by_limit }
   } else { early_stop_limit }
-  match exec_prepared_table_access_rows(catalog, ta, cols, None, eff_limit, params, ctx)? {
+  let prefix_stop = if !stmt.distinct && !ta.template.order_by_satisfied && early_stop_limit is None {
+    build_order_prefix_stop(ta.template.order_by_prefix, plan_order_by, order_by_limit, cols)
+  } else { None }
+  match exec_prepared_table_access_rows(catalog, ta, cols, None, eff_limit, params, ctx, prefix_stop=prefix_stop)? {
     None => Ok(None)
     Some(rows) => {
       order_by_satisfied_box[0] = ta.template.order_by_satisfied

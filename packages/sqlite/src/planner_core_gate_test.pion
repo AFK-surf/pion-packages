@@ -1,0 +1,376 @@
+///| Deterministic regression tests for planner and covering-index fixes:
+///| 1. UNION ALL ORDER BY LIMIT covering expression index skips 24 KB overflow pages (+ full overflow negative control)
+///| 2. Partial ORDER BY prefix-group early stop with LIMIT (O(1) vm_steps + boundary tie-group correctness)
+///| 3. CROSS JOIN rowid = coalesce((SELECT ...), (SELECT ...)) uses INTEGER PRIMARY KEY lookup
+///| 4. SELECT DISTINCT with eq_prefix + IN subquery omits USE TEMP B-TREE FOR DISTINCT
+///| 5. INNER JOIN ORDER BY column equivalence omits USE TEMP B-TREE FOR ORDER BY
+///| 6. DELETE WHERE rowid IN (SELECT ...) AND extra uses INTEGER PRIMARY KEY + LIST SUBQUERY
+///| 7. UPDATE ... FROM materialized subquery uses PK/index lookup on both rowid and WITHOUT ROWID tables
+///| 8. Prepared CROSS JOIN right-probe prefers driver key + IN over non-unique static prefix
+///| 9. Safe index prefix across instr(..., char(1) || col || char(1)) > 0 enables keyset index seek
+
+test "planner regression: UNION ALL covering expression index skips overflow pages and full scan reads them" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE docs(" +
+    "grp TEXT NOT NULL, id TEXT NOT NULL, archived INT NOT NULL, ord REAL NOT NULL, " +
+    "pinned_at INT, last_active INT NOT NULL, mine INT NOT NULL, hidden INT, led INT, body TEXT NOT NULL, " +
+    "PRIMARY KEY (grp, archived, id));" +
+    "CREATE INDEX ix_vis ON docs(grp, (mine = 1), pinned_at DESC, last_active DESC, ord, id, archived, mine, hidden, led) " +
+    "WHERE archived = 0 AND coalesce(led, 0) = 0 AND coalesce(hidden, 0) = 0;",
+  ))
+  let sb = StringBuilder::new()
+  for _ in 0..<2048 { sb.write_string("0123456789ab") }
+  let big = sb.to_string()
+  let ins = must_db(db.prepare("INSERT INTO docs VALUES(?1, ?2, 0, ?3, NULL, ?4, ?5, 0, 0, ?6)"))
+  for i in 0..<24 {
+    must_db(ins.bind_text(1, "g1"))
+    must_db(ins.bind_text(2, "d-" + i.to_string()))
+    must_db(ins.bind_double(3, i.to_double()))
+    must_db(ins.bind_int64(4, 1000L + i.to_int64()))
+    must_db(ins.bind_int64(5, (i % 2).to_int64()))
+    must_db(ins.bind_text(6, big + ":" + i.to_string()))
+    guard must_db(ins.step()) is Done else { panic("insert failed") }
+    must_db(ins.reset())
+  }
+  must_db(ins.finalize())
+  let union_sql =
+  "SELECT grp, archived, id, pinned_at, last_active, ord FROM docs INDEXED BY ix_vis " +
+  "WHERE grp = ?1 AND archived = 0 AND coalesce(led, 0) = 0 AND coalesce(hidden, 0) = 0 AND (mine = 1) = 0 " +
+  "UNION ALL " +
+  "SELECT grp, archived, id, pinned_at, last_active, ord FROM docs INDEXED BY ix_vis " +
+  "WHERE grp = ?1 AND archived = 0 AND coalesce(led, 0) = 0 AND coalesce(hidden, 0) = 0 AND (mine = 1) = 1 " +
+  "ORDER BY pinned_at DESC, last_active DESC, ord, id LIMIT ?2"
+  let q = must_db(db.prepare(union_sql))
+  let cov_hits = [0]
+  let tbl_hits = [0]
+  let base = db.catalog.ext_hooks()
+  let hooks = sqlite_sql::CatalogExtHooks::{
+    ..base,
+    seek_index_covering: Some(fn(name, key, lo, hi, mask, visit) {
+      if name == "ix_vis" { cov_hits[0] = cov_hits[0] + 1 }
+      guard base.seek_index_covering is Some(f) else { panic("missing seek_index_covering") }
+      f(name, key, lo, hi, mask, visit)
+    }),
+    seek_index_range: Some(fn(name, key, lo, hi, visit) {
+      if name == "ix_vis" { tbl_hits[0] = tbl_hits[0] + 1 }
+      guard base.seek_index_range is Some(f) else { panic("missing seek_index_range") }
+      f(name, key, lo, hi, visit)
+    }),
+  }
+  let params = sqlite_sql::QueryParams::from_positional([sqlite_sql::Value::Text("g1"), sqlite_sql::Value::Integer(10L)])
+  let res = match sqlite_sql::execute_with_ext(db.catalog, union_sql, params, hooks) {
+    Ok(r) => r
+    Err(e) => panic("union exec failed: " + e.to_string())
+  }
+  guard res.rows.length() == 10 else { panic("expected 10 rows, got " + res.rows.length().to_string()) }
+  guard cov_hits[0] == 2 && tbl_hits[0] == 0 else {
+    panic("expected 2 covering seeks and 0 table seeks, got cov=" + cov_hits[0].to_string() + " tbl=" + tbl_hits[0].to_string())
+  }
+  must_db(q.finalize())
+  // Negative control: selecting the 24 KB overflow column reads complete payload intact.
+  let full = must_db(db.prepare("SELECT id, length(body), substr(body, -4) FROM docs WHERE grp = 'g1' AND id = 'd-23'"))
+  guard must_db(full.step()) is Row else { panic("expected row") }
+  guard must_db(full.column_int64(1)) == (big.length() + 3).to_int64() else { panic("overflow body length mismatch") }
+  guard must_db(full.column_text(2)) == "b:23" else { panic("overflow tail mismatch") }
+  must_db(full.finalize())
+  must_db(db.close())
+}
+
+test "planner regression: partial ORDER BY prefix-group early stop with LIMIT and tie groups" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE items(archived INT NOT NULL, pinned_at INT, last_active INT NOT NULL, " +
+    "grp TEXT NOT NULL, ord REAL NOT NULL, id TEXT NOT NULL);" +
+    "CREATE INDEX ix_recent ON items(archived, pinned_at DESC, last_active DESC);",
+  ))
+  let ins = must_db(db.prepare("INSERT INTO items VALUES(0, ?1, ?2, 's1', ?3, ?4)"))
+  for i in 0..<200 {
+    // Groups of 2 share the same (pinned_at, last_active) to test boundary tie-group completeness.
+    let grp_val = (1000 - i / 2).to_int64()
+    must_db(ins.bind_int64(1, grp_val))
+    must_db(ins.bind_int64(2, grp_val))
+    must_db(ins.bind_double(3, (1 - i % 2).to_double()))
+    must_db(ins.bind_text(4, "id-" + i.to_string()))
+    guard must_db(ins.step()) is Done else { panic("insert failed") }
+    must_db(ins.reset())
+  }
+  must_db(ins.finalize())
+  let sql =
+  "SELECT id FROM items INDEXED BY ix_recent WHERE archived = 0 " +
+  "ORDER BY pinned_at DESC, last_active DESC, grp ASC, ord ASC, id ASC LIMIT 5"
+  let eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql).join(" | ")
+  guard eqp.contains("USE TEMP B-TREE FOR LAST 3 TERMS OF ORDER BY") else { panic("unexpected eqp: " + eqp) }
+  let st = must_db(db.prepare(sql))
+  let _ = st.vm_steps(reset=true)
+  let ids : Array[String] = []
+  while true {
+    match must_db(st.step()) {
+      Row => ids.push(must_db(st.column_text(0)))
+      Done => break
+    }
+  }
+  let vm = st.vm_steps(reset=true)
+  must_db(st.finalize())
+  // Group 1000: (ord=0 -> id-1, ord=1 -> id-0), Group 999: (id-3, id-2), Group 998: (id-5 wins over id-4).
+  guard ids == ["id-1", "id-0", "id-3", "id-2", "id-5"] else { panic("wrong tie-group order: " + ids.join(",")) }
+  guard vm < 400L else { panic("expected O(1) partial-sort early stop vm_steps < 400, got " + vm.to_string()) }
+  must_db(db.close())
+}
+
+test "planner regression: CROSS JOIN rowid coalesce scalar subqueries, DISTINCT eq_prefix, and JOIN ORDER BY equivalence" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE chat(station TEXT NOT NULL, id TEXT NOT NULL, archived INT NOT NULL, " +
+    "client_key TEXT, mine INT NOT NULL, json TEXT NOT NULL, PRIMARY KEY (station, archived, id));" +
+    "CREATE INDEX chat_client ON chat(station, client_key) WHERE client_key IS NOT NULL;" +
+    "INSERT INTO chat VALUES('s1', 'c1', 0, 'ck1', 1, '{\"ok\":1}'), " +
+    "('s1', 'c2', 1, 'ck2', 0, '{\"ok\":2}'), ('s1', 'c3', 0, 'ck1', 0, '{\"ok\":3}');" +
+    "CREATE TABLE ep(station TEXT NOT NULL, thread INT NOT NULL, n INT NOT NULL, PRIMARY KEY (station, thread, n)) WITHOUT ROWID;" +
+    "CREATE TABLE ent(station TEXT NOT NULL, thread INT NOT NULL, n INT NOT NULL, " +
+    "body TEXT NOT NULL, PRIMARY KEY (station, thread, n)) WITHOUT ROWID;" +
+    "INSERT INTO ep VALUES('s1', 1, 3), ('s1', 1, 1), ('s1', 1, 2);" +
+    "INSERT INTO ent VALUES('s1', 1, 1, 'a'), ('s1', 1, 2, 'b'), ('s1', 1, 3, 'c');",
+  ))
+  // 1. CROSS JOIN rowid = coalesce((SELECT ...), (SELECT ...))
+  let cj_sql =
+  "SELECT k.key, c.mine, c.json FROM json_each(?1) AS k CROSS JOIN chat AS c ON c.rowid = coalesce(" +
+  "(SELECT a.rowid FROM chat AS a WHERE a.station = k.value ->> 0 AND a.archived = 0 AND a.id = k.value ->> 1), " +
+  "(SELECT a.rowid FROM chat AS a WHERE a.station = k.value ->> 0 AND a.archived = 1 AND a.id = k.value ->> 1))"
+  let cj_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + cj_sql).join(" | ")
+  guard cj_eqp.contains("SEARCH c USING INTEGER PRIMARY KEY (rowid=?)") && !cj_eqp.contains("SCAN c") else {
+    panic("unexpected cross join eqp: " + cj_eqp)
+  }
+  let cj_st = must_db(db.prepare(cj_sql))
+  must_db(cj_st.bind_text(1, "[[\"s1\",\"c1\"],[\"s1\",\"c2\"],[\"s1\",\"missing\"]]"))
+  let cj_out : Array[String] = []
+  while true {
+    match must_db(cj_st.step()) {
+      Row => cj_out.push(must_db(cj_st.column_int64(0)).to_string() + ":" + must_db(cj_st.column_text(2)))
+      Done => break
+    }
+  }
+  must_db(cj_st.finalize())
+  guard cj_out == ["0:{\"ok\":1}", "1:{\"ok\":2}"] else { panic("unexpected cross join rows: " + cj_out.join(",")) }
+  // 2. SELECT DISTINCT with eq_prefix + IN subquery
+  let dist_sql =
+  "SELECT DISTINCT c.client_key FROM chat AS c " +
+  "WHERE c.station = ?1 AND c.client_key IS NOT NULL AND c.client_key IN (SELECT value FROM json_each(?2))"
+  let dist_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + dist_sql).join(" | ")
+  guard !dist_eqp.contains("USE TEMP B-TREE FOR DISTINCT") else { panic("unexpected distinct eqp: " + dist_eqp) }
+  let d_st = must_db(db.prepare(dist_sql))
+  must_db(d_st.bind_text(1, "s1"))
+  must_db(d_st.bind_text(2, "[\"ck1\",\"ck2\"]"))
+  let d_out : Array[String] = []
+  while true {
+    match must_db(d_st.step()) {
+      Row => d_out.push(must_db(d_st.column_text(0)))
+      Done => break
+    }
+  }
+  must_db(d_st.finalize())
+  guard d_out == ["ck1", "ck2"] else { panic("unexpected distinct rows: " + d_out.join(",")) }
+  // 3. INNER JOIN ORDER BY column equivalence
+  let join_sql =
+  "SELECT e.n, e.body FROM ep p JOIN ent e ON e.station = p.station AND e.thread = p.thread AND e.n = p.n " +
+  "WHERE p.station = 's1' AND p.thread = 1 ORDER BY e.n"
+  let join_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + join_sql).join(" | ")
+  guard !join_eqp.contains("USE TEMP B-TREE FOR ORDER BY") else { panic("unexpected join order eqp: " + join_eqp) }
+  let j_st = must_db(db.prepare(join_sql))
+  let j_out : Array[String] = []
+  while true {
+    match must_db(j_st.step()) {
+      Row => j_out.push(must_db(j_st.column_int64(0)).to_string() + ":" + must_db(j_st.column_text(1)))
+      Done => break
+    }
+  }
+  must_db(j_st.finalize())
+  guard j_out == ["1:a", "2:b", "3:c"] else { panic("unexpected join rows: " + j_out.join(",")) }
+  must_db(db.close())
+}
+
+test "planner regression: DELETE rowid IN + AND and UPDATE FROM indexed on rowid & WITHOUT ROWID" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE job(id TEXT PRIMARY KEY, open INT NOT NULL);" +
+    "INSERT INTO job VALUES('j1', 0), ('j2', 1), ('j3', 0);" +
+    "CREATE TABLE th(station TEXT NOT NULL, id INT NOT NULL, js TEXT NOT NULL, PRIMARY KEY (station, id));" +
+    "INSERT INTO th VALUES('s1', 1, 'old1'), ('s1', 2, 'old2');" +
+    "CREATE TABLE sp(address TEXT NOT NULL, ord INT NOT NULL, pid TEXT, js TEXT NOT NULL, PRIMARY KEY (address, ord)) WITHOUT ROWID;" +
+    "INSERT INTO sp VALUES('a1', 0, 'p0', 'old0'), ('a1', 1, 'p1', 'old1');",
+  ))
+  let del_sql = "DELETE FROM job WHERE rowid IN (SELECT value FROM json_each(?1)) AND open = 0"
+  let del_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + del_sql).join(" | ")
+  guard del_eqp.contains("SEARCH job USING INTEGER PRIMARY KEY (rowid=?)") && !del_eqp.contains("SCAN job") else {
+    panic("unexpected delete eqp: " + del_eqp)
+  }
+  let ds = must_db(db.prepare(del_sql))
+  must_db(ds.bind_text(1, "[1, 2]"))
+  guard must_db(ds.step()) is Done else { panic("delete failed") }
+  must_db(ds.finalize())
+  guard query_int(db, "SELECT count(*) FROM job") == 2L else { panic("expected 2 jobs left (j2 open=1, j3)") }
+  // UPDATE FROM rowid table (also check duplicate FROM key keeps first match).
+  let upd_th =
+  "UPDATE th SET js = u.js FROM (SELECT json_extract(j.value, '$[0]') AS st, json_extract(j.value, '$[1]') AS id, " +
+  "json_extract(j.value, '$[2]') AS js FROM json_each(?1) AS j LIMIT -1 OFFSET 0) AS u WHERE th.station = u.st AND th.id = u.id"
+  let th_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + upd_th).join(" | ")
+  guard th_eqp.contains("SEARCH th USING INDEX") && !th_eqp.contains("SCAN th") else {
+    panic("unexpected update th eqp: " + th_eqp)
+  }
+  let ut = must_db(db.prepare(upd_th))
+  must_db(ut.bind_text(1, "[[\"s1\",1,\"new1\"],[\"s1\",1,\"dup1\"]]"))
+  guard must_db(ut.step()) is Done else { panic("update th failed") }
+  must_db(ut.finalize())
+  guard query_text(db, "SELECT js FROM th WHERE station = 's1' AND id = 1") == "new1" else { panic("first-match semantics broken on th") }
+  // UPDATE FROM WITHOUT ROWID table.
+  let upd_sp =
+  "UPDATE sp SET pid = u.pid, js = u.js FROM (SELECT json_extract(j.value, '$[0]') AS ord, json_extract(j.value, '$[1]') AS pid, " +
+  "json_extract(j.value, '$[2]') AS js FROM json_each(?1) AS j LIMIT -1 OFFSET 0) AS u WHERE sp.address = ?2 AND sp.ord = u.ord"
+  let sp_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + upd_sp).join(" | ")
+  guard sp_eqp.contains("SEARCH sp USING PRIMARY KEY") && !sp_eqp.contains("SCAN sp") else {
+    panic("unexpected update sp eqp: " + sp_eqp)
+  }
+  let us = must_db(db.prepare(upd_sp))
+  must_db(us.bind_text(1, "[[1,\"p1b\",\"new1\"],[1,\"p1c\",\"dup1\"]]"))
+  must_db(us.bind_text(2, "a1"))
+  guard must_db(us.step()) is Done else { panic("update sp failed") }
+  must_db(us.finalize())
+  guard query_text(db, "SELECT pid || ':' || js FROM sp WHERE address = 'a1' AND ord = 1") == "p1b:new1" else {
+    panic("first-match semantics broken on WITHOUT ROWID sp")
+  }
+  must_db(db.close())
+}
+
+test "planner regression: prepared CROSS JOIN driver probe + instr(char(1) || col) keyset seek stay O(1)" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE c(station TEXT NOT NULL, archived INT NOT NULL, id TEXT NOT NULL, " +
+    "pinned_at INT, last_active INT NOT NULL, ord REAL NOT NULL, led INT, PRIMARY KEY (station, archived, id));" +
+    "CREATE INDEX ix_id ON c(station, archived, id);" +
+    "CREATE INDEX ix_rec ON c(archived, pinned_at DESC, last_active DESC, station, ord, id) WHERE archived = 0;",
+  ))
+  let ins = must_db(db.prepare("INSERT INTO c VALUES('s1', 0, ?1, ?2, ?3, ?4, 0)"))
+  for i in 0..<250 {
+    must_db(ins.bind_text(1, "id-" + i.to_string()))
+    must_db(ins.bind_int64(2, 1000L + i.to_int64()))
+    must_db(ins.bind_int64(3, 1000L + i.to_int64()))
+    must_db(ins.bind_double(4, i.to_double()))
+    guard must_db(ins.step()) is Done else { panic("insert failed") }
+    must_db(ins.reset())
+  }
+  must_db(ins.finalize())
+  // 1. Prepared CROSS JOIN repeated execution must keep using RightDriverIndex (station, archived IN, id=k.value).
+  let cj = must_db(db.prepare(
+    "SELECT c.id FROM json_each(?2) AS k CROSS JOIN c INDEXED BY ix_id " +
+    "WHERE c.station = ?1 AND c.archived IN (0, 1) AND c.id = k.value AND coalesce(c.led, 0) = 0",
+  ))
+  for target in ["[\"missing\"]", "[\"id-10\"]", "[\"id-240\"]"] {
+    let _ = cj.vm_steps(reset=true)
+    must_db(cj.bind_text(1, "s1"))
+    must_db(cj.bind_text(2, target))
+    while true { match must_db(cj.step()) { Row => (); Done => break } }
+    let vm = cj.vm_steps(reset=true)
+    guard vm < 100L else { panic("expected O(1) prepared CROSS JOIN probe vm < 100 for " + target + ", got " + vm.to_string()) }
+    must_db(cj.reset())
+  }
+  must_db(cj.finalize())
+  // 2. Keyset seek after instr(?1, char(1) || c.station || char(1)) > 0 must use pinned_at/last_active/station/ord/id in index.
+  let ks_sql =
+  "SELECT c.id FROM c INDEXED BY ix_rec WHERE c.archived = 0 AND instr(?1, char(1) || c.station || char(1)) > 0 " +
+  "AND coalesce(c.led, 0) = 0 AND c.pinned_at = ?2 AND c.last_active = ?3 AND c.station = ?4 AND c.ord = ?5 AND c.id > ?6 " +
+  "ORDER BY c.pinned_at DESC, c.last_active DESC, c.station ASC, c.ord ASC, c.id ASC LIMIT 5"
+  let ks_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + ks_sql).join(" | ")
+  guard ks_eqp.contains("pinned_at=?") && ks_eqp.contains("id>?") else {
+    panic("expected full keyset seek past instr(char(1) || ...), got: " + ks_eqp)
+  }
+  let ks = must_db(db.prepare(ks_sql))
+  let _ = ks.vm_steps(reset=true)
+  must_db(ks.bind_text(1, "\u{1}s1\u{1}"))
+  must_db(ks.bind_int64(2, 1005L))
+  must_db(ks.bind_int64(3, 1005L))
+  must_db(ks.bind_text(4, "s1"))
+  must_db(ks.bind_double(5, 5.0))
+  must_db(ks.bind_text(6, "id-0"))
+  let mut got = ""
+  while true { match must_db(ks.step()) { Row => got = must_db(ks.column_text(0)); Done => break } }
+  let ksvm = ks.vm_steps(reset=true)
+  must_db(ks.finalize())
+  guard got == "id-5" && ksvm < 100L else { panic("expected id-5 with vm < 100, got " + got + " vm=" + ksvm.to_string()) }
+  must_db(db.close())
+}
+
+test "planner regression R2: DISTINCT collation/IN-dups, JOIN COLLATE equivalence, DISTINCT+LIMIT, and -0.0 PK" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE nc(a TEXT COLLATE NOCASE, b TEXT);" +
+    "CREATE INDEX ix_nc ON nc(a, b);" +
+    "INSERT INTO nc VALUES('a', 'ck1'), ('A', 'ck2'), ('a', 'ck1');" +
+    "CREATE TABLE jl(a TEXT);" +
+    "CREATE INDEX ix_jl ON jl(a);" +
+    "CREATE TABLE jr(b TEXT);" +
+    "INSERT INTO jl VALUES('a'), ('B');" +
+    "INSERT INTO jr VALUES('a'), ('B');" +
+    "CREATE TABLE dp(a INT, b INT);" +
+    "CREATE INDEX ix_dp ON dp(a);" +
+    "INSERT INTO dp VALUES(1,1),(1,1),(1,1),(1,1),(1,1),(2,2),(3,3);" +
+    "CREATE TABLE rp(k REAL PRIMARY KEY, v TEXT) WITHOUT ROWID;" +
+    "INSERT INTO rp VALUES(0.0, 'old');",
+  ))
+  // 1a. IN subquery with duplicate values ['ck1','ck2','ck1'] deduplicates cleanly.
+  let dup_in =
+  "SELECT DISTINCT b FROM nc WHERE a = 'a' AND b IN (SELECT value FROM json_each(?1))"
+  let d1 = must_db(db.prepare(dup_in))
+  must_db(d1.bind_text(1, "[\"ck1\",\"ck2\",\"ck1\"]"))
+  let out1 : Array[String] = []
+  while true { match must_db(d1.step()) { Row => out1.push(must_db(d1.column_text(0))); Done => break } }
+  must_db(d1.finalize())
+  guard out1 == ["ck1", "ck2"] else { panic("duplicate IN subquery DISTINCT broken: " + out1.join(",")) }
+  // 1b. eq_prefix COLLATE NOCASE must NOT treat `a COLLATE BINARY` as constant under BINARY DISTINCT.
+  let nc_bin = "SELECT DISTINCT a COLLATE BINARY FROM nc WHERE a = 'a'"
+  let nc_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + nc_bin).join(" | ")
+  guard nc_eqp.contains("USE TEMP B-TREE FOR DISTINCT") else {
+    panic("expected USE TEMP B-TREE FOR DISTINCT for NOCASE eq_prefix vs BINARY output, got: " + nc_eqp)
+  }
+  let d2 = must_db(db.prepare(nc_bin))
+  let out2 : Array[String] = []
+  while true { match must_db(d2.step()) { Row => out2.push(must_db(d2.column_text(0))); Done => break } }
+  must_db(d2.finalize())
+  guard out2.length() == 2 else { panic("expected both 'a' and 'A' under BINARY DISTINCT, got: " + out2.join(",")) }
+  // 2. JOIN ON a COLLATE NOCASE = b ORDER BY b must preserve BINARY sort order ('B' < 'a').
+  let jcol_sql = "SELECT jr.b FROM jl JOIN jr ON jl.a COLLATE NOCASE = jr.b ORDER BY jr.b"
+  let jcol_eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + jcol_sql).join(" | ")
+  guard jcol_eqp.contains("USE TEMP B-TREE FOR ORDER BY") else {
+    panic("expected temp b-tree for COLLATE NOCASE join ON with BINARY ORDER BY, got: " + jcol_eqp)
+  }
+  let jc = must_db(db.prepare(jcol_sql))
+  let out3 : Array[String] = []
+  while true { match must_db(jc.step()) { Row => out3.push(must_db(jc.column_text(0))); Done => break } }
+  must_db(jc.finalize())
+  guard out3 == ["B", "a"] else { panic("COLLATE NOCASE join ORDER BY b misordered: " + out3.join(",")) }
+  // 3. SELECT DISTINCT ... ORDER BY a, b LIMIT 2 with 5 duplicate (1,1) prefix rows + LIMIT -1.
+  let dl = must_db(db.prepare("SELECT DISTINCT a, b FROM dp INDEXED BY ix_dp ORDER BY a, b LIMIT 2"))
+  let out4 : Array[String] = []
+  while true {
+    match must_db(dl.step()) {
+      Row => out4.push(must_db(dl.column_int64(0)).to_string() + ":" + must_db(dl.column_int64(1)).to_string())
+      Done => break
+    }
+  }
+  must_db(dl.finalize())
+  guard out4 == ["1:1", "2:2"] else { panic("DISTINCT ORDER BY LIMIT 2 truncated early: " + out4.join(",")) }
+  let neg = must_db(db.prepare("SELECT a FROM dp INDEXED BY ix_dp ORDER BY a, b LIMIT -1"))
+  let mut neg_cnt = 0
+  while true { match must_db(neg.step()) { Row => neg_cnt = neg_cnt + 1; Done => break } }
+  must_db(neg.finalize())
+  guard neg_cnt == 7 else { panic("LIMIT -1 expected 7 rows, got " + neg_cnt.to_string()) }
+  // 4. WITHOUT ROWID UPDATE FROM deduplicates -0.0 and +0.0 as the same PK (first match wins).
+  let ur = must_db(db.prepare(
+    "UPDATE rp SET v = u.v FROM (SELECT -0.0 AS k, 'first' AS v UNION ALL SELECT 0.0 AS k, 'second' AS v) AS u WHERE rp.k = u.k",
+  ))
+  guard must_db(ur.step()) is Done else { panic("update rp failed") }
+  must_db(ur.finalize())
+  guard query_text(db, "SELECT v FROM rp WHERE k = 0.0") == "first" else {
+    panic("expected -0.0/+0.0 PK dedup to keep first match")
+  }
+  must_db(db.close())
+}
