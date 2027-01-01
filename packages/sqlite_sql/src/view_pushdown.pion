@@ -1,0 +1,500 @@
+///| Pushes outer `WHERE` conjuncts that reference only pass-through columns of a
+///| simple view into the view's own `WHERE` clause so indexes are used and
+///| filtered-out rows never evaluate fallible view projection expressions.
+
+fn view_expr_has_agg_or_window(expr : Expr, ext : CatalogExtHooks) -> Bool {
+  match expr {
+    WindowCall(_, _, _, _, _, _, _) => true
+    Call(name, _, args, star) => {
+      if is_aggregate_call_ctx(name, args.length(), star, ext) { return true }
+      for a in args { if view_expr_has_agg_or_window(a, ext) { return true } }
+      false
+    }
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) =>
+    view_expr_has_agg_or_window(e, ext)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) =>
+    view_expr_has_agg_or_window(a, ext) || view_expr_has_agg_or_window(b, ext)
+    Between(a, b, c, _) =>
+    view_expr_has_agg_or_window(a, ext) || view_expr_has_agg_or_window(b, ext) || view_expr_has_agg_or_window(c, ext)
+    Like(a, b, esc, _) =>
+    view_expr_has_agg_or_window(a, ext) || view_expr_has_agg_or_window(b, ext) ||
+    match esc { Some(ee) => view_expr_has_agg_or_window(ee, ext); None => false }
+    InList(e, items, _) => {
+      if view_expr_has_agg_or_window(e, ext) { return true }
+      for it in items { if view_expr_has_agg_or_window(it, ext) { return true } }
+      false
+    }
+    Case(base_opt, branches, else_opt) => {
+      if base_opt is Some(be) && view_expr_has_agg_or_window(be, ext) { return true }
+      for br in branches {
+        if view_expr_has_agg_or_window(br.0, ext) || view_expr_has_agg_or_window(br.1, ext) { return true }
+      }
+      match else_opt { Some(ee) => view_expr_has_agg_or_window(ee, ext); None => false }
+    }
+    RowValue(items) => {
+      for it in items { if view_expr_has_agg_or_window(it, ext) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+fn view_col_is_passthrough(expr : Expr) -> Bool {
+  match expr {
+    Column(_, _) => true
+    Collate(inner, _) => inner is Column(_, _)
+    _ => false
+  }
+}
+
+fn view_rewrite_conjunct(
+  expr : Expr,
+  alias : String,
+  passthrough : Array[(String, Expr)],
+) -> Option[Expr] {
+  match expr {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => Some(expr)
+    Column(tbl_opt, col_name) => {
+      if tbl_opt is Some(tbl) && !ascii_eq_ignore_case(tbl, alias) { return None }
+      for pair in passthrough {
+        if ascii_eq_ignore_case(pair.0, col_name) { return Some(pair.1) }
+      }
+      None
+    }
+    Unary(op, e) => match view_rewrite_conjunct(e, alias, passthrough) {
+      Some(ne) => Some(Unary(op, ne))
+      None => None
+    }
+    Binary(op, a, b) => match (view_rewrite_conjunct(a, alias, passthrough), view_rewrite_conjunct(b, alias, passthrough)) {
+      (Some(na), Some(nb)) => Some(Binary(op, na, nb))
+      _ => None
+    }
+    IsNull(e, not_null) => match view_rewrite_conjunct(e, alias, passthrough) {
+      Some(ne) => Some(IsNull(ne, not_null))
+      None => None
+    }
+    IsBool(e, b, not_flag) => match view_rewrite_conjunct(e, alias, passthrough) {
+      Some(ne) => Some(IsBool(ne, b, not_flag))
+      None => None
+    }
+    Between(e, lo, hi, neg) => {
+      let ne = view_rewrite_conjunct(e, alias, passthrough)
+      let nlo = view_rewrite_conjunct(lo, alias, passthrough)
+      let nhi = view_rewrite_conjunct(hi, alias, passthrough)
+      match (ne, nlo, nhi) {
+        (Some(re), Some(rlo), Some(rhi)) => Some(Between(re, rlo, rhi, neg))
+        _ => None
+      }
+    }
+    InList(e, items, neg) => {
+      guard view_rewrite_conjunct(e, alias, passthrough) is Some(ne) else { return None }
+      let nitems : Array[Expr] = []
+      for it in items {
+        guard view_rewrite_conjunct(it, alias, passthrough) is Some(nit) else { return None }
+        nitems.push(nit)
+      }
+      Some(InList(ne, nitems, neg))
+    }
+    Collate(e, coll) => match view_rewrite_conjunct(e, alias, passthrough) {
+      Some(ne) => Some(Collate(ne, coll))
+      None => None
+    }
+    _ => None
+  }
+}
+
+fn pushdown_view_where[C : ReadCatalog](
+  catalog : C,
+  vw : ViewSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  next_visited : Array[String],
+  ext : CatalogExtHooks,
+) -> SelectStmt {
+  guard where_clause is Some(outer_w) else { return vw.select_stmt }
+  let vs = vw.select_stmt
+  if vs.compound_terms.length() > 0 || vs.group_by.length() > 0 || vs.having is Some(_) ||
+  vs.limit is Some(_) || vs.offset is Some(_) || vs.values_rows is Some(_) || vs.from is None ||
+  vs.with_clause is Some(_) {
+    return vs
+  }
+  guard bind_from_schema_ctx(catalog, vs.from, [], [], next_visited, ext) is Ok((sub_cols, _)) else { return vs }
+  guard expand_select_list(vs.columns, sub_cols) is Ok((sub_names, sub_exprs, _)) else { return vs }
+  let passthrough : Array[(String, Expr)] = []
+  let mut i = 0
+  while i < sub_exprs.length() {
+    if view_expr_has_agg_or_window(sub_exprs[i], ext) { return vs }
+    if view_col_is_passthrough(sub_exprs[i]) {
+      let col_name = if i < vw.columns.length() { vw.columns[i] } else { sub_names[i] }
+      passthrough.push((col_name, sub_exprs[i]))
+    }
+    i = i + 1
+  }
+  if passthrough.length() == 0 { return vs }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(outer_w, conjuncts)
+  let mut pushed : Option[Expr] = None
+  for conj in conjuncts {
+    if !predicate_is_pure_infallible(conj, ext) { continue }
+    if view_rewrite_conjunct(conj, alias, passthrough) is Some(rw) {
+      pushed = match pushed {
+        Some(prev) => Some(Binary(And, prev, rw))
+        None => Some(rw)
+      }
+    }
+  }
+  match pushed {
+    None => vs
+    Some(pe) => {
+      let combined = match vs.where_clause {
+        Some(iw) => Binary(And, iw, pe)
+        None => pe
+      }
+      SelectStmt::{ ..vs, where_clause: Some(combined), update_cache_slot: None }
+    }
+  }
+}
+
+fn view_requalify_expr(expr : Expr, base_alias : String, outer_alias : String) -> Expr {
+  match expr {
+    Column(Some(tbl), col) =>
+    if ascii_eq_ignore_case(tbl, base_alias) { Column(Some(outer_alias), col) } else { expr }
+    Column(None, col) => Column(Some(outer_alias), col)
+    Unary(op, e) => Unary(op, view_requalify_expr(e, base_alias, outer_alias))
+    Binary(op, a, b) => Binary(op, view_requalify_expr(a, base_alias, outer_alias), view_requalify_expr(b, base_alias, outer_alias))
+    IsNull(e, n) => IsNull(view_requalify_expr(e, base_alias, outer_alias), n)
+    IsBool(e, b, n) => IsBool(view_requalify_expr(e, base_alias, outer_alias), b, n)
+    Cast(e, ty) => Cast(view_requalify_expr(e, base_alias, outer_alias), ty)
+    Collate(e, c) => Collate(view_requalify_expr(e, base_alias, outer_alias), c)
+    Between(a, b, c, n) => {
+      let na = view_requalify_expr(a, base_alias, outer_alias)
+      let nb = view_requalify_expr(b, base_alias, outer_alias)
+      let nc = view_requalify_expr(c, base_alias, outer_alias)
+      Between(na, nb, nc, n)
+    }
+    Like(a, b, esc, n) => {
+      let na = view_requalify_expr(a, base_alias, outer_alias)
+      let nb = view_requalify_expr(b, base_alias, outer_alias)
+      let nesc = match esc { Some(ee) => Some(view_requalify_expr(ee, base_alias, outer_alias)); None => None }
+      Like(na, nb, nesc, n)
+    }
+    Glob(a, b, n) => Glob(view_requalify_expr(a, base_alias, outer_alias), view_requalify_expr(b, base_alias, outer_alias), n)
+    Match(a, b, n) => Match(view_requalify_expr(a, base_alias, outer_alias), view_requalify_expr(b, base_alias, outer_alias), n)
+    Call(name, dist, args, star) => {
+      let nargs : Array[Expr] = []
+      for a in args { nargs.push(view_requalify_expr(a, base_alias, outer_alias)) }
+      Call(name, dist, nargs, star)
+    }
+    InList(e, items, n) => {
+      let nitems : Array[Expr] = []
+      for it in items { nitems.push(view_requalify_expr(it, base_alias, outer_alias)) }
+      InList(view_requalify_expr(e, base_alias, outer_alias), nitems, n)
+    }
+    Case(base_opt, branches, else_opt) => {
+      let nbase = match base_opt { Some(be) => Some(view_requalify_expr(be, base_alias, outer_alias)); None => None }
+      let nbranches : Array[(Expr, Expr)] = []
+      for br in branches {
+        let b0 = view_requalify_expr(br.0, base_alias, outer_alias)
+        let b1 = view_requalify_expr(br.1, base_alias, outer_alias)
+        nbranches.push((b0, b1))
+      }
+      let nelse = match else_opt { Some(ee) => Some(view_requalify_expr(ee, base_alias, outer_alias)); None => None }
+      Case(nbase, nbranches, nelse)
+    }
+    RowValue(items) => {
+      let nitems : Array[Expr] = []
+      for it in items { nitems.push(view_requalify_expr(it, base_alias, outer_alias)) }
+      RowValue(nitems)
+    }
+    _ => expr
+  }
+}
+
+fn view_subst_expr(
+  expr : Expr,
+  alias : String,
+  col_map : Array[(String, Expr)],
+  allow_unqual : Bool,
+  bad_rowid : Array[Bool],
+) -> Expr {
+  let lookup = fn(col : String) -> Option[Expr] {
+    for pair in col_map { if ascii_eq_ignore_case(pair.0, col) { return Some(pair.1) } }
+    None
+  }
+  match expr {
+    Column(Some(tbl), col) if ascii_eq_ignore_case(tbl, alias) =>
+    match lookup(col) {
+      Some(repl) => repl
+      None => {
+        if is_rowid_name(col) { bad_rowid[0] = true }
+        expr
+      }
+    }
+    Column(None, col) =>
+    if allow_unqual {
+      match lookup(col) {
+        Some(repl) => repl
+        None => {
+          if is_rowid_name(col) { bad_rowid[0] = true }
+          expr
+        }
+      }
+    } else {
+      bad_rowid[0] = true
+      expr
+    }
+    Unary(op, e) => Unary(op, view_subst_expr(e, alias, col_map, allow_unqual, bad_rowid))
+    Binary(op, a, b) => {
+      let na = view_subst_expr(a, alias, col_map, allow_unqual, bad_rowid)
+      let nb = view_subst_expr(b, alias, col_map, allow_unqual, bad_rowid)
+      Binary(op, na, nb)
+    }
+    IsNull(e, n) => IsNull(view_subst_expr(e, alias, col_map, allow_unqual, bad_rowid), n)
+    IsBool(e, b, n) => IsBool(view_subst_expr(e, alias, col_map, allow_unqual, bad_rowid), b, n)
+    Cast(e, ty) => Cast(view_subst_expr(e, alias, col_map, allow_unqual, bad_rowid), ty)
+    Collate(e, c) => Collate(view_subst_expr(e, alias, col_map, allow_unqual, bad_rowid), c)
+    Between(a, b, c, n) => {
+      let na = view_subst_expr(a, alias, col_map, allow_unqual, bad_rowid)
+      let nb = view_subst_expr(b, alias, col_map, allow_unqual, bad_rowid)
+      let nc = view_subst_expr(c, alias, col_map, allow_unqual, bad_rowid)
+      Between(na, nb, nc, n)
+    }
+    Like(a, b, esc, n) => {
+      let na = view_subst_expr(a, alias, col_map, allow_unqual, bad_rowid)
+      let nb = view_subst_expr(b, alias, col_map, allow_unqual, bad_rowid)
+      let nesc = match esc { Some(ee) => Some(view_subst_expr(ee, alias, col_map, allow_unqual, bad_rowid)); None => None }
+      Like(na, nb, nesc, n)
+    }
+    Glob(a, b, n) => {
+      let na = view_subst_expr(a, alias, col_map, allow_unqual, bad_rowid)
+      let nb = view_subst_expr(b, alias, col_map, allow_unqual, bad_rowid)
+      Glob(na, nb, n)
+    }
+    Match(a, b, n) => {
+      let na = view_subst_expr(a, alias, col_map, allow_unqual, bad_rowid)
+      let nb = view_subst_expr(b, alias, col_map, allow_unqual, bad_rowid)
+      Match(na, nb, n)
+    }
+    Call(name, dist, args, star) => {
+      let nargs : Array[Expr] = []
+      for a in args { nargs.push(view_subst_expr(a, alias, col_map, allow_unqual, bad_rowid)) }
+      Call(name, dist, nargs, star)
+    }
+    InList(e, items, n) => {
+      let nitems : Array[Expr] = []
+      for it in items { nitems.push(view_subst_expr(it, alias, col_map, allow_unqual, bad_rowid)) }
+      InList(view_subst_expr(e, alias, col_map, allow_unqual, bad_rowid), nitems, n)
+    }
+    Case(base_opt, branches, else_opt) => {
+      let nbase = match base_opt { Some(be) => Some(view_subst_expr(be, alias, col_map, allow_unqual, bad_rowid)); None => None }
+      let nbranches : Array[(Expr, Expr)] = []
+      for br in branches {
+        let b0 = view_subst_expr(br.0, alias, col_map, allow_unqual, bad_rowid)
+        let b1 = view_subst_expr(br.1, alias, col_map, allow_unqual, bad_rowid)
+        nbranches.push((b0, b1))
+      }
+      let nelse = match else_opt { Some(ee) => Some(view_subst_expr(ee, alias, col_map, allow_unqual, bad_rowid)); None => None }
+      Case(nbase, nbranches, nelse)
+    }
+    RowValue(items) => {
+      let nitems : Array[Expr] = []
+      for it in items { nitems.push(view_subst_expr(it, alias, col_map, allow_unqual, bad_rowid)) }
+      RowValue(nitems)
+    }
+    Subquery(_) | Exists(_, _) | InSubquery(_, _, _) | WindowCall(_, _, _, _, _, _, _) => {
+      bad_rowid[0] = true
+      expr
+    }
+    _ => expr
+  }
+}
+
+fn view_subst_table_ref(
+  tref : TableRef,
+  alias : String,
+  col_map : Array[(String, Expr)],
+  allow_unqual : Bool,
+  bad_rowid : Array[Bool],
+) -> TableRef {
+  match tref {
+    RefJoin(l, jt, r, cond) => {
+      let nl = view_subst_table_ref(l, alias, col_map, allow_unqual, bad_rowid)
+      let nr = view_subst_table_ref(r, alias, col_map, allow_unqual, bad_rowid)
+      let ncond = match cond {
+        JoinOn(e) => JoinOn(view_subst_expr(e, alias, col_map, allow_unqual, bad_rowid))
+        _ => cond
+      }
+      RefJoin(nl, jt, nr, ncond)
+    }
+    _ => tref
+  }
+}
+
+fn view_name_shadowed_by_cte(name : String, ctes : Array[CteTable], local_ctes : Array[String]) -> Bool {
+  if find_cte_in_list(ctes, name) is Some(_) { return true }
+  for cn in local_ctes { if ascii_eq_ignore_case(cn, name) { return true } }
+  false
+}
+
+fn from_has_flattenable_view[C : ReadCatalog](
+  catalog : C, tref : TableRef, ctes : Array[CteTable], local_ctes : Array[String],
+) -> Bool {
+  match tref {
+    RefTable(None, name, _, NoIndexHint) =>
+    !view_name_shadowed_by_cte(name, ctes, local_ctes) && catalog.get_table(name) is None && catalog.get_view(name) is Some(_)
+    RefJoin(l, jt, r, cond) =>
+    !(cond is JoinUsing(_)) &&
+    (from_has_flattenable_view(catalog, l, ctes, local_ctes) ||
+      (!(jt is Left) && from_has_flattenable_view(catalog, r, ctes, local_ctes)))
+    _ => false
+  }
+}
+
+fn flatten_view_table_ref[C : ReadCatalog](
+  catalog : C,
+  t : TableRef,
+  lr : Bool,
+  ctes : Array[CteTable],
+  local_ctes : Array[String],
+  visited_views : Array[String],
+  counts : Map[String, Int],
+  ext : CatalogExtHooks,
+  flattened : Array[(String, Array[(String, Expr)], Option[Expr])],
+) -> TableRef {
+  match t {
+    RefTable(None, name, alias_opt, NoIndexHint) if !lr &&
+    !view_name_shadowed_by_cte(name, ctes, local_ctes) && catalog.get_table(name) is None =>
+    match catalog.get_view(name) {
+      Some(vw) => {
+        for vn in visited_views { if ascii_eq_ignore_case(vn, vw.name) { return t } }
+        let vs = vw.select_stmt
+        if vs.compound_terms.length() > 0 || vs.distinct || vs.group_by.length() > 0 || vs.having is Some(_) ||
+        vs.limit is Some(_) || vs.offset is Some(_) || vs.values_rows is Some(_) || vs.with_clause is Some(_) ||
+        vs.windows.length() > 0 {
+          return t
+        }
+        guard vs.from is Some(RefTable(base_db, base_tbl, base_alias_opt, NoIndexHint)) &&
+        catalog.get_table(base_tbl) is Some(_) && !ext_is_vtab(ext, base_tbl) else { return t }
+        let outer_alias = alias_opt.unwrap_or(vw.name)
+        if counts.get(ascii_lower_string(outer_alias)).unwrap_or(0) != 1 { return t }
+        let next_visited : Array[String] = []
+        for vn in visited_views { next_visited.push(vn) }
+        next_visited.push(vw.name)
+        guard bind_from_schema_ctx(catalog, vs.from, [], [], next_visited, ext) is Ok((sub_cols, _)) else { return t }
+        guard expand_select_list(vs.columns, sub_cols) is Ok((sub_names, sub_exprs, _)) else { return t }
+        let base_alias = base_alias_opt.unwrap_or(base_tbl)
+        let col_map : Array[(String, Expr)] = []
+        for i in 0..<sub_exprs.length() {
+          if view_expr_has_agg_or_window(sub_exprs[i], ext) || expr_has_subquery(sub_exprs[i]) { return t }
+          let col_name = if i < vw.columns.length() { vw.columns[i] } else { sub_names[i] }
+          col_map.push((col_name, view_requalify_expr(sub_exprs[i], base_alias, outer_alias)))
+        }
+        let vw_where = match vs.where_clause {
+          Some(w) => if expr_has_subquery(w) { return t } else { Some(view_requalify_expr(w, base_alias, outer_alias)) }
+          None => None
+        }
+        flattened.push((outer_alias, col_map, vw_where))
+        RefTable(base_db, base_tbl, Some(outer_alias), NoIndexHint)
+      }
+      None => t
+    }
+    RefJoin(l, jt, r, cond) =>
+    if cond is JoinUsing(_) { t } else {
+      RefJoin(
+        flatten_view_table_ref(catalog, l, lr, ctes, local_ctes, visited_views, counts, ext, flattened),
+        jt,
+        flatten_view_table_ref(catalog, r, lr || jt is Left, ctes, local_ctes, visited_views, counts, ext, flattened),
+        cond,
+      )
+    }
+    _ => t
+  }
+}
+
+///| Flattens simple single-table views inside `FROM` (direct or `INNER`/`CROSS JOIN`,
+///| never the right side of `LEFT JOIN`) into their underlying base table so join
+///| probes use base-table indexes and filtered-out rows never evaluate fallible view
+///| projection expressions (matching SQLite's `flattenSubquery`).
+fn flatten_simple_views[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  ctes : Array[CteTable],
+  visited_views : Array[String],
+  ext : CatalogExtHooks,
+) -> SelectStmt {
+  guard stmt.compound_terms.length() == 0 && stmt.values_rows is None && stmt.from is Some(root_from) else { return stmt }
+  let local_ctes : Array[String] = []
+  if stmt.with_clause is Some(wc) {
+    for cte in wc.ctes { local_ctes.push(cte.name) }
+  }
+  if !from_has_flattenable_view(catalog, root_from, ctes, local_ctes) { return stmt }
+  for item in stmt.columns {
+    match item {
+      Star | TableStar(_) => return stmt
+      _ => ()
+    }
+  }
+  let counts : Map[String, Int] = Map::new()
+  count_from_aliases(root_from, counts)
+  let single_source = !(root_from is RefJoin(_, _, _, _))
+  let flattened : Array[(String, Array[(String, Expr)], Option[Expr])] = []
+  let mut new_from = flatten_view_table_ref(catalog, root_from, false, ctes, local_ctes, visited_views, counts, ext, flattened)
+  if flattened.length() == 0 { return stmt }
+  let mut new_cols = stmt.columns
+  let mut new_where = stmt.where_clause
+  let mut new_gb = stmt.group_by
+  let mut new_having = stmt.having
+  let mut new_ob = stmt.order_by
+  let bad = [false]
+  for entry in flattened {
+    let (alias, col_map, vw_where) = entry
+    new_from = view_subst_table_ref(new_from, alias, col_map, single_source, bad)
+    let next_cols : Array[SelectItem] = []
+    for item in new_cols {
+      match item {
+        SelectItem::Expr(e, alias_opt, raw) => {
+          let ne = view_subst_expr(e, alias, col_map, single_source, bad)
+          let na = match alias_opt {
+            Some(_) => alias_opt
+            None => match e { Column(_, col) => Some(col); _ => None }
+          }
+          next_cols.push(SelectItem::Expr(ne, na, raw))
+        }
+        other => next_cols.push(other)
+      }
+    }
+    new_cols = next_cols
+    new_where = match new_where {
+      Some(w) => Some(view_subst_expr(w, alias, col_map, single_source, bad))
+      None => None
+    }
+    if vw_where is Some(vw_w) {
+      new_where = match new_where {
+        Some(w) => Some(Binary(And, w, vw_w))
+        None => Some(vw_w)
+      }
+    }
+    let next_gb : Array[Expr] = []
+    for g in new_gb { next_gb.push(view_subst_expr(g, alias, col_map, single_source, bad)) }
+    new_gb = next_gb
+    new_having = match new_having {
+      Some(h) => Some(view_subst_expr(h, alias, col_map, single_source, bad))
+      None => None
+    }
+    let next_ob : Array[OrderByItem] = []
+    for ob in new_ob { next_ob.push(OrderByItem::{ ..ob, expr: view_subst_expr(ob.expr, alias, col_map, single_source, bad) }) }
+    new_ob = next_ob
+    if bad[0] { return stmt }
+  }
+  SelectStmt::{
+    ..stmt,
+    plan_slot: None,
+    update_cache_slot: None,
+    columns: new_cols,
+    from: Some(new_from),
+    where_clause: new_where,
+    group_by: new_gb,
+    having: new_having,
+    order_by: new_ob,
+  }
+}

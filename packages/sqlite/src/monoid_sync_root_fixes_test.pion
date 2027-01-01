@@ -1,0 +1,200 @@
+///| Regression tests for general planner/executor fixes (CTE automatic covering index EQP,
+///| correlated join range bound caching, CAST outer equality seek, likely/unlikely/likelihood,
+///| SQLITE_FULL rollback, simple view flattening, and upsert trigger frame isolation).
+
+fn count_query_steps(db : Db, sql : String) -> (Int, Int) {
+  let steps = [0]
+  db.set_progress_handler(1, Some(fn() { steps[0] = steps[0] + 1; false }))
+  let st = must_db(db.prepare(sql))
+  let mut rows = 0
+  while must_db(st.step()) is Row { rows = rows + 1 }
+  must_db(st.finalize())
+  db.set_progress_handler(0, None)
+  (rows, steps[0])
+}
+
+fn eqp_details(db : Db, sql : String) -> Array[String] {
+  let st = must_db(db.prepare("EXPLAIN QUERY PLAN " + sql))
+  let out : Array[String] = []
+  while must_db(st.step()) is Row { out.push(must_db(st.column_text(3))) }
+  must_db(st.finalize())
+  out
+}
+
+test "materialized CTE equi-join reports AUTOMATIC COVERING INDEX and matches results" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE c(station TEXT, thread TEXT, v INT);" +
+    "CREATE TABLE m(st TEXT, th TEXT, mv INT);" +
+    "INSERT INTO c VALUES ('s1','t1',1),('s1','t2',2),('s2','t1',3);" +
+    "INSERT INTO m VALUES ('s1','t1',10),('s2','t1',30);",
+  ))
+  let sql =
+  "WITH mo(st, th, mv) AS MATERIALIZED (SELECT st, th, mv FROM m) " +
+  "SELECT c.station, c.thread, COALESCE(mo.mv, -1) FROM c LEFT JOIN mo ON mo.st = c.station AND mo.th = c.thread ORDER BY c.v"
+  let eqp = eqp_details(db, sql)
+  let joined = eqp.join(" | ")
+  assert(joined.contains("MATERIALIZE mo"), "expected MATERIALIZE mo in EQP: " + joined)
+  assert(joined.contains("SEARCH mo USING AUTOMATIC COVERING INDEX (st=? AND th=?)"), "expected AUTO COVERING INDEX in EQP: " + joined)
+  let st = must_db(db.prepare(sql))
+  let got : Array[Int64] = []
+  while must_db(st.step()) is Row { got.push(must_db(st.column_int64(2))) }
+  must_db(st.finalize())
+  assert(got == [10L, -1L, 30L], "unexpected LEFT JOIN values")
+  must_db(db.close())
+}
+
+test "correlated scalar subquery join upper bound is cached per outer row" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE keys(k TEXT PRIMARY KEY); " +
+    "CREATE TABLE moved(station TEXT, session TEXT, PRIMARY KEY(station, session)) WITHOUT ROWID;",
+  ))
+  must_db(db.exec_all("BEGIN"))
+  must_db(db.exec_all("INSERT INTO keys VALUES ('s1'), ('s2')"))
+  for i in 0..<40 {
+    let s = if i < 10 { "0" + i.to_string() } else { i.to_string() }
+    must_db(db.exec_all("INSERT INTO moved VALUES ('s1', 'sess" + s + "'), ('s2', 'sess" + s + "')"))
+  }
+  must_db(db.exec_all("COMMIT"))
+  let sql =
+  "SELECT m.station, m.session FROM keys AS k CROSS JOIN moved AS m " +
+  "WHERE m.station = k.k AND m.session <= COALESCE(" +
+  "(SELECT s.session FROM moved AS s WHERE s.station = k.k ORDER BY s.session LIMIT 1 OFFSET 20), '')"
+  let (rows, steps) = count_query_steps(db, sql)
+  assert(rows == 42, "expected 21 rows per station, got " + rows.to_string())
+  assert(steps < 800, "correlated scalar join bound re-evaluated per inner row: steps=" + steps.to_string())
+  must_db(db.close())
+}
+
+test "correlated scalar subquery with CAST(outer_col AS TEXT) uses full WITHOUT ROWID PK" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE chat(id INTEGER PRIMARY KEY, station TEXT, thread TEXT); " +
+    "CREATE TABLE shared_mark(station TEXT, kind TEXT, k TEXT, v INT, PRIMARY KEY(station, kind, k)) WITHOUT ROWID;",
+  ))
+  must_db(db.exec_all("BEGIN"))
+  for i in 0..<40 {
+    must_db(db.exec_all("INSERT INTO chat VALUES (" + i.to_string() + ", 's1', 't" + i.to_string() + "')"))
+    must_db(db.exec_all("INSERT INTO shared_mark VALUES ('s1', 'read', 't" + i.to_string() + "', 1)"))
+  }
+  must_db(db.exec_all("COMMIT"))
+  let sql =
+  "SELECT (SELECT sm.v FROM shared_mark AS sm " +
+  "WHERE sm.station = c.station AND sm.kind = 'read' AND sm.k = CAST(c.thread AS TEXT)) FROM chat AS c"
+  let (rows, steps) = count_query_steps(db, sql)
+  assert(rows == 40, "expected 40 rows, got " + rows.to_string())
+  assert(steps < 600, "CAST outer equality fell back to scan: steps=" + steps.to_string())
+  must_db(db.close())
+}
+
+test "likely, unlikely, and likelihood built-ins and unanalyzed index selectivity" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, station TEXT, archived INT, project TEXT, session TEXT);" +
+    "CREATE INDEX idx_proj ON t(archived, project);" +
+    "CREATE INDEX idx_sess ON t(station, session);",
+  ))
+  let st = must_db(db.prepare("SELECT likely(1), unlikely(0), likelihood(42, 0.25)"))
+  guard must_db(st.step()) is Row else { panic("expected row") }
+  assert(must_db(st.column_int64(0)) == 1L, "likely(1)")
+  assert(must_db(st.column_int64(1)) == 0L, "unlikely(0)")
+  assert(must_db(st.column_int64(2)) == 42L, "likelihood(42, 0.25)")
+  must_db(st.finalize())
+  let bad = db.exec_all("SELECT likelihood(1, 1.5)")
+  assert(bad is Err(_), "out-of-range likelihood probability must error")
+  let eqp_hint = eqp_details(db, "SELECT id FROM t WHERE station='s1' AND archived=0 AND unlikely(session='x')").join(" | ")
+  assert(eqp_hint.contains("idx_sess"), "unlikely(session=?) should pick idx_sess: " + eqp_hint)
+  must_db(db.close())
+}
+
+test "SQLITE_FULL on upsert with secondary index rolls back outer transaction" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT);" +
+    "CREATE INDEX kv_v ON kv(v);" +
+    "INSERT INTO kv VALUES ('a', 'init');",
+  ))
+  must_db(db.exec_all("PRAGMA max_page_count = 4"))
+  must_db(db.exec_all("BEGIN"))
+  assert(!must_db(db.autocommit()), "expected active transaction before overflow")
+  let big_sb = StringBuilder::new()
+  for _ in 0..<6000 { big_sb.write_string("x") }
+  let big = big_sb.to_string()
+  let res = db.exec_all(
+    "INSERT INTO kv(k, v) VALUES ('b', '" + big + "') ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+  )
+  assert(res is Err(_), "expected SQLITE_FULL error")
+  assert(must_db(db.autocommit()), "SQLITE_FULL must roll back outer transaction")
+  must_db(db.close())
+}
+
+test "simple view flattening avoids evaluating fallible column on filtered-out rows" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE raw_p(id TEXT PRIMARY KEY, body TEXT);" +
+    "CREATE TABLE filt(id TEXT PRIMARY KEY);" +
+    "INSERT INTO raw_p VALUES ('c0', '{\"a\":1}'), ('c2', '{'), ('c3', '{\"a\":3}');" +
+    "INSERT INTO filt VALUES ('c0'), ('c3');" +
+    "CREATE VIEW v AS SELECT id, CASE WHEN id = 'c2' THEN json_extract(body, '$') ELSE json_extract(body, '$.a') END AS a FROM raw_p;",
+  ))
+  let st1 = must_db(db.prepare("SELECT id, a FROM v WHERE id = 'c0'"))
+  guard must_db(st1.step()) is Row else { panic("expected c0") }
+  assert(must_db(st1.column_text(0)) == "c0" && must_db(st1.column_int64(1)) == 1L, "direct view filter")
+  must_db(st1.finalize())
+  let st2 = must_db(db.prepare("SELECT v.id, v.a FROM filt CROSS JOIN v ON v.id = filt.id ORDER BY v.id"))
+  let ids : Array[String] = []
+  while must_db(st2.step()) is Row { ids.push(must_db(st2.column_text(0))) }
+  must_db(st2.finalize())
+  assert(ids == ["c0", "c3"], "CROSS JOIN view flattening should skip bad row c2")
+  must_db(db.close())
+}
+
+test "multi-row upsert isolates AFTER INSERT and AFTER UPDATE trigger frames" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE d(k TEXT PRIMARY KEY, v INT);" +
+    "CREATE TABLE log(op TEXT, k TEXT, v INT);" +
+    "CREATE TRIGGER tr_i AFTER INSERT ON d BEGIN INSERT INTO log VALUES ('ins', NEW.k, NEW.v); END;" +
+    "CREATE TRIGGER tr_u AFTER UPDATE ON d BEGIN INSERT INTO log VALUES ('upd', NEW.k, NEW.v); END;" +
+    "INSERT INTO d VALUES ('k1', 1);" +
+    "INSERT INTO d(k, v) VALUES ('k1', 2), ('k2', 3) ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE d.v IS NOT excluded.v;",
+  ))
+  let st = must_db(db.prepare("SELECT op, k, v FROM log ORDER BY rowid"))
+  let got : Array[String] = []
+  while must_db(st.step()) is Row {
+    got.push(must_db(st.column_text(0)) + ":" + must_db(st.column_text(1)) + ":" + must_db(st.column_int64(2)).to_string())
+  }
+  must_db(st.finalize())
+  assert(got == ["ins:k1:1", "upd:k1:2", "ins:k2:3"], "unexpected trigger log: " + got.join(","))
+  must_db(db.close())
+}
+
+test "view flattening fails closed on WITH CTE shadowing, unqualified JOIN cols, and WindowCall" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE base(id INT PRIMARY KEY, x INT);" +
+    "CREATE TABLE u(id INT PRIMARY KEY);" +
+    "INSERT INTO base VALUES (1, 10), (2, 20);" +
+    "INSERT INTO u VALUES (1), (2);" +
+    "CREATE VIEW v AS SELECT id, x + 1 AS y FROM base;",
+  ))
+  // 1. WITH v CTE shadows permanent view v in a JOIN.
+  let st1 = must_db(db.prepare("WITH v(id, y) AS (SELECT 1, 999) SELECT v.y FROM u JOIN v ON v.id = u.id"))
+  guard must_db(st1.step()) is Row else { panic("expected CTE row") }
+  assert(must_db(st1.column_int64(0)) == 999L, "WITH v CTE must shadow permanent view v")
+  must_db(st1.finalize())
+  // 2. Unqualified view column y in a JOIN stays bound to view v.
+  let st2 = must_db(db.prepare("SELECT y FROM u JOIN v ON v.id = u.id ORDER BY u.id"))
+  let ys : Array[Int64] = []
+  while must_db(st2.step()) is Row { ys.push(must_db(st2.column_int64(0))) }
+  must_db(st2.finalize())
+  assert(ys == [11L, 21L], "unqualified JOIN view column y")
+  // 3. WindowCall referencing view column v.y in a JOIN evaluates accurately.
+  let st3 = must_db(db.prepare("SELECT SUM(v.y) OVER () FROM u JOIN v ON v.id = u.id ORDER BY u.id"))
+  let sums : Array[Int64] = []
+  while must_db(st3.step()) is Row { sums.push(must_db(st3.column_int64(0))) }
+  must_db(st3.finalize())
+  assert(sums == [32L, 32L], "WindowCall over JOIN view column v.y")
+  must_db(db.close())
+}
