@@ -1,0 +1,306 @@
+// Millisecond regression tests for S2A planner/index root fixes:
+// 1. Guarded `CASE WHEN json_valid(...)` partial index selection (single-table probe + CROSS JOIN with CAST in ON).
+// 2. Partial index with `IS NULL` in both WHERE and key columns via stream_cursor with O(1) VM steps over tombstones.
+// 3. Secondary index trailing implicit `rowid` equality seek on rowid tables with O(1) steps over non-matching rows.
+// 4. `LEFT JOIN` `ON` `IS NOT NULL` omitting synthetic `col>?` range bound + `UNION ALL` derived table + `LEFT JOIN`
+//    + `ORDER BY` flattening into `MERGE (UNION ALL)` without TEMP B-TREE (incl. `WHERE json_valid(...)`).
+// 5. Correlated scalar subquery `BETWEEN` with unqualified outer arithmetic expression pushing range bounds.
+// 6. Multi-column tuple `(a, b, c) IN (VALUES ...)` using PK/index SEARCH on both rowid and WITHOUT ROWID tables.
+
+fn s2a_eqp_joined(db : Db, sql : String) -> String {
+  collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql).join(" | ")
+}
+
+test "s2a: guarded CASE WHEN json_valid partial index wins over wider non-partial index (probe + CROSS JOIN)" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE item (
+    #|  grp TEXT NOT NULL, archived INTEGER NOT NULL, id TEXT NOT NULL,
+    #|  unread INTEGER, thread INTEGER, json TEXT NOT NULL,
+    #|  PRIMARY KEY (grp, archived, id)
+    #|);
+    #|CREATE INDEX item_named ON item (grp, archived, id);
+    #|CREATE INDEX item_unread_null ON item (grp, thread, archived)
+    #|  WHERE archived = 0 AND thread IS NOT NULL AND unread IS NULL
+    #|    AND CASE WHEN json_valid(json) THEN (
+    #|      json_type(json, '$.unread') IS NULL
+    #|      AND json_type(json, '$.last.seq') = 'integer'
+    #|      AND typeof(json_extract(json, '$.last.seq')) = 'integer'
+    #|    ) ELSE 0 END;
+    #|CREATE TABLE mark (
+    #|  grp TEXT NOT NULL, kind TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL,
+    #|  PRIMARY KEY (grp, kind, k)
+    #|) WITHOUT ROWID;
+    #|INSERT INTO item VALUES
+    #|  ('g1', 0, 'bad', NULL, 7, '{'),
+    #|  ('g1', 0, 'good', NULL, 9, '{"last":{"seq":3}}'),
+    #|  ('g1', 0, 'read', 0, 10, '{"last":{"seq":3}}');
+    #|INSERT INTO mark VALUES ('g1', 'read', '9', '1');
+  ))
+  let cond =
+  "CASE WHEN json_valid(json) THEN (json_type(json, '$.unread') IS NULL " +
+  "AND json_type(json, '$.last.seq') = 'integer' " +
+  "AND typeof(json_extract(json, '$.last.seq')) = 'integer') ELSE 0 END"
+  let probe =
+  "SELECT 1 FROM item WHERE grp = 'g1' AND archived = 0 AND thread IS NOT NULL AND unread IS NULL AND " +
+  cond + " LIMIT 1"
+  let p_probe = s2a_eqp_joined(db, probe)
+  guard p_probe.contains("USING INDEX item_unread_null (grp=?") && !p_probe.contains("COVERING INDEX") else {
+    panic("probe plan mismatch: " + p_probe)
+  }
+  let cond_c =
+  "CASE WHEN json_valid(c.json) THEN (json_type(c.json, '$.unread') IS NULL " +
+  "AND json_type(c.json, '$.last.seq') = 'integer' " +
+  "AND typeof(json_extract(c.json, '$.last.seq')) = 'integer') ELSE 0 END"
+  let join_sql =
+  "SELECT DISTINCT c.thread, m.v FROM item AS c CROSS JOIN mark AS m " +
+  "ON m.grp = c.grp AND m.kind = 'read' AND m.k = CAST(c.thread AS TEXT) " +
+  "WHERE c.grp = 'g1' AND c.archived = 0 AND c.thread IS NOT NULL AND c.unread IS NULL AND " + cond_c
+  let p_join = s2a_eqp_joined(db, join_sql)
+  let ix_pos = p_join.index_of("item_unread_null")
+  let pk_pos = p_join.index_of("SEARCH m USING PRIMARY KEY")
+  guard ix_pos >= 0 && pk_pos > ix_pos else {
+    panic("join plan mismatch: " + p_join)
+  }
+  let rows = eqp_parity_rows(db, join_sql)
+  guard rows == ["9|1"] else { panic("join rows mismatch: " + rows.join(",")) }
+}
+
+test "s2a: partial index with IS NULL key stays O(1) VM steps across tombstones on WITHOUT ROWID" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE rec (
+    #|  ws TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, owner TEXT NOT NULL,
+    #|  id TEXT NOT NULL, rank TEXT NOT NULL, deleted_at INTEGER,
+    #|  PRIMARY KEY (ws, kind, scope, owner, id)
+    #|) WITHOUT ROWID;
+    #|CREATE INDEX rec_live ON rec (ws, kind, scope, owner, deleted_at, rank, id)
+    #|  WHERE kind = 'v' AND scope = 't' AND owner = '' AND deleted_at IS NULL;
+    #|INSERT INTO rec VALUES ('w', 'v', 't', '', 'live1', 'A', NULL);
+  ))
+  let q =
+  "SELECT id FROM rec WHERE ws = ?1 AND kind = 'v' AND scope = 't' AND owner = '' AND deleted_at IS NULL ORDER BY rank ASC, id ASC LIMIT ?2"
+  let measure = fn() -> Int64 {
+    let st = must_db(db.prepare(q))
+    must_db(st.bind_text(1, "w"))
+    must_db(st.bind_int64(2, 50L))
+    let got : Array[String] = []
+    while must_db(st.step()) is Row { got.push(must_db(st.column_text(0))) }
+    let steps = st.vm_steps()
+    must_db(st.finalize())
+    guard got == ["live1"] else { panic("unexpected live rows: " + got.join(",")) }
+    steps
+  }
+  let s0 = measure()
+  must_db(db.exec_all(
+    #|WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 300)
+    #|INSERT INTO rec SELECT 'w', 'v', 't', '', 'tomb-' || x, 'Z', 1 FROM n;
+  ))
+  let s300 = measure()
+  guard s0 == s300 && s0 < 50L else {
+    panic("tombstone steps grew: s0=" + s0.to_string() + " s300=" + s300.to_string())
+  }
+}
+
+test "s2a: secondary index trailing implicit rowid equality seek stays O(1) over non-matching rows" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE docs (grp TEXT NOT NULL, tag TEXT, made INTEGER);
+    #|CREATE INDEX docs_tag ON docs (grp, tag) WHERE tag IS NOT NULL;
+    #|CREATE INDEX docs_unmade ON docs (made) WHERE made IS NULL;
+    #|INSERT INTO docs VALUES ('g', 'f1', 8), ('g', 'f2', NULL);
+  ))
+  let q =
+  "SELECT c.tag, EXISTS (SELECT 1 FROM docs AS u INDEXED BY docs_unmade WHERE u.made IS NULL AND u.rowid = c.rowid) " +
+  "FROM docs AS c INDEXED BY docs_tag WHERE c.grp = 'g' AND c.tag IS NOT NULL ORDER BY c.tag"
+  let plan = s2a_eqp_joined(db, q)
+  guard plan.contains("SEARCH u USING COVERING INDEX docs_unmade (made=? AND rowid=?)") else {
+    panic("missing trailing rowid seek: " + plan)
+  }
+  let run_and_steps = fn() -> (Array[String], Int64) {
+    let st = must_db(db.prepare(q))
+    let out : Array[String] = []
+    while must_db(st.step()) is Row {
+      out.push(must_db(st.column_text(0)) + ":" + must_db(st.column_int64(1)).to_string())
+    }
+    let steps = st.vm_steps()
+    must_db(st.finalize())
+    (out, steps)
+  }
+  let (r0, s0) = run_and_steps()
+  guard r0 == ["f1:0", "f2:1"] else { panic("parity r0: " + r0.join(",")) }
+  must_db(db.exec_all(
+    #|WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 400)
+    #|INSERT INTO docs SELECT 'g', NULL, NULL FROM n;
+  ))
+  let (r400, s400) = run_and_steps()
+  guard r400 == ["f1:0", "f2:1"] else { panic("parity r400: " + r400.join(",")) }
+  guard s400 <= s0 + 10L else {
+    panic("rowid trailing seek grew: s0=" + s0.to_string() + " s400=" + s400.to_string())
+  }
+}
+
+test "s2a: UNION ALL derived table + LEFT JOIN + ORDER BY flattens to MERGE and omits LEFT JOIN IS NOT NULL range" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE node (addr TEXT NOT NULL, kind TEXT NOT NULL, json TEXT NOT NULL, conf INTEGER, PRIMARY KEY (addr, kind));
+    #|CREATE INDEX node_ka ON node (kind, addr);
+    #|CREATE INDEX node_kac ON node (kind, addr, conf);
+    #|CREATE TABLE part (addr TEXT PRIMARY KEY, brief TEXT, brief_rev INTEGER);
+    #|CREATE INDEX part_brief ON part (addr, brief_rev, brief) WHERE brief IS NOT NULL AND brief_rev IS NOT NULL;
+    #|INSERT INTO node VALUES ('w1', 'ov', '{"a":1}', 10), ('w1/a', 'ov', '{"a":2}', 20), ('w2/b', 'ov', '{"a":3}', 30);
+    #|INSERT INTO part VALUES ('w1', '{"x":1}', 1), ('w1/a', NULL, 2);
+  ))
+  let q_brief =
+  "SELECT s.addr, s.conf, p.brief FROM (" +
+  "SELECT s.addr, s.conf FROM node s WHERE s.kind='ov' AND s.addr>='w1' AND s.addr<='w1' " +
+  "UNION ALL " +
+  "SELECT s.addr, s.conf FROM node s WHERE s.kind='ov' AND s.addr>='w1/' AND s.addr<'w10'" +
+  ") AS s LEFT JOIN part p INDEXED BY part_brief ON p.addr=s.addr AND p.brief IS NOT NULL AND p.brief_rev IS NOT NULL ORDER BY s.addr"
+  let p_brief = s2a_eqp_joined(db, q_brief)
+  guard p_brief.contains("MERGE (UNION ALL)") && !p_brief.contains("TEMP B-TREE") &&
+  p_brief.contains("SEARCH p USING COVERING INDEX part_brief (addr=?) LEFT-JOIN") else {
+    panic("brief UNION ALL plan mismatch: " + p_brief)
+  }
+  let r_brief = eqp_parity_rows(db, q_brief)
+  guard r_brief == ["w1|10|{\"x\":1}", "w1/a|20|NULL"] else {
+    panic("brief rows mismatch: " + r_brief.join(","))
+  }
+  let q_prof =
+  "SELECT s.addr, s.conf, s.json FROM (" +
+  "SELECT * FROM node s WHERE s.kind='ov' AND s.addr>='w1' AND s.addr<='w1' " +
+  "UNION ALL " +
+  "SELECT * FROM node s WHERE s.kind='ov' AND s.addr>='w1/' AND s.addr<'w10'" +
+  ") AS s LEFT JOIN part p ON p.addr=s.addr WHERE json_valid(s.json) ORDER BY s.addr"
+  let p_prof = s2a_eqp_joined(db, q_prof)
+  guard p_prof.contains("MERGE (UNION ALL)") && !p_prof.contains("TEMP B-TREE") &&
+  p_prof.contains("SEARCH s USING INDEX node_ka (kind=? AND addr>? AND addr<?)") else {
+    panic("profiles UNION ALL plan mismatch: " + p_prof)
+  }
+}
+
+test "s2a: correlated scalar subquery BETWEEN with unqualified outer expr pushes range bounds" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE hdr (addr TEXT PRIMARY KEY, cnt INTEGER NOT NULL);
+    #|CREATE TABLE pi (
+    #|  k TEXT NOT NULL, addr TEXT NOT NULL, ord INTEGER NOT NULL, dig TEXT NOT NULL,
+    #|  PRIMARY KEY (k, addr, ord)
+    #|) WITHOUT ROWID;
+    #|CREATE INDEX pi_key ON pi (k, addr, ord, dig);
+    #|INSERT INTO hdr VALUES ('a', 3);
+    #|INSERT INTO pi VALUES ('en', 'a', 0, 'd0'), ('en', 'a', 1, 'd1'), ('en', 'a', 2, 'd2');
+  ))
+  let q =
+  "SELECT EXISTS (SELECT 1 FROM pi WHERE pi.k='en' AND pi.addr='a' AND pi.ord BETWEEN 0 AND 0) " +
+  "AND EXISTS (SELECT 1 FROM pi WHERE pi.k='en' AND pi.addr='a' AND pi.ord BETWEEN n-1 AND n-1) " +
+  "FROM (SELECT cnt AS n FROM hdr WHERE addr='a' LIMIT 1 OFFSET 0)"
+  let details = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + q)
+  let mut hits = 0
+  for d in details {
+    if d.contains("COVERING INDEX pi_key (k=? AND addr=? AND ord>? AND ord<?)") { hits += 1 }
+  }
+  guard hits == 2 else { panic("expected 2 pi_key range seeks, got " + hits.to_string() + ": " + details.join(" | ")) }
+  guard eqp_parity_rows(db, q) == ["1"] else { panic("correlated BETWEEN parity failed") }
+}
+
+test "s2a: tuple IN (VALUES ...) uses PK/index SEARCH on rowid and WITHOUT ROWID tables" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE letter (st TEXT NOT NULL, th INTEGER NOT NULL, n INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (st, th, n));
+    #|CREATE TABLE letter_wr (
+    #|  st TEXT NOT NULL, th INTEGER NOT NULL, n INTEGER NOT NULL, body TEXT NOT NULL,
+    #|  PRIMARY KEY (st, th, n)
+    #|) WITHOUT ROWID;
+    #|INSERT INTO letter VALUES ('s1', 1, 1, 'a'), ('s1', 1, 2, 'b'), ('s1', 2, 1, 'c');
+    #|INSERT INTO letter_wr VALUES ('s1', 1, 1, 'a'), ('s1', 1, 2, 'b'), ('s1', 2, 1, 'c');
+  ))
+  let q_rid =
+  "SELECT st, th, n, body FROM letter " +
+  "WHERE (st, th, n) IN (VALUES ('s1', 1, 1), ('s1', 2, 1), ('s1', 1, 1), ('s1', NULL, 1)) ORDER BY th, n"
+  let q_wr =
+  "SELECT st, th, n, body FROM letter_wr " +
+  "WHERE (st, th, n) IN (VALUES ('s1', 1, 1), ('s1', 2, 1), ('s1', 1, 1), ('s1', NULL, 1)) ORDER BY th, n"
+  let p_rid = s2a_eqp_joined(db, q_rid)
+  let p_wr = s2a_eqp_joined(db, q_wr)
+  let want_rid = "SEARCH letter USING INDEX sqlite_autoindex_letter_1 (st=? AND th=? AND n=?)"
+  guard p_rid.contains(want_rid) && !p_rid.contains("SCAN letter") else {
+    panic("rowid tuple IN plan: " + p_rid)
+  }
+  guard p_wr.contains("SEARCH letter_wr USING PRIMARY KEY (st=? AND th=? AND n=?)") && !p_wr.contains("SCAN letter_wr") else {
+    panic("wr tuple IN plan: " + p_wr)
+  }
+  guard eqp_parity_rows(db, q_rid) == ["s1|1|1|a", "s1|2|1|c"] else { panic("rowid tuple IN rows") }
+  guard eqp_parity_rows(db, q_wr) == ["s1|1|1|a", "s1|2|1|c"] else { panic("wr tuple IN rows") }
+}
+
+test "s2a: TEMP TABLE secondary index trailing implicit rowid equality seek returns exact rows" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TEMP TABLE tdocs (grp TEXT NOT NULL, tag TEXT, made INTEGER);
+    #|CREATE INDEX temp.tdocs_tag ON tdocs (grp, tag) WHERE tag IS NOT NULL;
+    #|CREATE INDEX temp.tdocs_unmade ON tdocs (made) WHERE made IS NULL;
+    #|INSERT INTO tdocs VALUES ('g', 'f1', 8), ('g', 'f2', NULL), ('g', 'f3', NULL);
+  ))
+  let q =
+  "SELECT c.tag, EXISTS (SELECT 1 FROM tdocs AS u INDEXED BY tdocs_unmade WHERE u.made IS NULL AND u.rowid = c.rowid) " +
+  "FROM tdocs AS c INDEXED BY tdocs_tag WHERE c.grp = 'g' AND c.tag IS NOT NULL ORDER BY c.tag"
+  let plan = s2a_eqp_joined(db, q)
+  guard plan.contains("SEARCH u USING COVERING INDEX tdocs_unmade (made=? AND rowid=?)") else {
+    panic("TEMP TABLE missing trailing rowid seek: " + plan)
+  }
+  guard eqp_parity_rows(db, q) == ["f1|0", "f2|1", "f3|1"] else {
+    panic("TEMP TABLE trailing rowid parity failed")
+  }
+}
+
+test "s2a: UNION ALL + LEFT JOIN merge fail-closed guards (branch COLLATE, unqualified WHERE collision, outer SELECT *)" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE st_a (addr TEXT NOT NULL, kind TEXT NOT NULL, v TEXT NOT NULL);
+    #|CREATE TABLE st_b (v TEXT NOT NULL, kind TEXT NOT NULL, addr TEXT NOT NULL);
+    #|CREATE INDEX st_a_ka ON st_a (kind, addr);
+    #|CREATE TABLE sp (addr TEXT PRIMARY KEY, kind TEXT, brief TEXT);
+    #|INSERT INTO st_a VALUES ('b', 'ov', 'v1'), ('A', 'ov', 'v2'), ('c', 'ov', 'v3');
+    #|INSERT INTO st_b VALUES ('v9', 'ov', 'd');
+    #|INSERT INTO sp VALUES ('b', 'other', 'pb'), ('A', 'other', 'pa'), ('d', 'other', 'pd');
+  ))
+  // 1. Branch explicit COLLATE must fail-closed and preserve NOCASE ordering.
+  let q_coll =
+  "SELECT s.addr, p.brief FROM (" +
+  "SELECT addr COLLATE NOCASE AS addr FROM st_a AS s WHERE s.kind='ov' AND s.addr='b' " +
+  "UNION ALL " +
+  "SELECT addr COLLATE NOCASE AS addr FROM st_a AS s WHERE s.kind='ov' AND s.addr IN ('A', 'c')" +
+  ") AS s LEFT JOIN sp AS p ON p.addr = s.addr ORDER BY s.addr"
+  let p_coll = s2a_eqp_joined(db, q_coll)
+  guard !p_coll.contains("MERGE (UNION ALL)") else { panic("branch COLLATE must fail-closed: " + p_coll) }
+  guard eqp_parity_rows(db, q_coll) == ["A|pa", "b|pb", "c|NULL"] else {
+    panic("branch COLLATE rows mismatch: " + eqp_parity_rows(db, q_coll).join(","))
+  }
+  // 2. Unqualified branch WHERE column matching right table column (`kind`, `addr`) stays unambiguous & flattens.
+  let q_unqual =
+  "SELECT s.addr, p.brief FROM (" +
+  "SELECT addr, kind FROM st_a AS s WHERE kind='ov' AND addr>='A' AND addr<='A' " +
+  "UNION ALL " +
+  "SELECT addr, kind FROM st_a AS s WHERE kind='ov' AND addr>='b' AND addr<'d'" +
+  ") AS s LEFT JOIN sp AS p ON p.addr = s.addr ORDER BY s.addr"
+  let p_unqual = s2a_eqp_joined(db, q_unqual)
+  guard p_unqual.contains("MERGE (UNION ALL)") && !p_unqual.contains("TEMP B-TREE") else {
+    panic("unqualified branch WHERE should qualify and flatten: " + p_unqual)
+  }
+  guard eqp_parity_rows(db, q_unqual) == ["A|pa", "b|pb", "c|NULL"] else {
+    panic("unqualified branch WHERE rows mismatch")
+  }
+  // 3. Outer SELECT * across different base-table column orders must fail-closed without misaligning columns.
+  let q_star =
+  "SELECT s.*, p.brief FROM (" +
+  "SELECT addr, v FROM st_a AS s WHERE s.kind='ov' AND s.addr='b' " +
+  "UNION ALL " +
+  "SELECT addr, v FROM st_b AS s WHERE s.kind='ov' AND s.addr='d'" +
+  ") AS s LEFT JOIN sp AS p ON p.addr = s.addr ORDER BY s.addr"
+  let p_star = s2a_eqp_joined(db, q_star)
+  guard !p_star.contains("MERGE (UNION ALL)") else { panic("outer SELECT s.* must fail-closed: " + p_star) }
+  guard eqp_parity_rows(db, q_star) == ["b|v1|pb", "d|v9|pd"] else {
+    panic("outer SELECT s.* rows mismatch: " + eqp_parity_rows(db, q_star).join(","))
+  }
+}
