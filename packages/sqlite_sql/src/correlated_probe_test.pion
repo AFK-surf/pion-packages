@@ -1,0 +1,199 @@
+///| Unit tests for unified correlated-probe executor (`correlated_probe.pion` & `exists_fast.pion`):
+///| 1. `exists_fast`: non-None `on_vm_step` exact VM step parity & interrupt safety on fast path
+///| 2. `exists_fast`: partial index hit, miss, and NULL outer key behavior
+///| 3. `correlated_probe`: nested `EXISTS` conjunct allows `left_short` + `DirectLeftPlan` 0-row skip
+///| 4. `correlated_probe`: streaming `MIN`/`MAX` (`DirectLeftPlan` + `DirectRightPlan`) on empty/NULL/COLLATE/dup keys
+
+test "correlated_probe: exists_fast non-None on_vm_step exact parity and interrupt" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE t_out(id INT PRIMARY KEY, k INT)")
+  let _ = must_exec(cat, "CREATE TABLE t_in(id INT PRIMARY KEY, k INT)")
+  let _ = must_exec(cat, "CREATE INDEX idx_t_in_k ON t_in(k)")
+  let _ = must_exec(cat, "INSERT INTO t_out VALUES (1, 10), (2, 20), (3, 30), (4, NULL)")
+  let _ = must_exec(cat, "INSERT INTO t_in VALUES (1, 10), (2, 10), (3, 30)")
+  let sql = "SELECT id FROM t_out WHERE EXISTS (SELECT 1 FROM t_in WHERE t_in.k = t_out.k) ORDER BY id"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse") }
+  let base_ext = cat.ext_hooks()
+  guard prepare_select_plan(cat, stmt, base_ext) is Ok(plan) else { panic("prepare") }
+  let steps = [0]
+  let ext = CatalogExtHooks::{ ..base_ext, on_vm_step: Some(fn() { steps[0] = steps[0] + 1; Ok(()) }) }
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) is Ok(res) else { panic("exec") }
+  guard res.rows.length() == 2 && res.rows[0][0] is Integer(1L) && res.rows[1][0] is Integer(3L) else {
+    panic("unexpected rows")
+  }
+  if steps[0] <= 0 { panic("expected on_vm_step ticks") }
+  let seen = [0]
+  let int_ext = CatalogExtHooks::{
+    ..base_ext,
+    on_vm_step: Some(fn() {
+      seen[0] = seen[0] + 1
+      if seen[0] >= 3 { Err(Runtime("interrupted")) } else { Ok(()) }
+    }),
+  }
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), int_ext, plan) is Err(Runtime("interrupted")) else {
+    panic("expected interrupt")
+  }
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) is Ok(res2) && res2.rows.length() == 2 else {
+    panic("post-interrupt exec failed")
+  }
+}
+
+test "correlated_probe: exists_fast partial index hit, miss, and NULL outer key" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE assets(id INT PRIMARY KEY, h TEXT)")
+  let _ = must_exec(cat, "CREATE TABLE books(id INT PRIMARY KEY, cover TEXT)")
+  let _ = must_exec(cat, "CREATE INDEX idx_books_cover ON books(cover) WHERE cover IS NOT NULL")
+  let _ = must_exec(cat, "INSERT INTO assets VALUES (1, 'aa'), (2, 'bb'), (3, 'cc'), (4, NULL)")
+  let _ = must_exec(cat, "INSERT INTO books VALUES (1, 'aa'), (2, NULL), (3, 'cc')")
+  let sql =
+  "SELECT id FROM assets WHERE NOT EXISTS (SELECT 1 FROM books b WHERE b.cover = assets.h) ORDER BY id"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse") }
+  let base_ext = cat.ext_hooks()
+  guard prepare_select_plan(cat, stmt, base_ext) is Ok(plan) else { panic("prepare") }
+  let ext = CatalogExtHooks::{ ..base_ext, on_vm_step: Some(fn() { Ok(()) }) }
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) is Ok(res) else { panic("exec") }
+  guard res.rows.length() == 2 && res.rows[0][0] is Integer(2L) && res.rows[1][0] is Integer(4L) else {
+    panic("partial index parity mismatch")
+  }
+}
+
+test "correlated_probe: exists_from nested EXISTS enables left_short direct skip" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE o(id INT PRIMARY KEY, k TEXT)")
+  let _ = must_exec(cat, "CREATE TABLE l(id INT PRIMARY KEY, k TEXT, rid INT)")
+  let _ = must_exec(cat, "CREATE TABLE r(rid INT PRIMARY KEY, ok INT)")
+  let _ = must_exec(cat, "CREATE TABLE blk(rid INT PRIMARY KEY)")
+  let _ = must_exec(cat, "CREATE INDEX idx_l_k ON l(k, rid)")
+  let _ = must_exec(cat, "INSERT INTO o VALUES (1, 'k1'), (2, 'k2'), (3, 'k3'), (4, NULL)")
+  let _ = must_exec(cat, "INSERT INTO l VALUES (1, 'k1', 10), (2, 'k3', 30)")
+  let _ = must_exec(cat, "INSERT INTO r VALUES (10, 1), (30, 1)")
+  let _ = must_exec(cat, "INSERT INTO blk VALUES (30)")
+  let sql =
+  "SELECT o.id FROM o WHERE EXISTS (" +
+  "SELECT 1 FROM l JOIN r ON r.rid = l.rid " +
+  "WHERE l.k = o.k AND r.ok = 1 AND NOT EXISTS (SELECT 1 FROM blk WHERE blk.rid = r.rid)" +
+  ") ORDER BY o.id"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse") }
+  let base_ext = cat.ext_hooks()
+  guard prepare_select_plan(cat, stmt, base_ext) is Ok(plan) else { panic("prepare") }
+  let ext = CatalogExtHooks::{ ..base_ext, on_vm_step: Some(fn() { Ok(()) }) }
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext, plan) is Ok(res) else { panic("exec") }
+  guard res.rows.length() == 1 && res.rows[0][0] is Integer(1L) else { panic("nested exists parity mismatch") }
+  let ec = ef_find_exists_core(plan)
+  guard ec.exists_scratch is Some(sc) && sc.meta is Some(m) && m.left_short else {
+    panic("expected left_short=true with nested EXISTS")
+  }
+}
+
+test "correlated_probe: scalar_agg_from streaming MIN/MAX on empty, NULL, COLLATE, dup keys" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE o(id INT PRIMARY KEY, k INT)")
+  let _ = must_exec(cat, "CREATE TABLE l(id INT PRIMARY KEY, k INT, rid INT)")
+  let _ = must_exec(cat, "CREATE TABLE r(rid INT PRIMARY KEY, ts INT, tag TEXT)")
+  let _ = must_exec(cat, "CREATE INDEX idx_l_k ON l(k, rid)")
+  let _ = must_exec(cat, "INSERT INTO o VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, NULL)")
+  let _ = must_exec(cat, "INSERT INTO l VALUES (1, 10, 101), (2, 10, 101), (3, 10, 102), (4, 10, 103), (5, 20, 201), (6, 40, 401)")
+  let _ = must_exec(cat, "INSERT INTO r VALUES (101, 50, 'beta'), (102, NULL, 'Alpha'), (103, 90, 'gamma'), (201, NULL, NULL)")
+  let ext = cat.ext_hooks()
+  let sql_max =
+  "SELECT o.id, (SELECT MAX(r.ts) FROM l JOIN r ON r.rid = l.rid WHERE l.k = o.k) FROM o ORDER BY o.id"
+  guard parse_stmt(sql_max) is Ok(Select(stmt_max)) else { panic("parse max") }
+  guard prepare_select_plan(cat, stmt_max, ext) is Ok(plan_max) else { panic("prepare max") }
+  guard execute_select_with_plan(cat, stmt_max, QueryParams::empty(), ext, plan_max) is Ok(rm) else {
+    panic("exec max")
+  }
+  guard rm.rows.length() == 5 &&
+  rm.rows[0][1] is Integer(90L) &&
+  rm.rows[1][1] is Null &&
+  rm.rows[2][1] is Null &&
+  rm.rows[3][1] is Null &&
+  rm.rows[4][1] is Null else { panic("MAX streaming mismatch") }
+
+  let sql_min_nc =
+  "SELECT o.id, (SELECT MIN(r.tag COLLATE NOCASE) FROM l JOIN r ON r.rid = l.rid WHERE l.k = o.k) FROM o ORDER BY o.id"
+  guard parse_stmt(sql_min_nc) is Ok(Select(stmt_nc)) else { panic("parse min nocase") }
+  guard prepare_select_plan(cat, stmt_nc, ext) is Ok(plan_nc) else { panic("prepare min nocase") }
+  guard execute_select_with_plan(cat, stmt_nc, QueryParams::empty(), ext, plan_nc) is Ok(rn) else {
+    panic("exec min nocase")
+  }
+  guard rn.rows.length() == 5 && rn.rows[0][1] is Text("Alpha") && rn.rows[1][1] is Null && rn.rows[2][1] is Null else {
+    panic("MIN COLLATE NOCASE streaming mismatch")
+  }
+}
+
+test "correlated_probe: scalar_agg_from preserves post-JOIN WHERE on LEFT and INNER joins" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE o(id INT PRIMARY KEY, k INT, flag INT)")
+  let _ = must_exec(cat, "CREATE TABLE a(id INT PRIMARY KEY, k INT, rk INT)")
+  let _ = must_exec(cat, "CREATE TABLE b(rk INT PRIMARY KEY, val INT, status INT)")
+  let _ = must_exec(cat, "CREATE INDEX idx_a_k ON a(k, rk)")
+  let _ = must_exec(cat, "INSERT INTO o VALUES (1, 10, 1), (2, 10, 0), (3, 20, 1)")
+  let _ = must_exec(cat, "INSERT INTO a VALUES (1, 10, 101), (2, 10, 102), (3, 20, 201)")
+  let _ = must_exec(cat, "INSERT INTO b VALUES (101, 5, 0), (102, 50, 1), (201, 7, 0)")
+  let ext = cat.ext_hooks()
+  // LEFT JOIN with right-table WHERE filter (b.status = 1) must NOT drop the post-JOIN WHERE filter.
+  let sql_left =
+  "SELECT o.id, (SELECT MIN(b.val) FROM a LEFT JOIN b ON b.rk = a.rk WHERE a.k = o.k AND b.status = 1) " +
+  "FROM o ORDER BY o.id"
+  guard parse_stmt(sql_left) is Ok(Select(st_l)) else { panic("parse left") }
+  guard prepare_select_plan(cat, st_l, ext) is Ok(pl_l) else { panic("prep left") }
+  guard execute_select_with_plan(cat, st_l, QueryParams::empty(), ext, pl_l) is Ok(rl) else { panic("exec left") }
+  guard rl.rows.length() == 3 && rl.rows[0][1] is Integer(50L) && rl.rows[1][1] is Integer(50L) && rl.rows[2][1] is Null else {
+    panic("LEFT JOIN post-WHERE dropped")
+  }
+  // INNER JOIN with outer-column WHERE filter (o.flag = 1) must NOT drop o.flag = 1.
+  let sql_inner =
+  "SELECT o.id, (SELECT MIN(b.val) FROM a INNER JOIN b ON b.rk = a.rk WHERE a.k = o.k AND o.flag = 1) " +
+  "FROM o ORDER BY o.id"
+  guard parse_stmt(sql_inner) is Ok(Select(st_i)) else { panic("parse inner") }
+  guard prepare_select_plan(cat, st_i, ext) is Ok(pl_i) else { panic("prep inner") }
+  guard execute_select_with_plan(cat, st_i, QueryParams::empty(), ext, pl_i) is Ok(ri) else { panic("exec inner") }
+  guard ri.rows.length() == 3 && ri.rows[0][1] is Integer(5L) && ri.rows[1][1] is Null && ri.rows[2][1] is Integer(7L) else {
+    panic("INNER JOIN outer post-WHERE dropped")
+  }
+}
+
+test "correlated_probe: DirectRightPlan probe respects prepare_index_probe_valid across ext changes" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE o(id INT PRIMARY KEY, k INT)")
+  let _ = must_exec(cat, "CREATE TABLE l(id INT PRIMARY KEY, k INT, rk INT)")
+  let _ = must_exec(cat, "CREATE TABLE r(id INT PRIMARY KEY, rk INT, v INT)")
+  let _ = must_exec(cat, "CREATE INDEX idx_l_k ON l(k, rk)")
+  let _ = must_exec(cat, "CREATE UNIQUE INDEX idx_r_rk ON r(rk)")
+  let _ = must_exec(cat, "INSERT INTO o VALUES (1, 10), (2, 20), (3, 10), (4, 20), (5, 10)")
+  let _ = must_exec(cat, "INSERT INTO l VALUES (1, 10, 101), (2, 20, 201)")
+  let _ = must_exec(cat, "INSERT INTO r VALUES (1, 101, 42), (2, 201, 99)")
+  let sql = "SELECT o.id, (SELECT MAX(r.v) FROM l JOIN r ON r.rk = l.rk WHERE l.k = o.k) FROM o ORDER BY o.id"
+  guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse") }
+  let base_ext = cat.ext_hooks()
+  guard prepare_select_plan(cat, stmt, base_ext) is Ok(plan) else { panic("prep") }
+  let preps1 = [0]; let preps2 = [0]
+  let make_ext = fn(prep_cnt : Array[Int], with_valid : Bool) {
+    let valid_fn : Option[(CatalogExtHooks) -> Bool] = if with_valid { Some(fn(_e) { true }) } else { None }
+    CatalogExtHooks::{
+      ..base_ext,
+      prepare_index_probe_valid: valid_fn,
+      prepare_index_probe: Some(fn(_e, ix, _mask, _order, _rev, _one) {
+        if ix == "idx_r_rk" {
+          prep_cnt[0] = prep_cnt[0] + 1
+          Some(fn(eq_prefix, _lo, _hi, vis) { cat.seek_index(ix, eq_prefix, vis) })
+        } else { None }
+      }),
+    }
+  }
+  let ext1 = make_ext(preps1, true)
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext1, plan) is Ok(r1) && r1.rows[0][1] is Integer(42L) else {
+    panic("exec1")
+  }
+  // 2nd run with ext2 (prepare_index_probe_valid=None) must invalidate & re-open dr.probe on every call.
+  let ext2 = make_ext(preps2, false)
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext2, plan) is Ok(r2) && r2.rows[0][1] is Integer(42L) else {
+    panic("exec2")
+  }
+  if preps2[0] == 0 { panic("expected ext2 prepare_index_probe instead of stale dr.probe") }
+  let before = preps2[0]
+  guard execute_select_with_plan(cat, stmt, QueryParams::empty(), ext2, plan) is Ok(r3) && r3.rows[1][1] is Integer(99L) else {
+    panic("exec3")
+  }
+  if preps2[0] <= before { panic("expected ext2 probe NOT to cache when prepare_index_probe_valid is None") }
+}
