@@ -13,21 +13,32 @@ The driver owns transports and time. It pushes events in and pulls actions out:
 
 | Driver → client | Meaning |
 | --- | --- |
-| `request(req, now_ms) -> Result[Int, ClientError]` | Admit a request; validation errors and backpressure come back synchronously, otherwise the id ends with exactly one `Response` or `Error` action |
+| `request(req, now_ms) -> Result[Int, ClientError]` | Admit a buffered request; validation errors and backpressure come back synchronously, otherwise the id ends with exactly one `Response` or `Error` action |
+| `request_stream(req, now_ms) -> Result[Int, ClientError]` | Admit a streaming response request (default receive window 65,535 B); delivers `ResponseHead` → `ResponseData*` → `ResponseEnd` without buffering into `max_body_bytes` |
+| `request_stream_with_window(req, recv_window, now_ms)` | Same as `request_stream` with an explicit HTTP/1.1 receive-window high-water mark |
+| `request_streaming_body(req, streaming_response, now_ms)` | Admit a request whose body is fed incrementally via `send_body_chunk` (HTTP/1.1 chunked / HTTP/2 DATA) |
+| `send_body_chunk(req_id, chunk, end_stream)` | Feed an incremental request body chunk (respects HTTP/2 send flow control); check `can_send_body` / `pending_upload_bytes` for send-side backpressure |
+| `consume_window(req_id, bytes) -> Bool` | Return receive-window credit after consuming `ResponseData` (emits HTTP/2 stream + connection `WINDOW_UPDATE`, restores HTTP/1.1 `wants_recv`; also credits ended HTTP/2 streams' connection window) |
+| `wants_recv(conn_id) -> Bool` | Whether the driver should keep reading from `conn_id` (`false` when an HTTP/1.1 streaming response hits its unconsumed high-water mark) |
 | `cancel(req_id, now_ms) -> Bool` | Abort a queued or in-flight request (`Error(id, Canceled)`) |
 | `on_connected(conn_id, alpn, now_ms)` | Transport up; `alpn == "h2"` selects HTTP/2, anything else HTTP/1.1 |
 | `on_connect_failed(conn_id, err, now_ms)` | Connect failed; queued requests of that origin fail with `ConnectFailed(err)` when no other connection is left |
 | `on_recv(conn_id, bytes, now_ms)` | Bytes read |
-| `on_closed(conn_id, now_ms)` | Peer EOF or transport error (completes close-delimited HTTP/1.1 bodies) |
+| `on_closed(conn_id, now_ms)` | Clean peer EOF (completes close-delimited HTTP/1.1 bodies) |
+| `on_transport_error(conn_id, now_ms)` | Transport I/O error (always fails in-flight requests, including close-delimited HTTP/1.1 bodies) |
 | `on_timeout(now_ms)` | Fire due timers; `next_timeout_ms()` is the exact next wake-up (idle expiry or request deadline) |
 
-| Client → driver (`poll_action()`) | Meaning |
+| Client → driver (`poll_action()` / `poll_stream_action()`) | Meaning |
 | --- | --- |
-| `Connect(conn_id, Origin)` | Open a transport to `origin` (`Origin::is_tls()`: TLS with ALPN `h2`, `http/1.1`) |
-| `Send(conn_id, Bytes)` | Write bytes (one coalesced buffer per connection per call) |
-| `Close(conn_id)` | Close the transport (buffered bytes, e.g. a `GOAWAY`, are sent first) |
-| `Response(req_id, ClientResponse)` | Final response after redirects |
-| `Error(req_id, ClientError)` | Request failed |
+| `Action::Connect(conn_id, Origin)` | Open a transport to `origin` (`Origin::is_tls()`: TLS with ALPN `h2`, `http/1.1`) |
+| `Action::Send(conn_id, Bytes)` | Write bytes (one coalesced buffer per connection per call) |
+| `Action::Close(conn_id)` | Close the transport (buffered bytes, e.g. a `GOAWAY`, are sent first) |
+| `Action::Response(req_id, ClientResponse)` | Final buffered response after redirects |
+| `Action::Error(req_id, ClientError)` | Buffered request failed |
+| `StreamAction::ResponseHead(req_id, status, headers, content_length)` | Final response headers for a streaming request (after redirects) |
+| `StreamAction::ResponseData(req_id, chunk)` | Incremental response body chunk for a streaming request |
+| `StreamAction::ResponseEnd(req_id, trailers)` | Normal completion of a streaming response (truncation/reset always emits `StreamAction::Error`) |
+| `StreamAction::Error(req_id, ClientError)` | Streaming request failed |
 
 `PoolConfig` (`PoolConfig::default()` in parentheses): `max_idle_per_host` (32),
 `max_conns_per_host` (8), `max_total_conns` (256), `idle_timeout_ms` (90 s),
@@ -66,7 +77,7 @@ the Pion standard library:
   TlsConfig::{ ..tls_config_default(), alpn: ["h2", "http/1.1"] })`, then
   `on_connected(conn, tls_alpn(tls), now)`.
 - `Send` → `tcp_write_bytes_nb_result` / `tls_write_bytes`; readable sockets →
-  `on_recv`; EOF or an I/O error → `on_closed`.
+  `on_recv`; clean peer EOF → `on_closed`; transport I/O errors → `on_transport_error`.
 - One `std/net::Poller` multiplexes every connection; its wait timeout is
   `next_timeout_ms() - now`.
 
