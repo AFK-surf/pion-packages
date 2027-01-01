@@ -1,0 +1,212 @@
+fn sb_query_vals(db : Db, sql : String) -> Result[Array[Array[sqlite_sql::Value]], SqliteError] {
+  let stmt = db.prepare(sql)?
+  let ncols = stmt.column_count()?
+  let out : Array[Array[sqlite_sql::Value]] = []
+  while true {
+    match stmt.step()? {
+      Done => break
+      Row => {
+        let row : Array[sqlite_sql::Value] = []
+        for i in 0..<ncols {
+          let v = match stmt.column_type(i)? {
+            Null => sqlite_sql::Value::Null
+            Integer => sqlite_sql::Value::Integer(stmt.column_int64(i)?)
+            Float => sqlite_sql::Value::Real(stmt.column_double(i)?)
+            Text => sqlite_sql::Value::Text(stmt.column_text(i)?)
+            Blob => sqlite_sql::Value::Blob(stmt.column_blob(i)?.to_imm())
+          }
+          row.push(v)
+        }
+        out.push(row)
+      }
+    }
+  }
+  stmt.finalize()?
+  Ok(out)
+}
+
+fn sb_must_sql(r : Result[Unit, sqlite_sql::SqlError], label : String) -> Unit {
+  if r is Err(_) { panic("unexpected SqlError: " + label) }
+}
+
+fn sb_corrupt_image(setup_sql : String) -> Bytes {
+  let storage = sqlite_storage::MemoryStorage::new(ImmBytes::new(), ImmBytes::new())
+  let db = must_db(Db::from_storage(storage as dyn sqlite_storage::WalStorage, None, None, false, 5000))
+  must_db(db.exec_all(setup_sql))
+  must_db(db.close())
+  let n = storage.main_len().to_int()
+  match storage.read_main(0L, n) { Ok(b) => b; Err(_) => panic("read_main failed") }
+}
+
+fn sb_patch_image(img : Bytes, needle : Array[Int], repl : Array[Int]) -> Unit {
+  let n = needle.length()
+  let limit = img.length() - n
+  for i in 0..<(limit + 1) {
+    let mut ok = true
+    for j in 0..<n { if img[i + j].to_int() != needle[j] { ok = false; break } }
+    if ok {
+      for j in 0..<n { img[i + j] = repl[j].to_byte() }
+      return
+    }
+  }
+  panic("sb_patch_image: needle not found")
+}
+
+test "slice_b: UNIQUE index multi-NULL scan does not early-stop" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      #|CREATE TABLE u1(id INTEGER PRIMARY KEY, k INT UNIQUE, v TEXT);
+      #|INSERT INTO u1 VALUES (1, NULL, 'n1'), (2, NULL, 'n2'), (3, NULL, 'n3'), (4, 10, 'ten'), (5, 20, 'twenty');
+      #|CREATE TABLE u2(id INTEGER PRIMARY KEY, a INT, b INT, v TEXT, UNIQUE(a, b));
+      #|INSERT INTO u2 VALUES (1, 1, NULL, 'c1'), (2, 1, NULL, 'c2'), (3, NULL, NULL, 'c3'), (4, NULL, NULL, 'c4'), (5, 1, 2, 'ok');
+    ),
+  )
+  // SQL IS NULL on UNIQUE single-col and composite indexes
+  let r1 = must_db(sb_query_vals(db, "SELECT id FROM u1 WHERE k IS NULL ORDER BY id"))
+  guard r1.length() == 3 else { panic("u1 IS NULL expected 3 rows, got " + r1.length().to_string()) }
+  let r2 = must_db(sb_query_vals(db, "SELECT id FROM u2 WHERE a = 1 AND b IS NULL ORDER BY id"))
+  guard r2.length() == 2 else { panic("u2 (1, NULL) expected 2 rows, got " + r2.length().to_string()) }
+  let r3 = must_db(sb_query_vals(db, "SELECT id FROM u2 WHERE a IS NULL AND b IS NULL ORDER BY id"))
+  guard r3.length() == 2 else { panic("u2 (NULL, NULL) expected 2 rows, got " + r3.length().to_string()) }
+
+  // Direct prepare_index_probe on UNIQUE index with NULL key must visit ALL 3 NULL rows
+  let probe = db.catalog.prepare_index_probe("sqlite_autoindex_u1_1", Some([false, false, false]), false, false, true)
+  let null_rids : Array[Int64] = []
+  sb_must_sql(
+    probe([sqlite_sql::Value::Null], None, None, fn(r) {
+      if r.rowid is Some(id) { null_rids.push(id) }
+      Ok(true)
+    }),
+    "u1 null probe",
+  )
+  guard null_rids == [1L, 2L, 3L] else { panic("UNIQUE NULL probe early-stopped: got " + null_rids.length().to_string()) }
+
+  // Direct prepare_index_probe on UNIQUE index with non-NULL key returns exact single row
+  let hit_rids : Array[Int64] = []
+  sb_must_sql(
+    probe([sqlite_sql::Value::Integer(10L)], None, None, fn(r) {
+      if r.rowid is Some(id) { hit_rids.push(id) }
+      Ok(true)
+    }),
+    "u1 non-null probe",
+  )
+  guard hit_rids == [4L] else { panic("UNIQUE non-NULL probe mismatch") }
+
+  // Non-covering reuse_row UNIQUE probe (rowid_reuse path) with NULL vs non-NULL
+  let nc_probe = db.catalog.prepare_index_probe("sqlite_autoindex_u1_1", Some([false, false, true]), false, false, true)
+  let nc_nulls : Array[String] = []
+  sb_must_sql(
+    nc_probe([sqlite_sql::Value::Null], None, None, fn(r) {
+      if r.values[2] is Text(s) { nc_nulls.push(s) }
+      Ok(true)
+    }),
+    "u1 nc null probe",
+  )
+  guard nc_nulls == ["n1", "n2", "n3"] else { panic("UNIQUE non-covering NULL probe mismatch") }
+  let nc_hit : Array[String] = []
+  sb_must_sql(
+    nc_probe([sqlite_sql::Value::Integer(20L)], None, None, fn(r) {
+      if r.values[2] is Text(s) { nc_hit.push(s) }
+      Ok(true)
+    }),
+    "u1 nc hit probe",
+  )
+  guard nc_hit == ["twenty"] else { panic("UNIQUE non-covering non-NULL probe mismatch") }
+  must_db(db.close())
+}
+
+test "slice_b: WITHOUT ROWID EXISTS hit/miss, multi-row fallback, and corrupt fail-closed" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      #|CREATE TABLE outer_k(k TEXT PRIMARY KEY);
+      #|CREATE TABLE wr_t(k TEXT, seq INT, tag TEXT, pad TEXT, PRIMARY KEY(k, seq)) WITHOUT ROWID;
+      #|CREATE INDEX ix_wr_tag ON wr_t(tag);
+    ),
+  )
+  for i in 0..<80 {
+    let ks = "key-" + (1000 + i).to_string()
+    must_db(db.exec("INSERT INTO outer_k VALUES ('" + ks + "')"))
+    if (i & 1) == 0 {
+      must_db(db.exec("INSERT INTO wr_t VALUES ('" + ks + "', 1, 'tag-" + (i % 7).to_string() + "', 'pppppppppppppppppppp')"))
+      must_db(db.exec("INSERT INTO wr_t VALUES ('" + ks + "', 2, 'tag-" + (i % 7).to_string() + "', 'qqqqqqqqqqqqqqqqqqqq')"))
+    }
+  }
+  // Primary WITHOUT ROWID EXISTS hit/miss
+  let r_pk = must_db(
+    sb_query_vals(db, "SELECT count(*) FROM outer_k o WHERE EXISTS (SELECT 1 FROM wr_t w WHERE w.k = o.k)"),
+  )
+  guard r_pk.length() == 1 && r_pk[0][0] is Integer(40L) else { panic("WR PK EXISTS count mismatch") }
+
+  // Secondary index WITHOUT ROWID EXISTS hit/miss
+  let r_sec = must_db(
+    sb_query_vals(
+      db,
+      "SELECT count(*) FROM outer_k o WHERE EXISTS (SELECT 1 FROM wr_t w INDEXED BY ix_wr_tag WHERE w.tag = 'tag-3')",
+    ),
+  )
+  guard r_sec.length() == 1 && r_sec[0][0] is Integer(80L) else { panic("WR secondary EXISTS hit mismatch") }
+  let r_sec_miss = must_db(
+    sb_query_vals(
+      db,
+      "SELECT count(*) FROM outer_k o WHERE EXISTS (SELECT 1 FROM wr_t w INDEXED BY ix_wr_tag WHERE w.tag = 'no-tag')",
+    ),
+  )
+  guard r_sec_miss.length() == 1 && r_sec_miss[0][0] is Integer(0L) else { panic("WR secondary EXISTS miss mismatch") }
+
+  // Direct zero-col probe on WITHOUT ROWID with visitor returning Ok(true) must count ALL matching rows
+  let wr_probe = db.catalog.prepare_index_probe("ix_wr_tag", Some([false, false, false, false]), false, false, true)
+  let mut cnt = 0
+  sb_must_sql(wr_probe([sqlite_sql::Value::Text("tag-0")], None, None, fn(_r) { cnt = cnt + 1; Ok(true) }), "wr zero-col")
+  guard cnt == 12 else { panic("WR zero-col multi-row fallback expected 12, got " + cnt.to_string()) }
+  must_db(db.close())
+
+  // Corrupt #1: WITHOUT ROWID secondary index EXISTS missing 1 PK col -> Corrupt
+  let img1 = sb_corrupt_image(
+    "CREATE TABLE p(v TEXT); INSERT INTO p VALUES ('aaaa'), ('aaaa');" +
+    "CREATE TABLE w(k INT PRIMARY KEY, v TEXT) WITHOUT ROWID; CREATE INDEX ixw ON w(v); INSERT INTO w VALUES (1, 'aaaa');",
+  )
+  sb_patch_image(img1, [7, 3, 0x15, 9, 0x61, 0x61, 0x61, 0x61], [6, 2, 0x15, 0x61, 0x61, 0x61, 0x61, 0])
+  let mem1 = sqlite_storage::MemoryStorage::new(img1.to_imm(), ImmBytes::new())
+  let db1 = must_db(Db::from_storage(mem1 as dyn sqlite_storage::WalStorage, None, None, true, 5000))
+  guard sb_query_vals(db1, "SELECT p.v FROM p WHERE EXISTS (SELECT 1 FROM w WHERE w.v = p.v)") is Err(_) else {
+    panic("WR secondary missing PK col on EXISTS must fail closed")
+  }
+  let _ = db1.close()
+
+  // Corrupt #2: WITHOUT ROWID primary B-tree EXISTS with extra undeclared trailing col -> Corrupt
+  let img2 = sb_corrupt_image(
+    "CREATE TABLE p(k TEXT); INSERT INTO p VALUES ('aa'), ('aa');" +
+    "CREATE TABLE wrc(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; INSERT INTO wrc VALUES ('aa', 'bbbb');",
+  )
+  sb_patch_image(
+    img2,
+    [3, 0x11, 0x15, 0x61, 0x61, 0x62, 0x62, 0x62, 0x62],
+    [4, 0x11, 0x13, 8, 0x61, 0x61, 0x62, 0x62, 0x62],
+  )
+  let mem2 = sqlite_storage::MemoryStorage::new(img2.to_imm(), ImmBytes::new())
+  let db2 = must_db(Db::from_storage(mem2 as dyn sqlite_storage::WalStorage, None, None, true, 5000))
+  guard sb_query_vals(db2, "SELECT p.k FROM p WHERE EXISTS (SELECT 1 FROM wrc WHERE wrc.k = p.k)") is Err(_) else {
+    panic("WR primary extra trailing col on EXISTS must fail closed")
+  }
+  let _ = db2.close()
+
+  // Corrupt #3: Corrupt trailing serial 0x20000000F on rowid UNIQUE EXISTS -> Corrupt
+  let img3 = sb_corrupt_image(
+    "CREATE TABLE p(k INT); INSERT INTO p VALUES (1), (1);" +
+    "CREATE TABLE c(id INTEGER PRIMARY KEY, k INT UNIQUE, v TEXT);" +
+    "CREATE INDEX ix ON c(k, v); INSERT INTO c VALUES (5, 1, 'eeeee');",
+  )
+  sb_patch_image(
+    img3,
+    [4, 9, 0x17, 1, 0x65, 0x65, 0x65, 0x65, 0x65, 5],
+    [8, 9, 0xA0, 0x80, 0x80, 0x80, 0x0F, 1, 0x5A, 5],
+  )
+  let mem3 = sqlite_storage::MemoryStorage::new(img3.to_imm(), ImmBytes::new())
+  let db3 = must_db(Db::from_storage(mem3 as dyn sqlite_storage::WalStorage, None, None, true, 5000))
+  guard sb_query_vals(db3, "SELECT p.k FROM p WHERE EXISTS (SELECT 1 FROM c INDEXED BY ix WHERE c.k = p.k)") is Err(_) else {
+    panic("corrupt serial 0x20000000F on EXISTS must fail closed")
+  }
+  let _ = db3.close()
+}
