@@ -1,0 +1,235 @@
+///| Unit tests for ROWID table `DeferredSeekCache` reuse, invalidation,
+///| reentrancy, post-scan loader safety, and overflow zero-retention in
+///| `StorageCatalog::seek_index_deferred`.
+
+test "rowid seek_index_deferred: cache reuse (covering & has_missing), reverse, DDL/REINDEX/TEMP invalidation" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE rd_t(id INTEGER PRIMARY KEY, k1 INT, k2 TEXT, payload TEXT);" +
+      "CREATE INDEX idx_rd_k12 ON rd_t(k1, k2);" +
+      "INSERT INTO rd_t VALUES(1, 10, 'a', 'p1');" +
+      "INSERT INTO rd_t VALUES(2, 10, 'b', 'p2');" +
+      "INSERT INTO rd_t VALUES(3, 10, 'c', 'p3');" +
+      "INSERT INTO rd_t VALUES(4, 20, 'a', 'p4');",
+    ),
+  )
+  let all4 = [true, true, true, true]
+
+  // 1. Non-covering (has_missing=true) installs DeferredSeekCache and reuses it on 2nd call
+  let mut got1 : Array[(Int64, String)] = []
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      "idx_rd_k12",
+      [sqlite_sql::Value::Integer(10L)],
+      Some(([sqlite_sql::Value::Text("a")], true)),
+      Some(([sqlite_sql::Value::Text("b")], true)),
+      false,
+      all4,
+      fn(row, cov, load) {
+        guard cov[0] && cov[1] && cov[2] && !cov[3] else { panic("expected payload uncovered") }
+        let full = load()?
+        guard row.rowid is Some(id) && full[3] is Text(p) else { panic("load mismatch") }
+        got1.push((id, p))
+        Ok(true)
+      },
+    ),
+  )
+  guard got1.length() == 2 && got1[0].0 == 1L && got1[0].1 == "p1" && got1[1].0 == 2L && got1[1].1 == "p2" else {
+    panic("first rowid deferred seek mismatch")
+  }
+  guard db.catalog.deferred_seek_cache is Some(c1) && c1.index_name == "idx_rd_k12" && c1.has_missing && !c1.cursor_busy else {
+    panic("expected rowid deferred_seek_cache populated and unbusy")
+  }
+  let gen_after_1 = c1.scan_gen
+
+  // 2. Cache hit in reverse=true order on same index + needed mask
+  let mut got_rev : Array[(Int64, String)] = []
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      "idx_rd_k12",
+      [sqlite_sql::Value::Integer(10L)],
+      Some(([sqlite_sql::Value::Text("a")], false)),
+      Some(([sqlite_sql::Value::Text("c")], true)),
+      true,
+      all4,
+      fn(row, _cov, load) {
+        let full = load()?
+        guard row.rowid is Some(id) && full[3] is Text(p) else { panic("reverse load mismatch") }
+        got_rev.push((id, p))
+        Ok(true)
+      },
+    ),
+  )
+  guard got_rev.length() == 2 && got_rev[0].0 == 3L && got_rev[1].0 == 2L else {
+    panic("reverse rowid deferred seek mismatch")
+  }
+  guard db.catalog.deferred_seek_cache is Some(c2) && c2.scan_gen > gen_after_1 && !c2.cursor_busy else {
+    panic("expected cache hit incrementing scan_gen")
+  }
+
+  // 3. DDL invalidation (ALTER TABLE ADD COLUMN) + index rebuild invalidation (DROP/CREATE INDEX)
+  must_db(db.exec_all("ALTER TABLE rd_t ADD COLUMN extra TEXT DEFAULT 'ex';"))
+  let all5 = [true, true, true, true, true]
+  let mut after_alter = ""
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      "idx_rd_k12",
+      [sqlite_sql::Value::Integer(20L), sqlite_sql::Value::Text("a")],
+      None,
+      None,
+      false,
+      all5,
+      fn(_row, _cov, load) {
+        let full = load()?
+        if full[4] is Text(e) { after_alter = e }
+        Ok(true)
+      },
+    ),
+  )
+  guard after_alter == "ex" else { panic("ALTER TABLE invalidation failed: " + after_alter) }
+
+  must_db(db.exec_all("DROP INDEX idx_rd_k12; CREATE INDEX idx_rd_k12 ON rd_t(k1, k2 DESC);"))
+  let mut desc_ids : Array[Int64] = []
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      "idx_rd_k12",
+      [sqlite_sql::Value::Integer(10L)],
+      None,
+      None,
+      false,
+      all5,
+      fn(row, _cov, _load) {
+        if row.rowid is Some(id) { desc_ids.push(id) }
+        Ok(true)
+      },
+    ),
+  )
+  guard desc_ids.length() == 3 && desc_ids[0] == 3L && desc_ids[1] == 2L && desc_ids[2] == 1L else {
+    panic("index rebuild invalidation failed")
+  }
+
+  // 4. TEMP index shadowing invalidation
+  must_db(
+    db.exec_all(
+      "CREATE TEMP TABLE rd_t(id INTEGER PRIMARY KEY, k1 INT, k2 TEXT, payload TEXT, extra TEXT);" +
+      "CREATE INDEX temp.idx_rd_k12 ON rd_t(k1, k2);" +
+      "INSERT INTO temp.rd_t VALUES(99, 10, 'a', 'tmp', 't');",
+    ),
+  )
+  let mut tmp_ids : Array[Int64] = []
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      "idx_rd_k12",
+      [sqlite_sql::Value::Integer(10L)],
+      None,
+      None,
+      false,
+      all5,
+      fn(row, _cov, _load) {
+        if row.rowid is Some(id) { tmp_ids.push(id) }
+        Ok(true)
+      },
+    ),
+  )
+  guard tmp_ids.length() == 1 && tmp_ids[0] == 99L else { panic("TEMP index shadowing invalidation failed") }
+}
+
+test "rowid seek_index_deferred: reentrancy, early stop, error unwind, post-scan load, overflow zero retention" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE rd_ov(id INTEGER PRIMARY KEY, k INT, payload TEXT);" +
+      "CREATE INDEX idx_rd_ov_k ON rd_ov(k);",
+    ),
+  )
+  let big = repeat_text("overflow-rowid-payload-", 400) // 9200 bytes > 8 KiB
+  must_db(
+    db.exec_all(
+      "INSERT INTO rd_ov VALUES(1, 1, '" + big + "');" +
+      "INSERT INTO rd_ov VALUES(2, 1, 'small2');" +
+      "INSERT INTO rd_ov VALUES(3, 2, 'small3');",
+    ),
+  )
+  let all3 = [true, true, true]
+
+  // 1. Reentrant nested seek on same index inside visit + both calling load()
+  let mut nested_hits = 0
+  let mut saved_loads : Array[() -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError]] = []
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      "idx_rd_ov_k",
+      [sqlite_sql::Value::Integer(1L)],
+      None,
+      None,
+      false,
+      all3,
+      fn(_outer, _cov, outer_load) {
+        let ov = outer_load()?
+        guard ov[2] is Text(_) else { panic("outer load failed") }
+        saved_loads.push(outer_load)
+        must_sql_ok(
+          db.catalog.seek_index_deferred(
+            "idx_rd_ov_k",
+            [sqlite_sql::Value::Integer(2L)],
+            None,
+            None,
+            false,
+            all3,
+            fn(_inner, _c2, inner_load) {
+              let iv = inner_load()?
+              guard iv[2] is Text("small3") else { panic("inner load failed") }
+              nested_hits = nested_hits + 1
+              Ok(true)
+            },
+          ),
+        )
+        Ok(true)
+      },
+    ),
+  )
+  guard nested_hits == 2 else { panic("reentrant nested hit count mismatch") }
+
+  // 2. Overflow zero retention: c.rec MUST be cleared after scan exits
+  guard db.catalog.deferred_seek_cache is Some(c) && !c.cursor_busy else {
+    panic("expected cache unbusy after reentrant scan")
+  }
+  if c.rec is Some(r) {
+    guard r.payload().len() == 0 else { panic("overflow Bytes retained in cached RecordCursor") }
+  }
+
+  // 3. Post-scan saved load() must still work safely AND leave c.rec cleared
+  guard saved_loads.length() == 2 else { panic("expected 2 saved loaders") }
+  let late0 = match (saved_loads[0])() { Ok(v) => v; Err(e) => panic("post-scan load failed: " + e.to_string()) }
+  guard late0[2] is Text(s) && s.length() == big.length() else { panic("post-scan overflow load mismatch") }
+  if c.rec is Some(r) {
+    guard r.payload().len() == 0 else { panic("post-scan load must not retain Bytes in c.rec") }
+  }
+
+  // 4. Early stop + error unwind leave cursor unbusy and c.rec cleared
+  must_sql_ok(
+    db.catalog.seek_index_deferred(
+      "idx_rd_ov_k",
+      [sqlite_sql::Value::Integer(1L)],
+      None,
+      None,
+      false,
+      all3,
+      fn(_r, _c, load) { let _ = load()?; Ok(false) },
+    ),
+  )
+  guard !c.cursor_busy else { panic("cursor_busy stuck after early stop") }
+  if c.rec is Some(r) { guard r.payload().len() == 0 else { panic("c.rec retained after early stop") } }
+
+  let err_r = db.catalog.seek_index_deferred(
+    "idx_rd_ov_k",
+    [sqlite_sql::Value::Integer(1L)],
+    None,
+    None,
+    false,
+    all3,
+    fn(_r, _c, load) { let _ = load()?; Err(sqlite_sql::SqlError::Runtime("stop")) },
+  )
+  guard err_r is Err(_) && !c.cursor_busy else { panic("cursor_busy stuck after error") }
+  if c.rec is Some(r) { guard r.payload().len() == 0 else { panic("c.rec retained after error") } }
+}
