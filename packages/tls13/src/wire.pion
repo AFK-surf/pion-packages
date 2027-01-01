@@ -378,6 +378,60 @@ fn offered_record_size_limit(cfg : ClientConfig) -> Int {
   0
 }
 
+///| Exact wire length of the buffered record when `buf[pos..pos+rem)` begins with a valid
+///| header and `dlen` fits within it; otherwise `0`.
+fn record_size_hint(buf : Bytes, pos : Int, rem : Int, dlen : Int, protected : Bool) -> Int {
+  if rem < 5 {
+    return 0
+  }
+  let b0 = buf[pos].to_int()
+  let b1 = buf[pos + 1].to_int()
+  let payload = buf[pos + 3].to_int() * 256 + buf[pos + 4].to_int()
+  if record_header_alert(b0, b1, payload, protected) != 0 {
+    return 0
+  }
+  let rec_len = 5 + payload
+  if dlen <= rec_len - rem {
+    rec_len
+  } else {
+    0
+  }
+}
+
+///| Grow an input buffer to hold `buf[pos..pos+rem)` followed by `data`. Uses the
+///| validated record length as an exact target while completing one fragmented record,
+///| avoids 2x overshoot when `data` is already as large as `rem`, and doubles on small
+///| trickles.
+fn grow_inbuf(buf : Bytes, pos : Int, rem : Int, data : Bytes, hint : Int) -> Option[Bytes] {
+  let max_bytes_len = 0x7FFF_FFEF
+  let dlen = data.length()
+  if rem > max_bytes_len - dlen {
+    return None
+  }
+  let need = rem + dlen
+  let cap = buf.length()
+  let mut new_cap = if hint > 0 {
+    hint
+  } else if dlen >= rem {
+    need
+  } else if cap < 64 {
+    64
+  } else if cap > max_bytes_len / 2 {
+    max_bytes_len
+  } else {
+    cap * 2
+  }
+  if new_cap < need {
+    new_cap = need
+  }
+  let grown = Bytes::new(new_cap)
+  if rem > 0 {
+    buf.blit_to(grown, pos, 0, rem)
+  }
+  data.blit_to(grown, 0, rem, dlen)
+  Some(grown)
+}
+
 ///| Main loop: drain complete handshake messages, then records, until input runs out or
 ///| the handshake suspends.
 fn TlsClient::process(self : TlsClient, out : Array[Output]) -> Result[Unit, TlsError] {
@@ -388,30 +442,31 @@ fn TlsClient::process(self : TlsClient, out : Array[Output]) -> Result[Unit, Tls
     if self.next_handshake(out)? {
       continue
     }
-    let avail = self.inbuf.length()
-    let total = if avail >= 5 {
-      record_total_len(avail, self.inbuf[3].to_int(), self.inbuf[4].to_int())
-    } else {
-      -1
+    let pos = self.inbuf_pos
+    let avail = self.inbuf_len - pos
+    if avail < 5 {
+      return Ok(())
     }
-    if avail >= 5 {
-      let a = record_header_alert(
-        self.inbuf[0].to_int(),
-        self.inbuf[1].to_int(),
-        self.inbuf[3].to_int() * 256 + self.inbuf[4].to_int(),
-        self.recv.active,
-      )
-      if a != 0 {
-        return Err(header_error(a))
-      }
+    let b0 = self.inbuf[pos].to_int()
+    let b1 = self.inbuf[pos + 1].to_int()
+    let b3 = self.inbuf[pos + 3].to_int()
+    let b4 = self.inbuf[pos + 4].to_int()
+    let a = record_header_alert(b0, b1, b3 * 256 + b4, self.recv.active)
+    if a != 0 {
+      return Err(header_error(a))
     }
+    let total = record_total_len(avail, b3, b4)
     if total < 0 {
       return Ok(())
     }
-    let header = self.inbuf.slice(0, 5)
     let mut record = self.inbuf
-    self.inbuf = if total == avail { Bytes::new(0) } else { record.slice(total, avail) }
-    self.handle_record(header, mut record, total, out)?
+    let next_pos = pos + total
+    if next_pos == self.inbuf_len {
+      self.reset_inbuf()
+    } else {
+      self.inbuf_pos = next_pos
+    }
+    self.handle_record(b0, mut record, pos, total, out)?
   }
   Ok(())
 }
@@ -428,13 +483,19 @@ fn header_error(a : Int) -> TlsError {
 }
 
 ///|
-///| One record at `record[0..total)` (header included). Protected records are opened in place.
-fn TlsClient::handle_record(self : TlsClient, header : Bytes, mut record : Bytes, total : Int, out : Array[Output]) -> Result[Unit, TlsError] {
-  let outer = header[0].to_int()
-  let body = if outer == content_application_data { Bytes::new(0) } else { record.slice(5, total) }
+///| One record at `record[hdr_off..hdr_off + total)` (header included). Protected records
+///| are opened in place.
+fn TlsClient::handle_record(
+  self : TlsClient,
+  outer : Int,
+  mut record : Bytes,
+  hdr_off : Int,
+  total : Int,
+  out : Array[Output],
+) -> Result[Unit, TlsError] {
   if outer == content_change_cipher_spec {
     // RFC 8446 §5: a single 0x01 CCS is dropped until the peer's Finished.
-    if body[0].to_int() != 1 || self.handshake.state == st_connected || self.hsbuf.length() > 0 {
+    if record[hdr_off + 5].to_int() != 1 || self.handshake.state == st_connected || self.hsbuf.length() > 0 {
       return Err(TlsError::UnexpectedMessage("change_cipher_spec"))
     }
     self.useless_records = self.useless_records + 1
@@ -443,14 +504,16 @@ fn TlsClient::handle_record(self : TlsClient, header : Bytes, mut record : Bytes
     }
     return Ok(())
   }
-  let (ctype, content) = if outer == content_application_data {
-    let r = self.recv.open_range(header, mut record, 5, total - 5, self.recv_inner_limit)?
+  let mut ctype = outer
+  let content = if outer == content_application_data {
+    let c = self.recv.open_record(mut record, hdr_off, total - 5, self.recv_inner_limit)?
     if self.handshake.state == st_wait_ee && self.recv.last_inner_len > self.max_inner_before_ee {
       self.max_inner_before_ee = self.recv.last_inner_len
     }
-    r
+    ctype = self.recv.last_inner_type
+    c
   } else {
-    (outer, body)
+    record.slice(hdr_off + 5, hdr_off + total)
   }
   if self.hsbuf.length() > 0 && ctype != content_handshake {
     return Err(TlsError::UnexpectedMessage("record interleaved with a fragmented handshake message"))
@@ -495,7 +558,7 @@ fn TlsClient::handle_alert(self : TlsClient, content : Bytes, out : Array[Output
     }
     self.peer_closed = true
     self.recv.retire()
-    self.inbuf = Bytes::new(0)
+    self.reset_inbuf()
     out.push(Output::PeerClosed)
     return Ok(())
   }
