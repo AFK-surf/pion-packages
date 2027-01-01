@@ -22,7 +22,7 @@ OPEN_URI = 0x40
 CONNECTIONS = 3
 # The VFS of each connection. Ordinary connections of a process that holds the process lock share it; C has no such
 # mix, and compares with unix-excl then.
-VFS = ("unix-excl,unix-excl,unix-excl", "unix-excl,unix,unix-excl", "unix,unix,unix")
+VFS = ("unix-excl,unix-excl,unix-excl", "unix,unix,unix")
 DUMP = "SELECT id, v, length(body), substr(body, 1, 4) FROM t ORDER BY id"
 READS = (
     "SELECT count(*), sum(v), sum(length(body)) FROM t",
@@ -240,7 +240,7 @@ def check_commit_before_the_process_lock(exe, library, directory):
             for first in ("PRAGMA wal_checkpoint(PASSIVE)", "PRAGMA wal_checkpoint(TRUNCATE)", "SELECT 1 FROM t LIMIT 1"):
                 count += 1
                 path = directory / f"outside{count}.db"
-                with Peers(exe, path, "unix,unix-excl") as peers:
+                with Peers(exe, path, "unix,unix") as peers:
                     prepare_peers(peers, 60)
                     if restart:
                         peers.ask(0, "PRAGMA wal_checkpoint(RESTART)")

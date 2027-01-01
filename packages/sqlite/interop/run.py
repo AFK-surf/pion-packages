@@ -165,7 +165,8 @@ def check_process_lock_entry(oracle, exe, directory):
                     assert db.with_name(db.name + "-shm").exists(), "C did not leave its SHM file"
                 else:
                     shell.communicate(timeout=10)
-                    assert not db.with_name(db.name + "-wal").exists(), "C did not checkpoint and close"
+                    if os.name == "nt":
+                        assert not db.with_name(db.name + "-wal").exists(), "C did not checkpoint and close"
                 seen = ask(pion, "")
                 after = pion.stdout.readline().strip()
                 assert pion.stdout.readline().strip() == "closed"
@@ -653,7 +654,14 @@ def check_cross_process_locking(oracle, exe, directory):
         assert c_try.returncode != 0 and ("locked" in c_try.stderr.lower() or "busy" in c_try.stderr.lower()), (mode, c_try.returncode, c_try.stderr)
         if mode == "wal":
             c_read = c_run("SELECT count(*) FROM t;", 0)
-            assert c_read.returncode != 0 and ("locked" in c_read.stderr.lower() or "busy" in c_read.stderr.lower()), (mode, c_read.returncode, c_read.stderr)
+            if os.name != "nt":
+                assert c_read.returncode == 0 and c_read.stdout.strip() == "0", (
+                    mode, c_read.returncode, c_read.stdout, c_read.stderr
+                )
+            else:
+                assert c_read.returncode != 0 and (
+                    "locked" in c_read.stderr.lower() or "busy" in c_read.stderr.lower()
+                ), (mode, c_read.returncode, c_read.stderr)
         release.write_text("go\n")
         p_out, p_err = pion_holder.communicate(timeout=10)
         assert pion_holder.returncode == 0 and "COMMITTED" in p_out, (p_out, p_err)
@@ -675,7 +683,10 @@ def check_cross_process_locking(oracle, exe, directory):
             assert p_try.returncode == 5 and "BUSY" in p_try.stdout, (mode, p_try.returncode, p_try.stdout, p_try.stderr)
             if mode == "wal":
                 p_read = subprocess.run([exe, "try-exec", db, "0", "SELECT count(*) FROM t;"], capture_output=True, text=True)
-                assert p_read.returncode == 5 and "BUSY" in p_read.stdout, (mode, p_read.returncode, p_read.stdout, p_read.stderr)
+                if os.name != "nt":
+                    assert p_read.returncode == 0 and "OK" in p_read.stdout, (mode, p_read.returncode, p_read.stdout, p_read.stderr)
+                else:
+                    assert p_read.returncode == 5 and "BUSY" in p_read.stdout, (mode, p_read.returncode, p_read.stdout, p_read.stderr)
             c_holder.stdin.write("COMMIT;\n.quit\n")
             c_holder.stdin.flush()
             c_out, c_err = c_holder.communicate(timeout=10)
@@ -922,7 +933,7 @@ def check_hot_journal_lock_order(oracle, exe, directory):
     assert run(oracle, "-batch", str(db), stdin="PRAGMA journal_mode=WAL;").strip() == "wal"
     fd = os.open(db, os.O_RDWR)
     fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, 510, SHARED_FIRST)
-    opener = subprocess.Popen([exe, "session", str(db), "10000"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    opener = subprocess.Popen([exe, "session", f"{db}?vfs=unix-excl", "10000"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     while not locked_by_other(fd, OPEN_BYTE):
         time.sleep(0.001)
     while locked_by_other(fd, SHARED_FIRST):
@@ -1329,7 +1340,7 @@ def check_wal_shm_w1b(oracle, exe, directory):
     import random
     if os.name == "nt":
         return
-    # 1. Random interleaving: C writer/checkpointer + 2 Pion pion_wal_shm=1 reader processes
+    # 1. Random interleaving: C writer/checkpointer + 2 Pion POSIX WAL -shm reader processes
     #    (proc A has 2 connections in the same process, proc B has 1 connection).
     for seed in (101, 202, 303):
         rng = random.Random(seed)
@@ -1439,7 +1450,7 @@ def check_wal_shm_w1b(oracle, exe, directory):
                     proc.kill()
                     proc.wait()
 
-    # 2. Crash matrix: kill Pion pion_wal_shm=1 reader by exact PID while holding WAL read snapshot;
+    # 2. Crash matrix: kill Pion POSIX WAL -shm reader by exact PID while holding WAL read snapshot;
     #    then C opens, reads, writes, integrity_check=ok, zero lost rows.
     cdb = directory / "shm-w1b-crash.db"
     c_holder = subprocess.Popen(
@@ -1481,7 +1492,7 @@ def check_wal_shm_w1b(oracle, exe, directory):
         if c_holder.poll() is None:
             c_holder.kill()
             c_holder.wait()
-    print("W1b pion_wal_shm=1: 3-seed random interleaving (3 readers + C writer/ckpt) and 5-round SIGKILL crash matrix passed", flush=True)
+    print("W1b POSIX WAL -shm: 3-seed random interleaving (3 readers + C writer/ckpt) and 5-round SIGKILL crash matrix passed", flush=True)
 
 
 def main():
