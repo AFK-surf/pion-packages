@@ -32,6 +32,7 @@ fn Stamp::same(self : Stamp, other : Stamp) -> Bool {
 struct PlanDeps {
   objects : Array[(String, Option[Stamp])]
   indexes : Array[(String, Array[Stamp])]
+  mut triggers : Option[Array[(String, Array[sqlite_sql::TriggerSchema])]]
   mut stats : Bool
   // Any change to the schema counts, so names are not recorded: the whole schema was listed, or the caller
   // compares nothing but keys.
@@ -74,7 +75,7 @@ fn PlanDeps::hold(self : PlanDeps, catalog : StorageCatalog, old : PlanKey, now 
       if !then[i].same(found[i]) { return false }
     }
   }
-  true
+  self.triggers_hold(catalog)
 }
 
 ///| The table or view that `name` stands for now.
@@ -139,6 +140,37 @@ fn StorageCatalog::note_index_read(self : StorageCatalog, name : String) -> Unit
   }
 }
 
+fn StorageCatalog::note_trigger_read(
+  self : StorageCatalog, name : String, found : Array[sqlite_sql::TriggerSchema],
+) -> Unit {
+  guard self.plan_deps is Some(deps) && !deps.schema else { return }
+  let reads = match deps.triggers {
+    Some(reads) => reads
+    None => {
+      let reads : Array[(String, Array[sqlite_sql::TriggerSchema])] = []
+      deps.triggers = Some(reads)
+      reads
+    }
+  }
+  if !has_name(reads, name) { reads.push((name, found)) }
+}
+
+fn PlanDeps::triggers_hold(self : PlanDeps, catalog : StorageCatalog) -> Bool {
+  guard self.triggers is Some(reads) else { return true }
+  for entry in reads {
+    let outer = catalog.plan_deps
+    catalog.plan_deps = None
+    let found = catalog.list_triggers(entry.0)
+    catalog.plan_deps = outer
+    let kept = entry.1
+    if kept.length() != found.length() { return false }
+    for i in 0..<kept.length() {
+      if kept[i].name != found[i].name || kept[i].sql != found[i].sql { return false }
+    }
+  }
+  true
+}
+
 ///| `virtual_extension`, for code that builds a plan and does not go through `ReadCatalog`.
 fn StorageCatalog::noted_extension(self : StorageCatalog, name : String) -> Option[VirtualInstance] {
   self.note_plan_read(name)
@@ -148,7 +180,7 @@ fn StorageCatalog::noted_extension(self : StorageCatalog, name : String) -> Opti
 ///| Runs `build` and returns what it looked up beside its result. With `schema`, any change to the schema counts.
 fn StorageCatalog::record_plan_reads[T](self : StorageCatalog, schema : Bool, build : () -> T) -> (T, PlanDeps) {
   let outer = self.plan_deps
-  let deps = PlanDeps::{ objects: [], indexes: [], stats: false, schema }
+  let deps = PlanDeps::{ objects: [], indexes: [], triggers: None, stats: false, schema }
   self.plan_deps = Some(deps)
   let result = build()
   self.plan_deps = outer
@@ -410,4 +442,85 @@ fn Db::select_plan(self : Db, slot : SelectPlanSlot, select : sqlite_sql::Select
   slot.key = deps.key(catalog)
   slot.built = Some(built)
   Ok(built)
+}
+
+struct SharedDmlPlanEntry {
+  source : sqlite_sql::Stmt
+  bound : sqlite_sql::Stmt
+  template : sqlite_sql::PreparedDmlPlan
+  deps : PlanDeps
+  pragmas : SelectPlanPragmaKey
+  stats_snapshot : Option[sqlite_sql::Stat1]
+}
+
+#thread_local
+let thread_dml_plan_cache : Map[String, Array[SharedDmlPlanEntry]] = Map::new()
+
+fn dml_plan_target(stmt : sqlite_sql::Stmt) -> String {
+  match stmt { Insert(ins) => ins.table_name; Update(upd) => upd.table_name; Delete(del) => del.table_name; _ => "" }
+}
+
+fn Db::dml_plan(
+  self : Db, slot : DmlPlanSlot, stmt : sqlite_sql::Stmt, ext : sqlite_sql::CatalogExtHooks,
+) -> Result[(sqlite_sql::Stmt, Option[sqlite_sql::PreparedDmlPlan]), sqlite_sql::SqlError] {
+  let catalog = self.catalog
+  if slot.bound is Some(bound) && slot.deps is Some(deps) {
+    let key = deps.current_key(catalog)
+    if slot.key.same(key) { return Ok((bound, slot.plan)) }
+    catalog.plan_checks = catalog.plan_checks + 1L
+    if slot.key.settings == key.settings && slot.key.temp == key.temp && deps.hold(catalog, slot.key, key) {
+      slot.key = key
+      return Ok((bound, slot.plan))
+    }
+  }
+  let shared_ok = catalog.can_use_shared_select_plan(ext)
+  let target = dml_plan_target(stmt)
+  if shared_ok && thread_dml_plan_cache.get(target) is Some(entries) {
+    let pragmas = SelectPlanPragmaKey::of(catalog)
+    for entry in entries {
+      // The syntax cache returns the same AST for the same SQL on this thread.
+      if physical_equal(entry.source, stmt) && entry.pragmas.same(pragmas) &&
+      entry.deps.hold_shared(catalog, entry.stats_snapshot) && entry.deps.triggers_hold(catalog) {
+        let plan = Some(entry.template.clone_fresh_runtime(catalog.plan_epoch))
+        slot.bound = Some(entry.bound)
+        slot.plan = plan
+        slot.deps = Some(entry.deps)
+        slot.key = entry.deps.key(catalog)
+        catalog.plan_cache_hits = catalog.plan_cache_hits + 1L
+        catalog.plan_builds = catalog.plan_builds + 1L
+        return Ok((entry.bound, plan))
+      }
+    }
+  }
+  let build = fn() -> Result[(sqlite_sql::Stmt, Option[sqlite_sql::PreparedDmlPlan]), sqlite_sql::SqlError] {
+    let bound = catalog.bind_extension_stmt(stmt)?
+    let plan = sqlite_sql::prepare_dml_plan(catalog, bound, ext, constraint_cache=Some(catalog.constraint_cache))?
+    Ok((bound, plan))
+  }
+  let (result, deps) = catalog.record_plan_reads(false, build)
+  let (bound, plan) = result?
+  if plan is Some(built) {
+    catalog.plan_builds = catalog.plan_builds + 1L
+    if shared_ok && !deps.schema && deps.all_main_only() && built.can_share() {
+      let entries = match thread_dml_plan_cache.get(target) {
+        Some(entries) => entries
+        None => {
+          if thread_dml_plan_cache.length() >= 64 { thread_dml_plan_cache.clear() }
+          let entries : Array[SharedDmlPlanEntry] = []
+          thread_dml_plan_cache.set(target, entries)
+          entries
+        }
+      }
+      if entries.length() >= 8 { entries.truncate(0) }
+      entries.push(SharedDmlPlanEntry::{
+        source: stmt, bound, template: built.clone_fresh_runtime(-1L), deps,
+        pragmas: SelectPlanPragmaKey::of(catalog), stats_snapshot: if deps.stats { catalog.stats } else { None },
+      })
+    }
+  }
+  slot.bound = Some(bound)
+  slot.plan = plan
+  slot.deps = Some(deps)
+  slot.key = deps.key(catalog)
+  Ok((bound, plan))
 }
