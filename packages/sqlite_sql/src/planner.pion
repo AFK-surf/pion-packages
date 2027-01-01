@@ -25,6 +25,7 @@ pub struct IndexPlan {
   est_cost : Double
   is_unique_point : Bool
   is_unique_shortcut : Bool
+  residual_where : Option[Expr]
 }
 
 pub struct IndexInPlan {
@@ -648,6 +649,15 @@ fn plan_index_in_access[C : ReadCatalog](
   let correlated_keys : Array[(Expr, Value)] = []
   for c in raw_conjuncts {
     if !predicate_is_pure_infallible(c, ctx.ext) && !(c is InSubquery(Column(_, _), _, false)) {
+      let row_free_eq = match c {
+        Binary(Eq, Column(_, _), rhs) | Binary(Eq, rhs, Column(_, _)) =>
+        predicate_probe_expr_safe(rhs, ctx.ext, fn(_) { false }, allow_fallible=false)
+        _ => false
+      }
+      if row_free_eq {
+        conjuncts.push(c)
+        continue
+      }
       // JOIN probes check driver-only equalities before visiting the indexed input.
       if eqp_mode && eqp_join_input && c is Binary(Eq, _, _) && eqp_join_driver_expr(c, cols, ctx) {
         conjuncts.push(c)
@@ -676,6 +686,7 @@ fn plan_index_in_access[C : ReadCatalog](
     // Only the same constants and parameters used by SELECT execution can
     // prove that an index column is fixed for GROUP BY.
     expr_is_simple_const_or_param(expr) || correlated_value(expr) is Some(_) ||
+    predicate_probe_expr_safe(expr, ctx.ext, fn(_) { false }, allow_fallible=false) ||
     (eqp_mode && group_by.length() == 0 &&
       ((expr is Column(Some(_), _) && expr_only_refs_outer_or_const(expr, cols, outer_aliases)) ||
         (correlated_in_list && outer_index_probe_expr(expr, cols, ctx, allow_fallible=true) &&
@@ -3080,6 +3091,89 @@ fn find_sarg_cache_core(
   None
 }
 
+fn decode_upper_hex_bytes(hx : String) -> Option[ImmBytes] {
+  let n = hx.length()
+  if n % 2 != 0 { return None }
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < n {
+    let b0 = hx.code_unit_at(i)
+    let b1 = hx.code_unit_at(i + 1)
+    let hi = if b0 >= 48 && b0 <= 57 { b0 - 48 } else if b0 >= 65 && b0 <= 70 { b0 - 55 } else { return None }
+    let lo = if b1 >= 48 && b1 <= 57 { b1 - 48 } else if b1 >= 65 && b1 <= 70 { b1 - 55 } else { return None }
+    sb.write_byte(((hi << 4) | lo).to_byte())
+    i = i + 2
+  }
+  Some(ImmBytes::from_string(sb.to_string()))
+}
+
+fn has_typeof_conjunct(conjuncts : Array[Expr], key_expr : Expr, alias : String, cols : Array[BoundCol], expect : String) -> Bool {
+  for c in conjuncts {
+    let (fn_e, lit) = match c {
+      Binary(Eq, l, StringLit(s)) => (l, s)
+      Binary(Eq, StringLit(s), r) => (r, s)
+      _ => continue
+    }
+    if lit == expect && fn_e is Call(name, false, args, false) && args.length() == 1 &&
+    ascii_eq_ignore_case(name, "typeof") && expr_matches_index_key(args[0], key_expr, alias, cols) {
+      return true
+    }
+  }
+  false
+}
+
+fn extract_exact_hex_eq_seek(
+  conjuncts : Array[Expr], key_expr : Expr, alias : String, cols : Array[BoundCol], col_aff : Affinity,
+) -> Option[Value] {
+  for c in conjuncts {
+    let (fn_e, hx) = match c {
+      Binary(Eq, l, StringLit(s)) => (l, s)
+      Binary(Eq, StringLit(s), r) => (r, s)
+      _ => continue
+    }
+    guard fn_e is Call(name, false, args, false) && args.length() == 1 && ascii_eq_ignore_case(name, "hex") else { continue }
+    match args[0] {
+      Cast(col_e, ty) if derive_cast_affinity(ty) is AffBlob && expr_matches_index_key(col_e, key_expr, alias, cols) => {
+        if has_typeof_conjunct(conjuncts, key_expr, alias, cols, "text") && decode_upper_hex_bytes(hx) is Some(raw) {
+          let tv = cast_value(Blob(raw), AffText)
+          if safe_index_seek_value(tv, col_aff) is Some(Text(s)) { return Some(Text(s)) }
+        }
+      }
+      col_e if expr_matches_index_key(col_e, key_expr, alias, cols) => {
+        if has_typeof_conjunct(conjuncts, key_expr, alias, cols, "blob") && decode_upper_hex_bytes(hx) is Some(raw) {
+          if safe_index_seek_value(Blob(raw), col_aff) is Some(Blob(b)) { return Some(Blob(b)) }
+        }
+      }
+      _ => ()
+    }
+  }
+  None
+}
+
+fn expr_range_prefix_ok(
+  conjuncts : Array[Expr],
+  cidx : Int,
+  key_expr : Expr,
+  partial_where : Option[Expr],
+  alias : String,
+  cols : Array[BoundCol],
+  ext : CatalogExtHooks,
+) -> Bool {
+  for j in 0..<cidx {
+    let prev = conjuncts[j]
+    if predicate_is_merge_safe(prev, ext) { continue }
+    if partial_where is Some(_) && residual_index_where(Some(prev), partial_where, alias, cols) is None { continue }
+    let same_key = match prev {
+      Binary(op, l, r) if op is Gt || op is Ge || op is Lt || op is Le =>
+      expr_matches_index_key(l, key_expr, alias, cols) || expr_matches_index_key(r, key_expr, alias, cols)
+      _ => false
+    }
+    if same_key { continue }
+    return false
+  }
+  true
+}
+
 // Returns the best index and whether a safe equality proves there are no rows.
 fn plan_secondary_index_access_runtime[C : ReadCatalog](
   catalog : C,
@@ -3345,6 +3439,11 @@ fn plan_secondary_index_access_runtime[C : ReadCatalog](
           }
         }
       }
+      if found_eq is None && !eqp_mode && ix_coll is sqlite_verify_core::Collation::Binary && (!is_partial || partial_matched) {
+        if extract_exact_hex_eq_seek(conjuncts, ic.expr, alias, cols, col_aff) is Some(sv) {
+          found_eq = Some((sv, sqlite_verify_core::Collation::Binary, -1, false, false))
+        }
+      }
       match found_eq {
         Some((ev, qcoll, cidx, is_det, nullable_is)) => {
           if nullable_is { has_nullable_is_eq = true }
@@ -3467,11 +3566,19 @@ fn plan_secondary_index_access_runtime[C : ReadCatalog](
             }
           }
           Binary(op, lhs, rhs) => {
+            let match_key = fn(e : Expr) -> Bool {
+              if expr_matches_index_col(e, ic.expr, alias) {
+                true
+              } else {
+                expr_matches_index_key(e, ic.expr, alias, cols) &&
+                expr_range_prefix_ok(conjuncts, cidx, ic.expr, ix.where_clause, alias, cols, ctx.ext)
+              }
+            }
             let (matched_op, rhs_e, col_e) =
-            if expr_matches_index_col(lhs, ic.expr, alias) &&
+            if match_key(lhs) &&
             (if eqp_mode { expr_only_refs_outer_or_const(rhs, cols, outer_aliases) } else { !expr_refs_current_table(rhs, cols) }) {
               (Some(op), rhs, lhs)
-            } else if expr_matches_index_col(rhs, ic.expr, alias) &&
+            } else if match_key(rhs) &&
             (if eqp_mode { expr_only_refs_outer_or_const(lhs, cols, outer_aliases) } else { !expr_refs_current_table(lhs, cols) }) {
               (flip_cmp_op(op), lhs, rhs)
             } else {
@@ -3572,7 +3679,13 @@ fn plan_secondary_index_access_runtime[C : ReadCatalog](
             }
             let outer_prefix_ok = !(lo_outer || hi_outer) ||
             predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode)
-            if expr_matches_index_col(val_e, ic.expr, alias) &&
+            let val_matches = if expr_matches_index_col(val_e, ic.expr, alias) {
+              true
+            } else {
+              expr_matches_index_key(val_e, ic.expr, alias, cols) &&
+              expr_range_prefix_ok(conjuncts, cidx, ic.expr, ix.where_clause, alias, cols, ctx.ext)
+            }
+            if val_matches &&
             safe_bound(low_e, lo_outer) && safe_bound(high_e, hi_outer) && outer_prefix_ok &&
             (if eqp_mode { expr_only_refs_outer_or_const(low_e, cols, outer_aliases) } else { !expr_refs_current_table(low_e, cols) }) &&
             (if eqp_mode { expr_only_refs_outer_or_const(high_e, cols, outer_aliases) } else { !expr_refs_current_table(high_e, cols) }) {
@@ -3796,6 +3909,21 @@ fn plan_secondary_index_access_runtime[C : ReadCatalog](
         sb.write_string(desc_parts[di])
         di = di + 1
       }
+      let mut residual_where : Option[Expr] = None
+      if all_where_safe && !multi_bound && !has_tuple && !(all_where_consumed && !has_tuple) &&
+      conjuncts.length() == raw_conjuncts.length() {
+        let mut any_consumed = false
+        for c in consumed { if c { any_consumed = true; break } }
+        if any_consumed {
+          let mut rem : Option[Expr] = None
+          for i, cj in conjuncts {
+            if !consumed[i] {
+              rem = match rem { None => Some(cj); Some(prev) => Some(Binary(And, prev, cj)) }
+            }
+          }
+          residual_where = if is_partial { residual_index_where(rem, ix.where_clause, alias, cols) } else { rem }
+        }
+      }
       let cand = IndexPlan::{
         index_name: ix.name,
         is_primary_key: is_pk,
@@ -3817,6 +3945,7 @@ fn plan_secondary_index_access_runtime[C : ReadCatalog](
         est_cost,
         is_unique_point,
         is_unique_shortcut,
+        residual_where,
       }
       let better = match (best, best_index) {
         (Some(prev), Some((prev_ix, prev_stat, prev_unique_point, prev_unique_shortcut, prev_covered_needed))) => {
@@ -4404,7 +4533,7 @@ fn explain_select_plan[C : ReadCatalog](
   }
   visit_optional_expr(sel.where_clause, fn(e) { visit_expr_subqueries(e, fn(sub) { filters.push(sub) }) })
   explain_nested_subqueries(catalog, sel.from, filters, parent, eqp, params, ctx, rows)?
-  if tuple_lists && sel.where_clause is Some(predicate) {
+  if sel.where_clause is Some(predicate) {
     let lists : Array[SelectStmt] = []
     collect_tuple_list_filters(predicate, lists)
     explain_nested_subqueries(catalog, sel.from, lists, parent, eqp, params, ctx, rows, list_subqueries=true)?

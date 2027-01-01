@@ -1,0 +1,189 @@
+///| Unit tests for the 5 SQLite parity & planner root fixes:
+///| 1. `unhex(X[,Y])` scalar function (including invalid UTF-8 CAST round-trip)
+///| 2. Correlated scalar subquery `min/max(col)` O(log N) index seek & streaming recursive CTE
+///| 3. `WITHOUT ROWID` mixed column/PK collation exact-hex PK seek on DELETE
+///| 4. `EXPLAIN QUERY PLAN` alignment (`MATERIALIZE`, expression index range, tuple `LIST SUBQUERY`)
+///| 5. VM step accounting on filtered index range scans & partial/residual index stripping
+
+fn spg_check(cond : Bool, msg : String) -> Unit {
+  if !cond { panic("shell_parity_gaps_test: " + msg) }
+}
+
+fn spg_fmt(v : sqlite_sql::Value) -> String {
+  match v {
+    sqlite_sql::Value::Null => "NULL"
+    sqlite_sql::Value::Integer(n) => "I:" + n.to_string()
+    sqlite_sql::Value::Real(f) => "R:" + f.to_string()
+    sqlite_sql::Value::Text(s) => "T:" + s
+    sqlite_sql::Value::Blob(b) => "B:" + b.length().to_string()
+  }
+}
+
+fn spg_val(db : Db, sql : String) -> String {
+  let rows = must_db(proj_query_rows(db, sql))
+  spg_check(rows.length() == 1 && rows[0].length() == 1, "expected 1x1 for: " + sql)
+  spg_fmt(rows[0][0])
+}
+
+fn spg_steps(db : Db, sql : String) -> (Array[String], Int64) {
+  let stmt = must_db(db.prepare(sql))
+  let out : Array[String] = []
+  while true {
+    match must_db(stmt.step()) {
+      StepResult::Row => {
+        let ncols = must_db(stmt.column_count())
+        let sb = StringBuilder::new()
+        for i in 0..<ncols {
+          if i > 0 { sb.write_string("|") }
+          match must_db(stmt.column_type(i)) {
+            ColumnType::Null => sb.write_string("NULL")
+            ColumnType::Integer => sb.write_string("I:" + must_db(stmt.column_int64(i)).to_string())
+            ColumnType::Float => sb.write_string("R:" + must_db(stmt.column_double(i)).to_string())
+            ColumnType::Text => sb.write_string("T:" + must_db(stmt.column_text(i)))
+            ColumnType::Blob => sb.write_string("B:" + must_db(stmt.column_blob(i)).length().to_string())
+          }
+        }
+        out.push(sb.to_string())
+      }
+      StepResult::Done => break
+    }
+  }
+  let steps = stmt.vm_steps()
+  let _ = stmt.finalize()
+  (out, steps)
+}
+
+fn spg_eqp_text(db : Db, sql : String) -> String {
+  let (rows, _) = spg_steps(db, "EXPLAIN QUERY PLAN " + sql)
+  let sb = StringBuilder::new()
+  for r in rows { sb.write_string(r); sb.write_string("\n") }
+  sb.to_string()
+}
+
+test "unhex(X[,Y]) 1-arg, 2-arg separators, NULL/invalid edges, and invalid UTF-8 CAST" {
+  let db = must_db(Db::open_in_memory())
+  spg_check(spg_val(db, "SELECT hex(unhex('41426162'))") == "T:41426162", "basic hex")
+  spg_check(spg_val(db, "SELECT hex(unhex(''))") == "T:", "empty hex")
+  spg_check(spg_val(db, "SELECT typeof(unhex(''))") == "T:blob", "empty is blob")
+  spg_check(spg_val(db, "SELECT unhex(NULL)") == "NULL", "null x")
+  spg_check(spg_val(db, "SELECT unhex('4142', NULL)") == "NULL", "null y")
+  spg_check(spg_val(db, "SELECT unhex('414')") == "NULL", "odd len")
+  spg_check(spg_val(db, "SELECT unhex('41ZZ')") == "NULL", "invalid hex")
+  spg_check(spg_val(db, "SELECT hex(unhex('41-42:43 44', '-: '))") == "T:41424344", "ascii ignore")
+  spg_check(spg_val(db, "SELECT hex(unhex('41—42·43', '—·'))") == "T:414243", "utf8 ignore")
+  spg_check(spg_val(db, "SELECT unhex('41-42:43', '-')") == "NULL", "unignored sep")
+  spg_check(spg_val(db, "SELECT unhex('4-1', '-')") == "NULL", "sep inside byte pair")
+  spg_check(spg_val(db, "SELECT hex(CAST(CAST(unhex('FFFE80') AS TEXT) AS BLOB))") == "T:FFFE80", "invalid utf8 roundtrip")
+  spg_check(spg_val(db, "SELECT typeof(CAST(unhex('FFFE80') AS TEXT))") == "T:text", "cast typeof text")
+}
+
+test "correlated scalar min/max index seek and streaming recursive CTE stay O(log N)" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec(
+      "CREATE TABLE log_bytes (tbl TEXT NOT NULL, station NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (tbl, station)) WITHOUT ROWID;" +
+      "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM seq WHERE i < 400) " +
+      "INSERT INTO log_bytes SELECT 'entry', printf('s%04d', i), i FROM seq;" +
+      "INSERT INTO log_bytes VALUES ('entry', 7, 1), ('entry', CAST(unhex('FF80') AS TEXT), 2), ('entry', unhex('0001'), 3);",
+    ),
+  )
+  let (rows, steps) = spg_steps(
+    db,
+    "WITH RECURSIVE o(s) AS (" +
+    "  SELECT (SELECT min(t.station) FROM log_bytes t WHERE t.tbl = 'entry') " +
+    "  UNION ALL " +
+    "  SELECT (SELECT min(t.station) FROM log_bytes t WHERE t.tbl = 'entry' AND t.station > o.s) " +
+    "  FROM o WHERE o.s IS NOT NULL" +
+    ") SELECT s FROM o WHERE s IS NOT NULL LIMIT 5",
+  )
+  spg_check(rows.length() == 5, "limit 5 rows")
+  spg_check(rows[0] == "I:7", "integer sorts before text: " + rows[0])
+  spg_check(rows[1] == "T:s0001", "first text key: " + rows[1])
+  spg_check(steps < 400L, "streaming recursive min seek bounded steps: " + steps.to_string())
+  let (max_rows, max_steps) = spg_steps(
+    db,
+    "SELECT max(station) FROM log_bytes WHERE tbl = 'entry' AND station < 's0200'",
+  )
+  spg_check(max_rows.length() == 1 && max_rows[0] == "T:s0199", "max seek exact")
+  spg_check(max_steps < 100L, "max reverse seek bounded steps: " + max_steps.to_string())
+  // Regression guard: composite index (a, b, c) with equality prefix covering b must NOT
+  // apply a synthetic > NULL lower bound to trailing column c.
+  must_db(
+    db.exec(
+      "CREATE TABLE eq_min (a INTEGER, b INTEGER, c INTEGER);" +
+      "CREATE INDEX idx_eq_min ON eq_min (a, b, c);" +
+      "INSERT INTO eq_min VALUES (1, 5, NULL);",
+    ),
+  )
+  spg_check(spg_val(db, "SELECT min(b) FROM eq_min WHERE a = 1 AND b = 5") == "I:5", "min(b) with trailing NULL c")
+}
+
+test "WITHOUT ROWID NOCASE column with BINARY PK uses exact-hex PK seek on DELETE" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec(
+      "CREATE TABLE t (station TEXT COLLATE NOCASE NOT NULL, req_id TEXT NOT NULL, " +
+      "PRIMARY KEY (station COLLATE BINARY, req_id)) WITHOUT ROWID;" +
+      "WITH RECURSIVE bits(m) AS (VALUES(0) UNION ALL SELECT m + 1 FROM bits WHERE m < 63) " +
+      "INSERT INTO t SELECT " +
+      "CASE WHEN m & 1 != 0 THEN 'A' ELSE 'a' END || CASE WHEN m & 2 != 0 THEN 'B' ELSE 'b' END || " +
+      "CASE WHEN m & 4 != 0 THEN 'C' ELSE 'c' END || CASE WHEN m & 8 != 0 THEN 'D' ELSE 'd' END || " +
+      "CASE WHEN m & 16 != 0 THEN 'E' ELSE 'e' END || CASE WHEN m & 32 != 0 THEN 'F' ELSE 'f' END, 'r' FROM bits;",
+    ),
+  )
+  let (_, del_steps) = spg_steps(
+    db,
+    "DELETE FROM t WHERE (typeof(station) = 'text' AND hex(CAST(station AS BLOB)) = '416243644566') AND " +
+    "(typeof(req_id) = 'text' AND hex(CAST(req_id AS BLOB)) = '72')",
+  )
+  spg_check(spg_val(db, "SELECT count(*) FROM t") == "I:63", "deleted exact 1 row")
+  spg_check(spg_val(db, "SELECT count(*) FROM t WHERE hex(CAST(station AS BLOB)) = '416243644566'") == "I:0", "exact case row gone")
+  spg_check(del_steps < 120L, "exact-hex DELETE used PK seek, steps=" + del_steps.to_string())
+  must_db(db.exec("DELETE FROM t WHERE typeof(station) = 'text' AND hex(CAST(station AS BLOB)) = '41624364456'"))
+  must_db(db.exec("DELETE FROM t WHERE typeof(station) = 'text' AND hex(CAST(station AS BLOB)) = '41624364456f'"))
+  spg_check(spg_val(db, "SELECT count(*) FROM t") == "I:63", "invalid hex deletes 0")
+}
+
+test "EQP aligns MATERIALIZE UPDATE FROM, expression index range, and tuple LIST SUBQUERY" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec(
+      "CREATE TABLE prof (k TEXT PRIMARY KEY, v TEXT);" +
+      "CREATE TABLE entry (station TEXT, thread TEXT, json TEXT);" +
+      "CREATE INDEX entry_edit ON entry (station, thread, (json_extract(json, '$.at')));" +
+      "CREATE TABLE c (station TEXT, id TEXT, PRIMARY KEY (station, id)) WITHOUT ROWID;" +
+      "CREATE TABLE wanted (st TEXT, v TEXT);",
+    ),
+  )
+  let eqp_upd = spg_eqp_text(
+    db,
+    "UPDATE prof SET v = u.v FROM (SELECT json_extract(j.value, '$.k') AS k, json_extract(j.value, '$.v') AS v " +
+    "FROM json_each('[{\"k\":\"a\",\"v\":\"1\"}]') AS j) AS u WHERE prof.k = u.k",
+  )
+  spg_check(eqp_upd.contains("MATERIALIZE u") && eqp_upd.contains("SCAN u"), "UPDATE FROM materialize: " + eqp_upd)
+  let eqp_expr = spg_eqp_text(
+    db,
+    "SELECT thread FROM entry WHERE station = 's1' AND thread = 't1' " +
+    "AND json_extract(json, '$.at') > 10 AND json_extract(json, '$.at') < 20",
+  )
+  spg_check(eqp_expr.contains("AND <expr>>? AND <expr><?)"), "expr index range: " + eqp_expr)
+  let eqp_tup = spg_eqp_text(db, "SELECT id FROM c WHERE (c.station, c.id) IN (SELECT st, v FROM wanted)")
+  spg_check(eqp_tup.contains("LIST SUBQUERY"), "tuple IN list subquery: " + eqp_tup)
+}
+
+test "filtered index range scan counts vm_steps and partial index residual strips consumed prefix" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec(
+      "CREATE TABLE m (station TEXT, thread TEXT, archived INTEGER, flag INTEGER, PRIMARY KEY (station, thread)) WITHOUT ROWID;" +
+      "CREATE INDEX m_active ON m (station, thread) WHERE archived = 0;" +
+      "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM seq WHERE i <= 400) " +
+      "INSERT INTO m SELECT 's1', printf('t%04d', i), CASE WHEN i <= 300 THEN 0 ELSE 1 END, CASE WHEN i = 250 THEN 1 ELSE 0 END FROM seq;",
+    ),
+  )
+  let (hit, scan_steps) = spg_steps(db, "SELECT thread FROM m INDEXED BY m_active WHERE station = 's1' AND archived = 0 AND flag = 1")
+  spg_check(hit.length() == 1 && hit[0] == "T:t0250", "filtered hit")
+  spg_check(scan_steps >= 300L, "filtered index scan ticks per scanned row: " + scan_steps.to_string())
+  let partial_cnt = spg_val(db, "SELECT count(*) FROM m INDEXED BY m_active WHERE station = 's1' AND archived = 0")
+  spg_check(partial_cnt == "I:300", "partial index count exact")
+}

@@ -1303,6 +1303,7 @@ fn eval_recursive_cte[C : ReadCatalog](
   params : QueryParams,
   ctx : EvalCtx,
   visited_views : Array[String],
+  on_batch : Option[(Array[BoundCol], Array[EvalRow]) -> Result[Bool, SqlError]] = None,
 ) -> Result[CteTable, SqlError] {
   let init_stmt = SelectStmt::{
     ..cte.query,
@@ -1462,10 +1463,25 @@ fn eval_recursive_cte[C : ReadCatalog](
   let all_rows : Array[Array[Value]] = []
   let mut working : Array[Array[Value]] = []
   let distinct_buckets : Map[String, Array[Int]] = Map::new()
+  let mut batch : Array[EvalRow] = []
+  let mut batch_target = 1
+  let mut stopped = false
+  let push_stream_row = fn(r : Array[Value]) -> Result[Bool, SqlError] {
+    guard on_batch is Some(cb) else { return Ok(true) }
+    batch.push(EvalRow::{ values: r, table_rowids: [] })
+    if batch.length() >= batch_target {
+      let cur = batch
+      batch = []
+      batch_target = if batch_target < 4096 { batch_target * 4 } else { 4096 }
+      if !cb(bcols, cur)? { stopped = true; return Ok(false) }
+    }
+    Ok(true)
+  }
   for r in seed_rows {
     if !is_union_distinct || !recursive_seen_or_insert(all_rows, distinct_buckets, r, colls) {
       all_rows.push(r)
       working.push(r)
+      if !push_stream_row(r)? { break }
     }
   }
   let early_cap : Option[Int] =
@@ -1534,7 +1550,7 @@ fn eval_recursive_cte[C : ReadCatalog](
   match fast_plan {
     Some((distinct_step, rec_bcols, proj_exprs, rec_where, rec_ctx)) => {
       let rec_filter = WhereFilter::from_opt(rec_where, rec_bcols)
-      while working.length() > 0 {
+      while !stopped && working.length() > 0 {
         tick_vm_step(ctx.ext)?
         match early_cap {
           Some(cap) => if all_rows.length() >= cap { break }
@@ -1559,13 +1575,14 @@ fn eval_recursive_cte[C : ReadCatalog](
           if !distinct_step || !recursive_seen_or_insert(all_rows, distinct_buckets, nr, colls) {
             all_rows.push(nr)
             next_working.push(nr)
+            if !push_stream_row(nr)? { break }
           }
         }
         working = next_working
       }
     }
     None => {
-      while working.length() > 0 {
+      while !stopped && working.length() > 0 {
         tick_vm_step(ctx.ext)?
         match early_cap {
           Some(cap) => if all_rows.length() >= cap { break }
@@ -1599,12 +1616,18 @@ fn eval_recursive_cte[C : ReadCatalog](
             if !distinct_step || !recursive_seen_or_insert(all_rows, distinct_buckets, nr, colls) {
               all_rows.push(nr)
               next_working.push(nr)
+              if !push_stream_row(nr)? { break }
             }
           }
+          if stopped { break }
         }
         working = next_working
       }
     }
+  }
+  if on_batch is Some(cb) {
+    if !stopped && batch.length() > 0 { let _ = cb(bcols, batch)? }
+    return Ok(CteTable::{ name: cte.name, columns: bcols, rows: [], row_subtypes: [] })
   }
   let final_rows = apply_compound_order_limit(catalog, all_rows, [col_names], [], init_meta, cte.query.order_by, limit_opt, offset_n, params, ctx)?
   let out_erows : Array[EvalRow] = []
@@ -1969,6 +1992,9 @@ pub fn execute_select_full[C : ReadCatalog](
     let limit = parse_strict_limit_int(eval_expr_ctx(catalog, le, [], EvalRow::empty(), None, params, ctx_in)?)?
     SelectStmt::{ ..stmt, limit: Some(IntLit(limit)), with_clause: Some(if limit == 0L { with_clause_without_rows(wc) } else { wc }) }
   } else { stmt }
+  if exec_streaming_recursive_cte(catalog, stmt, params, ctx_in, visited_views, max_rows)? is Some(res) {
+    return Ok(res)
+  }
   let ctx = match stmt.with_clause {
     Some(wc) => ctx_in.with_ctes(eval_with_clause_for_select(catalog, wc, Some(stmt), params, ctx_in, visited_views)?)
     None => ctx_in
@@ -2437,9 +2463,14 @@ fn try_exec_streaming_agg[C : ReadCatalog](
     scanned = true
   }
   if !scanned {
-    if plan_secondary_index_access(catalog, schema, alias, resolved_where, schema_cols, params, ctx, select_for_covering=Some(stmt)) is Some(plan) {
+    let agg_order = streaming_agg_minmax_order(slots, slot_exprs)
+    if plan_secondary_index_access(
+      catalog, schema, alias, resolved_where, schema_cols, params, ctx,
+      order_by=agg_order, has_limit=(agg_order.length() > 0), select_for_covering=Some(stmt),
+    ) is Some(plan) {
       let mut fast_counted = false
-      if plan.all_where_consumed && ctx.ext.count_index_range is Some(count_fn) {
+      let minmax_stop = agg_order.length() > 0 && plan.order_by_satisfied && (!plan.reverse || ctx.ext.seek_index_range_reverse is Some(_))
+      if !minmax_stop && plan.all_where_consumed && ctx.ext.count_index_range is Some(count_fn) {
         let mut ix_meta : Option[IndexMeta] = None
         for ix in catalog.list_indexes(schema.name) {
           if ascii_eq_ignore_case(ix.name, plan.index_name) {
@@ -2508,19 +2539,7 @@ fn try_exec_streaming_agg[C : ReadCatalog](
         }
       }
       if !fast_counted {
-        let visitor = fn(r : Row) -> Result[Bool, SqlError] { step_row(r, true) }
-        match (ctx.ext.seek_index_covering, needed_mask) {
-          (Some(cf), Some(mask)) => cf(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, mask, visitor)?
-          _ =>
-          if plan.is_range {
-            match ctx.ext.seek_index_range {
-              Some(f) => f(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, visitor)?
-              None => default_seek_index_range(catalog, plan.index_name, plan.eq_prefix, plan.lower, plan.upper, visitor, ctx)?
-            }
-          } else {
-            catalog.seek_index(plan.index_name, plan.eq_prefix, visitor)?
-          }
-        }
+        streaming_agg_seek_index(catalog, schema, alias, schema_cols, plan, agg_order, slots, minmax_stop, needed_mask, ctx, step_row)?
       }
       scanned = true
     }
@@ -4785,6 +4804,7 @@ fn eval_from_ctx[C : ReadCatalog](
             let mut matched_any = false
             let mut rid = 0L
             for tr in typed_rows {
+              tick_vm_steps(ctx.ext, 2)?
               let rvals : Array[Value] = []
               let rsub : Array[Int] = []
               let mut eff_rid = rid
