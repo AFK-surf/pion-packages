@@ -1,0 +1,102 @@
+let nested_exists_test_sql : String =
+"SELECT 1 FROM item i WHERE i.scope=d.scope AND i.archived=0 AND i.k=d.k AND i.payload<>'hidden' AND (?1='' OR NOT EXISTS (SELECT 1 FROM deny x WHERE x.item_id=i.id AND x.reason=?1))"
+
+fn nested_exists_test_catalog() -> MemoryCatalog {
+  let cat = MemoryCatalog::new()
+  for sql in [
+    "CREATE TABLE driver(scope TEXT, k INT)",
+    "CREATE TABLE item(id INTEGER PRIMARY KEY, scope TEXT, k INT, archived INT, payload TEXT)",
+    "CREATE INDEX item_key ON item(scope, k, archived)",
+    "CREATE TABLE deny(item_id INT, reason TEXT)",
+    "INSERT INTO driver VALUES ('a',1),('a',2),('a',3),('a',4),('a',NULL),('b',1)",
+    "INSERT INTO item VALUES (1,'a',1,0,'public'),(2,'a',2,0,'public'),(3,'a',3,0,'hidden'),(4,'a',4,1,'public')",
+    "INSERT INTO deny VALUES (1,'skip')",
+  ] { let _ = must_exec(cat, sql) }
+  cat
+}
+
+test "correlated EXISTS reuses a bounded probe with a nested residual subquery" {
+  let cat = nested_exists_test_catalog()
+  guard cat.get_table("driver") is Some(driver) else { panic("driver schema") }
+  let cols = table_bound_cols(driver, "d")
+  guard parse_select(nested_exists_test_sql) is Ok(sub) else { panic("parse EXISTS") }
+  let cache : Array[Option[CachedUpdateQuery]] = []
+  let ctx = EvalCtx::{ ..EvalCtx::empty().with_ext(cat.ext_hooks()), update_cache: Some(cache) }
+  for sample_index, sample in [
+    (Text("a"), Integer(1L), Text("skip"), false),
+    (Text("a"), Integer(2L), Text("skip"), true),
+    (Text("a"), Integer(1L), Text(""), true),
+    (Text("a"), Integer(3L), Text(""), false),
+    (Text("a"), Integer(4L), Text(""), false),
+    (Text("a"), Null, Text(""), false),
+  ] {
+    let (scope_value, k, reason, expected) = sample
+    let row = EvalRow::{ values: [scope_value, k], table_rowids: [("d", true, None)] }
+    let params = QueryParams::from_positional([reason])
+    match eval_exists_bool(cat, sub, false, cols, row, None, params, ctx) {
+      Ok(got) => if got != expected { panic("correlated EXISTS returned the wrong result for sample " + sample_index.to_string()) }
+      Err(e) => panic("correlated EXISTS evaluation failed: " + e.to_string())
+    }
+  }
+  let hit = EvalRow::{ values: [Text("a"), Integer(2L)], table_rowids: [("d", true, None)] }
+  let params = QueryParams::from_positional([Text("skip")])
+  guard eval_single_table_correlated_exists(cat, sub, false, cols, hit, None, params, ctx) is Ok(Some(true)) else {
+    panic("expected reuse of the bounded correlated EXISTS probe")
+  }
+  let renamed = table_bound_cols(driver, "other")
+  guard eval_single_table_correlated_exists(cat, sub, false, renamed, hit, None, params, ctx) is Ok(None) else {
+    panic("a different outer binding cannot reuse the probe")
+  }
+  let changed_ext = CatalogExtHooks::{ ..ctx.ext, has_scalar_ext: Some(fn(_, _) { false }) }
+  guard eval_single_table_correlated_exists(cat, sub, false, cols, hit, None, params, ctx.with_ext(changed_ext)) is Ok(None) else {
+    panic("a different function registry cannot reuse the probe")
+  }
+  let cte = CteTable::{ name: "item", columns: [], rows: [], row_subtypes: [] }
+  let cte_ctx = EvalCtx::{ ..ctx, ctes: [cte] }
+  guard eval_single_table_correlated_exists(cat, sub, false, cols, hit, None, params, cte_ctx) is Ok(None) else {
+    panic("a CTE that shadows the table cannot reuse the probe")
+  }
+  let _ = must_exec(cat, "DROP INDEX item_key")
+  guard eval_single_table_correlated_exists(cat, sub, false, cols, hit, None, params, ctx) is Ok(None) else {
+    panic("a schema epoch change invalidates the old probe")
+  }
+}
+
+test "nested EXISTS releases its probe and residual when a prepared SELECT finishes" {
+  let cat = nested_exists_test_catalog()
+  let ext = cat.ext_hooks()
+  let (stmt, plan) = fiec_prep(cat, "SELECT d.k FROM driver d WHERE EXISTS (" + nested_exists_test_sql + ") ORDER BY d.k", ext)
+  for sample in [("skip", "2"), ("", "1\n2"), ("skip", "2")] {
+    let (reason, want) = sample
+    let params = QueryParams::from_positional([Text(reason)])
+    guard execute_select_with_plan(cat, stmt, params, ext, plan) is Ok(res) && fiec_rows_str(res.rows) == want else {
+      panic("unexpected rows after rebinding the nested EXISTS")
+    }
+    guard !plan.in_use else { panic("cache remains leased") }
+    for slot in plan.persisted_cache {
+      if slot is Some(CorrelatedExists(e)) &&
+      (e.plan is NestedReady(_, _, _) || e.plan is NestedDefer || e.plan is NestedFallback) {
+        panic("the nested probe survived the execution")
+      }
+    }
+  }
+}
+
+test "nested EXISTS preserves residual errors and boolean short-circuiting" {
+  let cat = nested_exists_test_catalog()
+  let _ = must_exec(cat, "UPDATE deny SET item_id=3")
+  let ext = cat.ext_hooks()
+  let sql = "SELECT d.k FROM driver d WHERE EXISTS (SELECT 1 FROM item i WHERE i.scope=d.scope AND i.k=d.k AND i.archived=0 AND (?1='' OR NOT EXISTS (SELECT 1 FROM deny x WHERE x.item_id=i.id AND abs(-9223372036854775808) > 0))) ORDER BY d.k"
+  let (stmt, plan) = fiec_prep(cat, sql, ext)
+  guard execute_select_with_plan(cat, stmt, QueryParams::from_positional([Text("")]), ext, plan) is Ok(res) &&
+  fiec_rows_str(res.rows) == "1\n2\n3" else { panic("the satisfied guard must skip the nested error") }
+  guard execute_select_with_plan(cat, stmt, QueryParams::from_positional([Text("check")]), ext, plan) is Err(e) &&
+  e.to_string().contains("integer overflow") else { panic("the nested overflow must propagate when the guard is false") }
+  guard !plan.in_use else { panic("a failing residual must release the probe") }
+  for slot in plan.persisted_cache {
+    if slot is Some(CorrelatedExists(e)) &&
+    (e.plan is NestedReady(_, _, _) || e.plan is NestedDefer || e.plan is NestedFallback) {
+      panic("the nested probe survived the error")
+    }
+  }
+}

@@ -146,6 +146,9 @@ enum CompiledExistsPlan {
   Ready(CompiledExistsProbe)
   DeferPreparedAccess
   Fallback
+  NestedReady(CompiledExistsProbe, Array[Array[BoundCol]], Option[Expr])
+  NestedDefer
+  NestedFallback
 }
 
 struct CompiledExistsEntry {
@@ -341,8 +344,15 @@ fn compile_correlated_exists[C : ReadCatalog](
       (ic, substitute_aliases(raw_where, ic, aliases))
     }
   }
-  if expr_has_subquery(resolved_where) || where_needs_match_prep(resolved_where) {
+  let nested = expr_has_subquery(resolved_where)
+  let needs_guard_eval = where_needs_match_prep(resolved_where)
+  if needs_guard_eval && (!nested || expr_contains_match(resolved_where)) {
     return Ok(Fallback)
+  }
+  if nested {
+    if ctx.ctes.length() > 0 || !(hint is NoIndexHint) ||
+    sub.limit is Some(_) || sub.offset is Some(_) { return Ok(Fallback) }
+    if !allow_prepared_access { return Ok(NestedDefer) }
   }
 
   let conjuncts : Array[Expr] = []
@@ -355,7 +365,7 @@ fn compile_correlated_exists[C : ReadCatalog](
   let has_rid = !schema.without_rowid
   let base_inner_ctx = EvalCtx::empty().with_ext(ctx.ext).with_table_aliases([(alias, schema.name)])
 
-  let (step12_ok, has_speculative_outer) = if hint is NoIndexHint {
+  let (step12_ok, has_speculative_outer) = if !nested && hint is NoIndexHint {
     exists_conjuncts_step12_ok(conjuncts, resolved_where, inner_cols, sub_ctx, ctx.ext)
   } else { (false, false) }
   if step12_ok {
@@ -668,21 +678,45 @@ fn compile_correlated_exists[C : ReadCatalog](
   if !allow_prepared_access {
     return Ok(DeferPreparedAccess)
   }
-  // Skip conjuncts with genuinely fallible (non-speculative) expressions such as `abs(col)` so they never pay
-  // PreparedTableAccess compilation overhead only to fall back.
-  for c in conjuncts {
-    if !expr_facts(c, Some(ctx.ext), fn(_) { ColRead::Local(0) }).allows(Speculative, 0) {
-      return Ok(Fallback)
+  // The normal path skips fallible conjuncts. On the nested path they remain
+  // residual predicates, and only an infallible equality prefix can drive the probe.
+  if !nested {
+    for c in conjuncts {
+      if !expr_facts(c, Some(ctx.ext), fn(_) { ColRead::Local(0) }).allows(Speculative, 0) {
+        return Ok(Fallback)
+      }
     }
   }
   let probe_stmt = SelectStmt::{ ..sub, columns: [SelectItem::Expr(IntLit(1L), None, "1")], order_by: [] }
+  let seek_where = if nested {
+    // Plan from the leading comparisons only. The full predicate is evaluated
+    // on every candidate, in its original order, including the nested query.
+    let mut prefix : Option[Expr] = None
+    for c in conjuncts {
+      if !(c is Binary(Eq, _, _) || c is Binary(Is, _, _)) || !predicate_is_pure_infallible(c, ctx.ext) { break }
+      prefix = match prefix { Some(p) => Some(Binary(And, p, c)); None => Some(c) }
+    }
+    if prefix is None { return Ok(NestedFallback) }
+    prefix
+  } else { Some(resolved_where) }
+  let nested_residual = if nested { bind_opt_expr(Some(resolved_where), inner_cols) } else { None }
+  let needed = Array::make(inner_cols.length(), false)
+  if nested_residual is Some(w) { (ColumnProjection::{ cols: inner_cols, needed }).collect_expr(w) }
   match build_prepared_table_access(
-    catalog, probe_stmt, probe_stmt, sub_ctx, inner_cols, [IntLit(1L)], Some(resolved_where),
-    [], None, false, false, false, [], [], true,
-    base_needed=Some(Array::make(inner_cols.length(), false)), use_select_for_covering=false,
+    catalog, probe_stmt, probe_stmt, sub_ctx, inner_cols, [IntLit(1L)], seek_where,
+    [], None, false, false, nested, [], [], true,
+    base_needed=Some(needed), use_select_for_covering=false,
   ) {
     Some(ta) => {
-      let res_filter = WhereFilter::from_opt(ta.bound_residual, inner_cols, slot=Some(ta.residual_prog))
+      if nested {
+        if ta.eq_keys.length() == 0 || ta.template.is_range || !ta.uses_outer { return Ok(NestedFallback) }
+        for key in ta.eq_keys {
+          if !(key.source is KeySimple || key.source is KeyOuterCol) { return Ok(NestedFallback) }
+        }
+      }
+      let res_filter = WhereFilter::from_opt(
+        if nested { nested_residual } else { ta.bound_residual }, inner_cols, slot=Some(ta.residual_prog),
+      )
       let probe_fn = match ctx.ext.prepare_index_probe {
         Some(prep) => match prep(ctx.ext, ta.template.index_name, ta.needed_mask, false, ta.template.reverse, true) {
           Some(f) => Some(IndexProbeHandle::{ run: f }); None => None
@@ -690,12 +724,12 @@ fn compile_correlated_exists[C : ReadCatalog](
         None => None
       }
       let promo : Option[GuardedRangePromo] = match (probe_fn, ctx.ext.prepare_index_probe) {
-        (Some(_), Some(prep)) if guarded_range_eligible(schema, sub, hint, conjuncts, ta) =>
+        (Some(_), Some(prep)) if !nested && guarded_range_eligible(schema, sub, hint, conjuncts, ta) =>
         Some(GuardedRangePromo::{ failed: false, compiled: None, eq_keys: None, conjuncts, outer_cols: cols, ext_prep_probe: prep })
         _ => None
       }
       let (found_flag, visitor_no_tick) = new_exists_found_visitor()
-      Ok(Ready(CompiledExistsProbe::{
+      let probe = CompiledExistsProbe::{
         table_name: schema.name,
         alias,
         has_rid,
@@ -710,9 +744,12 @@ fn compile_correlated_exists[C : ReadCatalog](
         visitor_no_tick,
         scalar_res: None,
         fallback_on_key_err: false,
-      }))
+      }
+      Ok(if nested {
+        NestedReady(probe, ta.compiled_outer_cols, if needs_guard_eval { Some(resolved_where) } else { None })
+      } else { Ready(probe) })
     }
-    None => Ok(Fallback)
+    None => Ok(if nested { NestedFallback } else { Fallback })
   }
 }
 
@@ -1341,7 +1378,12 @@ fn eval_single_table_correlated_exists[C : ReadCatalog](
         match entry.plan {
           Ready(probe) => return eval_compiled_exists_probe(catalog, probe, negated, cols, row, group_rows, params, ctx)
           Fallback => return Ok(None)
-          DeferPreparedAccess => { slot = i; allow_pa = true; break }
+          NestedReady(probe, compiled_cols, guarded_where) => {
+            if !nested_exists_scope_matches(probe.base_inner_ctx.ext, compiled_cols, cols, ctx) { return Ok(None) }
+            return eval_nested_exists_probe(catalog, probe, guarded_where, negated, cols, row, group_rows, params, ctx)
+          }
+          NestedFallback => return Ok(None)
+          DeferPreparedAccess | NestedDefer => { slot = i; allow_pa = true; break }
         }
       }
       slot = i; allow_pa = !(entry.plan is Fallback); break
@@ -1351,5 +1393,44 @@ fn eval_single_table_correlated_exists[C : ReadCatalog](
   let plan = compile_correlated_exists(catalog, sub, cols, row, group_rows, ctx, allow_prepared_access=allow_pa)?
   let ent = Some(CorrelatedExists(CompiledExistsEntry::{ sub, outer_depth, outer_col_count, ctes_count, plan_epoch: cur_epoch, plan }))
   if slot >= 0 { cache[slot] = ent } else { cache.push(ent) }
-  match plan { Ready(probe) => eval_compiled_exists_probe(catalog, probe, negated, cols, row, group_rows, params, ctx); _ => Ok(None) }
+  match plan {
+    Ready(probe) => eval_compiled_exists_probe(catalog, probe, negated, cols, row, group_rows, params, ctx)
+    NestedReady(probe, _, guarded_where) => eval_nested_exists_probe(catalog, probe, guarded_where, negated, cols, row, group_rows, params, ctx)
+    _ => Ok(None)
+  }
+}
+
+fn eval_nested_exists_probe[C : ReadCatalog](
+  catalog : C, probe : CompiledExistsProbe, guarded_where : Option[Expr], negated : Bool,
+  cols : Array[BoundCol], row : EvalRow, group_rows : Option[Array[EvalRow]], params : QueryParams, ctx : EvalCtx,
+) -> Result[Option[Bool], SqlError] {
+  if guarded_where is Some(w) {
+    // The regular SELECT path evaluates static guards before opening the source.
+    // Repeat that check with the current parameters even when the seek misses.
+    let child = ctx.push_outer_with_group(cols, row, group_rows)
+    match eval_static_guard_mask(catalog, w, params, child, [0UL, 0UL])? {
+      1 => return Ok(Some(negated))
+      2 => return Ok(None)
+      _ => ()
+    }
+  }
+  eval_compiled_exists_probe(catalog, probe, negated, cols, row, group_rows, params, ctx)
+}
+
+fn nested_exists_scope_matches(
+  bound_ext : CatalogExtHooks, compiled_cols : Array[Array[BoundCol]], cols : Array[BoundCol], ctx : EvalCtx,
+) -> Bool {
+  if compiled_cols.length() != ctx.outer_scopes.length() + 1 ||
+  !bound_cols_strict_match(compiled_cols[ctx.outer_scopes.length()], cols) ||
+  !physical_equal(bound_ext.has_scalar_ext, ctx.ext.has_scalar_ext) ||
+  !physical_equal(bound_ext.scalar_ext_deterministic, ctx.ext.scalar_ext_deterministic) ||
+  !physical_equal(bound_ext.call_scalar_ext, ctx.ext.call_scalar_ext) ||
+  !physical_equal(bound_ext.has_aggregate_ext, ctx.ext.has_aggregate_ext) ||
+  !physical_equal(bound_ext.is_virtual_table, ctx.ext.is_virtual_table) ||
+  !physical_equal(bound_ext.prepare_index_probe, ctx.ext.prepare_index_probe) ||
+  bound_ext.text_encoding != ctx.ext.text_encoding { return false }
+  for i, outer in ctx.outer_scopes {
+    if !bound_cols_strict_match(compiled_cols[i], outer.cols) { return false }
+  }
+  true
 }
