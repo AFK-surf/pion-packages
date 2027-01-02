@@ -8,6 +8,7 @@ exits 0 so transient API glitches do not turn `main` red.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -19,6 +20,8 @@ from typing import Any, Callable
 
 WORKFLOW_PATH = ".github/workflows/ci.yml"
 DEFAULT_BRANCH_REF = "refs/heads/main"
+CI_JOB_ID = "ci"
+CI_JOB_NAME = "fmt, check, test and wasm32 (all packages)"
 VALGRIND_KEY_LINE = 'echo "key=valgrind-debs-v1-${RUNNER_OS}-${RUNNER_ARCH}-${os_id}-${libc_ver}" >> "$GITHUB_OUTPUT"'
 
 TARGET_JOBS: tuple[tuple[str, str, str], ...] = (
@@ -134,13 +137,7 @@ def _split_job_steps(job_block: str) -> list[list[str]]:
     return step_groups
 
 
-def parse_job_name_and_save_keys(workflow_text: str, job_id: str) -> tuple[str, list[str], str]:
-    """Extract `(job_name, raw_save_cache_keys, job_block)` for `job_id`.
-
-    Fail-closed if the job uses combined `actions/cache@`, `setup-pion` with
-    `mode: save`, or any `actions/cache/save@` step without a literal `with.key`.
-    """
-    job_block = extract_job_block(workflow_text, job_id)
+def _extract_job_name(job_block: str, job_id: str) -> str:
     job_name = ""
     for line in job_block.splitlines():
         if line.startswith("    name:"):
@@ -148,6 +145,17 @@ def parse_job_name_and_save_keys(workflow_text: str, job_id: str) -> tuple[str, 
             break
     if not job_name or "${{" in job_name:
         raise ReuseError(f"job `{job_id}` has missing or dynamic `name:`")
+    return job_name
+
+
+def parse_job_name_and_save_keys(workflow_text: str, job_id: str) -> tuple[str, list[str], str]:
+    """Extract `(job_name, raw_save_cache_keys, job_block)` for `job_id`.
+
+    Fail-closed if the job uses combined `actions/cache@`, `setup-pion` with
+    `mode: save`, or any `actions/cache/save@` step without a literal `with.key`.
+    """
+    job_block = extract_job_block(workflow_text, job_id)
+    job_name = _extract_job_name(job_block, job_id)
 
     raw_keys: list[str] = []
     for step_lines in _split_job_steps(job_block):
@@ -283,6 +291,154 @@ def _cache_exists(repo: str, exact_key: str, get_json: ApiGetter, memo: dict[str
     return False, f"cache missing on {DEFAULT_BRANCH_REF}: `{exact_key}`"
 
 
+def _fetch_merge_group_runs(
+    repo: str,
+    sha: str,
+    get_json: ApiGetter,
+    workflow_path: str = WORKFLOW_PATH,
+) -> list[dict[str, Any]]:
+    """Fetch first-pass `merge_group` runs for `sha`, newest `id` first.
+
+    Does NOT filter `status=success`: a `merge_group` run may still be
+    `in_progress` (conclusion `None`) while an individual job (such as `ci` or
+    `data-and-ctgrind`) has already completed with `success`.
+    """
+    wf_name = os.path.basename(workflow_path)
+    runs_query = urllib.parse.urlencode({"event": "merge_group", "head_sha": sha, "per_page": 100})
+    runs_data = get_json(f"repos/{repo}/actions/workflows/{wf_name}/runs?{runs_query}")
+    if not isinstance(runs_data, dict):
+        raise ReuseError("malformed workflow_runs response")
+    runs = runs_data.get("workflow_runs")
+    runs_total = runs_data.get("total_count")
+    if not isinstance(runs, list) or type(runs_total) is not int:
+        raise ReuseError("missing fields in workflow_runs response")
+    if runs_total > len(runs):
+        raise ReuseError(f"workflow_runs truncated ({len(runs)}/{runs_total})")
+
+    candidates = [
+        r
+        for r in runs
+        if isinstance(r, dict)
+        and r.get("event") == "merge_group"
+        and r.get("head_sha") == sha
+        and r.get("path") == workflow_path
+        and type(r.get("id")) is int
+        and r["id"] > 0
+    ]
+    candidates.sort(key=lambda r: r["id"], reverse=True)
+    return candidates
+
+
+def _check_run_eligibility(run: dict[str, Any]) -> tuple[bool, str]:
+    run_id = run["id"]
+    if not _is_exact_int(run.get("run_attempt"), 1):
+        return False, f"merge_group run {run_id} run_attempt={run.get('run_attempt')!r} (must be 1)"
+    status = run.get("status")
+    conclusion = run.get("conclusion")
+    if status == "completed" and conclusion == "success":
+        return True, status
+    if status == "in_progress" and conclusion is None:
+        return True, status
+    return False, f"merge_group run {run_id} status={status!r} conclusion={conclusion!r}"
+
+
+def _fetch_run_jobs(
+    repo: str,
+    run_id: int,
+    get_json: ApiGetter,
+    memo: dict[int, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    if run_id in memo:
+        return memo[run_id]
+    jobs_data = get_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
+    if not isinstance(jobs_data, dict):
+        raise ReuseError(f"malformed jobs response for run {run_id}")
+    jobs = jobs_data.get("jobs")
+    jobs_total = jobs_data.get("total_count")
+    if not isinstance(jobs, list) or type(jobs_total) is not int:
+        raise ReuseError(f"missing fields in jobs response for run {run_id}")
+    if jobs_total > len(jobs):
+        raise ReuseError(f"jobs list truncated ({len(jobs)}/{jobs_total}) for run {run_id}")
+    memo[run_id] = jobs
+    return jobs
+
+
+def select_completed_job_run(
+    candidate_runs: list[dict[str, Any]],
+    repo: str,
+    sha: str,
+    job_name: str,
+    get_json: ApiGetter,
+    jobs_memo: dict[int, list[dict[str, Any]]],
+) -> tuple[int, str]:
+    """Return `(run_id, run_status)` for the newest eligible run where `job_name` succeeded.
+
+    Fail-closed semantics across multiple runs (inspected newest `id` first):
+    - If the newest run is not eligible (`run_attempt != 1`, failed/cancelled,
+      or queued), stop immediately so an older passing run never masks it.
+    - If an `in_progress` run has no job entry for `job_name` yet, continue to
+      the next older eligible run (avoids letting a newly-spawned empty run
+      shadow a completed run for the exact same `head_sha`).
+    - If a `completed` run lacks `job_name`, or any run has duplicate entries
+      for `job_name`, or the job is still running / failed / retried / mismatched
+      SHA, stop immediately and raise `ReuseError`.
+    """
+    if not candidate_runs:
+        raise ReuseError(f"no merge_group run for {sha}")
+
+    for run in candidate_runs:
+        run_id = run["id"]
+        eligible, detail = _check_run_eligibility(run)
+        if not eligible:
+            raise ReuseError(detail)
+        run_status = detail
+        jobs = _fetch_run_jobs(repo, run_id, get_json, jobs_memo)
+        matched_jobs = [j for j in jobs if isinstance(j, dict) and j.get("name") == job_name]
+        if not matched_jobs:
+            if run_status == "in_progress":
+                continue
+            raise ReuseError(f"expected 1 job named `{job_name}` in run {run_id}, found 0")
+        if len(matched_jobs) != 1:
+            raise ReuseError(f"expected 1 job named `{job_name}` in run {run_id}, found {len(matched_jobs)}")
+        job = matched_jobs[0]
+        if job.get("status") != "completed" or job.get("conclusion") != "success":
+            raise ReuseError(
+                f"job `{job_name}` in run {run_id} status={job.get('status')!r} conclusion={job.get('conclusion')!r}"
+            )
+        if not _is_exact_int(job.get("run_attempt"), 1):
+            raise ReuseError(f"job `{job_name}` in run {run_id} run_attempt={job.get('run_attempt')!r} (must be 1)")
+        if job.get("head_sha") != sha:
+            raise ReuseError(f"job `{job_name}` in run {run_id} head_sha mismatch ({job.get('head_sha')!r} != {sha!r})")
+        return run_id, run_status
+
+    raise ReuseError(f"no merge_group run with completed `{job_name}` job for {sha}")
+
+
+def select_reach_run(
+    repo: str,
+    sha: str,
+    workflow_text: str,
+    get_json: ApiGetter,
+    workflow_path: str = WORKFLOW_PATH,
+    job_id: str = CI_JOB_ID,
+    expected_name: str = CI_JOB_NAME,
+) -> tuple[int | None, str]:
+    """Return `(run_id, reason)` for the `merge_group` run whose `ci` job succeeded."""
+    if not _REPO_RE.match(repo):
+        return None, f"invalid repo `{repo}`"
+    if not _SHA_RE.match(sha):
+        return None, f"invalid head_sha `{sha}`"
+    try:
+        job_name = _extract_job_name(extract_job_block(workflow_text, job_id), job_id)
+        if job_name != expected_name:
+            raise ReuseError(f"job `{job_id}` name changed (`{job_name}` != `{expected_name}`)")
+        candidate_runs = _fetch_merge_group_runs(repo, sha, get_json, workflow_path=workflow_path)
+        run_id, run_status = select_completed_job_run(candidate_runs, repo, sha, job_name, get_json, {})
+        return run_id, f"selected merge_group run {run_id} (attempt 1, run={run_status}, job=`{job_name}` succeeded)"
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError, ReuseError) as exc:
+        return None, str(exc)
+
+
 def evaluate_reuse(
     env: dict[str, str],
     workflow_text: str,
@@ -311,65 +467,21 @@ def evaluate_reuse(
         return fail_all(f"invalid GITHUB_REPOSITORY `{repo}`")
 
     try:
-        wf_name = os.path.basename(workflow_path)
-        runs_query = urllib.parse.urlencode(
-            {"event": "merge_group", "head_sha": sha, "status": "success", "per_page": 100}
-        )
-        runs_data = get_json(f"repos/{repo}/actions/workflows/{wf_name}/runs?{runs_query}")
-        if not isinstance(runs_data, dict):
-            return fail_all("malformed workflow_runs response")
-        runs = runs_data.get("workflow_runs")
-        runs_total = runs_data.get("total_count")
-        if not isinstance(runs, list) or type(runs_total) is not int:
-            return fail_all("missing fields in workflow_runs response")
-        if runs_total > len(runs):
-            return fail_all(f"workflow_runs truncated ({len(runs)}/{runs_total})")
-
-        matching_runs = [
-            r for r in runs
-            if isinstance(r, dict)
-            and r.get("event") == "merge_group"
-            and r.get("head_sha") == sha
-            and r.get("status") == "completed"
-            and r.get("conclusion") == "success"
-            and _is_exact_int(r.get("run_attempt"), 1)
-            and r.get("path") == workflow_path
-            and type(r.get("id")) is int
-        ]
-        if not matching_runs:
-            return fail_all(f"no successful first-attempt merge_group run for {sha}")
-
-        # Prefer the most recent matching run id deterministically.
-        run_id = max(r["id"] for r in matching_runs)
-
-        jobs_data = get_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
-        if not isinstance(jobs_data, dict):
-            return fail_all(f"malformed jobs response for run {run_id}")
-        jobs = jobs_data.get("jobs")
-        jobs_total = jobs_data.get("total_count")
-        if not isinstance(jobs, list) or type(jobs_total) is not int:
-            return fail_all(f"missing fields in jobs response for run {run_id}")
-        if jobs_total > len(jobs):
-            return fail_all(f"jobs list truncated ({len(jobs)}/{jobs_total}) for run {run_id}")
+        candidate_runs = _fetch_merge_group_runs(repo, sha, get_json, workflow_path=workflow_path)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError, ReuseError) as exc:
         return fail_all(f"API error: {exc}")
 
+    if not candidate_runs:
+        return fail_all(f"no eligible first-attempt merge_group run for {sha}")
+
+    jobs_memo: dict[int, list[dict[str, Any]]] = {}
     cache_memo: dict[str, bool] = {}
     for out_key, job_id, expected_name in TARGET_JOBS:
         try:
             job_name, raw_keys, job_block = parse_job_name_and_save_keys(workflow_text, job_id)
             if job_name != expected_name:
                 raise ReuseError(f"job `{job_id}` name changed (`{job_name}` != `{expected_name}`)")
-            matched_jobs = [j for j in jobs if isinstance(j, dict) and j.get("name") == job_name]
-            if len(matched_jobs) != 1:
-                raise ReuseError(f"expected 1 job named `{job_name}` in run {run_id}, found {len(matched_jobs)}")
-            job = matched_jobs[0]
-            if job.get("status") != "completed" or job.get("conclusion") != "success":
-                raise ReuseError(f"job `{job_name}` status={job.get('status')!r} conclusion={job.get('conclusion')!r}")
-            if not _is_exact_int(job.get("run_attempt"), 1):
-                raise ReuseError(f"job `{job_name}` run_attempt={job.get('run_attempt')!r} (must be 1)")
-            if job.get("head_sha") != sha:
-                raise ReuseError(f"job `{job_name}` head_sha mismatch ({job.get('head_sha')!r} != {sha!r})")
+            run_id, run_status = select_completed_job_run(candidate_runs, repo, sha, job_name, get_json, jobs_memo)
 
             resolved_keys = [resolve_cache_key(k, job_block, env) for k in raw_keys]
             for exact_key in resolved_keys:
@@ -379,7 +491,7 @@ def evaluate_reuse(
 
             results[out_key] = True
             reasons[out_key] = (
-                f"reused merge_group run {run_id} (attempt 1, success, {len(resolved_keys)} main cache(s) warm)"
+                f"reused merge_group run {run_id} (attempt 1, run={run_status}, {len(resolved_keys)} main cache(s) warm)"
             )
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError, ReuseError) as exc:
             results[out_key] = False
@@ -388,9 +500,44 @@ def evaluate_reuse(
     return results, reasons
 
 
+def _main_select_reach_run(argv: list[str], env: dict[str, str]) -> int:
+    parser = argparse.ArgumentParser(prog="main_reuse.py --select-reach-run")
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--head-sha", required=True)
+    args = parser.parse_args(argv)
+
+    token = env.get("GITHUB_TOKEN") or env.get("GH_TOKEN") or ""
+    if not token:
+        print("missing GITHUB_TOKEN/GH_TOKEN", file=sys.stderr)
+        return 0
+    wf_path = env.get("CI_WORKFLOW_PATH", WORKFLOW_PATH)
+    try:
+        with open(wf_path, encoding="utf-8") as fh:
+            workflow_text = fh.read()
+    except OSError as exc:
+        print(f"failed to read {wf_path}: {exc}", file=sys.stderr)
+        return 0
+    run_id, reason = select_reach_run(
+        args.repo,
+        args.head_sha,
+        workflow_text,
+        make_github_getter(token),
+        workflow_path=WORKFLOW_PATH,
+    )
+    if run_id is not None:
+        print(run_id)
+        print(reason, file=sys.stderr)
+    else:
+        print(reason, file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    _ = argv
+    args = list(sys.argv[1:] if argv is None else argv)
     env = dict(os.environ)
+    if args and args[0] == "--select-reach-run":
+        return _main_select_reach_run(args[1:], env)
+
     wf_path = env.get("CI_WORKFLOW_PATH", WORKFLOW_PATH)
     results = {out_key: False for out_key, _, _ in TARGET_JOBS}
     reasons = {out_key: "uninitialized" for out_key, _, _ in TARGET_JOBS}
