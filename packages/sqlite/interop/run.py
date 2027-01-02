@@ -588,6 +588,62 @@ def check_create_table_as(oracle, exe, directory):
     print("CREATE TABLE AS SELECT: C and Pion open each other's tables with identical schema text and rows", flush=True)
 
 
+def check_conditional_correlated_ranges(oracle, exe, directory):
+    schema = """
+        CREATE TABLE reading(id INTEGER PRIMARY KEY, n INTEGER CHECK(iif(n<10,1,0)));
+        CREATE INDEX magnitude ON reading(IF(n>0,n,0));
+        CREATE TABLE audit(old_n,new_n);
+        CREATE TRIGGER changed AFTER UPDATE ON reading
+          WHEN iif(NEW.n<>OLD.n,1,raise(ABORT,'unexpected update'))
+          BEGIN
+            INSERT INTO audit VALUES (IF(OLD.n<NEW.n,OLD.n,raise(ABORT,'unexpected OLD')),
+              iif(NEW.n>OLD.n,NEW.n,raise(ABORT,'unexpected NEW')));
+          END;
+        INSERT INTO reading VALUES (1,2),(2,0);
+        UPDATE reading SET n=iif(n>0,n+1,json('bad')) WHERE IF(n>0,1,0);
+        INSERT INTO reading VALUES (1,1)
+          ON CONFLICT(id) DO UPDATE SET n=IF(excluded.n>0,reading.n+excluded.n,json('bad'));
+        CREATE TABLE pk(k TEXT,n INTEGER,PRIMARY KEY(k,n)) WITHOUT ROWID;
+        CREATE TABLE keys(k TEXT,n INTEGER);
+        CREATE INDEX ix ON keys(k,n);
+        INSERT INTO pk VALUES ('x',-1),('x',0),('x',1),('x',2),('x',2.5),('x',3),('x','a'),
+          ('x',9007199254740992),('x',9007199254740993),('y',100);
+        INSERT INTO keys SELECT * FROM pk;
+        INSERT INTO keys VALUES ('x',NULL);
+        CREATE TABLE limits(k TEXT, lo, hi);
+        INSERT INTO limits VALUES ('x','2',2.5),('x',NULL,NULL),('x','a','a'),
+          ('x',9007199254740992.0,9007199254740993),('y',-1,101);
+    """
+    sources = """json_each('[["x",1],["x",-1],["x",null],["y",100],["x","bad"],["x",2.5]]') j"""
+    queries = [
+        "SELECT iif(0,json('bad'),42), IF(1,42,(SELECT json('bad'))),"
+        " iif(NULL,0), IF(0,1,'0',2,'-0.25x',3,json('bad')), subtype(iif(1,json('[]'),0));",
+        "SELECT id,n FROM reading WHERE IF(n>0,n,0)=4;",
+        "SELECT id,n FROM reading WHERE iif(n=0,0,n>0,1,json('bad')) ORDER BY id;",
+        "SELECT old_n,new_n FROM audit ORDER BY rowid;",
+    ]
+    for table, hint in (("pk", ""), ("keys", "INDEXED BY ix")):
+        queries.extend([
+            f"SELECT j.key, (SELECT count(*) FROM {table} p {hint}"
+            f" WHERE p.k=j.value->>0 AND p.n {op} (j.value->>1)-1) FROM {sources} ORDER BY j.key;"
+            for op in ("<", "<=", ">", ">=")
+        ])
+        queries.append(
+            f"SELECT l.rowid, (SELECT count(*) FROM {table} p {hint} WHERE p.k=l.k"
+            " AND p.n BETWEEN iif(l.lo IS NOT NULL,l.lo) AND l.hi) FROM limits l ORDER BY l.rowid;"
+        )
+
+    c_db = str(directory / "conditional-c.db")
+    pion_db = str(directory / "conditional-pion.db")
+    run(oracle, "-batch", "-bail", c_db, stdin=schema)
+    assert run(exe, "apply", pion_db, schema) == "ok\n"
+    for query in queries:
+        expected = run(oracle, "-batch", "-bail", "-noheader", c_db, stdin=query)
+        actual = run(exe, "apply", pion_db, "", query)
+        assert actual == "ok\n" + expected, (query, actual, expected)
+    print(f"Conditional functions and correlated ranges: {len(queries)} queries agree", flush=True)
+
+
 def check_virtual_schema(oracle, exe, directory):
     path = str(directory / "virtual-schema.db")
 
@@ -1548,6 +1604,7 @@ def main():
 
         check_without_rowid(args.oracle, exe, directory)
         check_create_table_as(args.oracle, exe, directory)
+        check_conditional_correlated_ranges(args.oracle, exe, directory)
         check_virtual_schema(args.oracle, exe, directory)
         check_vacuum_reserved(args.oracle, exe, directory)
         check_cross_process_locking(args.oracle, exe, directory)
