@@ -1,0 +1,152 @@
+import "sqlite_verify_core"
+
+///| An index over rows already produced for the right side of a join. The
+///| indices point into the original source so that a probe can preserve its order.
+struct MaterializedRangeJoin {
+  keys : Array[Value]
+  rows : Array[Int]
+  ordered : Bool
+  rule : ComparisonRule
+  bounds : Array[(BinaryOp, Expr)]
+}
+
+fn range_join_slot(expr : Expr, first : Int, last : Int) -> Option[Int] {
+  match strip_outer_collate(expr) {
+    BoundColumn(slot) | ColumnSlot(slot, _, _) if slot >= first && slot < last => Some(slot)
+    _ => None
+  }
+}
+
+fn materialized_range_join[C : ReadCatalog](
+  catalog : C, cond : JoinCondition, left : BoundSource, right : BoundSource,
+  right_ref : TableRef, cols : Array[BoundCol], ctx : EvalCtx,
+) -> Result[Option[MaterializedRangeJoin], SqlError] {
+  build_range_join(cond, left, right, right_ref, cols.length(), ctx, fn(a, b) {
+    comparison_rule(catalog, a, b, cols, ctx)
+  })
+}
+
+fn build_range_join(
+  cond : JoinCondition, left : BoundSource, right : BoundSource, right_ref : TableRef,
+  col_count : Int, ctx : EvalCtx, rule_for : (Expr, Expr) -> Result[ComparisonRule, SqlError],
+) -> Result[Option[MaterializedRangeJoin], SqlError] {
+  guard left.rows.length() > 1 && right.rows.length() > 1 && cond is JoinOn(expr) else { return Ok(None) }
+  let materialized = match right_ref {
+    RefSubquery(_, _) => true
+    RefTable(None, name, _, _) => find_cte_in_list(ctx.ctes, name) is Some(_)
+    _ => false
+  }
+  guard materialized else { return Ok(None) }
+  let left_count = left.cols.length()
+  let col_read = fn(e : Expr) {
+    if range_join_slot(e, 0, left_count) is Some(_) { Local(0) }
+    else if range_join_slot(e, left_count, col_count) is Some(_) { Local(1) }
+    else { Rejected }
+  }
+  // Rejected pairs must not hide a subquery, volatile invocation or an error
+  // in another conjunct. The original ON is still evaluated on candidate rows.
+  let terms : Array[Expr] = []
+  collect_and_conjuncts(expr, terms)
+  let comparisons : Array[(BinaryOp, Expr, Expr)] = []
+  for term in terms {
+    if terms.length() != 1 || !(term is Binary(_, _, _)) {
+      if !predicate_term_skippable(term, ctx.ext) { return Ok(None) }
+    }
+    let facts = expr_facts(term, Some(ctx.ext), col_read)
+    if !facts.allows(Speculative, shape_row_value | shape_concat) { return Ok(None) }
+    match term {
+      Binary(op, a, b) if op is Lt || op is Le || op is Gt || op is Ge =>
+      comparisons.push((op, a, b))
+      Between(value, lower, upper, false) => {
+        comparisons.push((Ge, value, lower))
+        comparisons.push((Le, value, upper))
+      }
+      _ => ()
+    }
+  }
+  let mut key_slot = -1
+  let mut rule = ComparisonRule::{ left: AffNone, right: AffNone, coll: sqlite_verify_core::Collation::Binary }
+  let bounds : Array[(BinaryOp, Expr)] = []
+  for comparison in comparisons {
+    let (op, a, b) = comparison
+    let (key, outer, direction, swapped) = if range_join_slot(a, left_count, col_count) is Some(_) {
+      (a, b, op, false)
+    } else if flip_cmp_op(op) is Some(flipped) {
+      (b, a, flipped, true)
+    } else {
+      continue
+    }
+    guard range_join_slot(key, left_count, col_count) is Some(slot) else { continue }
+    let facts = expr_facts(outer, Some(ctx.ext), col_read)
+    guard facts.allows(Speculative, shape_row_value) && (facts.local_mask & 2L) == 0L else { continue }
+    guard rule_for(a, b) is Ok(cmp) else { return Ok(None) }
+    let cmp = if swapped { ComparisonRule::{ left: cmp.right, right: cmp.left, coll: cmp.coll } } else { cmp }
+    if bounds.length() == 0 {
+      key_slot = slot - left_count
+      rule = cmp
+    }
+    if slot - left_count == key_slot && rule.left.eq(cmp.left) && rule.right.eq(cmp.right) && collations_equal(rule.coll, cmp.coll) {
+      bounds.push((direction, outer))
+    }
+  }
+  guard key_slot >= 0 else { return Ok(None) }
+  let keys : Array[Value] = []
+  let rows : Array[Int] = []
+  let enc = ctx.ext.text_encoding
+  let mut ordered = true
+  for index, row in right.rows {
+    tick_vm_step(ctx.ext)?
+    guard dval(ctx, right.cols, row, key_slot) is Ok(value) else { return Ok(None) }
+    let (key, _) = apply_comparison_affinities(value, rule.left, Null, rule.right)
+    keys.push(key)
+    if key.is_null() { continue }
+    if ordered && rows.length() > 0 && compare_values(keys[rows[rows.length() - 1]], key, rule.coll, enc) > 0 {
+      ordered = false
+    }
+    rows.push(index)
+  }
+  let sorted = if ordered { rows } else {
+    let coll = rule.coll
+    merge_sort_by_index(rows, fn(a, b) { compare_values(keys[a], keys[b], coll, enc) })
+  }
+  Ok(Some(MaterializedRangeJoin::{ keys, rows: sorted, ordered, rule, bounds }))
+}
+
+fn MaterializedRangeJoin::matching_rows[C : ReadCatalog](
+  self : MaterializedRangeJoin, catalog : C, left : BoundSource, row : EvalRow,
+  params : QueryParams, ctx : EvalCtx,
+) -> Option[Array[Int]] {
+  self.probe(ctx.ext.text_encoding, fn(expr) {
+    eval_expr_ctx(catalog, expr, left.cols, row, None, params, ctx)
+  })
+}
+
+fn MaterializedRangeJoin::probe(
+  self : MaterializedRangeJoin, enc : sqlite_verify_core::TextEnc, eval_bound : (Expr) -> Result[Value, SqlError],
+) -> Option[Array[Int]] {
+  let mut first = 0
+  let mut last = self.rows.length()
+  let rule = self.rule
+  for bound in self.bounds {
+    let (op, expr) = bound
+    // A speculative bound error goes through the original ON evaluation,
+    // which decides whether this comparison is reached for that left row.
+    guard eval_bound(expr) is Ok(value) else { return None }
+    if value.is_null() { return Some([]) }
+    let (_, value) = apply_comparison_affinities(Null, rule.left, value, rule.right)
+    let after_equal = op is Le || op is Gt
+    let mut lo = first
+    let mut hi = last
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      let ord = compare_values(self.keys[self.rows[mid]], value, rule.coll, enc)
+      if ord < 0 || (ord == 0 && after_equal) { lo = mid + 1 } else { hi = mid }
+    }
+    if op is Gt || op is Ge { first = lo } else { last = lo }
+  }
+  let matches : Array[Int] = Array::with_capacity(last - first)
+  for pos in first..<last { matches.push(self.rows[pos]) }
+  Some(if self.ordered { matches } else {
+    merge_sort_by_index(matches, fn(a, b) { if a < b { -1 } else if a > b { 1 } else { 0 } })
+  })
+}
