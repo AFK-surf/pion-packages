@@ -619,7 +619,13 @@ fn UniqueProbe::encode(self : UniqueProbe, tx : WriteTxn) -> Result[(Bytes, Opti
   }
 }
 
-fn insert_node(tx : WriteTxn, pager : Pager, root : UInt, number : UInt, key : TreeKey, payload : Bytes, local_cell : Option[Bytes], replace : Bool, depth : Int, rightmost : Bool, prev_leaf : UInt, dup : Option[UniqueProbe]) -> Result[Option[(WriteNode, Bool)], StorageError] {
+enum InsertChange {
+  Packed(WriteNode, Bool)
+  // The parent can rebalance this full leaf directly from its original bytes.
+  PendingLeaf(BtreePage, Int, Bytes)
+}
+
+fn insert_node(tx : WriteTxn, pager : Pager, root : UInt, number : UInt, key : TreeKey, payload : Bytes, local_cell : Option[Bytes], replace : Bool, depth : Int, rightmost : Bool, prev_leaf : UInt, dup : Option[UniqueProbe]) -> Result[Option[InsertChange], StorageError] {
   if depth >= 64 { return Err(Corrupt) }
   let table = key is Row(_)
   let page = read_node(pager, number, table, depth == 0)?
@@ -635,7 +641,7 @@ fn insert_node(tx : WriteTxn, pager : Pager, root : UInt, number : UInt, key : T
       let (_, node) = read_write_node(tx, number, false, depth == 0)?
       free_payload(tx, node.cells[slot], number, false)?
       let (cell, _) = match local_cell { Some(c) => (c, 0U); None => payload_cell(tx, payload, key)? }
-      return Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [cell]), new_cell_start: slot, new_cell_count: 1 }, false)))
+      return Ok(Some(Packed(WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [cell]), new_cell_start: slot, new_cell_count: 1 }, false)))
     }
     let child_number = child_at(page, slot, tx.base.header.usable)?
     if child_number <= 1U || child_number == number || child_number > tx.page_count || !valid_page_number(tx.base.header.page_size, child_number) {
@@ -644,11 +650,23 @@ fn insert_node(tx : WriteTxn, pager : Pager, root : UInt, number : UInt, key : T
     if (prev_leaf & 0x80000000U) != 0U && tx.hint_bounds is Some(b) {
       capture_hint_bounds(b, page, slot, table, tx.base.header.usable)?
     }
-    guard insert_node(tx, pager, root, child_number, key, payload, local_cell, replace, depth + 1, rightmost && slot == page.count, prev_leaf, dup)? is Some((child, rightmost_append)) else { return Ok(None) }
+    let result = insert_node(tx, pager, root, child_number, key, payload, local_cell, replace, depth + 1, rightmost && slot == page.count, prev_leaf, dup)?
+    guard result is Some(change) else { return Ok(None) }
+    let (child, rightmost_append) = match change {
+      Packed(child, append) => (child, append)
+      PendingLeaf(leaf, leaf_slot, cell) => {
+        let (_, node) = read_write_node(tx, number, false, depth == 0)?
+        if rebalance_inserted_leaf(tx, node, slot, leaf, leaf_slot, cell)? is Some(parent) {
+          return Ok(Some(Packed(parent, false)))
+        }
+        let (_, child) = read_write_node(tx, child_number, false, false)?
+        (WriteNode::{ ..child, cells: splice(child.cells, leaf_slot, 0, [cell]), new_cell_start: leaf_slot, new_cell_count: 1 }, false)
+      }
+    }
     if store_fitting_child(tx, page, child_number, child, false)? { return Ok(None) }
     let (_, node) = read_write_node(tx, number, table, depth == 0)?
     guard replace_child(tx, number, node, slot, child, false, rightmost_append)? is Some(parent) else { return Ok(None) }
-    return Ok(Some((parent, false)))
+    return Ok(Some(Packed(parent, false)))
   }
   if found {
     if !replace {
@@ -669,7 +687,7 @@ fn insert_node(tx : WriteTxn, pager : Pager, root : UInt, number : UInt, key : T
     let (_, node) = read_write_node(tx, number, table, depth == 0)?
     free_payload(tx, node.cells[slot], number, table)?
     let (cell, _) = match local_cell { Some(c) => (c, 0U); None => payload_cell(tx, payload, key)? }
-    return Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [cell]), new_cell_start: slot, new_cell_count: 1 }, rightmost && slot == page.count)))
+    return Ok(Some(Packed(WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [cell]), new_cell_start: slot, new_cell_count: 1 }, rightmost && slot == page.count)))
   }
   let (payload, local_cell) = if dup is Some(probe) && local_cell is None && payload.length() == 0 { probe.encode(tx)? } else { (payload, local_cell) }
   let (cell, first_ovfl) = match local_cell { Some(c) => (c, 0U); None => payload_cell(tx, payload, key)? }
@@ -680,8 +698,13 @@ fn insert_node(tx : WriteTxn, pager : Pager, root : UInt, number : UInt, key : T
     return Ok(None)
   }
   tx.invalidate_leaf_hint(root)
+  if !table && depth > 0 && first_ovfl == 0U && !(rightmost && slot == page.count) &&
+  packed_sibling_used(page, tx.base.header.usable) + 2 + cell_size(IndexLeaf, cell) >
+  tx.base.header.usable - page.pointer_start {
+    return Ok(Some(PendingLeaf(page, slot, cell)))
+  }
   let (_, node) = read_write_node(tx, number, table, depth == 0)?
-  Ok(Some((WriteNode::{ ..node, cells: splice(node.cells, slot, 0, [cell]), new_cell_start: slot, new_cell_count: 1 }, rightmost && slot == page.count)))
+  Ok(Some(Packed(WriteNode::{ ..node, cells: splice(node.cells, slot, 0, [cell]), new_cell_start: slot, new_cell_count: 1 }, rightmost && slot == page.count)))
 }
 
 fn take_last_index(tx : WriteTxn, number : UInt, depth : Int) -> Result[(Option[WriteNode], Bytes), StorageError] {
@@ -807,8 +830,10 @@ fn insert_record(
   }
   let mut prev_leaf = if root == 1U { 0U } else if tx.hint_r0 == root { tx.hint_l0 } else if tx.hint_r1 == root { tx.hint_l1 } else if tx.leaf_hints is Some(cache) { let i = (root & cache.mask).to_int(); if cache.last_roots[i] == root { cache.last_leaves[i] } else { 0U } } else { 0U }
   if (prev_leaf & 0x80000000U) != 0U { if tx.hint_ctrl >= 256 { tx.hint_ctrl = tx.hint_ctrl - 256; prev_leaf = 0U } else { tx.reset_hint_bounds() } }
-  if insert_node(tx, pager, root, root, key, payload, local_cell, replace, 0, true, prev_leaf, dup)? is Some((node, rightmost_append)) {
-    store_root(tx, root, node, rightmost_append)?
+  match insert_node(tx, pager, root, root, key, payload, local_cell, replace, 0, true, prev_leaf, dup)? {
+    Some(Packed(node, rightmost_append)) => store_root(tx, root, node, rightmost_append)?
+    Some(PendingLeaf(_, _, _)) => return Err(Corrupt)
+    None => ()
   }
   schema_changed(tx, root)
 }
