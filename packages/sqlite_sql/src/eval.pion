@@ -120,18 +120,20 @@ pub struct EvalCtx {
   priv covering_expressions : Option[CoveringExpressions]
   priv deferred_rows : Option[DeferredRowStore]
   priv prepared_plan : Option[PreparedSelectPlan]
+  ///| Installed only while evaluating a probe in the current row. Child scopes start empty.
+  priv mut exists_row_keys : Option[Array[ExistsRowKey]]
 }
 
 pub fn EvalCtx::empty() -> EvalCtx {
-  EvalCtx::{ update_cache: None, join_key_rows: None, group_agg_cache: None, covering_expressions: None, deferred_rows: None, prepared_plan: None, outer_scopes: [], ctes: [], row_subtypes: [], table_aliases: [], ext: CatalogExtHooks::none() }
+  EvalCtx::{ exists_row_keys: None, update_cache: None, join_key_rows: None, group_agg_cache: None, covering_expressions: None, deferred_rows: None, prepared_plan: None, outer_scopes: [], ctes: [], row_subtypes: [], table_aliases: [], ext: CatalogExtHooks::none() }
 }
 
 fn eval_ctx_for_ext(ext : CatalogExtHooks) -> EvalCtx {
-  EvalCtx::{ update_cache: None, join_key_rows: None, group_agg_cache: None, covering_expressions: None, deferred_rows: None, prepared_plan: None, outer_scopes: [], ctes: [], row_subtypes: [], table_aliases: [], ext }
+  EvalCtx::{ exists_row_keys: None, update_cache: None, join_key_rows: None, group_agg_cache: None, covering_expressions: None, deferred_rows: None, prepared_plan: None, outer_scopes: [], ctes: [], row_subtypes: [], table_aliases: [], ext }
 }
 
 fn eval_ctx_for_ext_plan(ext : CatalogExtHooks, plan : PreparedSelectPlan, update_cache : Option[Array[Option[CachedUpdateQuery]]]) -> EvalCtx {
-  EvalCtx::{ update_cache, join_key_rows: None, group_agg_cache: None, covering_expressions: None, deferred_rows: None, prepared_plan: Some(plan), outer_scopes: [], ctes: [], row_subtypes: [], table_aliases: [], ext }
+  EvalCtx::{ exists_row_keys: None, update_cache, join_key_rows: None, group_agg_cache: None, covering_expressions: None, deferred_rows: None, prepared_plan: Some(plan), outer_scopes: [], ctes: [], row_subtypes: [], table_aliases: [], ext }
 }
 
 pub fn EvalCtx::with_ext(self : EvalCtx, ext : CatalogExtHooks) -> EvalCtx {
@@ -155,7 +157,7 @@ pub fn EvalCtx::with_table_aliases(self : EvalCtx, aliases : Array[(String, Stri
 }
 
 fn EvalCtx::with_ctes(self : EvalCtx, ctes : Array[CteTable]) -> EvalCtx {
-  EvalCtx::{ update_cache: self.update_cache, outer_scopes: self.outer_scopes, ctes, row_subtypes: [], table_aliases: [], ext: self.ext, join_key_rows: None, group_agg_cache: None, covering_expressions: None, deferred_rows: None, prepared_plan: self.prepared_plan }
+  EvalCtx::{ exists_row_keys: None, update_cache: self.update_cache, outer_scopes: self.outer_scopes, ctes, row_subtypes: [], table_aliases: [], ext: self.ext, join_key_rows: None, group_agg_cache: None, covering_expressions: None, deferred_rows: None, prepared_plan: self.prepared_plan }
 }
 
 fn EvalCtx::with_group_agg_cache(
@@ -180,7 +182,7 @@ pub fn EvalCtx::push_outer_with_group(
     next.push(s)
   }
   next.push(OuterScope::{ cols, row, row_subtypes: self.row_subtypes, group_rows, deferred_rows: self.deferred_rows })
-  EvalCtx::{ ..self, outer_scopes: next, row_subtypes: [], table_aliases: [], join_key_rows: None, group_agg_cache: None, deferred_rows: None }
+  EvalCtx::{ ..self, outer_scopes: next, exists_row_keys: None, row_subtypes: [], table_aliases: [], join_key_rows: None, group_agg_cache: None, deferred_rows: None }
 }
 
 fn EvalCtx::push_outer_for_core[C : ReadCatalog](
@@ -195,7 +197,7 @@ fn EvalCtx::push_outer_for_core[C : ReadCatalog](
   for s in self.outer_scopes { next.push(s) }
   next.push(OuterScope::{ cols, row, row_subtypes: self.row_subtypes, group_rows, deferred_rows: self.deferred_rows })
   EvalCtx::{
-    outer_scopes: next, ctes: self.ctes, row_subtypes: [], table_aliases: core.table_aliases,
+    outer_scopes: next, exists_row_keys: None, ctes: self.ctes, row_subtypes: [], table_aliases: core.table_aliases,
     ext: self.ext, update_cache: self.update_cache, join_key_rows: None, group_agg_cache: None,
     covering_expressions: None, deferred_rows: Some(DeferredRowStore::for_core(catalog, core)),
     prepared_plan: self.prepared_plan,
@@ -2191,6 +2193,53 @@ fn is_true_literal(expr : Expr) -> Bool {
   expr is BoolLit(true) || expr is IntLit(1L)
 }
 
+///| A probe can only share a prepared scalar call used as a comparison operand.
+fn exists_has_memo_operand(expr : Expr) -> Bool {
+  match expr {
+    Binary(And, lhs, rhs) => exists_has_memo_operand(lhs) || exists_has_memo_operand(rhs)
+    Binary(op, lhs, rhs) if comparison_truth_mask(op) != 0 =>
+    strip_outer_collate(lhs) is Call(_, false, _, false) ||
+    strip_outer_collate(rhs) is Call(_, false, _, false)
+    _ => false
+  }
+}
+
+fn adjacent_exists_may_share(left : Expr, right : SelectStmt, plan : PreparedSelectPlan) -> Bool {
+  guard planned_core_for(right, plan) is Some(rc) && rc.exists_memo_operand else { return false }
+  match left {
+    Exists(sub, _) | Binary(And, _, Exists(sub, _)) =>
+    planned_core_for(sub, plan) is Some(lc) && lc.exists_memo_operand
+    _ => false
+  }
+}
+
+///| Share deterministic probe operands only between adjacent terms testing the same input row.
+fn eval_adjacent_exists[C : ReadCatalog](
+  catalog : C, expr : Expr, cols : Array[BoundCol], row : EvalRow,
+  group_rows : Option[Array[EvalRow]], params : QueryParams, ctx : EvalCtx,
+  row_keys : Array[ExistsRowKey],
+) -> Result[Bool, SqlError] {
+  match expr {
+    Binary(And, left, right) => {
+      if is_false_literal(left) || is_false_literal(right) { return Ok(false) }
+      if !eval_adjacent_exists(catalog, left, cols, row, group_rows, params, ctx, row_keys)? { return Ok(false) }
+      eval_adjacent_exists(catalog, right, cols, row, group_rows, params, ctx, row_keys)
+    }
+    Exists(sub, negated) if sub.update_cache_slot is None => {
+      tick_vm_step(ctx.ext)?
+      let saved = ctx.exists_row_keys
+      ctx.exists_row_keys = Some(row_keys)
+      let result = eval_exists_bool(catalog, sub, negated, cols, row, group_rows, params, ctx)
+      ctx.exists_row_keys = saved
+      result
+    }
+    _ => {
+      row_keys.truncate(0)
+      eval_predicate(catalog, expr, cols, row, group_rows, params, ctx)
+    }
+  }
+}
+
 ///| Tests for SQL TRUE (or FALSE with want_true=false). NULL matches neither.
 pub fn eval_predicate[C : ReadCatalog](
   catalog : C,
@@ -2206,6 +2255,16 @@ pub fn eval_predicate[C : ReadCatalog](
     Unary(Not, inner) => eval_predicate(catalog, inner, cols, row, group_rows, params, ctx, !want_true)
     IsBool(inner, target, negated) =>
     Ok((eval_predicate(catalog, inner, cols, row, group_rows, params, ctx, target)? != negated) == want_true)
+    Exists(sub, negated) if sub.update_cache_slot is None && ctx.covering_expressions is None => {
+      tick_vm_step(ctx.ext)?
+      Ok(eval_exists_bool(catalog, sub, negated, cols, row, group_rows, params, ctx)? == want_true)
+    }
+    Binary(And, left, Exists(sub, _)) if want_true && sub.update_cache_slot is None &&
+    (left is Exists(_, _) || left is Binary(And, _, Exists(_, _))) && ctx.update_cache is Some(_) &&
+    ctx.covering_expressions is None && ctx.ext.scalar_ext_deterministic is Some(_) &&
+    ctx.prepared_plan is Some(plan) && adjacent_exists_may_share(left, sub, plan) => {
+      eval_adjacent_exists(catalog, expr, cols, row, group_rows, params, ctx, [])
+    }
     Binary(And, left, right) => {
       if is_false_literal(left) || is_false_literal(right) { return Ok(!want_true) }
       if eval_predicate(catalog, left, cols, row, group_rows, params, ctx, want_true)? != want_true {
@@ -2219,10 +2278,6 @@ pub fn eval_predicate[C : ReadCatalog](
         return Ok(want_true)
       }
       eval_predicate(catalog, right, cols, row, group_rows, params, ctx, want_true)
-    }
-    Exists(sub, negated) if sub.update_cache_slot is None && ctx.covering_expressions is None => {
-      tick_vm_step(ctx.ext)?
-      Ok(eval_exists_bool(catalog, sub, negated, cols, row, group_rows, params, ctx)? == want_true)
     }
     _ => {
       let value = eval_expr_val(catalog, expr, cols, row, group_rows, params, ctx)?
