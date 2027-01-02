@@ -88,6 +88,9 @@ def make_api(
     jobs_total: int | None = None,
     cache_entries: dict[str, dict[str, object]] | None = None,
     fail_on: str | None = None,
+    jobs_by_run: dict[int, list[dict[str, object]]] | None = None,
+    jobs_total_by_run: dict[int, int] | None = None,
+    recorded_paths: list[str] | None = None,
 ):
     runs_list = [make_run()] if runs is None else runs
     jobs_list = (
@@ -102,6 +105,8 @@ def make_api(
     warm_caches = EXPECTED_CACHES if caches is None else caches
 
     def get(path: str):
+        if recorded_paths is not None:
+            recorded_paths.append(path)
         if fail_on and fail_on in path:
             raise urllib.error.URLError("boom")
         parsed = urllib.parse.urlsplit(path)
@@ -111,11 +116,18 @@ def make_api(
                 "total_count": len(runs_list) if runs_total is None else runs_total,
                 "workflow_runs": runs_list,
             }
-        if parsed.path.endswith(f"/actions/runs/{RUN_ID}/jobs"):
-            return {
-                "total_count": len(jobs_list) if jobs_total is None else jobs_total,
-                "jobs": jobs_list,
-            }
+        if "/actions/runs/" in parsed.path and parsed.path.endswith("/jobs"):
+            rid = int(parsed.path.split("/actions/runs/", 1)[1].split("/jobs", 1)[0])
+            if jobs_by_run is not None and rid in jobs_by_run:
+                rj = jobs_by_run[rid]
+                rt = len(rj) if not jobs_total_by_run or rid not in jobs_total_by_run else jobs_total_by_run[rid]
+                return {"total_count": rt, "jobs": rj}
+            if rid == RUN_ID:
+                return {
+                    "total_count": len(jobs_list) if jobs_total is None else jobs_total,
+                    "jobs": jobs_list,
+                }
+            raise AssertionError(f"unexpected run id in jobs lookup: {rid}")
         if parsed.path.endswith("/actions/caches"):
             key = qs.get("key", [""])[0]
             ref = qs.get("ref", [""])[0]
@@ -305,6 +317,207 @@ class MainReuseTest(unittest.TestCase):
         )
         res, _ = main_reuse.evaluate_reuse(base_env(), no_key_save, make_api())
         self.assertEqual(res, {"skip_data_and_ctgrind": False, "skip_interop_and_vectors": True})
+
+    def test_in_progress_merge_group_reuses_completed_jobs_and_reach(self) -> None:
+        recorded: list[str] = []
+        runs = [make_run(status="in_progress", conclusion=None)]
+        jobs = [
+            make_job("fmt, check, test and wasm32 (all packages)", status="completed", conclusion="success"),
+            make_job("Data tables and crypto_accel ctgrind", status="completed", conclusion="success"),
+            make_job("Protocol interop and slow vectors", status="in_progress", conclusion=None),
+        ]
+        res, reasons = main_reuse.evaluate_reuse(
+            base_env(), self.wf_text, make_api(runs=runs, jobs=jobs, recorded_paths=recorded)
+        )
+        self.assertEqual(res, {"skip_data_and_ctgrind": True, "skip_interop_and_vectors": False})
+        self.assertIn("run=in_progress", reasons["skip_data_and_ctgrind"])
+        self.assertIn("status='in_progress'", reasons["skip_interop_and_vectors"])
+        # Runs endpoint must NOT filter by status=success.
+        runs_calls = [p for p in recorded if "/actions/workflows/ci.yml/runs" in p]
+        self.assertEqual(len(runs_calls), 1)
+        self.assertNotIn("status", urllib.parse.parse_qs(urllib.parse.urlsplit(runs_calls[0]).query))
+        # Jobs endpoint is memoized across target jobs.
+        self.assertEqual(sum(1 for p in recorded if p.endswith(f"/actions/runs/{RUN_ID}/jobs?per_page=100")), 1)
+
+        reach_id, reach_reason = main_reuse.select_reach_run(REPO, SHA, self.wf_text, make_api(runs=runs, jobs=jobs))
+        self.assertEqual(reach_id, RUN_ID)
+        self.assertIn("run=in_progress", reach_reason)
+
+    def test_run_status_and_conclusion_guards_fail_closed(self) -> None:
+        bad_runs = [
+            ("completed_failure", {"status": "completed", "conclusion": "failure"}),
+            ("completed_cancelled", {"status": "completed", "conclusion": "cancelled"}),
+            ("completed_null", {"status": "completed", "conclusion": None}),
+            ("in_progress_failure", {"status": "in_progress", "conclusion": "failure"}),
+            ("in_progress_cancelled", {"status": "in_progress", "conclusion": "cancelled"}),
+            ("queued_null", {"status": "queued", "conclusion": None}),
+            ("attempt_2", {"status": "in_progress", "conclusion": None, "run_attempt": 2}),
+            ("bool_id", {"id": True}),
+            ("zero_id", {"id": 0}),
+        ]
+        for label, overrides in bad_runs:
+            with self.subTest(case=label):
+                api = make_api(runs=[make_run(**overrides)])
+                res, _ = main_reuse.evaluate_reuse(base_env(), self.wf_text, api)
+                self.assertEqual(res, {"skip_data_and_ctgrind": False, "skip_interop_and_vectors": False})
+                reach_id, _ = main_reuse.select_reach_run(REPO, SHA, self.wf_text, api)
+                self.assertIsNone(reach_id)
+
+    def test_multi_run_descending_selection_and_no_masking(self) -> None:
+        older_id, newer_id = 100, 200
+        all_ok_jobs = [
+            make_job("fmt, check, test and wasm32 (all packages)"),
+            make_job("Data tables and crypto_accel ctgrind"),
+            make_job("Protocol interop and slow vectors"),
+        ]
+        # Newly-spawned empty in_progress run falls through to older completed/success run.
+        runs = [
+            make_run(id=older_id, status="completed", conclusion="success"),
+            make_run(id=newer_id, status="in_progress", conclusion=None),
+        ]
+        api = make_api(runs=runs, jobs_by_run={newer_id: [], older_id: all_ok_jobs})
+        res, reasons = main_reuse.evaluate_reuse(base_env(), self.wf_text, api)
+        self.assertEqual(res, {"skip_data_and_ctgrind": True, "skip_interop_and_vectors": True})
+        self.assertIn(f"run {older_id}", reasons["skip_data_and_ctgrind"])
+        reach_id, _ = main_reuse.select_reach_run(REPO, SHA, self.wf_text, api)
+        self.assertEqual(reach_id, older_id)
+
+        # Completed run lacking job entry must fail closed (do NOT fall through).
+        api_completed_empty = make_api(
+            runs=[
+                make_run(id=older_id, status="completed", conclusion="success"),
+                make_run(id=newer_id, status="completed", conclusion="success"),
+            ],
+            jobs_by_run={newer_id: [], older_id: all_ok_jobs},
+        )
+        res, _ = main_reuse.evaluate_reuse(base_env(), self.wf_text, api_completed_empty)
+        self.assertEqual(res, {"skip_data_and_ctgrind": False, "skip_interop_and_vectors": False})
+        self.assertIsNone(main_reuse.select_reach_run(REPO, SHA, self.wf_text, api_completed_empty)[0])
+
+        # Newer in_progress run with data=success and interop=in_progress:
+        # data uses newer run; interop fails closed instead of masking with older run.
+        api_mixed = make_api(
+            runs=runs,
+            jobs_by_run={
+                newer_id: [
+                    make_job("fmt, check, test and wasm32 (all packages)", status="completed", conclusion="success"),
+                    make_job("Data tables and crypto_accel ctgrind", status="completed", conclusion="success"),
+                    make_job("Protocol interop and slow vectors", status="in_progress", conclusion=None),
+                ],
+                older_id: all_ok_jobs,
+            },
+        )
+        res, reasons = main_reuse.evaluate_reuse(base_env(), self.wf_text, api_mixed)
+        self.assertEqual(res, {"skip_data_and_ctgrind": True, "skip_interop_and_vectors": False})
+        self.assertIn(f"run {newer_id}", reasons["skip_data_and_ctgrind"])
+        self.assertIn(f"run {newer_id}", reasons["skip_interop_and_vectors"])
+        self.assertEqual(main_reuse.select_reach_run(REPO, SHA, self.wf_text, api_mixed)[0], newer_id)
+
+        # Newer failed/cancelled run must never be masked by older passing run.
+        for bad in ("failure", "cancelled"):
+            with self.subTest(newer_conclusion=bad):
+                api_newer_bad = make_api(
+                    runs=[
+                        make_run(id=older_id, status="completed", conclusion="success"),
+                        make_run(id=newer_id, status="completed", conclusion=bad),
+                    ],
+                    jobs_by_run={newer_id: all_ok_jobs, older_id: all_ok_jobs},
+                )
+                res, _ = main_reuse.evaluate_reuse(base_env(), self.wf_text, api_newer_bad)
+                self.assertEqual(res, {"skip_data_and_ctgrind": False, "skip_interop_and_vectors": False})
+                self.assertIsNone(main_reuse.select_reach_run(REPO, SHA, self.wf_text, api_newer_bad)[0])
+
+        # Newer in_progress run with failed job must never be masked by older passing run.
+        api_newer_job_fail = make_api(
+            runs=runs,
+            jobs_by_run={
+                newer_id: [
+                    make_job("fmt, check, test and wasm32 (all packages)", status="completed", conclusion="failure"),
+                    make_job("Data tables and crypto_accel ctgrind", status="completed", conclusion="failure"),
+                    make_job("Protocol interop and slow vectors", status="in_progress", conclusion=None),
+                ],
+                older_id: all_ok_jobs,
+            },
+        )
+        res, _ = main_reuse.evaluate_reuse(base_env(), self.wf_text, api_newer_job_fail)
+        self.assertEqual(res, {"skip_data_and_ctgrind": False, "skip_interop_and_vectors": False})
+        self.assertIsNone(main_reuse.select_reach_run(REPO, SHA, self.wf_text, api_newer_job_fail)[0])
+
+        # Truncated jobs list on newer run must fail closed (do NOT fall through).
+        api_truncated = make_api(
+            runs=runs,
+            jobs_by_run={newer_id: [], older_id: all_ok_jobs},
+            jobs_total_by_run={newer_id: 101},
+        )
+        res, _ = main_reuse.evaluate_reuse(base_env(), self.wf_text, api_truncated)
+        self.assertEqual(res, {"skip_data_and_ctgrind": False, "skip_interop_and_vectors": False})
+        self.assertIsNone(main_reuse.select_reach_run(REPO, SHA, self.wf_text, api_truncated)[0])
+
+        # Older cancelled run does NOT block newer eligible run.
+        api_older_cancelled = make_api(
+            runs=[
+                make_run(id=older_id, status="completed", conclusion="cancelled"),
+                make_run(id=newer_id, status="in_progress", conclusion=None),
+            ],
+            jobs_by_run={newer_id: all_ok_jobs},
+        )
+        res, reasons = main_reuse.evaluate_reuse(base_env(), self.wf_text, api_older_cancelled)
+        self.assertEqual(res, {"skip_data_and_ctgrind": True, "skip_interop_and_vectors": True})
+        self.assertIn(f"run {newer_id}", reasons["skip_data_and_ctgrind"])
+        self.assertEqual(main_reuse.select_reach_run(REPO, SHA, self.wf_text, api_older_cancelled)[0], newer_id)
+
+    def test_select_reach_run_guards_and_cli(self) -> None:
+        import io
+        import os
+        from unittest import mock
+
+        # Truncated runs list, wrong ci job name, and invalid repo/sha fail closed.
+        self.assertIsNone(main_reuse.select_reach_run(REPO, SHA, self.wf_text, make_api(runs_total=101))[0])
+        self.assertIsNone(main_reuse.select_reach_run("bad", SHA, self.wf_text, make_api())[0])
+        self.assertIsNone(main_reuse.select_reach_run(REPO, "not-a-sha", self.wf_text, make_api())[0])
+        renamed = self.wf_text.replace(
+            "    name: fmt, check, test and wasm32 (all packages)",
+            "    name: renamed ci job",
+            1,
+        )
+        self.assertIsNone(main_reuse.select_reach_run(REPO, SHA, renamed, make_api())[0])
+
+        # Bad ci job states fail closed.
+        for bad in (
+            {"status": "in_progress", "conclusion": None},
+            {"status": "completed", "conclusion": "failure"},
+            {"status": "completed", "conclusion": "cancelled"},
+            {"run_attempt": 2},
+            {"head_sha": "b" * 40},
+        ):
+            with self.subTest(bad_ci_job=bad):
+                jobs = [make_job("fmt, check, test and wasm32 (all packages)", **bad)]
+                self.assertIsNone(main_reuse.select_reach_run(REPO, SHA, self.wf_text, make_api(jobs=jobs))[0])
+
+        # CLI mode emits only run ID to stdout and exits 0 (using GH_TOKEN).
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {"GITHUB_TOKEN": "", "GH_TOKEN": "tok", "CI_WORKFLOW_PATH": str(WORKFLOW_PATH)},
+            clear=False,
+        ):
+            with mock.patch.object(main_reuse, "make_github_getter", return_value=make_api()):
+                with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                    rc = main_reuse.main(["--select-reach-run", "--repo", REPO, "--head-sha", SHA])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().strip(), str(RUN_ID))
+        self.assertIn("selected merge_group run", err.getvalue())
+
+        # Missing token fails open with empty stdout and exit 0.
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "", "GH_TOKEN": ""}, clear=False):
+            with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                rc = main_reuse.main(["--select-reach-run", "--repo", REPO, "--head-sha", SHA])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("missing GITHUB_TOKEN/GH_TOKEN", err.getvalue())
 
     def test_main_without_token_exits_zero_and_writes_false(self) -> None:
         import io
@@ -617,6 +830,17 @@ class TestMergeGroupReachReuse(unittest.TestCase):
                     other_sha = git(repo, "rev-parse", "HEAD")
                     git(repo, "checkout", "main")
 
+                scripts_dir = repo / "scripts"
+                scripts_dir.mkdir()
+                (scripts_dir / "main_reuse.py").write_text(
+                    "import sys\n"
+                    "assert '--select-reach-run' in sys.argv, sys.argv\n"
+                    f"assert '--repo' in sys.argv and sys.argv[sys.argv.index('--repo') + 1] == {REPO!r}, sys.argv\n"
+                    "assert '--head-sha' in sys.argv, sys.argv\n"
+                    f"print({api_run_id!r})\n",
+                    encoding="utf-8",
+                )
+
                 bin_dir = root / "bin"
                 bin_dir.mkdir()
                 gh_path = bin_dir / "gh"
@@ -631,10 +855,6 @@ class TestMergeGroupReachReuse(unittest.TestCase):
                 )
                 gh_path.write_text(
                     "#!/bin/sh\n"
-                    'if [ "$1" = "api" ]; then\n'
-                    f'  echo "{api_run_id}"\n'
-                    "  exit 0\n"
-                    "fi\n"
                     'if [ "$1" = "run" ] && [ "$2" = "download" ]; then\n'
                     f'  if [ "{1 if download_ok else 0}" -ne 1 ]; then exit 1; fi\n'
                     '  D=""\n'
