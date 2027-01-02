@@ -133,8 +133,21 @@ pub fn TlsClient::start(self : TlsClient) -> Result[Array[Output], TlsFailure] {
   }
 }
 
-///| Feed transport bytes; returns the resulting outputs in order.
-pub fn TlsClient::feed(self : TlsClient, data : Bytes) -> Result[Array[Output], TlsFailure] {
+///| Feed transport bytes `data[offset..offset + len)` and append resulting outputs in order
+///| into caller-provided `out`.
+///|
+///| Argument bounds errors return `Err(TlsFailure)` with `TlsError::InvalidState` without
+///| modifying `out` or failing the connection. When the internal input buffer is empty,
+///| complete protected records in `data[offset..offset + len)` are decrypted in place and
+///| only unread trailing bytes are copied into `inbuf`, so callers may reuse `data`
+///| immediately after returning.
+pub fn TlsClient::feed_slice_into(
+  self : TlsClient,
+  data : Bytes,
+  offset : Int,
+  len : Int,
+  out : Array[Output],
+) -> Result[Unit, TlsFailure] {
   match self.failure {
     Some(e) => return Err(TlsFailure::{ error: e, alert: Bytes::new(0) })
     None => ()
@@ -142,21 +155,159 @@ pub fn TlsClient::feed(self : TlsClient, data : Bytes) -> Result[Array[Output], 
   if self.handshake.state == st_start {
     return Err(TlsFailure::{ error: TlsError::InvalidState("feed before start"), alert: Bytes::new(0) })
   }
+  if offset < 0 || len < 0 || offset > data.length() || len > data.length() - offset {
+    return Err(TlsFailure::{ error: TlsError::InvalidState("feed slice out of bounds"), alert: Bytes::new(0) })
+  }
   if self.peer_closed || self.handshake.state == st_closed {
-    return Ok([])
+    return Ok(())
   }
-  if !self.append_inbuf(data) {
-    return Err(self.fail(TlsError::InternalError("input buffer exceeds capacity")))
-  }
-  let out : Array[Output] = []
-  match self.process(out) {
-    Ok(_) => ()
-    Err(e) => return Err(self.fail(e))
+  if self.inbuf_len == self.inbuf_pos {
+    let mut slice_buf = data
+    let end = offset + len
+    let consumed = match self.process_slice(mut slice_buf, offset, end, out) {
+      Ok(pos) => pos
+      Err(e) => return Err(self.fail(e))
+    }
+    if !self.peer_closed && self.handshake.state != st_failed && consumed < end {
+      if !self.append_inbuf_slice(data, consumed, end - consumed) {
+        return Err(self.fail(TlsError::InternalError("input buffer exceeds capacity")))
+      }
+    }
+  } else {
+    if !self.append_inbuf_slice(data, offset, len) {
+      return Err(self.fail(TlsError::InternalError("input buffer exceeds capacity")))
+    }
+    match self.process(out) {
+      Ok(_) => ()
+      Err(e) => return Err(self.fail(e))
+    }
   }
   if self.handshake.is_suspended() && (self.inbuf_len - self.inbuf_pos) > max_suspended_input {
     return Err(self.fail(TlsError::InternalError("too much input while awaiting the certificate verdict")))
   }
+  Ok(())
+}
+
+///| Feed transport bytes; returns the resulting outputs in order.
+pub fn TlsClient::feed(self : TlsClient, data : Bytes) -> Result[Array[Output], TlsFailure] {
+  let out : Array[Output] = []
+  self.feed_slice_into(data, 0, data.length(), out)?
   Ok(out)
+}
+
+///| Zero-allocation single-record decrypt fast path into caller-owned `dst[dst_off..)`.
+///|
+///| Applies when the client is connected, `inbuf` and `hsbuf` are empty, `wire[wire_off..wire_off + wire_len)`
+///| begins with a complete `application_data (0x17)` TLS record (`5 + rlen <= wire_len`), and
+///| `dst.length() - dst_off >= rlen - 16`.
+///|
+///| - On an authenticated `application_data` inner record: writes plaintext directly into
+///|   `dst[dst_off..dst_off + written)` with zero `Bytes` / `Array` allocation and returns
+///|   `Ok(RecordOpenResult::AppData(written, 5 + rlen))`.
+///| - On an authenticated post-handshake control record (`KeyUpdate`, `NewSessionTicket`,
+///|   or `Alert` / `close_notify`): zeroes any temporary bytes in `dst`, processes the record
+///|   through the client state machine, and returns `Ok(RecordOpenResult::Control(5 + rlen, outputs))`.
+///| - When preconditions are not met (not connected, buffered bytes pending, incomplete record,
+///|   non-`0x17` outer header, or insufficient `dst` capacity): returns `Ok(RecordOpenResult::Fallback)`
+///|   without modifying `dst`, consuming wire bytes, or advancing the receive sequence number.
+///| - On AEAD authentication failure or protocol error: zeroes any bytes written into `dst`
+///|   before failing the connection and returning `Err(TlsFailure)`.
+pub fn TlsClient::open_record_into(
+  self : TlsClient,
+  wire : Bytes,
+  wire_off : Int,
+  wire_len : Int,
+  mut dst : Bytes,
+  dst_off : Int,
+) -> Result[RecordOpenResult, TlsFailure] {
+  match self.failure {
+    Some(e) => return Err(TlsFailure::{ error: e, alert: Bytes::new(0) })
+    None => ()
+  }
+  if wire_off < 0 || wire_len < 0 || wire_off > wire.length() || wire_len > wire.length() - wire_off {
+    return Err(TlsFailure::{ error: TlsError::InvalidState("wire slice out of bounds"), alert: Bytes::new(0) })
+  }
+  if dst_off < 0 || dst_off > dst.length() {
+    return Err(TlsFailure::{ error: TlsError::InvalidState("destination offset out of bounds"), alert: Bytes::new(0) })
+  }
+  if self.handshake.state != st_connected ||
+  self.peer_closed ||
+  !self.recv.active ||
+  self.handshake.is_suspended() ||
+  self.inbuf_len > self.inbuf_pos ||
+  self.hsbuf.length() > 0 {
+    return Ok(RecordOpenResult::Fallback)
+  }
+  if wire_len < 5 {
+    return Ok(RecordOpenResult::Fallback)
+  }
+  let b0 = wire[wire_off].to_int()
+  if b0 != content_application_data {
+    return Ok(RecordOpenResult::Fallback)
+  }
+  let b1 = wire[wire_off + 1].to_int()
+  let b3 = wire[wire_off + 3].to_int()
+  let b4 = wire[wire_off + 4].to_int()
+  let rlen = b3 * 256 + b4
+  let a = record_header_alert(b0, b1, rlen, true)
+  if a != 0 {
+    return Err(self.fail(header_error(a)))
+  }
+  let total = 5 + rlen
+  if total > wire_len {
+    return Ok(RecordOpenResult::Fallback)
+  }
+  let inner_len = rlen - 16
+  if dst.length() - dst_off < inner_len {
+    return Ok(RecordOpenResult::Fallback)
+  }
+  let plain_len = match self.recv.open_record_into(wire, wire_off, rlen, mut dst, dst_off, self.recv_inner_limit) {
+    Ok(n) => n
+    Err(e) => return Err(self.fail(e))
+  }
+  let ctype = self.recv.last_inner_type()
+  if ctype == content_application_data {
+    if plain_len > 0 {
+      self.useless_records = 0
+    }
+    return Ok(RecordOpenResult::AppData(plain_len, total))
+  }
+  let content = if plain_len == 0 {
+    self.empty
+  } else {
+    dst.slice(dst_off, dst_off + plain_len)
+  }
+  wipe_tls_range(dst, dst_off, plain_len)
+  if ctype == content_handshake {
+    if content.length() == 0 {
+      return Err(self.fail(TlsError::UnexpectedMessage("empty handshake record")))
+    }
+    self.hsbuf = if self.hsbuf.length() == 0 {
+      content
+    } else {
+      self.hsbuf.concat(content)
+    }
+    let out : Array[Output] = []
+    while true {
+      if self.handshake.is_suspended() || self.peer_closed || self.handshake.state == st_failed {
+        break
+      }
+      match self.next_handshake(out) {
+        Ok(true) => continue
+        Ok(false) => break
+        Err(e) => return Err(self.fail(e))
+      }
+    }
+    return Ok(RecordOpenResult::Control(total, out))
+  }
+  if ctype == content_alert {
+    let out : Array[Output] = []
+    match self.handle_alert(content, out) {
+      Ok(_) => return Ok(RecordOpenResult::Control(total, out))
+      Err(e) => return Err(self.fail(e))
+    }
+  }
+  Err(self.fail(TlsError::UnexpectedMessage("unexpected inner content type")))
 }
 
 ///| Answer a VerifyChain effect, then process any buffered input.
@@ -326,13 +477,14 @@ fn TlsClient::reset_inbuf(self : TlsClient) -> Unit {
 }
 
 ///|
-fn TlsClient::append_inbuf(self : TlsClient, data : Bytes) -> Bool {
-  let dlen = data.length()
+fn TlsClient::append_inbuf_slice(self : TlsClient, data : Bytes, offset : Int, dlen : Int) -> Bool {
   if dlen == 0 {
     return true
   }
   if self.inbuf_len == 0 {
-    self.inbuf = data
+    let owned = Bytes::new(dlen)
+    data.blit_to(owned, offset, 0, dlen)
+    self.inbuf = owned
     self.inbuf_pos = 0
     self.inbuf_len = dlen
     return true
@@ -340,24 +492,19 @@ fn TlsClient::append_inbuf(self : TlsClient, data : Bytes) -> Bool {
   let rem = self.inbuf_len - self.inbuf_pos
   let cap = self.inbuf.length()
   if dlen <= cap - self.inbuf_len {
-    data.blit_to(self.inbuf, 0, self.inbuf_len, dlen)
+    data.blit_to(self.inbuf, offset, self.inbuf_len, dlen)
     self.inbuf_len = self.inbuf_len + dlen
     return true
   }
   if dlen <= cap - rem {
     self.inbuf.blit_to(self.inbuf, self.inbuf_pos, 0, rem)
-    data.blit_to(self.inbuf, 0, rem, dlen)
+    data.blit_to(self.inbuf, offset, rem, dlen)
     self.inbuf_pos = 0
     self.inbuf_len = rem + dlen
     return true
   }
   let hint = record_size_hint(self.inbuf, self.inbuf_pos, rem, dlen, self.recv.active)
-  if hint == 0 && self.inbuf_pos == 0 && self.inbuf_len == cap && dlen >= rem && rem <= 0x7FFF_FFEF - dlen {
-    self.inbuf = self.inbuf.concat(data)
-    self.inbuf_len = rem + dlen
-    return true
-  }
-  match grow_inbuf(self.inbuf, self.inbuf_pos, rem, data, hint) {
+  match grow_inbuf_slice(self.inbuf, self.inbuf_pos, rem, data, offset, dlen, hint) {
     Some(grown) => {
       self.inbuf = grown
       self.inbuf_pos = 0

@@ -240,6 +240,7 @@ pub struct TrafficState {
   priv nonce_buf : Bytes
   priv hdr_buf : Bytes
   priv empty : Bytes
+  priv mut open_scratch : Bytes
 }
 
 ///| An inactive (plaintext) direction.
@@ -259,6 +260,7 @@ pub fn TrafficState::new() -> TrafficState {
     nonce_buf: Bytes::new(12),
     hdr_buf: Bytes::new(5),
     empty: empty,
+    open_scratch: empty,
   }
 }
 
@@ -266,6 +268,16 @@ pub fn TrafficState::new() -> TrafficState {
 fn wipe_tls_bytes(bytes : Bytes) -> Unit {
   for i in 0..<bytes.length() {
     bytes[i] = 0.to_byte()
+  }
+}
+
+///| Erase `bytes[off..off + len)` in place with `0x00`.
+fn wipe_tls_range(bytes : Bytes, off : Int, len : Int) -> Unit {
+  let mut i = off
+  let end = off + len
+  while i < end {
+    bytes[i] = 0.to_byte()
+    i = i + 1
   }
 }
 
@@ -281,9 +293,16 @@ fn TrafficState::retire(self : TrafficState) -> Unit {
   wipe_tls_bytes(self.iv)
   wipe_tls_bytes(self.nonce_buf)
   wipe_tls_bytes(self.hdr_buf)
+  wipe_tls_bytes(self.open_scratch)
+  self.open_scratch = self.empty
   self.key = RecordKey::Unavailable
   self.active = false
   self.last_inner_type = 0
+}
+
+///| Inner content type of the most recently opened protected record.
+pub fn TrafficState::last_inner_type(self : TrafficState) -> Int {
+  self.last_inner_type
 }
 
 ///| Install `secret` (RFC 8446 §7.3 `key`/`iv` derivation) and reset the sequence number.
@@ -484,6 +503,139 @@ fn TrafficState::open_range_with_header(
   // `slice` allocates without zero-filling and copies via libc `memcpy` (`PION_MINSIZE_BULK`),
   // returning an independent owned buffer with no aliasing into `buf`.
   Ok(if i == off { self.empty } else { buf.slice(off, i) })
+}
+
+///| Decrypt one protected TLS 1.3 record at `wire[wire_off..wire_off + 5 + rlen)` directly
+///| into `dst[dst_off..]`. On success, updates `last_inner_type` and `last_inner_len` and
+///| returns the unpadded plaintext byte count written into `dst[dst_off..dst_off + plain_len)`.
+///|
+///| Security guarantee: on any error (including `BadRecordMac`, `RecordOverflow`, missing
+///| inner content type, or sequence exhaustion), every byte of `dst` that may have been
+///| written is zeroed (`0x00`) before returning `Err`, preventing any unauthenticated
+///| plaintext exposure.
+pub fn TrafficState::open_record_into(
+  self : TrafficState,
+  wire : Bytes,
+  wire_off : Int,
+  rlen : Int,
+  mut dst : Bytes,
+  dst_off : Int,
+  max_inner : Int,
+) -> Result[Int, TlsError] {
+  if rlen < 17 {
+    return Err(TlsError::Decode("malformed record header"))
+  }
+  if rlen > max_ciphertext_len {
+    return Err(TlsError::RecordOverflow)
+  }
+  if wire_off < 0 || wire_off > wire.length() || 5 + rlen > wire.length() - wire_off {
+    return Err(TlsError::InvalidState("wire slice out of bounds"))
+  }
+  let inner_len = rlen - 16
+  if dst_off < 0 || dst_off > dst.length() || inner_len > dst.length() - dst_off {
+    return Err(TlsError::InvalidState("destination buffer too small"))
+  }
+  let hdr = self.hdr_buf
+  hdr[0] = wire[wire_off]
+  hdr[1] = wire[wire_off + 1]
+  hdr[2] = wire[wire_off + 2]
+  hdr[3] = wire[wire_off + 3]
+  hdr[4] = wire[wire_off + 4]
+  if self.key is RecordKey::Unavailable {
+    wipe_tls_range(dst, dst_off, inner_len)
+    return Err(TlsError::BadRecordMac)
+  }
+  let nonce = self.nonce_buf
+  write_record_nonce(self.iv, self.seq, nonce)
+  let ct_off = wire_off + 5
+  let dst_avail = dst.length() - dst_off
+  if dst_avail >= rlen {
+    // Primary zero-allocation path: blit ciphertext+tag directly into `dst` and open in place.
+    wire.blit_to(dst, ct_off, dst_off, rlen)
+    let opened = match self.key {
+      RecordKey::Aes128(k) => k.open_in_place_fast(mut dst, dst_off, rlen, nonce, hdr) >= 0
+      RecordKey::Aes256(k) => k.open_in_place_fast(mut dst, dst_off, rlen, nonce, hdr) >= 0
+      RecordKey::ChaCha(k) => k.open_in_place_fast(mut dst, dst_off, rlen, nonce, hdr) >= 0
+      RecordKey::Unavailable => false
+    }
+    if !opened {
+      wipe_tls_range(dst, dst_off, rlen)
+      return Err(TlsError::BadRecordMac)
+    }
+    match self.bump() {
+      Ok(_) => ()
+      Err(e) => {
+        wipe_tls_range(dst, dst_off, rlen)
+        return Err(e)
+      }
+    }
+    self.last_inner_len = inner_len
+    if inner_len > max_inner {
+      wipe_tls_range(dst, dst_off, rlen)
+      return Err(TlsError::RecordOverflow)
+    }
+    let mut i = dst_off + inner_len - 1
+    while i >= dst_off && dst[i].to_int() == 0 {
+      i = i - 1
+    }
+    if i < dst_off {
+      wipe_tls_range(dst, dst_off, rlen)
+      return Err(TlsError::UnexpectedMessage("record without content type"))
+    }
+    self.last_inner_type = dst[i].to_int()
+    let plain_len = i - dst_off
+    wipe_tls_range(dst, dst_off + plain_len, rlen - plain_len)
+    return Ok(plain_len)
+  }
+  // Tight-capacity path (`rlen - 16 <= dst_avail < rlen`): decrypt via reusable scratch
+  // so callers providing exact plaintext headroom without the 16-byte tag tail still succeed.
+  if self.open_scratch.length() < rlen {
+    wipe_tls_bytes(self.open_scratch)
+    self.open_scratch = Bytes::new(rlen)
+  }
+  let mut scratch = self.open_scratch
+  wire.blit_to(scratch, ct_off, 0, rlen)
+  let opened = match self.key {
+    RecordKey::Aes128(k) => k.open_in_place_fast(mut scratch, 0, rlen, nonce, hdr) >= 0
+    RecordKey::Aes256(k) => k.open_in_place_fast(mut scratch, 0, rlen, nonce, hdr) >= 0
+    RecordKey::ChaCha(k) => k.open_in_place_fast(mut scratch, 0, rlen, nonce, hdr) >= 0
+    RecordKey::Unavailable => false
+  }
+  if !opened {
+    wipe_tls_range(scratch, 0, rlen)
+    wipe_tls_range(dst, dst_off, inner_len)
+    return Err(TlsError::BadRecordMac)
+  }
+  match self.bump() {
+    Ok(_) => ()
+    Err(e) => {
+      wipe_tls_range(scratch, 0, rlen)
+      wipe_tls_range(dst, dst_off, inner_len)
+      return Err(e)
+    }
+  }
+  self.last_inner_len = inner_len
+  if inner_len > max_inner {
+    wipe_tls_range(scratch, 0, rlen)
+    wipe_tls_range(dst, dst_off, inner_len)
+    return Err(TlsError::RecordOverflow)
+  }
+  let mut i = inner_len - 1
+  while i >= 0 && scratch[i].to_int() == 0 {
+    i = i - 1
+  }
+  if i < 0 {
+    wipe_tls_range(scratch, 0, rlen)
+    wipe_tls_range(dst, dst_off, inner_len)
+    return Err(TlsError::UnexpectedMessage("record without content type"))
+  }
+  self.last_inner_type = scratch[i].to_int()
+  let plain_len = i
+  if plain_len > 0 {
+    scratch.blit_to(dst, 0, dst_off, plain_len)
+  }
+  wipe_tls_range(scratch, 0, rlen)
+  Ok(plain_len)
 }
 
 ///| QUIC v1 packet protection and key update (RFC 9001 §§5–6). The label
