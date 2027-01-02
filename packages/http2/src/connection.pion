@@ -52,6 +52,10 @@ pub struct Connection {
   mut pending_promised_id : Int
   mut pending_cont_count : Int
   mut pending_buf : ByteBuf
+  // Partial-frame scratch buffer for `feed_slice_into` (lazily allocated on split frames)
+  mut inbuf : Bytes
+  mut inbuf_len : Int
+  empty_bytes : Bytes
 }
 
 ///|
@@ -68,6 +72,7 @@ pub fn Connection::new(config : ConnectionConfig) -> Connection {
   )
   hpack_dec.set_max_table_size(config.max_dynamic_table_size)
   let cap = 16
+  let empty = Bytes::new(0)
   Connection::{
     config: config,
     hpack_decoder: hpack_dec,
@@ -102,6 +107,9 @@ pub fn Connection::new(config : ConnectionConfig) -> Connection {
     pending_promised_id: 0,
     pending_cont_count: 0,
     pending_buf: ByteBuf::new(64),
+    inbuf: empty,
+    inbuf_len: 0,
+    empty_bytes: empty,
   }
 }
 
@@ -767,57 +775,10 @@ fn Connection::receive_frame_with_wire_len(
       Err(H2Error::ProtocolError("unexpected CONTINUATION without preceding HEADERS"))
     }
     Frame::Data(sid, data, end_stream) => {
-      let idx = self.find_stream_idx(sid)
-      if idx < 0 {
-        if stream_state_eq(self.stream_state(sid), StreamState::Closed) {
-          return Err(H2Error::StreamClosed(sid))
-        }
-        return Err(H2Error::ProtocolError("DATA received on idle stream"))
+      match self.receive_data_accounting(sid, wire_payload_len, data.length(), end_stream) {
+        Ok(_) => Ok(Some(ConnectionEvent::Data(sid, data, end_stream)))
+        Err(e) => Err(e)
       }
-      let st = self.streams[idx].state
-      let can_recv = can_recv_data_in_state(st)
-      if can_recv == 1 {
-        return Err(H2Error::StreamClosed(sid))
-      }
-      if can_recv != 0 {
-        return Err(H2Error::ProtocolError("DATA received in invalid stream state"))
-      }
-      // RFC 9113 §6.9.1: entire DATA frame payload (including pad_length and padding) counts toward flow control
-      let fc_len = wire_payload_len.to_int64()
-      let body_len = data.length().to_int64()
-      if fc_len > self.conn_recv_win || fc_len > self.streams[idx].recv_window {
-        return Err(H2Error::FlowControlError("received DATA exceeds flow control window"))
-      }
-      self.conn_recv_win = self.conn_recv_win - fc_len
-      self.streams[idx].recv_window = self.streams[idx].recv_window - fc_len
-      self.conn_unacked_recv = self.conn_unacked_recv + fc_len
-      self.streams[idx].unacked_recv = self.streams[idx].unacked_recv + fc_len
-
-      // RFC 9113 §8.1.1: enforce declared content-length against unpadded DATA body bytes
-      self.streams[idx].received_data_bytes = self.streams[idx].received_data_bytes + body_len
-      let expected_cl = self.streams[idx].expected_content_length
-      if expected_cl >= 0L {
-        if self.streams[idx].received_data_bytes > expected_cl {
-          self.remove_stream_at(idx)
-          return Err(H2Error::ProtocolError("DATA exceeds declared content-length"))
-        }
-        if end_stream && self.streams[idx].received_data_bytes != expected_cl {
-          self.remove_stream_at(idx)
-          return Err(H2Error::ProtocolError("DATA length does not match declared content-length"))
-        }
-      }
-      if end_stream {
-        let next_st = next_state_on_recv_end_stream(st)
-        if stream_state_eq(next_st, StreamState::Closed) {
-          if self.rapid_reset_count > 0 {
-            self.rapid_reset_count = self.rapid_reset_count - 1
-          }
-          self.remove_stream_at(idx)
-        } else {
-          self.streams[idx].state = next_st
-        }
-      }
-      Ok(Some(ConnectionEvent::Data(sid, data, end_stream)))
     }
     Frame::RstStream(sid, code) => {
       let idx = self.find_stream_idx(sid)
@@ -937,6 +898,155 @@ fn Connection::receive_frame_with_wire_len(
   }
 }
 
+///| Shared RFC 9113 DATA validation, flow-control window accounting, content-length
+///| verification, and stream state transition used by both `feed` and `feed_slice_into`.
+fn Connection::receive_data_accounting(
+  self : Connection,
+  sid : Int,
+  wire_payload_len : Int,
+  body_len_int : Int,
+  end_stream : Bool,
+) -> Result[Unit, H2Error] {
+  let idx = self.find_stream_idx(sid)
+  if idx < 0 {
+    if stream_state_eq(self.stream_state(sid), StreamState::Closed) {
+      return Err(H2Error::StreamClosed(sid))
+    }
+    return Err(H2Error::ProtocolError("DATA received on idle stream"))
+  }
+  let st = self.streams[idx].state
+  let can_recv = can_recv_data_in_state(st)
+  if can_recv == 1 {
+    return Err(H2Error::StreamClosed(sid))
+  }
+  if can_recv != 0 {
+    return Err(H2Error::ProtocolError("DATA received in invalid stream state"))
+  }
+  // RFC 9113 §6.9.1: entire DATA frame payload (including pad_length and padding) counts toward flow control
+  let fc_len = wire_payload_len.to_int64()
+  let body_len = body_len_int.to_int64()
+  if fc_len > self.conn_recv_win || fc_len > self.streams[idx].recv_window {
+    return Err(H2Error::FlowControlError("received DATA exceeds flow control window"))
+  }
+  self.conn_recv_win = self.conn_recv_win - fc_len
+  self.streams[idx].recv_window = self.streams[idx].recv_window - fc_len
+  self.conn_unacked_recv = self.conn_unacked_recv + fc_len
+  self.streams[idx].unacked_recv = self.streams[idx].unacked_recv + fc_len
+
+  // RFC 9113 §8.1.1: enforce declared content-length against unpadded DATA body bytes
+  self.streams[idx].received_data_bytes = self.streams[idx].received_data_bytes + body_len
+  let expected_cl = self.streams[idx].expected_content_length
+  if expected_cl >= 0L {
+    if self.streams[idx].received_data_bytes > expected_cl {
+      self.remove_stream_at(idx)
+      return Err(H2Error::ProtocolError("DATA exceeds declared content-length"))
+    }
+    if end_stream && self.streams[idx].received_data_bytes != expected_cl {
+      self.remove_stream_at(idx)
+      return Err(H2Error::ProtocolError("DATA length does not match declared content-length"))
+    }
+  }
+  if end_stream {
+    let next_st = next_state_on_recv_end_stream(st)
+    if stream_state_eq(next_st, StreamState::Closed) {
+      if self.rapid_reset_count > 0 {
+        self.rapid_reset_count = self.rapid_reset_count - 1
+      }
+      self.remove_stream_at(idx)
+    } else {
+      self.streams[idx].state = next_st
+    }
+  }
+  Ok(())
+}
+
+///|
+fn event_to_view(ev : ConnectionEvent) -> ConnectionEventView {
+  match ev {
+    ConnectionEvent::Headers(sid, hs, es) => ConnectionEventView::Headers(sid, hs, es)
+    ConnectionEvent::Data(sid, b, es) => ConnectionEventView::Data(sid, b, 0, b.length(), es)
+    ConnectionEvent::RstStream(sid, code) => ConnectionEventView::RstStream(sid, code)
+    ConnectionEvent::Settings(ss, ack) => ConnectionEventView::Settings(ss, ack)
+    ConnectionEvent::Ping(op, ack) => ConnectionEventView::Ping(op, ack)
+    ConnectionEvent::GoAway(lsid, code, dbg) => ConnectionEventView::GoAway(lsid, code, dbg)
+    ConnectionEvent::WindowUpdate(sid, inc) => ConnectionEventView::WindowUpdate(sid, inc)
+    ConnectionEvent::PushPromise(sid, pid, hs) => ConnectionEventView::PushPromise(sid, pid, hs)
+    ConnectionEvent::Priority(sid, p) => ConnectionEventView::Priority(sid, p)
+    ConnectionEvent::UnknownFrame(h, b) => ConnectionEventView::UnknownFrame(h, b)
+  }
+}
+
+///|
+fn Connection::append_inbuf_slice(
+  self : Connection,
+  data : Bytes,
+  start : Int,
+  len : Int,
+) -> Unit {
+  if len <= 0 {
+    return
+  }
+  let need = self.inbuf_len + len
+  if need > self.inbuf.length() {
+    let mut new_cap = if self.inbuf.length() < 64 { 64 } else { self.inbuf.length() * 2 }
+    while new_cap < need {
+      new_cap = new_cap * 2
+    }
+    let nb = Bytes::new(new_cap)
+    if self.inbuf_len > 0 {
+      self.inbuf.blit_to(nb, 0, 0, self.inbuf_len)
+    }
+    self.inbuf = nb
+  }
+  data.blit_to(self.inbuf, start, self.inbuf_len, len)
+  self.inbuf_len = need
+}
+
+///|
+fn Connection::receive_frame_view(
+  self : Connection,
+  fv : FrameView,
+  wire_payload_len : Int,
+  src : Bytes,
+  copy_data : Bool,
+) -> Result[Option[ConnectionEventView], H2Error] {
+  match fv {
+    FrameView::Data(sid, payload_off, payload_len, end_stream) => {
+      if self.pending_stream_id != 0 {
+        return Err(
+          H2Error::ProtocolError("interleaved non-CONTINUATION frame before END_HEADERS"),
+        )
+      }
+      match self.receive_data_accounting(sid, wire_payload_len, payload_len, end_stream) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      if copy_data {
+        let owned = if payload_len == 0 {
+          self.empty_bytes
+        } else {
+          src.slice(payload_off, payload_off + payload_len)
+        }
+        Ok(Some(ConnectionEventView::Data(sid, owned, 0, payload_len, end_stream)))
+      } else {
+        Ok(Some(ConnectionEventView::Data(sid, src, payload_off, payload_len, end_stream)))
+      }
+    }
+    FrameView::Frame(frame) => {
+      match self.receive_frame_with_wire_len(frame, wire_payload_len) {
+        Ok(Some(ev)) => Ok(Some(event_to_view(ev)))
+        Ok(None) => Ok(None)
+        Err(e) => Err(e)
+      }
+    }
+  }
+}
+
+///| Number of trailing incomplete-frame bytes currently buffered by `feed_slice_into`.
+pub fn Connection::buffered_input_len(self : Connection) -> Int {
+  self.inbuf_len
+}
+
 ///| Process one decoded RFC 9113 frame through the connection state machine.
 pub fn Connection::receive_frame(
   self : Connection,
@@ -987,6 +1097,108 @@ pub fn Connection::feed(
     }
   }
   Ok((events, pos))
+}
+
+///| Feed wire bytes `data[start..start + len)` into the connection state machine, appending
+///| resulting `ConnectionEventView` items into caller-provided `out`.
+///|
+///| Complete `DATA` frames decoded directly from `data` emit `ConnectionEventView::Data`
+///| borrowing `data` with zero payload copy or allocation. Trailing incomplete frame bytes
+///| are buffered internally so subsequent calls seamlessly reassemble cross-boundary frames
+///| (emitting an independent owned `Bytes` slice for the reassembled frame) and immediately
+///| resume zero-copy decoding for the rest of `data`.
+///|
+///| Returns `Ok(bytes_consumed)` relative to `start`. If a later frame errors after earlier
+///| frames in the same call already emitted events into `out`, returns `Ok(pos_before_bad_frame)`
+///| so applied events are never lost.
+pub fn Connection::feed_slice_into(
+  self : Connection,
+  data : Bytes,
+  start : Int,
+  len : Int,
+  out : Array[ConnectionEventView],
+) -> Result[Int, H2Error] {
+  if start < 0 || len < 0 || start > data.length() || len > data.length() - start {
+    return Err(H2Error::ProtocolError("feed_slice_into slice out of bounds"))
+  }
+  if len == 0 {
+    return Ok(0)
+  }
+  let end = start + len
+  let mut pos = start
+  let initial_out_len = out.length()
+
+  if self.inbuf_len > 0 {
+    if self.inbuf_len < 9 {
+      let need_hdr = 9 - self.inbuf_len
+      let avail = end - pos
+      if avail < need_hdr {
+        self.append_inbuf_slice(data, pos, avail)
+        return Ok(len)
+      }
+      self.append_inbuf_slice(data, pos, need_hdr)
+      pos = pos + need_hdr
+    }
+    let plen = read_u24_be(self.inbuf, 0)
+    if plen > self.config.max_frame_size {
+      self.inbuf_len = 0
+      return Err(H2Error::FrameSizeError("frame payload exceeds max_frame_size"))
+    }
+    let frame_total = 9 + plen
+    if self.inbuf_len < frame_total {
+      let need = frame_total - self.inbuf_len
+      let avail = end - pos
+      if avail < need {
+        self.append_inbuf_slice(data, pos, avail)
+        return Ok(len)
+      }
+      self.append_inbuf_slice(data, pos, need)
+      pos = pos + need
+    }
+    let res = match decode_frame_view(self.inbuf, 0, frame_total, self.config.max_frame_size) {
+      Ok((fv, _)) => self.receive_frame_view(fv, plen, self.inbuf, true)
+      Err(e) => Err(e)
+    }
+    self.inbuf_len = 0
+    match res {
+      Ok(Some(ev)) => out.push(ev)
+      Ok(None) => ()
+      Err(e) => return Err(e)
+    }
+  }
+
+  while pos < end {
+    match decode_frame_view(data, pos, end, self.config.max_frame_size) {
+      Ok((fv, next_pos)) => {
+        let wire_payload_len = next_pos - pos - 9
+        match self.receive_frame_view(fv, wire_payload_len, data, false) {
+          Ok(Some(ev)) => {
+            out.push(ev)
+            pos = next_pos
+          }
+          Ok(None) => pos = next_pos
+          Err(e) => {
+            if out.length() > initial_out_len {
+              return Ok(pos - start)
+            }
+            return Err(e)
+          }
+        }
+      }
+      Err(H2Error::Incomplete) => {
+        self.append_inbuf_slice(data, pos, end - pos)
+        pos = end
+        break
+      }
+      Err(e) => {
+        if out.length() > initial_out_len {
+          return Ok(pos - start)
+        }
+        return Err(e)
+      }
+    }
+  }
+  Ok(pos - start)
 }
 
 ///| Local state transition when opening/responding on a stream (sending HEADERS).
