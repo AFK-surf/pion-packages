@@ -42,6 +42,67 @@ fn is_plain_table_ref[C : ReadCatalog](catalog : C, right_ref : TableRef, ctx : 
   }
 }
 
+struct CrossPrefilter {
+  predicate : Expr
+  guards : Array[Expr]
+  speculative : Bool
+}
+
+fn cross_scalar_value_safe(expr : Expr, ext : CatalogExtHooks) -> Bool {
+  match expr {
+    Binary(Div, _, _) | Binary(Mod, _, _) => false
+    Binary(_, a, b) => cross_scalar_value_safe(a, ext) && cross_scalar_value_safe(b, ext)
+    Case(base, arms, fallback) => {
+      if base is Some(e) && !cross_scalar_value_safe(e, ext) { return false }
+      for arm in arms {
+        if !cross_scalar_value_safe(arm.0, ext) || !cross_scalar_value_safe(arm.1, ext) { return false }
+      }
+      match fallback { Some(e) => cross_scalar_value_safe(e, ext); None => true }
+    }
+    Call(name, false, args, star) if
+    (ascii_eq_ignore_case(name, "count") && ((star && args.length() == 0) || (!star && args.length() == 1))) ||
+    (!star && args.length() == 1 && (ascii_eq_ignore_case(name, "min") || ascii_eq_ignore_case(name, "max"))) =>
+    !call_may_be_replaced(name, args.length(), ext) && !ext_has_scalar(ext, name, args.length()) &&
+    (star || cross_scalar_value_safe(args[0], ext))
+    _ => predicate_is_pure_infallible_with_cols(expr, Some(ext), fn(_) { true })
+  }
+}
+
+fn cross_scalar_safe(sub : SelectStmt, ctx : EvalCtx) -> Bool {
+  guard sub.with_clause is None && sub.values_rows is None && sub.compound_terms.length() == 0 &&
+  sub.windows.length() == 0 && sub.group_by.length() == 0 && sub.having is None &&
+  sub.limit is None && sub.offset is None && sub.columns.length() == 1 &&
+  sub.columns[0] is SelectItem::Expr(value, _, _) else { return false }
+  // A materialized CTE has already evaluated its source expressions. A view,
+  // virtual table, or nested FROM can run additional expressions at read time.
+  match sub.from {
+    None => ()
+    Some(RefTable(None, name, _, NoIndexHint)) if find_cte_in_list(ctx.ctes, name) is Some(_) => ()
+    _ => return false
+  }
+  if !cross_scalar_value_safe(value, ctx.ext) ||
+  (sub.where_clause is Some(w) && !predicate_is_pure_infallible_with_cols(w, Some(ctx.ext), fn(_) { true })) { return false }
+  for key in sub.order_by {
+    if !predicate_is_pure_infallible_with_cols(key.expr, Some(ctx.ext), fn(_) { true }) { return false }
+  }
+  true
+}
+
+///| A speculative key may error before the scalar filter in the original WHERE.
+///| Keep the driver row on error so normal JOIN/WHERE evaluation decides whether
+///| the error is reached. Only a bare column comparison can use this proof.
+fn cross_guard_key(term : Expr, ext : CatalogExtHooks, col_ok : (Expr) -> Bool) -> Option[Expr] {
+  guard term is Binary(Eq, a, b) else { return None }
+  for item in [(a, b), (b, a)] {
+    let (col, key) = item
+    if col is Column(_, _) &&
+    predicate_probe_expr_safe(key, ext, col_ok, allow_fallible=true, allow_cast_char=false) {
+      return Some(key)
+    }
+  }
+  None
+}
+
 fn extract_cross_join_left_prefilter[C : ReadCatalog](
   catalog : C,
   left_cols : Array[BoundCol],
@@ -49,7 +110,7 @@ fn extract_cross_join_left_prefilter[C : ReadCatalog](
   where_clause : Option[Expr],
   ctx : EvalCtx,
   alias_counts : Map[String, Int],
-) -> Option[Expr] {
+) -> Option[CrossPrefilter] {
   guard where_clause is Some(predicate) else { return None }
   let conjuncts : Array[Expr] = []
   collect_and_conjuncts(predicate, conjuncts)
@@ -71,22 +132,26 @@ fn extract_cross_join_left_prefilter[C : ReadCatalog](
     Err(_err) => None
   }
   let mut combined : Option[Expr] = None
+  let guards : Array[Expr] = []
+  let mut used_guards = 0
+  let mut speculative = false
+  let mut saw_exists = false
   for term in conjuncts {
     let exists_sub = match term {
       Exists(sub, _) | Unary(Not, Exists(sub, _)) => Some(sub)
       _ => None
     }
-    if exists_sub is Some(sub) &&
+    if guards.length() == 0 && exists_sub is Some(sub) &&
     full_outer is Some(fo) &&
     validate_select_ctx(catalog, sub, left_outer, ctx.ctes, [], ctx.ext) is Ok(()) &&
     validate_select_ctx(catalog, sub, fo, ctx.ctes, [], ctx.ext) is Ok(()) {
+      saw_exists = true
       combined = Some(match combined {
         Some(prev) => Binary(And, prev, term)
         None => term
       })
       continue
     }
-    if !predicate_is_pure_infallible(term, ctx.ext) { break }
     let refs_left = [false]
     let col_ok = fn(col : Expr) -> Bool {
       match col {
@@ -106,14 +171,32 @@ fn extract_cross_join_left_prefilter[C : ReadCatalog](
         _ => false
       }
     }
-    if predicate_is_pure_infallible_with_cols(term, Some(ctx.ext), col_ok) && refs_left[0] {
+    let scalar = [false]
+    let safe_scalar = !saw_exists && expr_has_subquery(term) && predicate_probe_expr_safe(
+      term, ctx.ext, col_ok, allow_fallible=true, allow_cast_char=false,
+      subquery_ok=fn(sub) {
+        let ok = cross_scalar_safe(sub, ctx) && validate_select_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) is Ok(())
+        if ok { scalar[0] = true }
+        ok
+      },
+    )
+    let pushed_scalar = safe_scalar && scalar[0]
+    let safe = pushed_scalar || (guards.length() == 0 &&
+      predicate_is_pure_infallible_with_cols(term, Some(ctx.ext), col_ok))
+    if safe && refs_left[0] {
+      speculative = speculative || pushed_scalar
       combined = Some(match combined {
         Some(prev) => Binary(And, prev, term)
         None => term
       })
+      used_guards = guards.length()
+    } else if !predicate_is_pure_infallible(term, ctx.ext) {
+      guard cross_guard_key(term, ctx.ext, col_ok) is Some(key) else { break }
+      guards.push(key)
     }
   }
-  combined
+  guards.truncate(used_guards)
+  match combined { Some(predicate) => Some(CrossPrefilter::{ predicate, guards, speculative }); None => None }
 }
 
 fn prefilter_cross_join_left[C : ReadCatalog](
@@ -134,10 +217,10 @@ fn prefilter_cross_join_left[C : ReadCatalog](
   is_plain_table_ref(catalog, right_ref, ctx) else {
     return Ok((left, false))
   }
-  guard extract_cross_join_left_prefilter(catalog, left.cols, right_ref, where_clause, ctx, alias_counts) is Some(pred) else {
+  guard extract_cross_join_left_prefilter(catalog, left.cols, right_ref, where_clause, ctx, alias_counts) is Some(filter) else {
     return Ok((left, false))
   }
-  let filtered = filter_join_driver(catalog, left, pred, params, ctx)?
+  let filtered = filter_join_driver(catalog, left, bind_cross_prefilter(filter, left.cols), params, ctx)?
   Ok((filtered, !(right_ref is RefTable(_, _, _, IndexedBy(_)))))
 }
 
@@ -151,24 +234,48 @@ fn prefilter_materialized_left_join[C : ReadCatalog](
   right_ref is RefTable(_, _, _, NoIndexHint) && is_plain_table_ref(catalog, right_ref, ctx) &&
   predicate_is_pure_infallible(on, ctx.ext) && predicate_is_pure_infallible(w, ctx.ext) else { return Ok((left, false)) }
   guard extract_cross_join_left_prefilter(catalog, left.cols, right_ref, where_clause, ctx, counts) is Some(pushed) &&
-  exprs_structurally_eq(w, pushed) else { return Ok((left, false)) }
-  Ok((filter_join_driver(catalog, left, w, params, ctx)?, true))
+  exprs_structurally_eq(w, pushed.predicate) else { return Ok((left, false)) }
+  Ok((filter_join_driver(catalog, left, bind_cross_prefilter(pushed, left.cols), params, ctx)?, true))
+}
+
+fn bind_cross_prefilter(filter : CrossPrefilter, cols : Array[BoundCol]) -> CrossPrefilter {
+  CrossPrefilter::{
+    ..filter,
+    predicate: prebind_expr_slots(filter.predicate, cols),
+    guards: map_expr_list(filter.guards, fn(e) { prebind_expr_slots(e, cols) }),
+  }
 }
 
 fn filter_join_driver[C : ReadCatalog](
-  catalog : C, left : BoundSource, pred : Expr, params : QueryParams, ctx : EvalCtx,
+  catalog : C, left : BoundSource, filter : CrossPrefilter, params : QueryParams, ctx : EvalCtx,
 ) -> Result[BoundSource, SqlError] {
-  let bound_pred = prebind_expr_slots(pred, left.cols)
   let out_rows : Array[EvalRow] = []
   let out_subs : Array[Array[Int]] = []
   let has_subs = left.row_subtypes.length() > 0
+  let key_ext = if filter.guards.length() == 0 { ctx.ext } else {
+    ctx.ext.without_vm_steps()
+  }
   let mut li = 0
   while li < left.rows.length() {
     tick_vm_step(ctx.ext)?
     let lr = left.rows[li]
     let lsub = if li < left.row_subtypes.length() { left.row_subtypes[li] } else { [] }
     let lctx = ctx.with_row_subtypes(lsub)
-    if eval_predicate(catalog, bound_pred, left.cols, lr, None, params, lctx)? {
+    let mut keep = match eval_predicate(catalog, filter.predicate, left.cols, lr, None, params, lctx) {
+      Ok(matched) => matched
+      Err(err) => if filter.speculative && ctx.ext.on_vm_step is None { true } else { return Err(err) }
+    }
+    if !keep {
+      for key in filter.guards {
+        // Match the existing JOIN key evaluator's one step per key.
+        tick_vm_step(ctx.ext)?
+        if eval_expr_ctx(catalog, key, left.cols, lr, None, params, lctx.with_ext(key_ext)) is Err(_err) {
+          keep = true
+          break
+        }
+      }
+    }
+    if keep {
       out_rows.push(lr)
       if has_subs { out_subs.push(lsub) }
     }
