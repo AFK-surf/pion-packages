@@ -8,6 +8,13 @@ struct CoveringExpressions {
   keys : Array[(Int, Expr)]
 }
 
+struct ExpressionCoverageProof {
+  filter : Option[Expr]
+  cols : Array[BoundCol]
+  calls : Array[(String, Int, Bool)]
+  projection : Option[(Array[Bool], CoveringExpressions)]
+}
+
 fn call_is_subtype_insensitive(name : String, arity : Int, ext : Option[CatalogExtHooks]) -> Bool {
   if ext is Some(hooks) && (ext_has_scalar(hooks, name, arity) || ext_has_aggregate(hooks, name, arity) ||
     (hooks.call_scalar_ext is Some(_) && hooks.has_scalar_ext is None)) {
@@ -41,6 +48,7 @@ fn expression_index_projection[C : ReadCatalog](
   catalog : C, sel : SelectStmt, schema : TableSchema, ix : IndexMeta, alias : String, cols : Array[BoundCol],
   ext : Option[CatalogExtHooks] = None,
   in_scope_ctes : Array[String] = [],
+  checked_calls : Option[Array[(String, Int, Bool)]] = None,
 ) -> Option[(Array[Bool], CoveringExpressions)] {
   guard sel.from is Some(RefTable(_, _, _, _)) && sel.group_by.length() == 0 &&
   sel.having is None && sel.windows.length() == 0 else { return None }
@@ -68,12 +76,18 @@ fn expression_index_projection[C : ReadCatalog](
     // Functions can inspect argument subtypes, which are discarded by index records.
     // A subquery may also read this row through outer column bindings.
     match expr {
-      Call(name, false, args, false) =>
-      if !call_is_subtype_insensitive(name, args.length(), ext) {
-        for arg in args {
-          if expr_contains_candidate(arg, candidates, cols) {
-            safe[0] = false
-            break
+      Call(name, false, args, false) => {
+        let arity = args.length()
+        let insensitive = call_is_subtype_insensitive(name, arity, ext)
+        if checked_calls is Some(checks) && !checks.contains((name, arity, insensitive)) {
+          checks.push((name, arity, insensitive))
+        }
+        if !insensitive {
+          for arg in args {
+            if expr_contains_candidate(arg, candidates, cols) {
+              safe[0] = false
+              break
+            }
           }
         }
       }
@@ -95,6 +109,72 @@ fn expression_index_projection[C : ReadCatalog](
   if keys.length() == 0 { return None }
   for needed in key_needed { mask.push(needed) }
   Some((mask, CoveringExpressions::{ cols, keys }))
+}
+
+fn expression_coverage_entry(
+  stmt : SelectStmt, filter : Option[Expr], ix : IndexMeta, ctx : EvalCtx, omit_order_by : Bool, epoch : Int64,
+) -> Option[IndexCoverageCache] {
+  guard ctx.ctes.length() == 0 && ctx.prepared_plan is Some(plan) &&
+  planned_core_for(stmt, plan) is Some(core) && core.index_coverage_epoch == epoch &&
+  (same_opt_expr(filter, stmt.where_clause) || same_opt_expr(filter, core.resolved_where)) else { return None }
+  for entry in core.index_coverage {
+    if entry.omit_order_by == omit_order_by && physical_equal(entry.stmt, stmt) && physical_equal(entry.index, ix) {
+      return Some(entry)
+    }
+  }
+  None
+}
+
+fn expression_coverage_hit(
+  proofs : Array[ExpressionCoverageProof], filter : Option[Expr], cols : Array[BoundCol], ext : Option[CatalogExtHooks],
+) -> Option[ExpressionCoverageProof] {
+  for proof in proofs {
+    if !same_opt_expr(proof.filter, filter) || !same_bound_cols(proof.cols, cols) { continue }
+    let mut valid = true
+    for call in proof.calls {
+      let (name, arity, insensitive) = call
+      if call_is_subtype_insensitive(name, arity, ext) != insensitive { valid = false; break }
+    }
+    if valid { return Some(proof) }
+  }
+  None
+}
+
+// Only static schema slots are reusable. Seek bounds and row values are
+// evaluated anew for each invocation of the correlated SELECT.
+fn prepared_expression_index_projection[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, required : SelectStmt, schema : TableSchema, ix : IndexMeta, alias : String,
+  cols : Array[BoundCol], ctx : EvalCtx, omit_order_by : Bool,
+) -> Option[(Array[Bool], CoveringExpressions)] {
+  let mut has_expression = false
+  for key in ix.columns {
+    if !(strip_outer_collate(key.expr) is Column(_, _)) { has_expression = true; break }
+  }
+  if !has_expression { return None }
+  let ext = Some(ctx.ext)
+  let filter = required.where_clause
+  guard expression_coverage_entry(stmt, filter, ix, ctx, omit_order_by, catalog.plan_epoch()) is Some(entry) else {
+    return expression_index_projection(catalog, required, schema, ix, alias, cols, ext~, in_scope_ctes=ctx_cte_names(ctx))
+  }
+  let proofs = match entry.expression_proofs {
+    Some(proofs) => proofs
+    None => {
+      let proofs = []
+      entry.expression_proofs = Some(proofs)
+      proofs
+    }
+  }
+  if expression_coverage_hit(proofs, filter, cols, ext) is Some(proof) {
+    return match proof.projection {
+      Some((mask, covering)) => Some((mask, CoveringExpressions::{ ..covering, cols }))
+      None => None
+    }
+  }
+  let checks : Array[(String, Int, Bool)] = []
+  let projection = expression_index_projection(catalog, required, schema, ix, alias, cols, ext~, checked_calls=Some(checks))
+  if proofs.length() == 2 { proofs[0] = proofs[1]; let _ = proofs.pop() }
+  proofs.push(ExpressionCoverageProof::{ filter, cols, calls: checks, projection })
+  projection
 }
 
 fn residual_index_where(
@@ -174,7 +254,8 @@ fn scan_covering_expressions[C : ReadCatalog](
     if !ascii_eq_ignore_case(ix.name, plan.index_name) { continue }
     let required = SelectStmt::{ ..stmt, where_clause, order_by: if plan.order_by_satisfied { [] } else { stmt.order_by } }
     let in_scope_ctes = ctx_cte_names(ctx)
-    let (mask, covering_opt) = match expression_index_projection(catalog, required, schema, ix, alias, cols, ext=Some(ctx.ext), in_scope_ctes=in_scope_ctes) {
+    let omit_order_by = plan.order_by_satisfied && stmt.order_by.length() > 0
+    let (mask, covering_opt) = match prepared_expression_index_projection(catalog, stmt, required, schema, ix, alias, cols, ctx, omit_order_by) {
       Some((m, cov)) => (m, Some(cov))
       None => {
         guard !has_prefix_stop && (plan.order_by_satisfied || ix.where_clause is Some(_)) &&
