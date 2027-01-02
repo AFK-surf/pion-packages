@@ -773,11 +773,13 @@ def check_cross_process_locking(oracle, exe, directory):
 
         t = threading.Thread(target=c_worker)
         t.start()
-        pion_worker = subprocess.run(
-            [exe, "interleave-worker", db, "10", str(per_side), "200"],
-            capture_output=True, text=True, check=True,
-        )
-        t.join(timeout=300)
+        try:
+            pion_worker = subprocess.run(
+                [exe, "interleave-worker", db, "10", str(per_side), "200"],
+                capture_output=True, text=True, check=True,
+            )
+        finally:
+            t.join(timeout=300)
         assert not t.is_alive(), f"C worker timed out ({mode})"
         assert not c_err_box, c_err_box
 
