@@ -2064,6 +2064,63 @@ fn eval_exists_slot(
   Ok(eq)
 }
 
+// A forward equality probe can finish with its first leaf and the first
+// following separator. Keep their page numbers instead of a cursor path.
+// A matching separator whose residual fails needs the full range scan.
+fn probe_covering_text_leaf(
+  self : IndexCursor, u : UnboxedProbeBuf, min_cols : Int, max_cols : Int, text_col : Int, rhs : String,
+  mut tested : Int64, rowid_out : Option[FixedArray[Int64]] = None,
+) -> Result[Int, StorageError] {
+  let tree = self.tree
+  if !root_exists(tree) { return Ok(0) }
+  let pager = tree.pager
+  let root = tree.root
+  let usable = pager.header.usable
+  let desc = (u.desc_mask & 1) != 0
+  u.fast_mode = if desc { -1 } else { 1 }
+  u.skip_cols = 0
+  u.matched_cols = 0
+  u.had_overflow = false
+  let mut number = root
+  let mut page = read_node(pager, root, false, true)?
+  let mut parent = 0U
+  let mut grandparent = 0U
+  let mut depth = 0
+  let mut next_page = 0U
+  let mut next_slot = 0
+  while page.kind.interior() {
+    if depth == 3 { return Ok(-1) }
+    let slot = bsearch_index_page_t1(pager, page, u, false, desc)
+    if slot < 0 { return Err(Corrupt) }
+    if slot < page.count {
+      next_page = number
+      next_slot = slot
+    }
+    let child = child_at(page, slot, usable)?
+    if child == root || child == number || child == parent || child == grandparent { return Err(Corrupt) }
+    grandparent = parent
+    parent = number
+    number = child
+    page = read_node(pager, child, false, false)?
+    depth = depth + 1
+  }
+
+  let low = bsearch_index_page_t1(pager, page, u, false, desc)
+  if low < 0 { return Err(Corrupt) }
+  let before = tested
+  let fast_text = rowid_out is None
+  for slot in low..<page.count {
+    let st = eval_exists_slot(self, page, slot, u, rowid_out, min_cols, max_cols, text_col, rhs, fast_text, usable, mut tested)?
+    if st != 0 { return Ok(if st == 1 { 1 } else { 0 }) }
+  }
+  if next_page == 0U { return Ok(0) }
+  let separator = read_node(pager, next_page, false, next_page == root)?
+  let st = eval_exists_slot(self, separator, next_slot, u, rowid_out, min_cols, max_cols, text_col, rhs, fast_text, usable, mut tested)?
+  if st != 0 { return Ok(if st == 1 { 1 } else { 0 }) }
+  tested = before
+  Ok(-1)
+}
+
 /// Tests a covered forward equality prefix. A negative max_cols indicates a
 /// secondary index; a negative text_col means there is no residual to compare.
 /// The caller parks the cursor and clears bound references on every exit.
@@ -2071,11 +2128,16 @@ pub fn IndexCursor::probe_covering_prefix_unboxed(
   self : IndexCursor, u : UnboxedProbeBuf, require_rowid : Bool,
   min_cols : Int, max_cols : Int, text_col : Int, rhs : String, mut tested : Int64,
 ) -> Result[Bool, StorageError] {
+  let rowid_out = if require_rowid { Some(self.rowid_box) } else { None }
+  if !check_probe_compare && u.seek_len == 1 && u.prefix_len == 1 &&
+  !u.has_range && u.t0 == 2 && u.c0 is Binary && self.tree.pager.header.encoding is Some(Utf8) {
+    let found = probe_covering_text_leaf(self, u, min_cols, max_cols, text_col, rhs, mut tested, rowid_out~)?
+    if found >= 0 { return Ok(found == 1) }
+  }
   self.seek_range_unboxed(u, false, false, fn(e) { e })?
   let c = self.tree
   if c.depth == 0 { return Ok(false) }
   let usable = c.pager.header.usable
-  let rowid_out = if require_rowid { Some(self.rowid_box) } else { None }
   let fast_text = !require_rowid && (u.fast_mode == 1 || u.fast_mode == -1) && u.prefix_len == 1 && !u.has_range
   while c.depth > 0 {
     let p = top_page(c); let mut s = top_slot(c)
@@ -2437,41 +2499,67 @@ fn bsearch_ni(b : Bytes, p : Int, rem : Int, s : Int, kv : Int64) -> Int {
 
 fn bsearch_i3(b : Bytes, p : Int) -> Int64 { (b.read_i16_be(p).to_int64() << 8) | b[p + 2].to_int().to_int64() }
 
+fn bsearch_index_page_from(
+  pager : Pager, page : BtreePage, probe : UnboxedProbeBuf, go_right : Bool, start : Int, end : Int,
+) -> Int {
+  let mut low = start
+  let mut high = end
+  while low < high {
+    let mid = (low + high) >> 1
+    let cmp = compare_slot_unboxed(pager, page, mid, probe)
+    if cmp == -2 { return -2 }
+    if cmp < 0 || (go_right && cmp == 0) { low = mid + 1 } else { high = mid }
+  }
+  low
+}
+
 fn bsearch_index_page_t1(pager : Pager, page : BtreePage, ubuf : UnboxedProbeBuf, gr : Bool, desc : Bool) -> Int {
   let n = page.count
   if n == 0 { return 0 }
-  let u = pager.header.usable; let c0 = page.content_start; let lc = page.last_cell
+  let u = pager.header.usable
+  let c0 = page.content_start
+  let lc = page.last_cell
   if u < 480 || u > 65536 || lc < c0 { return -2 }
-  let b = page.bytes; let ps = page.pointer_start; let cs = page.child_size; let sp = (lc - c0).to_uint()
-  let me = if u < b.length() { u } else { b.length() }; let mb = if page.max_local < 127 { page.max_local } else { 127 }
-  let t0 = ubuf.s0; let t0l = t0.length(); let mut lo = 0; let mut hi = n
+  if ubuf.had_overflow { return bsearch_index_page_from(pager, page, ubuf, gr, 0, n) }
+
+  let b = page.bytes
+  let ps = page.pointer_start
+  let cs = page.child_size
+  let span = (lc - c0).to_uint()
+  let limit = if u < b.length() { u } else { b.length() }
+  let max_local = if page.max_local < 127 { page.max_local } else { 127 }
+  let key = ubuf.s0
+  let key_len = key.length()
+  // Complementing a signed comparison reverses its order. The cut accounts
+  // for the two meanings of equality (left bound or right bound).
+  let order_mask = if desc { -1 } else { 0 }
+  let cut = order_mask + (if gr { 1 } else { 0 })
+  let mut lo = 0
+  let mut hi = n
   while lo < hi {
-    let m = lo + ((hi - lo) >> 1)
-    let ce = b.read_i16_be(ps + m + m).to_int() & 0xFFFF
-    if (ce - c0).to_uint() > sp { return -2 }
-    let at = ce + cs; let mut cmp = 2
-    if !ubuf.had_overflow && at + 4 <= me {
-      let h4 = b.read_u32_be(at); let b0 = (h4 >> 24).to_int(); let h0 = ((h4 >> 16) & 0xFFU).to_int()
-      if b0 >= 2 && b0 <= mb && at + 1 <= me - b0 && h0 >= 2 && h0 <= b0 {
-        let bs0 = ((h4 >> 8) & 0xFFU).to_int()
-        let s = if bs0 < 128 { bs0 } else if h0 >= 3 && (h4 & 0x80U) == 0U { ((bs0 & 127) << 7) | (h4 & 0x7FU).to_int() } else { 0 }
-        if s >= 13 && (s & 1) == 1 {
-          let w = (s - 13) >> 1; if w > b0 - h0 { return -2 }
-          let p = at + 1 + h0
-          cmp = if w == 0 || t0l == 0 {
-            if w < t0l { -1 } else if w > t0l { 1 } else { 0 }
-          } else { simd_cmp_bytes(b, p, p + w, t0, 0, t0l) }
-        } else {
-          let cw = bsearch_ntw(bs0)
-          if cw >= 0 && cw <= b0 - h0 { cmp = if bs0 < 10 { -1 } else { 1 } }
-        }
-        if cmp != 2 && desc { cmp = -cmp }
-      }
+    let mid = (lo + hi) >> 1
+    let cell = b.read_u16_be(ps + mid + mid)
+    if (cell - c0).to_uint() > span { return -2 }
+    let at = cell + cs
+    if at + 4 > limit { break }
+    let header = b.read_u32_be(at)
+    let len = (header >> 24).to_int()
+    let hlen = ((header >> 16) & 255U).to_int()
+    if len < 2 || len > max_local || at + 1 > limit - len || hlen < 2 || hlen > len { break }
+    let first = ((header >> 8) & 255U).to_int()
+    let serial = if first < 128 { first } else {
+      if hlen < 3 || (header & 128U) != 0U { break }
+      ((first & 127) << 7) | (header & 127U).to_int()
     }
-    if cmp == 2 { cmp = compare_slot_unboxed(pager, page, m, ubuf); if cmp == -2 { return -2 } }
-    if cmp < 0 || (gr && cmp == 0) { lo = m + 1 } else { hi = m }
+    if serial < 13 || (serial & 1) == 0 { break }
+    let width = (serial - 13) >> 1
+    if width > len - hlen { return -2 }
+    let start = at + 1 + hlen
+    let cmp = if width == 0 || key_len == 0 { width - key_len }
+    else { simd_cmp_bytes(b, start, start + width, key, 0, key_len) }
+    if (cmp ^ order_mask) < cut { lo = mid + 1 } else { hi = mid }
   }
-  lo
+  if lo == hi { lo } else { bsearch_index_page_from(pager, page, ubuf, gr, lo, hi) }
 }
 
 fn bsearch_index_page_i1(pager : Pager, page : BtreePage, ubuf : UnboxedProbeBuf, gr : Bool, desc : Bool) -> Int {
