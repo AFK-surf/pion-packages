@@ -9,7 +9,7 @@
 - ML-DSA-65 对 @noble/post-quantum@0.7.1（256 次操作，stdout 逐字节一致）：keygen 11.53×、sign 10.41×、verify 11.83×。[完整指标](packages/mldsa65/BENCHMARKS.md) · [数据](docs/data/mldsa65_bench.json)
 - ThreeP 纯 Pion CPU 基准（无硬件 GPU 对照）：`scene` 25.65 ms、`wgsl` 29.02 ms、`render` 143.56 ms。[完整指标](packages/threep/BENCHMARKS.md) · [数据](docs/data/threep_bench.json)
 - Chisel 纯 Pion 自测基准（macOS 27.3 arm64, Apple M5 Pro，Pion `49b75114` release，预热 1 轮、采样 5 轮，未调用许可冲突外部二进制，stdout SHA-256 逐轮一致）：`flange_glb` 12.24 ms、`bracket_audit` 36.82 ms、`grid20_csg` 32.69 ms、`quad_preview_256` 13.36 ms。[完整指标](packages/chisel/BENCHMARKS.md) · [数据](docs/data/chisel_bench.json)
-- CPIO 流式读取与 GNU cpio 对照。[完整指标](packages/cpio/BENCHMARKS.md)
+- 归档容器流式读取对照：CPIO 对比 GNU cpio（[完整指标](packages/cpio/BENCHMARKS.md)）、RAR4/RAR5 对比 libarchive `bsdtar`（[完整指标](packages/rar/BENCHMARKS.md)）。
 - 邮件解析和协议路径的历史结果覆盖签验、MIME 树、握手、数据报和吞吐。各包页给出比较口径、历史数据和当前样本缺口。
   [`email`](packages/email/BENCHMARKS.md) · [`iroh_endpoint`](packages/iroh_endpoint/BENCHMARKS.md) · [`mime`](packages/mime/BENCHMARKS.md) · [`quic`](packages/quic/BENCHMARKS.md) · [`tls13`](packages/tls13/BENCHMARKS.md) · [`wireguard`](packages/wireguard/BENCHMARKS.md)
 - Folio 的页面渲染、稳态内核、Wasm 体积与内存由报告索引汇总。渲染按页呈现领先、落后和区间跨过持平线的结果，附像素校验与原始样本。
