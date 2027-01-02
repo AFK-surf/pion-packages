@@ -811,22 +811,121 @@ fn StorageCatalog::set_header(self : StorageCatalog, field : Int, value : Int64)
   })
 }
 
+struct IntegrityIndexProbe {
+  index : sqlite_sql::IndexMeta
+  cursor : sqlite_storage::IndexCursor
+  predicate : FastPredicate
+  mut plan : Option[FastIndexPlan]
+}
+
+fn integrity_table_row(table : sqlite_sql::TableSchema, row : sqlite_sql::Row) -> Result[Unit, sqlite_sql::SqlError] {
+  if table.strict {
+    for i, col in table.columns {
+      if col.not_null && row.values[i].is_null() { return corrupt() }
+    }
+  }
+  Ok(())
+}
+
+fn integrity_index_group_is_pure(table : sqlite_sql::TableSchema, indexes : Array[StoredObject]) -> Bool {
+  for column in table.columns {
+    if column.default_expr is Some(expr) && !sqlite_sql::expr_is_pure_deterministic(expr) { return false }
+  }
+  for entry in indexes {
+    guard entry.object is Index(index) else { return false }
+    if index.where_clause is Some(pred) && !sqlite_sql::expr_is_pure_deterministic(pred) { return false }
+    for column in index.columns {
+      if !sqlite_sql::expr_is_pure_deterministic(column.expr) { return false }
+    }
+  }
+  true
+}
+
 fn StorageCatalog::verify_trees(self : StorageCatalog, quick : Bool) -> Result[Unit, sqlite_sql::SqlError] {
   if self.pager().page_count() == 0U { return Ok(()) }
   let _ = storage_result(sqlite_storage::load_schema(self.pager()))?
+  let index_results : Option[Map[Int64, Result[Int64, sqlite_sql::SqlError]]] = if quick || self.vtab_registry_version != 0L {
+    None
+  } else { Some(Map::new()) }
   for entry in self.objects.entries {
     match entry.object {
-      Table(table, _) => self.scan_rows(table, entry.root, fn(row) {
-        if table.strict {
-          for i, col in table.columns {
-            if col.not_null && row.values[i].is_null() { return corrupt() }
-          }
+      Table(table, _) => {
+        if index_results is Some(results) &&
+        self.objects.indexes.get(sqlite_sql::ascii_lower_string(table.name)) is Some(indexes) &&
+        indexes.length() >= 2 && self.find_object(table.name) is Some(resolved) &&
+        resolved.id == entry.id && integrity_index_group_is_pure(table, indexes) {
+          self.scan_integrity_index_keys(table, entry.root, indexes, results)?
+        } else {
+          self.scan_rows(table, entry.root, fn(row) { integrity_table_row(table, row)?; Ok(true) })?
         }
-        Ok(true)
-      })?
-      Index(index) => self.verify_secondary_index(index, entry.root, quick)?
+      }
+      Index(index) => self.verify_secondary_index(index, entry.root, quick, entry.id, index_results)?
       _ => ()
     }
+  }
+  Ok(())
+}
+
+fn integrity_index_probe(
+  cursor : sqlite_storage::IndexCursor, index : sqlite_sql::IndexMeta, binding : Array[sqlite_sql::BoundCol],
+) -> IntegrityIndexProbe {
+  let predicate = match index.where_clause {
+    Some(expr) => FastPredicate::Fallback(sqlite_sql::bind_expr_columns(expr, binding))
+    None => FastPredicate::Always
+  }
+  IntegrityIndexProbe::{ cursor, index, predicate, plan: None }
+}
+
+fn StorageCatalog::scan_integrity_index_keys(
+  self : StorageCatalog, table : sqlite_sql::TableSchema, root : UInt, indexes : Array[StoredObject],
+  out : Map[Int64, Result[Int64, sqlite_sql::SqlError]],
+) -> Result[Unit, sqlite_sql::SqlError] {
+  let pager = self.pager()
+  let binding = bound_columns(table)
+  let enc = page_encoding(pager)
+  let probes : Array[Option[IntegrityIndexProbe]] = Array::with_capacity(indexes.length())
+  let errors : Array[Option[sqlite_sql::SqlError]] = Array::with_capacity(indexes.length())
+  let counts : Array[Int64] = Array::with_capacity(indexes.length())
+  let mut first_failed = indexes.length()
+  for i, entry in indexes {
+    guard entry.object is Index(index) else { return corrupt() }
+    match storage_result(sqlite_storage::IndexCursor::open(pager, entry.root)) {
+      Ok(cursor) => {
+        probes.push(Some(integrity_index_probe(cursor, index, binding)))
+        errors.push(None)
+      }
+      Err(error) => {
+        probes.push(None)
+        errors.push(Some(error))
+        if i < first_failed { first_failed = i }
+      }
+    }
+    counts.push(0L)
+  }
+  let lazy_ctx : Array[Option[sqlite_sql::EvalCtx]] = [None]
+  let lazy_input : Array[Option[sqlite_sql::EvalRow]] = [None]
+  self.scan_rows(table, root, fn(row) {
+    integrity_table_row(table, row)?
+    lazy_input[0] = None
+    for i in 0..<first_failed {
+      guard probes[i] is Some(probe) else { return corrupt() }
+      match self.verify_integrity_index_key(probe, table, binding, row, enc, lazy_ctx, lazy_input) {
+        Ok(true) => counts[i] = counts[i] + 1L
+        Ok(false) => ()
+        Err(error) => {
+          errors[i] = Some(error)
+          first_failed = i
+          break
+        }
+      }
+    }
+    Ok(true)
+  })?
+  // The outer walk still checks each index's structure and reports its
+  // diagnostics in catalog order. A table scan error has already returned.
+  for i in 0..<indexes.length() {
+    if errors[i] is Some(error) { out.set(indexes[i].id, Err(error)) }
+    else if i < first_failed { out.set(indexes[i].id, Ok(counts[i])) }
   }
   Ok(())
 }
@@ -855,7 +954,35 @@ fn StorageCatalog::integrity_index_key_plan(
   Ok(FastIndexPlan::{ cols, all_simple_slots, terms, predicate: FastPredicate::Always, binding })
 }
 
-fn StorageCatalog::verify_secondary_index(self : StorageCatalog, index : sqlite_sql::IndexMeta, root : UInt, quick : Bool) -> Result[Unit, sqlite_sql::SqlError] {
+fn StorageCatalog::verify_integrity_index_key(
+  self : StorageCatalog, probe : IntegrityIndexProbe, table : sqlite_sql::TableSchema,
+  binding : Array[sqlite_sql::BoundCol], row : sqlite_sql::Row, enc : sqlite_verify_core::TextEnc,
+  lazy_ctx : Array[Option[sqlite_sql::EvalCtx]], lazy_input : Array[Option[sqlite_sql::EvalRow]],
+) -> Result[Bool, sqlite_sql::SqlError] {
+  if !self.eval_fast_predicate_full(probe.predicate, table, binding, row, lazy_ctx, lazy_input, enc)? { return Ok(false) }
+  // Resolve key collations only after a row passes the partial predicate.
+  let plan = match probe.plan {
+    Some(plan) => plan
+    None => {
+      let plan = self.integrity_index_key_plan(table, probe.index, binding)?
+      probe.plan = Some(plan)
+      plan
+    }
+  }
+  if self.index_entry_key(table, plan, row, enc, lazy_ctx, lazy_input)? is Some((key, terms)) {
+    guard storage_result(probe.cursor.seek_key(key, terms))? is Some(record) &&
+    record.length() == key.length() && storage_result(probe.cursor.matches_prefix(record, key, terms))? else {
+      return Err(sqlite_sql::SqlError::Runtime("row missing from index " + probe.index.name))
+    }
+    return Ok(true)
+  }
+  Ok(false)
+}
+
+fn StorageCatalog::verify_secondary_index(
+  self : StorageCatalog, index : sqlite_sql::IndexMeta, root : UInt, quick : Bool, id : Int64,
+  index_results : Option[Map[Int64, Result[Int64, sqlite_sql::SqlError]]],
+) -> Result[Unit, sqlite_sql::SqlError] {
   let cursor = storage_result(sqlite_storage::IndexCursor::open(self.pager(), root))?
   let mut current = storage_result(cursor.first())?
   let mut actual = 0L
@@ -865,38 +992,25 @@ fn StorageCatalog::verify_secondary_index(self : StorageCatalog, index : sqlite_
   }
   if quick { return Ok(()) }
 
-  let (table, table_root) = self.get_table_entry(index.table_name)?
-  let binding = bound_columns(table)
-  let predicate = match index.where_clause {
-    Some(expr) => FastPredicate::Fallback(sqlite_sql::bind_expr_columns(expr, binding))
-    None => FastPredicate::Always
-  }
-  let enc = page_encoding(self.pager())
-  let lazy_ctx : Array[Option[sqlite_sql::EvalCtx]] = [None]
-  let lazy_input : Array[Option[sqlite_sql::EvalRow]] = [None]
-  let mut key_plan : Option[FastIndexPlan] = None
   let mut expected = 0L
-  self.scan_rows(table, table_root, fn(row) {
-    lazy_input[0] = None
-    if !self.eval_fast_predicate_full(predicate, table, binding, row, lazy_ctx, lazy_input, enc)? { return Ok(true) }
-    // Resolve key collations only after a row passes the partial predicate.
-    let plan = match key_plan {
-      Some(plan) => plan
-      None => {
-        let plan = self.integrity_index_key_plan(table, index, binding)?
-        key_plan = Some(plan)
-        plan
+  if index_results is Some(results) && results.get(id) is Some(saved) {
+    results.remove(id)
+    expected = saved?
+  } else {
+    let (table, table_root) = self.get_table_entry(index.table_name)?
+    let binding = bound_columns(table)
+    let probe = integrity_index_probe(cursor, index, binding)
+    let enc = page_encoding(self.pager())
+    let lazy_ctx : Array[Option[sqlite_sql::EvalCtx]] = [None]
+    let lazy_input : Array[Option[sqlite_sql::EvalRow]] = [None]
+    self.scan_rows(table, table_root, fn(row) {
+      lazy_input[0] = None
+      if self.verify_integrity_index_key(probe, table, binding, row, enc, lazy_ctx, lazy_input)? {
+        expected = expected + 1L
       }
-    }
-    if self.index_entry_key(table, plan, row, enc, lazy_ctx, lazy_input)? is Some((key, terms)) {
-      expected = expected + 1L
-      guard storage_result(cursor.seek_key(key, terms))? is Some(record) &&
-      record.length() == key.length() && storage_result(cursor.matches_prefix(record, key, terms))? else {
-        return Err(sqlite_sql::SqlError::Runtime("row missing from index " + index.name))
-      }
-    }
-    Ok(true)
-  })?
+      Ok(true)
+    })?
+  }
   if actual != expected {
     return Err(sqlite_sql::SqlError::Runtime("wrong number of entries in index " + index.name))
   }
