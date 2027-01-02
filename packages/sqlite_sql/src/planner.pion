@@ -35,6 +35,8 @@ pub struct IndexInPlan {
   eq_prefix : Array[Value]
   in_values : Array[Value]
   eq_suffix : Array[Value]
+  lower : Option[(Value, Bool)]
+  upper : Option[(Value, Bool)]
   in_conj_indices : Array[Int]
   multi_probe_keys : Option[Array[Array[Value]]]
   extra_subqueries : Array[SelectStmt]
@@ -615,6 +617,40 @@ struct IndexInTerm {
 
 let max_multi_in_probes : Int = 4096
 
+// The range follows all of the fixed and enumerated equality keys. Stop
+// at observable expressions so a narrowed scan cannot bypass their effects.
+fn index_in_range[C : ReadCatalog](
+  catalog : C, ic : IndexColumn, alias : String, cols : Array[BoundCol],
+  prefix : Array[Expr], params : QueryParams, ctx : EvalCtx, eqp_mode : Bool,
+) -> (Option[(Value, Bool)], Option[(Value, Bool)]) {
+  guard index_order_collation(ic, cols) is Some(icoll) else { return (None, None) }
+  let aff = expr_affinity(ic.expr, cols)
+  let mut lower : Option[(Value, Bool)] = None
+  let mut upper : Option[(Value, Bool)] = None
+  for term in prefix {
+    if !predicate_is_pure_infallible(term, ctx.ext) { break }
+    guard term is Binary(op, lhs, rhs) &&
+    or_range_comparison(term) is Some((column, is_upper, bound)) &&
+    expr_matches_index_col(column, ic.expr, alias) &&
+    pick_comparison_collation_ctx(lhs, rhs, cols, ctx) is Ok(coll) &&
+    collations_equal(icoll, coll) else { continue }
+    let bound_aff = expr_affinity_ctx(catalog, bound, cols, ctx)
+    let key = if eqp_mode && expr_contains_param_or_column(bound) {
+      Some(Integer(0L))
+    } else {
+      match eval_simple_sarg_value(catalog, bound, params, ctx) {
+        Ok(value) if !value.is_null() => exact_index_seek_value(value, aff, bound_aff, coll)
+        _ => None
+      }
+    }
+    guard key is Some(v) else { continue }
+    let candidate = (v, op is Ge || op is Le)
+    if is_upper { upper = Some(tighten_upper_bound(upper, candidate, ctx.ext.text_encoding)) }
+    else { lower = Some(tighten_lower_bound(lower, candidate, ctx.ext.text_encoding)) }
+  }
+  (lower, upper)
+}
+
 fn plan_index_in_access[C : ReadCatalog](
   catalog : C,
   schema : TableSchema,
@@ -713,6 +749,9 @@ fn plan_index_in_access[C : ReadCatalog](
   let mut best_in_terms : Array[IndexInTerm] = []
   let mut best_desc = ""
   let mut best_total_cols = 0
+  let mut best_eq_cols = 0
+  let mut best_lower = None
+  let mut best_upper = None
   let mut best_is_cov = false
   let mut best_full_unique = false
   let mut best_groups = false
@@ -867,8 +906,18 @@ fn plan_index_in_access[C : ReadCatalog](
       break
     }
     if in_terms.length() == 0 { continue }
-    let total_cols = prefix_exprs.length() + in_terms.length() + suffix_exprs.length()
+    let eq_cols = prefix_exprs.length() + in_terms.length() + suffix_exprs.length()
+    let (lower, upper) = if eq_cols < ix.columns.length() && has_in_list {
+      index_in_range(catalog, ix.columns[eq_cols], alias, cols, conjuncts, params, ctx, eqp_mode)
+    } else { (None, None) }
+    let has_range = lower is Some(_) || upper is Some(_)
+    let total_cols = eq_cols + (if has_range { 1 } else { 0 })
     if total_cols <= min_cols { continue }
+    if has_range {
+      let label = match strip_outer_collate(ix.columns[eq_cols].expr) { Column(_, name) => name; _ => "<expr>" }
+      if lower is Some(_) { desc_parts.push(label + ">?") }
+      if upper is Some(_) { desc_parts.push(label + "<?") }
+    }
     // Multiple IN dimensions are enumerated in index order. With more
     // than one dimension, certify only the leading fixed keys here. The
     // single-IN order helper can also skip one contiguous equality suffix.
@@ -900,7 +949,7 @@ fn plan_index_in_access[C : ReadCatalog](
       schema, ix, alias, cols, prefix_exprs.length(), order_eq_colls, group_by, eq_suffix_len=order_suffix_len,
     )
     if require_group_by && !groups { continue }
-    let full_unique = ix.unique && total_cols == ix.columns.length()
+    let full_unique = ix.unique && eq_cols == ix.columns.length()
     let cov_cnt = match needed_for_covering {
       Some(needed) if needed.length() == cols.length() => index_covered_needed_count(schema, ix, cols, needed)
       _ => 0
@@ -920,7 +969,7 @@ fn plan_index_in_access[C : ReadCatalog](
         if cover_tie {
           is_cov
         } else if !eqp_join_input && !schema.without_rowid && groups == best_groups && orders == best_orders &&
-        index_in_matches_unique(indexes, ix, total_cols) && index_in_matches_unique(indexes, prev, best_total_cols) &&
+        index_in_matches_unique(indexes, ix, eq_cols) && index_in_matches_unique(indexes, prev, best_eq_cols) &&
         (cov_cnt != best_cov_cnt || prefix_exprs.length() != best_prefix_len) {
           if cov_cnt != best_cov_cnt { cov_cnt > best_cov_cnt } else { prefix_exprs.length() > best_prefix_len }
         } else {
@@ -948,6 +997,9 @@ fn plan_index_in_access[C : ReadCatalog](
       best_in_terms = in_terms
       best_desc = sb.to_string()
       best_total_cols = total_cols
+      best_eq_cols = eq_cols
+      best_lower = lower
+      best_upper = upper
       best_is_cov = is_cov
       best_full_unique = full_unique
       best_groups = groups
@@ -1001,7 +1053,7 @@ fn plan_index_in_access[C : ReadCatalog](
         let qcoll = coll_opt.unwrap_or(sqlite_verify_core::Collation::Binary)
         let mut found = false
         let mut ci = 0
-        while ci < best_total_cols && ci < chosen_ix.columns.length() {
+        while ci < best_eq_cols {
           let key = chosen_ix.columns[ci]
           if strip_outer_collate(key.expr) is Column(_, _) &&
           exprs_same_in_scope(strip_outer_collate(expr), strip_outer_collate(key.expr), cols) &&
@@ -1024,6 +1076,8 @@ fn plan_index_in_access[C : ReadCatalog](
     eq_prefix: [],
     in_values: [],
     eq_suffix: [],
+    lower: best_lower,
+    upper: best_upper,
     in_conj_indices,
     multi_probe_keys: None,
     extra_subqueries,
@@ -1169,7 +1223,32 @@ fn in_plan_beats_index_plan(in_p : IndexInPlan, sec_p : IndexPlan, has_limit : B
   true
 }
 
-fn unique_point_beats(uniq : IndexPlan, other : IndexPlan, other_analyzed : Bool) -> Bool {
+// A non-unique index can still provide a one-row lookup if its equality
+// prefix constrains every field of a unique key with the same collation.
+fn prefix_bounds_unique_key(
+  key : IndexMeta, other : IndexMeta, prefix : Array[Value], cols : Array[BoundCol],
+) -> Bool {
+  let key_columns = prefix.length().min(other.columns.length())
+  for field in key.columns {
+    let mut matched = false
+    for i in 0..<key_columns {
+      let candidate = other.columns[i]
+      if prefix[i].is_null() || !exprs_structurally_eq(field.expr, candidate.expr) { continue }
+      if index_order_collation(field, cols) is Some(expected) &&
+      index_order_collation(candidate, cols) is Some(actual) && collations_equal(expected, actual) {
+        matched = true
+        break
+      }
+    }
+    if !matched { return false }
+  }
+  true
+}
+
+fn unique_point_beats(
+  uniq : IndexPlan, uniq_ix : IndexMeta, other : IndexPlan, other_ix : IndexMeta,
+  other_analyzed : Bool, cols : Array[BoundCol],
+) -> Bool {
   if (uniq.order_by_satisfied && !other.order_by_satisfied) ||
   (uniq.group_by_satisfied && !other.group_by_satisfied) {
     return true
@@ -1177,18 +1256,17 @@ fn unique_point_beats(uniq : IndexPlan, other : IndexPlan, other_analyzed : Bool
   let u_eq = uniq.eq_prefix.length()
   let o_eq = other.eq_prefix.length()
   if o_eq > u_eq {
-    uniq.is_primary_key && !other.is_covering
-  } else if o_eq == u_eq {
-    if other.is_range && !uniq.is_primary_key {
-      false
-    } else if other_analyzed && other.is_covering && !uniq.is_covering {
-      false
-    } else {
-      true
-    }
-  } else {
-    true
+    if uniq.is_primary_key && !other.is_covering { return true }
+    // Additional equalities only match the one-row bound when they also
+    // constrain the unique key. Preserve the existing preference in that tie.
+    return uniq_ix.where_clause is None &&
+    !prefix_bounds_unique_key(uniq_ix, other_ix, other.eq_prefix, cols)
   }
+  if o_eq == u_eq {
+    if other.is_range && !uniq.is_primary_key { return false }
+    if other_analyzed && other.is_covering && !uniq.is_covering { return false }
+  }
+  true
 }
 
 fn index_cost_against(plan : IndexPlan, other : IndexPlan) -> Double {
@@ -4094,9 +4172,9 @@ fn plan_secondary_index_access_runtime[C : ReadCatalog](
             is_unique_shortcut
           } else if is_unique_point != prev_unique_point {
             if is_unique_point {
-              unique_point_beats(cand, prev, prev_stat is Some(_))
+              unique_point_beats(cand, ix, prev, prev_ix, prev_stat is Some(_), cols)
             } else {
-              !unique_point_beats(prev, cand, stat is Some(_))
+              !unique_point_beats(prev, prev_ix, cand, ix, stat is Some(_), cols)
             }
           } else if single_table_query &&
           cand.eq_prefix.length() > 0 && prev.eq_prefix.length() > 0 &&
