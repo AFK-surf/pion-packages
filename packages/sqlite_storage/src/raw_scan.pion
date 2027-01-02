@@ -1965,10 +1965,9 @@ fn eval_slot_unboxed_st[E](
 }
 
 fn IndexCursor::scan_raw_unboxed_ctx_body[C, E](
-  self : IndexCursor, u : UnboxedProbeBuf, rev : Bool, ss : Bool,
+  self : IndexCursor, u : UnboxedProbeBuf, rev : Bool,
   ctx : C, me : (StorageError) -> E, v : (C, RecordCursor) -> Result[Bool, E],
 ) -> Result[Unit, E] {
-  self.seek_range_unboxed(u, rev, ss, me)?
   let c = self.tree; if c.depth == 0 { return Ok(()) }
   let usable = c.pager.header.usable; let rc = self.record_cursor()
   while c.depth > 0 {
@@ -2002,7 +2001,28 @@ pub fn IndexCursor::scan_range_raw_unboxed_ctx[C, E](
   self : IndexCursor, ubuf : UnboxedProbeBuf, reverse : Bool, seek_strict : Bool,
   ctx : C, map_err : (StorageError) -> E, visit : (C, RecordCursor) -> Result[Bool, E],
 ) -> Result[Unit, E] {
-  let res = self.scan_raw_unboxed_ctx_body(ubuf, reverse, seek_strict, ctx, map_err, visit)
+  let res = match self.seek_range_unboxed(ubuf, reverse, seek_strict, map_err) {
+    Ok(_) => self.scan_raw_unboxed_ctx_body(ubuf, reverse, ctx, map_err, visit)
+    Err(e) => Err(e)
+  }
+  if self.row_cursor is Some(r) { r.clear() }; res
+}
+
+/// The cache remembers page-local seek positions. Every scan still visits the current records.
+pub fn IndexCursor::scan_range_raw_unboxed_cached_ctx[C, E](
+  self : IndexCursor, cache : TextPrefixSeekCache, ubuf : UnboxedProbeBuf, reverse : Bool, seek_strict : Bool,
+  ctx : C, map_err : (StorageError) -> E, visit : (C, RecordCursor) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  let pager = self.tree.pager
+  if reverse || seek_strict || check_probe_compare || ubuf.seek_len != 1 || ubuf.prefix_len != 1 || ubuf.has_range ||
+  ubuf.t0 != 2 || !(ubuf.c0 is Binary) || !(pager.header.encoding is Some(Utf8)) ||
+  pager.dirty is Some(_) || !pager.uses_clean_cache() || ubuf.s0.length() > 128 {
+    return self.scan_range_raw_unboxed_ctx(ubuf, reverse, seek_strict, ctx, map_err, visit)
+  }
+  let res = match self.seek_cached_text_prefix(cache, ubuf, map_err) {
+    Ok(_) => self.scan_raw_unboxed_ctx_body(ubuf, false, ctx, map_err, visit)
+    Err(e) => Err(e)
+  }
   if self.row_cursor is Some(r) { r.clear() }; res
 }
 
@@ -2335,6 +2355,41 @@ fn bsearch_index_page_t1(pager : Pager, page : BtreePage, ubuf : UnboxedProbeBuf
   lo
 }
 
+struct TextPrefixSeekPage {
+  node : BtreePage
+  descending : Bool
+  slots : Map[String, Int]
+}
+
+pub struct TextPrefixSeekCache {
+  // The last slot belongs to the root so a child page cannot displace it.
+  pages : FixedArray[Option[TextPrefixSeekPage]]
+}
+
+pub fn TextPrefixSeekCache::new() -> TextPrefixSeekCache {
+  TextPrefixSeekCache::{ pages: FixedArray::make(65, None) }
+}
+
+fn TextPrefixSeekCache::lower_bound(
+  self : TextPrefixSeekCache, pager : Pager, node : BtreePage, key : UnboxedProbeBuf, descending : Bool,
+  at_root : Bool = false, page_mask : UInt = 63U,
+) -> Int {
+  let index = if at_root { 64 } else { (node.number & page_mask).to_int() }
+  let page = match self.pages[index] {
+    Some(prev) if physical_equal(prev.node, node) && prev.descending == descending => prev
+    Some(prev) if !at_root && prev.node.number != node.number =>
+    return bsearch_index_page_t1(pager, node, key, false, descending)
+    _ => {
+      let fresh = TextPrefixSeekPage::{ node, descending, slots: Map::new() }
+      self.pages[index] = Some(fresh); fresh
+    }
+  }
+  if page.slots.get(key.s0) is Some(slot) { return slot }
+  let slot = bsearch_index_page_t1(pager, node, key, false, descending)
+  if slot >= 0 && !key.had_overflow && page.slots.length() < 128 { page.slots.set(key.s0, slot) }
+  slot
+}
+
 fn bsearch_index_page_i1(pager : Pager, page : BtreePage, ubuf : UnboxedProbeBuf, gr : Bool, desc : Bool) -> Int {
   let n = page.count
   if n == 0 { return 0 }
@@ -2539,6 +2594,38 @@ fn IndexCursor::seek_range_unboxed[E](
       set_slot(cursor, page, low)
       number = match child_at(page, low, usable) { Ok(c) => c; Err(e) => return Err(map_err(e)) }
     }
+  }
+  Ok(())
+}
+
+fn IndexCursor::seek_cached_text_prefix[E](
+  self : IndexCursor, cache : TextPrefixSeekCache, key : UnboxedProbeBuf, map_err : (StorageError) -> E,
+) -> Result[Unit, E] {
+  let cursor = self.tree; let pager = cursor.pager
+  cursor.depth = 0; key.skip_cols = 0; key.matched_cols = 0; key.had_overflow = false
+  if !root_exists(cursor) { return Ok(()) }
+  let desc = (key.desc_mask & 1) != 0
+  key.fast_mode = if desc { -1 } else { 1 }
+  // Bound the leaf bytes retained by each prepared probe, including for 64 KiB pages.
+  let page_slots = 262144 / pager.header.page_size
+  let page_mask = if page_slots < 64 { (page_slots - 1).to_uint() } else { 63U }
+  let mut number = cursor.root
+  while true {
+    let page = match push_node(cursor, number) { Ok(value) => value; Err(e) => return Err(map_err(e)) }
+    let slot = if page.count <= 1 || key.had_overflow {
+      let mut lo = 0; let mut hi = page.count
+      while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let cmp = compare_slot_unboxed(pager, page, mid, key)
+        if cmp == -2 { return Err(map_err(Corrupt)) }
+        if cmp < 0 { lo = mid + 1 } else { hi = mid }
+      }
+      lo
+    } else { cache.lower_bound(pager, page, key, desc, at_root=cursor.depth == 1, page_mask=page_mask) }
+    if slot == -2 { return Err(map_err(Corrupt)) }
+    if !page.kind.interior() { finish_index_seek(cursor, page, slot, false, map_err)?; break }
+    set_slot(cursor, page, slot)
+    number = match child_at(page, slot, pager.header.usable) { Ok(child) => child; Err(e) => return Err(map_err(e)) }
   }
   Ok(())
 }
